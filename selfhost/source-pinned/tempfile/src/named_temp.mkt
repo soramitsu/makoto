@@ -1,0 +1,144 @@
+// The first NUL, or the end of the initialized path.
+fn path_prefix(path: &[u8], used: usize) -> usize
+    requires used <= path.len()
+    ensures result <= used
+    ensures result < used ==> path[result] == 0
+    ensures forall |k in 0..result| path[k] != 0
+{
+    let mut at: usize = 0;
+    while at < used
+        invariant at <= used
+        invariant forall |k in 0..at| path[k] != 0
+        decreases used - at
+    {
+        if path[at] == 0 {
+            return at;
+        }
+        at += 1;
+    }
+    at
+}
+
+// A shorter prefix ends exactly at the first differing byte.
+fn common_prefix(a: &[u8], b: &[u8], size: usize) -> usize
+    requires size <= a.len() && size <= b.len()
+    ensures a@ == b@ ==> result == size
+    ensures result <= size
+    ensures result < size ==> a[result] != b[result]
+    ensures forall |k in 0..result| a[k] == b[k]
+{
+    let mut i: usize = 0;
+    while i < size
+        invariant i <= size
+        invariant forall |k in 0..i| a[k] == b[k]
+        decreases size - i
+    {
+        if a[i] != b[i] {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn write_all(fd: i64, data: &[u8], used: usize) -> bool
+    uses fs
+    requires used <= data.len()
+    ensures used == 0 ==> result
+{
+    let mut at: usize = 0;
+    while at < used
+        invariant at <= used
+        decreases used - at
+    {
+        let count = os_write(fd, &data, at, used - at);
+        if count <= 0 || count as usize > used - at {
+            return false;
+        }
+        at += count as usize;
+    }
+    true
+}
+
+pub fn publish_new(
+    stage: &[u8],
+    stage_len: usize,
+    destination: &[u8],
+    name_len: usize,
+    data: &[u8],
+    used: usize,
+) -> Published {
+    if used > data.len() {
+        return Published::Refused;
+    }
+    if stage_len == 0 || stage_len > stage.len() || name_len == 0 || name_len > destination.len() {
+        return Published::Refused;
+    }
+    if path_prefix(&stage, stage_len) < stage_len
+        || path_prefix(&destination, name_len) < name_len {
+        return Published::Refused;
+    }
+    if stage_len == name_len && common_prefix(&stage, &destination, stage_len) == stage_len {
+        return Published::Refused;
+    }
+    let file = os_open(&stage, stage_len, 1);
+    if file < 0 {
+        return Published::Refused;
+    }
+    let written = write_all(file, &data, used);
+    let synced = written && os_sync(file) == 0;
+    let closed = os_close(file);
+    let linked = synced && closed == 0 && os_link(&stage, stage_len, &destination, name_len) == 0;
+    let removed = os_unlink(&stage, stage_len);
+    if !linked {
+        return Published::Refused;
+    }
+    if removed != 0 {
+        return Published::CleanupPending;
+    }
+    Published::Complete
+}
+
+#[test]
+fn paths_require_a_nonempty_initialized_prefix_without_nuls()
+    uses fs
+{
+    let path = [65u8, 66, 0];
+    let other = b"b";
+    let empty = publish_new(&path, 0, &other, 1, &other, 0);
+    let prefix = path_prefix(&path, 2);
+    let nul = path_prefix(&path, 3);
+    let over = publish_new(&path, 4, &other, 1, &other, 0);
+    assert empty == Published::Refused && prefix == 2 && nul == 2 && over == Published::Refused;
+}
+
+#[test]
+fn staging_and_published_names_must_differ() {
+    let a = b".pending";
+    let b = b".publish";
+    let distinct = common_prefix(&a, &b, a.len());
+    assert a[2] != b[2];
+    assert distinct <= 2;
+    let same = common_prefix(&a, &a, a.len());
+    assert same == a.len();
+}
+
+#[test]
+fn suffixes_outside_the_initialized_prefix_do_not_distinguish_names() {
+    let a = b".pa";
+    let b = b".pb";
+    let shared = common_prefix(&a, &b, 2);
+    assert shared == 2;
+}
+
+#[test]
+fn either_path_with_a_nul_is_refused()
+    uses fs
+{
+    let nul = [65u8, 0];
+    let other = b"b";
+    let stage = publish_new(&nul, 2, &other, 1, &other, 0);
+    assert stage == Published::Refused;
+    let destination = publish_new(&other, 1, &nul, 2, &other, 0);
+    assert destination == Published::Refused;
+}

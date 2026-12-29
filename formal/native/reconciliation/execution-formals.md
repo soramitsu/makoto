@@ -36,7 +36,7 @@ Sail declaration and pattern. They comprise 471 in `instrs32.sail`, 326
 in `instrs64.sail`, 1,221 in `instrs64_sve.sail` and 555 in
 `instrs64_sme.sail`. The remaining 15 are unit routines with 30 erased
 calls. The audit records these omissions. Their reductions are checked
-separately by [execution_edges.py](execution_edges.py).
+separately by [the Makoto edge reader](decoder_edges/src/audit.mkt).
 
 The reader derives the expected C argument type from the Sail type and
 bounds before checking the C prototype and named definition. It parses

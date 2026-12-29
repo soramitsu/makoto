@@ -69,6 +69,7 @@ private def table : HostOp → Signature
   | .UnixConnect => ⟨"os_unix_connect", [bytes, val .Usize, val .U32], [.Net]⟩
   | .PathStat => ⟨"os_path_stat", [bytes, val .Usize, buffer], [.Fs]⟩
   | .SignalWait => ⟨"os_signal_wait", [val .U32], [.Env]⟩
+  | .SteadyNs => ⟨"os_steady_ns", [], [.Time]⟩
 
 def name (op : HostOp) : String := (table op).name
 def params (op : HostOp) : List (ParamMode × Ty) := (table op).params

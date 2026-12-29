@@ -1,0 +1,327 @@
+// Bind the two public frame equations to their Core declarations before
+// asking the instruction observer for the bit-vector expressions.
+use std::byte_fields::split_ranges;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use std::json_value::string;
+use std::source_text::replace_unique;
+use std::source_text::unique;
+
+fn named(d: &[u8], p: usize, name: &[u8]) -> bool {
+    let id = field(&d, p, b"name");
+    is_value(&d, field(&d, id, b"module"), b"\"frame\"")
+        && is_value(&d, field(&d, id, b"name"), &name)
+}
+
+fn without_lift(d: &[u8], p: usize) -> usize {
+    let kind = field(&d, p, b"kind");
+    let lift = field(&d, kind, b"Lift");
+    if lift < d.len() { return field(&d, lift, b"kind"); }
+    kind
+}
+
+fn equation(d: &[u8], routine: usize, specs: usize, offset: bool) -> Option<bool> uses alloc {
+    let clauses = array_offsets(&d, field(&d, routine, b"ensures"))?;
+    let parameters = array_offsets(&d, field(&d, routine, b"params"))?;
+    let mut found = false;
+    for i in 0usize..clauses.len() {
+        if i >= clauses.len() { return None; }
+        let prop = field(&d, clauses[i], b"prop");
+        let binary = field(&d, field(&d, prop, b"kind"), b"Binary");
+        if !is_value(&d, item(&d, binary, 0), b"\"Eq\"")
+            || !is_value(&d, without_lift(&d, item(&d, binary, 1)), b"\"Result\"") { continue; }
+        let call = field(&d, without_lift(&d, item(&d, binary, 2)), b"Call");
+        if found || count(&d, call)? != 2 { return None; }
+        let fid = unsigned(&d, item(&d, call, 0))?;
+        let target = item(&d, specs, fid as usize);
+        if count(&d, field(&d, target, b"name"))? != 2 { return None; }
+        if offset {
+            if !named(&d, target, b"\"offset\"") { return None; }
+        } else if !named(&d, target, b"\"step\"") { return None; }
+        let inputs = array_offsets(&d, item(&d, call, 1))?;
+        if parameters.len() != inputs.len() { return None; }
+        for j in 0usize..inputs.len() {
+            if j >= inputs.len() || j >= parameters.len() { return None; }
+            let value = without_lift(&d, inputs[j]);
+            let local = unsigned(&d, field(&d, parameters[j], b"local"))?;
+            if count(&d, value)? != 1 || unsigned(&d, field(&d, value, b"Local"))? != local {
+                return None;
+            }
+        }
+        found = true;
+    }
+    if !found { return None; }
+    if offset {
+        if parameters.len() == 0 { return None; }
+        let key = unsigned(&d, field(&d, parameters[0], b"local"))?;
+        let input = item(&d, field(&d, routine, b"locals"), key as usize);
+        let index = unsigned(&d, field(&d, field(&d, input, b"ty"), b"Enum"))?;
+        let layout = item(&d, field(&d, 0, b"types"), index as usize);
+        let variants = field(&d, field(&d, layout, b"Enum"), b"variants");
+        if !is_value(&d, variants, b"[\"Fixed\",\"Compact\",\"Dense\"]") { return None; }
+    }
+    Some(true)
+}
+
+fn entries(d: &[u8], range: bool) -> Option<Vec<u8>> uses alloc {
+    let routines = array_offsets(&d, field(&d, 0, b"fns"))?;
+    let specs = field(&d, 0, b"spec_fns");
+    let mut offset = false;
+    let mut step = false;
+    let mut selected = false;
+    let mut out = writer();
+    if !range { put(&mut out, b"["); }
+    for i in 0usize..routines.len() {
+        if i >= routines.len() { return None; }
+        let routine = routines[i];
+        if range {
+            if named(&d, routine, b"\"extend_crc_range\"") {
+                if selected || count(&d, field(&d, routine, b"name"))? != 2 { return None; }
+                selected = true;
+                number(&mut out, i as u64);
+            }
+            continue;
+        }
+        let payload = named(&d, routine, b"\"payload_start\"");
+        if !payload && !named(&d, routine, b"\"extend_crc\"") { continue; }
+        if (payload && offset) || (!payload && step) { return None; }
+        equation(&d, routine, specs, payload)?;
+        if offset || step { put(&mut out, b","); }
+        put(&mut out, b"[");
+        number(&mut out, i as u64);
+        if payload {
+            offset = true;
+            put(&mut out, b",\"payload_start\",\"offsetNative\"]");
+        } else {
+            step = true;
+            put(&mut out, b",\"extend_crc\",\"crcNative\"]");
+        }
+    }
+    if range {
+        if !selected { return None; }
+    } else {
+        if !offset || !step { return None; }
+        put(&mut out, b"]");
+    }
+    finish(out)
+}
+
+fn quoted(out: &mut Writer, bytes: &[u8]) -> Option<()> uses alloc {
+    let encoded = encode(&bytes)?;
+    put(&mut out, &encoded);
+    Some(())
+}
+
+fn goal(out: &mut Writer, name: &[u8], claim: &[u8], body: &[u8], audit: &[u8])
+    -> Option<()> uses alloc
+{
+    let mut src = writer();
+    put(&mut src, b"import FramePrimitiveProjection\nimport Makoto.Crc64Fold\nimport Std.Tactic.BVDecide\n");
+    put(&mut src, b"namespace Norito.Release.FramePrimitives\n");
+    put(&mut src, &body);
+    put(&mut src, b"\nend Norito.Release.FramePrimitives\nnamespace ");
+    put(&mut src, &name);
+    put(&mut src, b".Audit\n");
+    put(&mut src, &audit);
+    put(&mut src, b"\nrun_cmd checkCoreAxioms `Norito.Release.FramePrimitives.");
+    put(&mut src, &claim);
+    put(&mut src, b"Correct true\nend ");
+    put(&mut src, &name);
+    put(&mut src, b".Audit\n");
+    let text = finish(src)?;
+    quoted(&mut out, &text)
+}
+
+fn modules(blocks: &[u8], model: &[u8], audit: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let source = replace_unique(&model, b"NATIVE_PROJECTIONS", &blocks)?;
+    if !unique(&source, b"NATIVE_GOALS") || !unique(&source, b"SECOND_GOAL")
+        || !unique(&source, b"SOURCE_JOIN") { return None; }
+    let a = find(&source, b"NATIVE_GOALS", 0);
+    let b = find(&source, b"SECOND_GOAL", 0);
+    let c = find(&source, b"SOURCE_JOIN", 0);
+    if a >= b || b >= c || c >= source.len() || b-a <= 12 || c-b <= 11 || source.len()-c <= 11 {
+        return None;
+    }
+    let mut implementation = writer();
+    put(&mut implementation, &source[0..a]);
+    put(&mut implementation, b"\nend Norito.Release.FramePrimitives\n");
+    let text = finish(implementation)?;
+    let mut out = writer();
+    put(&mut out, b"{\"FramePrimitiveProjection\":");
+    quoted(&mut out, &text)?;
+    put(&mut out, b",\"NativeOffset\":");
+    goal(&mut out, b"NativeOffset", b"offset", &source[a+12..b], &audit)?;
+    put(&mut out, b",\"NativeCrc\":");
+    goal(&mut out, b"NativeCrc", b"crc", &source[b+11..c], &audit)?;
+    put(&mut out, b",\"FramePrimitiveSource\":");
+    quoted(&mut out, &source[c+11..source.len()])?;
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn string_field(d: &[u8], a: usize, b: usize, key: &[u8]) -> bool {
+    let p = field(&d, a, &key);
+    p < d.len() && d[p] == 34 && same(&d, p, field(&d, b, &key))
+}
+
+fn input_identity(d: &[u8], ids: usize, receipt: usize) -> bool {
+    string_field(&d, ids, receipt, b"core") && string_field(&d, ids, receipt, b"ofuda")
+        && string_field(&d, ids, receipt, b"image_sha256")
+}
+
+// Refuse both omissions and extra modules. The independent host hashes
+// each physical source and object again immediately before Lean replay.
+fn crc_modules(d: &[u8], crc: usize, artifacts: usize) -> Option<()> uses alloc {
+    let sources = field(&d, crc, b"modules");
+    let objects = field(&d, crc, b"module_sha256");
+    if count(&d, sources)? != 10 || count(&d, objects)? != 10 || count(&d, artifacts)? != 10 {
+        return None;
+    }
+    let required = b"CrcCopyMemory CrcCopyBytes CrcScalarBytes CrcAffine CrcEdgeRegs CrcLaneStep CrcLaneImage CrcLaneDecode CrcCopyResult CrcStoreMutants";
+    let names = split_ranges(&required, b" ")?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let a = names[i].start;
+        let b = names[i].end;
+        if a >= b || b > required.len() { return None; }
+        let pair = field(&d, artifacts, &required[a..b]);
+        if count(&d, pair)? != 2
+            || !same(&d, item(&d, pair, 0), field(&d, sources, &required[a..b]))
+            || !same(&d, item(&d, pair, 1), field(&d, objects, &required[a..b])) { return None; }
+    }
+    Some(())
+}
+
+fn caller(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let ids = field(&d, 0, b"ids");
+    let frame = field(&d, 0, b"frame");
+    let public = field(&d, 0, b"public");
+    let crc = field(&d, 0, b"crc");
+    let receipts = field(&d, frame, b"receipts");
+    if !input_identity(&d, ids, frame) || !input_identity(&d, ids, public)
+        || !string_field(&d, ids, crc, b"image_sha256")
+        || !same(&d, field(&d, ids, b"source_sha256"), field(&d, public, b"definitions_sha256"))
+        || !same(&d, field(&d, receipts, b"success"), field(&d, 0, b"success_sha256"))
+        || !same(&d, field(&d, 0, b"machine"), field(&d, crc, b"machine_sha256"))
+        || !is_value(&d, field(&d, crc, b"symbol"), b"\"_mk_crc64_xz_copy\"")
+        || !is_value(&d, field(&d, crc, b"theorem"), b"\"CrcCopyResult.returned\"")
+        || unsigned(&d, field(&d, crc, b"address"))? != unsigned(&d, field(&d, 0, b"address"))? {
+        return None;
+    }
+    let size = unsigned(&d, field(&d, 0, b"bytes"))?;
+    if size % 4 != 0 || size / 4 != unsigned(&d, field(&d, crc, b"function_words"))? { return None; }
+    crc_modules(&d, crc, field(&d, 0, b"artifacts"))?;
+    let mut out = writer();
+    put(&mut out, b"[{\"image_sha256\":");
+    put_json(&mut out, &d, field(&d, ids, b"image_sha256"))?;
+    put(&mut out, b",\"core\":");
+    put_json(&mut out, &d, field(&d, ids, b"core"))?;
+    put(&mut out, b",\"ofuda\":");
+    put_json(&mut out, &d, field(&d, ids, b"ofuda"))?;
+    put(&mut out, b",\"receipts\":{");
+    let fields = b"headers primitives writers word success";
+    let keys = split_ranges(&fields, b" ")?;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let a = keys[i].start;
+        let b = keys[i].end;
+        if a >= b || b > fields.len() { return None; }
+        if i > 0 { put(&mut out, b","); }
+        quoted(&mut out, &fields[a..b])?;
+        put(&mut out, b":");
+        put_json(&mut out, &d, field(&d, receipts, &fields[a..b]))?;
+    }
+    put(&mut out, b"}},{\"entries\":{\"frame::seal_frame\":\"Norito.Release.FrameSuccess.sealNative\",");
+    put(&mut out, b"\"frame::write_frame\":\"Norito.Release.FrameSuccess.copyNative\"},");
+    put(&mut out, b"\"reader_checksum\":\"Norito.Release.FrameOpen.rangeCheck\",");
+    put(&mut out, b"\"domain\":\"Valid Darwin caller slices and private stack, schema and payload bytes in the same physical memory, and a normally returning linked CRC execution for a positive payload.\",");
+    put(&mut out, b"\"conclusion\":\"The native result is Some with the signed length. Every caller-visible byte matches the signed output, including the checksum of the original payload, the requested copy, and the unchanged suffix.\"}]");
+    finish(out)
+}
+
+// The pinned declaration and definition set belong to the signed
+// streaming API. Recheck the complete receipt and Lean file together,
+// both before and after elaborating the four source-bridge modules.
+fn range_source(d: &[u8], generated: &[u8], supplied: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let expected = field(&d, 0, b"expected");
+    let definitions = field(&d, 0, b"definitions");
+    let routine = field(&d, expected, b"core_routine_sha256");
+    let native = string(&d, field(&d, expected, b"source_sha256"))?;
+    let computed = hex(&supplied);
+    if !same(&d, expected, field(&d, 0, b"report")) || !equal(&generated, &supplied)
+        || !equal(&native, &computed)
+        || !is_value(&d, definitions, b"\"6e9d53c01d6d85d41fc01834bb5a5c752784ba2ef9ee2ba154c4f70ca084dce2\"")
+        || !is_value(&d, routine, b"\"dc629735f9355e138daa4e0971877e27079fa9b0409ab8446af800267264584d\"") {
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out, b"{\"theorem\":\"Norito.Release.StreamingRange.Contract.linkedSourceContinued\",");
+    put(&mut out, b"\"checks\":[\"Lean\",\"independent leanchecker on each module\"],");
+    put(&mut out, b"\"axioms\":[\"propext\",\"Quot.sound\",\"Classical.choice\"],\"image_sha256\":");
+    put_json(&mut out, &d, field(&d, expected, b"image_sha256"))?;
+    put(&mut out, b",\"core_sha256\":");
+    put_json(&mut out, &d, field(&d, 0, b"core"))?;
+    put(&mut out, b",\"source_defs_sha256\":");
+    put_json(&mut out, &d, definitions)?;
+    put(&mut out, b",\"native_source_sha256\":");
+    quoted(&mut out, &native)?;
+    put(&mut out, b",\"source_routine_sha256\":");
+    put_json(&mut out, &d, routine)?;
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mode = path_argument(1)?;
+    let short = equal(&mode, b"range-entry") || equal(&mode, b"primitives");
+    let mut extra = [0u8;1];
+    let next = if short { 3usize } else { 5usize };
+    let more = os_arg(next, &mut extra);
+    if more != -2 { return None; }
+    let input = read_argument(2, 67108864)?;
+    if equal(&mode, b"modules") {
+        let model = read_argument(3, 1048576)?;
+        let audit = read_argument(4, 1048576)?;
+        return modules(&input, &model, &audit);
+    }
+    let d = compact(&input)?;
+    if equal(&mode, b"primitives") { return entries(&d, false); }
+    if equal(&mode, b"range-entry") { return entries(&d, true); }
+    if equal(&mode, b"range-source") {
+        let generated = read_argument(3, 16777216)?;
+        let supplied = read_argument(4, 16777216)?;
+        return range_source(&d, &generated, &supplied);
+    }
+    if equal(&mode, b"caller") {
+        let relation = read_argument(3, 1048576)?;
+        let model = read_argument(4, 1048576)?;
+        if !equal(&relation, &model) { return None; }
+        return caller(&d);
+    }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid frame source or CRC binding\n"); 1 },
+    }
+}

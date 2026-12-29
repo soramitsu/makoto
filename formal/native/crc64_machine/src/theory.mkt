@@ -1,0 +1,259 @@
+use schedule::Stride;
+use schedule::Reduction;
+use schedule::Small;
+use schedule::Kind;
+use schedule::word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+
+struct Theory {
+    source: Writer,
+    names: Writer,
+    controls: bool,
+    changed: usize,
+}
+
+fn flag(enabled: bool) -> Option<Vec<u8>> uses alloc {
+    if enabled { return copy(b"true"); }
+    copy(b"false")
+}
+
+fn words(code: &[u8], first: usize, end: usize) -> Option<Vec<u8>> uses alloc {
+    if first >= end || end > 16384 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in first..end {
+        if i != first { put(&mut out,b", "); }
+        put(&mut out,b"0x");
+        hexadecimal(&mut out,word(&code,i)?,8);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn define(t: &mut Theory, stem: &[u8], suffix: &[u8], code: &[u8], first: usize, end: usize)
+    -> Option<()> uses alloc
+{
+    let ws = words(&code,first,end)?;
+    put(&mut t.source,b"def ");
+    put(&mut t.source,&stem);
+    put(&mut t.source,&suffix);
+    put(&mut t.source,b" : List Nat := ");
+    put(&mut t.source,&ws);
+    put(&mut t.source,b"\n");
+    Some(())
+}
+
+// Register each statement in the axiom audit at the same point where
+// it is emitted, including the negative statements about modified words.
+fn theorem(t: &mut Theory, stem: &[u8], suffix: &[u8], claim: &[u8], changed: bool)
+    -> Option<()> uses alloc
+{
+    if changed {
+        if !t.controls || t.changed >= 256 { return None; }
+        t.changed += 1;
+    }
+    put(&mut t.source,b"theorem ");
+    put(&mut t.source,&stem);
+    put(&mut t.source,&suffix);
+    put(&mut t.source,&claim);
+    put(&mut t.source,b"\n");
+    put(&mut t.names,b"``");
+    put(&mut t.names,&stem);
+    put(&mut t.names,&suffix);
+    put(&mut t.names,b", ");
+    Some(())
+}
+
+fn find(code: &[u8], first: usize, end: usize, mask: u64, op: u64) -> Option<usize> {
+    if first >= end || end > 16384 { return None; }
+    for p in first..end {
+        if word(&code,p)?&mask == op { return Some(p); }
+    }
+    None
+}
+
+fn change(t: &mut Theory, code: &[u8], b: &Stride, label: &[u8], suffix: &[u8], p: usize, mask: u64)
+    -> Option<()> uses alloc
+{
+    if p < b.body || p >= b.merge { return None; }
+    let value = word(&code,p)?^mask;
+    let args = [copy(&label)?,flag(b.copy)?,digits((p-b.body) as u64)?,digits(value)?];
+    let claim = render(b" : execute @1@ (@0@Words.set @2@ @3@) ≠ some (expected @1@) := by decide +kernel",&args)?;
+    theorem(&mut t,&label,&suffix,&claim,true)
+}
+
+fn stride_controls(t: &mut Theory, code: &[u8], b: &Stride, name: &[u8]) -> Option<()> uses alloc {
+    if b.first >= 16384 || b.body >= 16384 || b.merge > 16384 || b.merge < 13 { return None; }
+    let entry = [copy(&name)?,flag(b.copy)?,digits(b.short as u64)?,digits(b.short_init as u64)?,
+                 digits(word(&code,b.first+2)?^1)?];
+    let claim = render(b" : (@0@Init.set 2 @4@) ≠ initWords @1@ @2@ @3@ := by decide +kernel",&entry)?;
+    theorem(&mut t,&name,b"_wrong_entry_lane",&claim,true)?;
+    let merge = [copy(&name)?,flag(b.copy)?,digits(word(&code,b.merge+13)?^32)?];
+    let middle = render(b" : merge8 @1@ (@0@MergeWords.set 13 @2@) ≠ some (mergeExpected @1@) := by decide +kernel",&merge)?;
+    theorem(&mut t,&name,b"_wrong_merge",&middle,true)?;
+    let residual = [copy(&name)?,flag(b.copy)?,digits(b.skip as u64)?,digits(word(&code,b.residual)?^1024)?];
+    let tail = render(b" : execute8 @1@ @2@ (@0@Residual.set 0 @3@) ≠ some (expected8 @1@) := by decide +kernel",&residual)?;
+    theorem(&mut t,&name,b"_wrong_residual",&tail,true)?;
+    let first = b.body;
+    let end = b.merge;
+    let upper = find(&code,first,end,0xffe0fc00,0x4ee0e000)?;
+    let lane = find(&code,first,end,0xffe0fc00,0x6e201c00)?;
+    let load = find(&code,first,end,0xffc00000,0xad400000)?;
+    change(&mut t,&code,&b,&name,b"_coefficient",first+3,32)?;
+    change(&mut t,&code,&b,&name,b"_upper_product",upper,1<<30)?;
+    change(&mut t,&code,&b,&name,b"_lane",lane,1<<16)?;
+    change(&mut t,&code,&b,&name,b"_load_offset",load,1<<15)?;
+    change(&mut t,&code,&b,&name,b"_remaining",end-3,1024)?;
+    change(&mut t,&code,&b,&name,b"_backedge",end-1,32)?;
+    change(&mut t,&code,&b,&name,b"_unsupported_word",first+12,0xffffffff)?;
+    if b.copy {
+        let store = find(&code,first,end,0xffc00000,0xad000000)?;
+        change(&mut t,&code,&b,&name,b"_store_operand",store,1)?;
+    }
+    Some(())
+}
+
+fn stride(t: &mut Theory, code: &[u8], b: &Stride) -> Option<()> uses alloc {
+    let name = if b.copy { copy(b"copy")? } else { copy(b"read")? };
+    let mode = flag(b.copy)?;
+    define(&mut t,&name,b"Words",&code,b.body,b.merge)?;
+    let body = render_two(b" : execute @1@ @0@Words = some (expected @1@) := by decide +kernel",&name,&mode)?;
+    theorem(&mut t,&name,b"Block",&body,false)?;
+    define(&mut t,&name,b"Init",&code,b.first,b.body)?;
+    let init = [copy(&name)?,flag(b.copy)?,digits(b.short as u64)?,digits(b.short_init as u64)?];
+    let check = render(b" : @0@Init = initWords @1@ @2@ @3@ := by decide +kernel",&init)?;
+    theorem(&mut t,&name,b"Layout",&check,false)?;
+    let contract = render_two(b" : contract @1@ @0@Words := artifact_contract @0@Block",&name,&mode)?;
+    theorem(&mut t,&name,b"Contract",&contract,false)?;
+    define(&mut t,&name,b"MergeWords",&code,b.merge,b.residual)?;
+    let merge = render_two(b" : merge8 @1@ @0@MergeWords = some (mergeExpected @1@) := by decide +kernel",&name,&mode)?;
+    theorem(&mut t,&name,b"Merge",&merge,false)?;
+    define(&mut t,&name,b"Residual",&code,b.residual,b.end)?;
+    let fields = [copy(&name)?,flag(b.copy)?,digits(b.skip as u64)?];
+    let tail = render(b" : execute8 @1@ @2@ @0@Residual = some (expected8 @1@) := by decide +kernel",&fields)?;
+    theorem(&mut t,&name,b"ResidualBlock",&tail,false)?;
+    if t.controls { stride_controls(&mut t,&code,&b,&name)?; }
+    Some(())
+}
+
+fn bridge(t: &mut Theory, code: &[u8], b: &Stride) -> Option<()> uses alloc {
+    let name = if b.copy { copy(b"bridgeCopy")? } else { copy(b"bridgeRead")? };
+    let mode = flag(b.copy)?;
+    let steps = words(&code,b.end,b.bridge_end)?;
+    let check = render_two(b" : @0@ = Residual.skipEarlier @1@ := by decide +kernel",&steps,&mode)?;
+    theorem(&mut t,&name,b"",&check,false)
+}
+
+fn small(t: &mut Theory, code: &[u8], m: &Small, index: usize) -> Option<()> uses alloc {
+    if m.control <= m.first { return None; }
+    let id = digits(index as u64)?;
+    let name = render_one(b"small@0@",&id)?;
+    let one = m.absorb && m.lanes == 1;
+    let src = if one { 16u64 } else if m.absorb && m.lanes == 2 && !m.copy { 32u64 } else { 0u64 };
+    let dst = if one && m.copy { 16u64 } else { 0u64 };
+    let args = [flag(m.copy)?,flag(m.absorb)?,digits(m.lanes as u64)?,digits(src)?,digits(dst)?];
+    let pred = render(b"Residual.accepts @0@ @1@ @2@ @3@ @4@",&args)?;
+    define(&mut t,&name,b"Ops",&code,m.first,m.control)?;
+    let fold = render_two(b" : @0@ @1@Ops = true := by decide +kernel",&pred,&name)?;
+    theorem(&mut t,&name,b"Fold",&fold,false)?;
+    let ctrl = [words(&code,m.control,m.end)?,flag(m.copy)?,flag(m.absorb)?,digits(m.lanes as u64)?,
+                digits((m.control-m.first) as u64)?,digits(m.guard as u64)?];
+    let check = render(b" : @0@ = Residual.ctrl @1@ @2@ @3@ @4@ @5@ := by decide +kernel",&ctrl)?;
+    theorem(&mut t,&name,b"Control",&check,false)?;
+    if t.controls {
+        let p = find(&code,m.first,m.control,0xffe0fc00,0x0ee0e000)?;
+        if p < m.first { return None; }
+        let values = [pred,copy(&name)?,digits((p-m.first) as u64)?,digits(word(&code,p)?^32)?];
+        let bad = render(b" : @0@ (@1@Ops.set @2@ @3@) = false := by decide +kernel",&values)?;
+        theorem(&mut t,&name,b"Changed",&bad,true)?;
+    }
+    Some(())
+}
+
+fn reduction(t: &mut Theory, code: &[u8], r: &Reduction, index: usize) -> Option<()> uses alloc {
+    if r.end < 2 || r.first > r.end-2 { return None; }
+    let id = digits(index as u64)?;
+    let name = render_one(b"finish@0@",&id)?;
+    let output = word(&code,r.end-1)?&31;
+    let register = digits(output)?;
+    let contract = match r.kind {
+        Kind::Base => copy(b"finalBaseConstants")?,
+        Kind::Fold => copy(b"finalFoldConstant")?,
+        Kind::Barrett => {
+            if output != 0 && output != 8 { return None; }
+            render_one(b"finalWords @0@",&register)?
+        },
+    };
+    define(&mut t,&name,b"Words",&code,r.first,r.end)?;
+    let check = render_two(b" : @0@Words = @1@ := by decide +kernel",&name,&contract)?;
+    theorem(&mut t,&name,b"Checked",&check,false)?;
+    match r.kind {
+        Kind::Barrett => {
+            let mut model = writer();
+            put(&mut model,b" (s : FinalState) (k : s.x 12 = Makoto.Crc64Fold.foldToWord) ");
+            put(&mut model,b"(a : s.x 9 = Makoto.Crc64Fold.reciprocal) (b : s.x 8 = Makoto.Crc64Fold.reductionPolynomial) : ");
+            put(&mut model,b"finalize @0@Words s @1@ = some (Makoto.Crc64Fold.laneRemainder ");
+            put(&mut model,b"(Makoto.Crc64Fold.lo (s.v 1)) (Makoto.Crc64Fold.hi (s.v 1))) := ");
+            put(&mut model,b"final_correct @0@Checked (by decide) s k a b");
+            let script = take(&mut model)?;
+            let law = render_two(&script,&name,&register)?;
+            theorem(&mut t,&name,b"Residue",&law,false)?;
+        },
+        Kind::Base => {},
+        Kind::Fold => {},
+    }
+    if t.controls {
+        let p = r.end-2;
+        let fields = [copy(&name)?,digits((p-r.first) as u64)?,digits(word(&code,p)?^32)?,contract];
+        let claim = render(b" : @0@Words.set @1@ @2@ ≠ @3@ := by decide +kernel",&fields)?;
+        theorem(&mut t,&name,b"Mutation",&claim,true)?;
+    }
+    Some(())
+}
+
+pub fn generate(code: &[u8], s: &Schedule, controls: bool) -> Option<Goals> {
+    if code.len() == 0 { return None; }
+    let mut t = Theory {source:writer(),names:writer(),controls:controls,changed:0};
+    put(&mut t.source,b"import audit.Norito.Crc64Residual\nimport audit.Norito.Crc64Schedule\n");
+    put(&mut t.source,b"open Norito.Crc64Machine\nset_option maxRecDepth 8192\nset_option maxHeartbeats 4000000\n");
+    for i in 0usize..s.strides.len() {
+        if i >= s.strides.len() { return None; }
+        stride(&mut t,&code,&s.strides[i])?;
+    }
+    for i in 0usize..s.strides.len() {
+        if i >= s.strides.len() { return None; }
+        bridge(&mut t,&code,&s.strides[i])?;
+    }
+    for i in 0usize..s.small.len() {
+        if i >= s.small.len() { return None; }
+        small(&mut t,&code,&s.small[i],i)?;
+    }
+    for i in 0usize..s.reductions.len() {
+        if i >= s.reductions.len() { return None; }
+        reduction(&mut t,&code,&s.reductions[i],i)?;
+    }
+    let names = take(&mut t.names)?;
+    put(&mut t.source,b"open Lean in\nrun_cmd do\n  for name in [");
+    put(&mut t.source,&names);
+    put(&mut t.source,b"``Norito.Crc64Machine.wire_lane, ``Norito.Crc64Machine.loop_control, ");
+    put(&mut t.source,b"``Norito.Crc64Machine.pointer_advance, ``Norito.Crc64Machine.init_control, ");
+    put(&mut t.source,b"``Norito.Crc64Machine.eight_remainders, ``Norito.Crc64Machine.Residual.shapes_sound, ");
+    put(&mut t.source,b"``Norito.Crc64Machine.Residual.scalar_guards, ``Norito.Crc64Machine.Residual.remainder_checked, ");
+    put(&mut t.source,b"``Norito.Crc64Schedule.complete_wire_result, ``Norito.Crc64Schedule.wrapper_bounds] do\n");
+    put(&mut t.source,b"    for dep in ← collectAxioms name do\n");
+    put(&mut t.source,b"      unless #[`propext, `Quot.sound, `Classical.choice].contains dep do\n");
+    put(&mut t.source,b"        throwError \"{name} depends on disallowed axiom {dep}\"\n");
+    let source = take(&mut t.source)?;
+    if source.len() == 0 { return None; }
+    Some(Goals {source:source,changed:t.changed})
+}

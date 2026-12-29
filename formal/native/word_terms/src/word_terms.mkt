@@ -1,0 +1,499 @@
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::json_string::encode;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::finish;
+use std::byte_fields::identifier;
+use std::bytes::equal;
+
+pub fn terms() -> Terms {
+    Terms { variables: pool(), widths: vec_new(), expressions: pool(),
+            equations: vec_new(), memory: false, extra_memories: pool() }
+}
+
+fn bits(a: Word) -> u128 { ((a.high as u128) <<% 64) | (a.literal as u128) }
+
+fn mask(width: u32) -> u128 {
+    if width >= 128 { u128::MAX } else { (1u128 <<% width) -% 1 }
+}
+
+pub fn num(n: u128, width: u32) -> Word {
+    let bits = n & mask(width);
+    Word { kind:0, id:0, width:width, literal:bits as% u64, high:(bits>>64) as% u64, sample:bits as% u64 }
+}
+
+pub fn lit(n: u64) -> Word {
+    Word { kind:0, id:0, width:64, literal:n, high:0, sample:n }
+}
+
+pub fn boolean(b: bool) -> Word {
+    let x = if b { 1u64 } else { 0u64 };
+    Word { kind:0, id:0, width:0, literal:x, high:0, sample:x }
+}
+
+pub fn same(a: Word, b: Word) -> bool {
+    a.kind == b.kind && a.id == b.id && a.width == b.width && bits(a) == bits(b)
+}
+
+pub fn var(t: &mut Terms, key: &[u8], width: u32, sample: u64) -> Option<Word> {
+    let range = identifier(&key,0)?;
+    if range.start != 0 || range.end != key.len() || key.len() == 0 || width == 0 { return None; }
+    let slot = intern(&mut t.variables,&key)?;
+    if slot == t.widths.len() {
+        let ok = vec_try_reserve(&mut t.widths,1);
+        if !ok { return None; }
+        vec_push(&mut t.widths,width);
+    }
+    if slot >= t.widths.len() || t.widths[slot] != width { return None; }
+    Some(Word { kind:1, id:slot, width:width, literal:0,high:0, sample:sample })
+}
+
+fn typename(out: &mut Writer, width: u32) uses alloc {
+    if width == 0 { put(&mut out,b"Bool"); }
+    else {
+        put(&mut out,b"BitVec ");
+        number(&mut out,width as u64);
+    }
+}
+
+fn render(t: &Terms, out: &mut Writer, a: Word) -> Option<()> uses alloc {
+    if a.kind == 0 {
+        if a.width == 0 {
+            if bits(a) == 0 { put(&mut out,b"false"); }
+            else if bits(a) == 1 { put(&mut out,b"true"); }
+            else { return None; }
+        } else {
+            put(&mut out,b"(");
+            number128(&mut out,bits(a));
+            put(&mut out,b" : ");
+            typename(&mut out,a.width);
+            put(&mut out,b")");
+        }
+    } else if a.kind == 1 {
+        if a.id >= t.widths.len() || a.width != t.widths[a.id] { return None; }
+        let key = entry(&t.variables,a.id)?;
+        put(&mut out,&key);
+    } else if a.kind == 2 {
+        if a.id >= t.equations.len() || a.width != t.equations[a.id].width { return None; }
+        put(&mut out,b"v");
+        number(&mut out,a.id as u64);
+    } else { return None; }
+    Some(())
+}
+
+pub fn name(t: &Terms, a: Word) -> Option<Vec<u8>> {
+    if a.kind > 2 { return None; }
+    let mut out = writer();
+    render(&t,&mut out,a)?;
+    finish(out)
+}
+
+// Prefix the text by its result type. Two occurrences at different
+// widths cannot share a let even if their source bytes agree.
+fn record(t: &mut Terms, expr: &[u8], eq: Equation, sample: u64) -> Option<Word> uses alloc
+    ensures match result { Some(v) => v.kind == 2 && v.width == eq.width, None => true, }
+{
+    if expr.len() == 0 { return None; }
+    let mut key = writer();
+    number(&mut key,eq.width as u64);
+    put(&mut key,b":");
+    put(&mut key,&expr);
+    let bytes = finish(key)?;
+    let at = intern(&mut t.expressions,&bytes)?;
+    if at == t.equations.len() {
+        let ok = vec_try_reserve(&mut t.equations,1);
+        if !ok { return None; }
+        vec_push(&mut t.equations,eq);
+    }
+    if at >= t.equations.len() || t.equations[at].width != eq.width { return None; }
+    Some(Word { kind:2, id:at, width:eq.width, literal:0,high:0, sample:sample })
+}
+
+pub fn bind(t: &mut Terms, expr: &[u8], width: u32, sample: u64) -> Option<Word> {
+    let eq = Equation { width:width, sum:false, subtract:false, left:lit(0), right:lit(0) };
+    let v = record(&mut t,&expr,eq,sample)?;
+    Some(v)
+}
+
+pub fn extend(t: &mut Terms, a: Word, width: u32, signed: bool) -> Option<Word> {
+    if a.kind > 2 || a.width == 0 || width == 0 || width > 128 || a.width > 128 { return None; }
+    if a.width == width { return Some(a); }
+    let sign = signed && width > a.width;
+    let top = 1u128 <<% (a.width-1);
+    if a.kind == 0 {
+        let n = if sign && bits(a) & top != 0 { bits(a) | !mask(a.width) } else { bits(a) };
+        return Some(num(n,width));
+    }
+    let sample = a.sample as u128;
+    let n = if sign && sample & top != 0 { sample | !mask(a.width) } else { sample };
+    let mut out = writer();
+    if sign { put(&mut out,b"BitVec.signExtend "); }
+    else { put(&mut out,b"BitVec.setWidth "); }
+    number(&mut out,width as u64);
+    put(&mut out,b" ");
+    render(&t,&mut out,a)?;
+    let expr = finish(out)?;
+    let value = bind(&mut t,&expr,width,(n & mask(width)) as% u64)?;
+    Some(value)
+}
+
+pub fn resize(t: &mut Terms, a: Word, width: u32) -> Option<Word> {
+    let v = extend(&mut t,a,width,false)?;
+    Some(v)
+}
+
+fn relation(operator: &[u8], x: u128, y: u128) -> Option<bool> {
+    if equal(&operator,b"==") { return Some(x == y); }
+    if equal(&operator,b"!=") { return Some(x != y); }
+    if equal(&operator,b"<") { return Some(x < y); }
+    if equal(&operator,b">") { return Some(x > y); }
+    if equal(&operator,b"<=") { return Some(x <= y); }
+    if equal(&operator,b">=") { return Some(x >= y); }
+    None
+}
+
+fn arithmetic(operator: &[u8], x: u128, y: u128) -> Option<u128> {
+    if equal(&operator,b"+") { return Some(x +% y); }
+    if equal(&operator,b"-") { return Some(x -% y); }
+    if equal(&operator,b"*") { return Some(x *% y); }
+    if equal(&operator,b"^^^") { return Some(x ^ y); }
+    if equal(&operator,b"&&&") { return Some(x & y); }
+    if equal(&operator,b"|||") { return Some(x | y); }
+    if equal(&operator,b">>>") { return Some(if y >= 128 { 0u128 } else { x >> (y as u32) }); }
+    if equal(&operator,b"<<<") { return Some(if y >= 128 { 0u128 } else { x <<% (y as% u32) }); }
+    None
+}
+
+// Only expression identity is shared between paths. Never reuse the
+// sample of an earlier path that happened to bind the same expression.
+fn with_sample(a: Word, sample: u64) -> Word {
+    Word { kind:a.kind, id:a.id, width:a.width, literal:a.literal, high:a.high, sample:sample }
+}
+
+pub fn op(t: &mut Terms, a: Word, operator: &[u8], b: Word) -> Option<Word> {
+    if a.kind > 2 || b.kind > 2 || a.width != b.width { return None; }
+    let mut width = a.width;
+    let mut sample = 0u64;
+    let mut decide = false;
+    let both = a.kind == 0 && b.kind == 0;
+    let plus = equal(&operator,b"+");
+    let minus = equal(&operator,b"-");
+    let and = equal(&operator,b"&&");
+    let or = equal(&operator,b"||");
+    if and || or {
+        if a.width != 0 { return None; }
+        sample = if and { a.sample & b.sample } else { a.sample | b.sample };
+        if same(a,b) { return Some(with_sample(a,sample)); }
+        if a.kind == 0 { return Some(if (bits(a) == 1) == and { b } else { a }); }
+        if b.kind == 0 { return Some(if (bits(b) == 1) == and { a } else { b }); }
+    } else {
+        match relation(&operator,a.sample as u128,b.sample as u128) {
+            Some(value) => {
+                if both { return Some(boolean(relation(&operator,bits(a),bits(b))?)); }
+                if equal(&operator,b"==") && same(a,b) { return Some(boolean(true)); }
+                decide = !equal(&operator,b"==") && !equal(&operator,b"!=");
+                if decide && width == 0 { return None; }
+                width = 0;
+                sample = if value { 1u64 } else { 0u64 };
+            },
+            None => {
+                if width == 0 || width > 128 { return None; }
+                if both { return Some(num(arithmetic(&operator,bits(a),bits(b))?,width)); }
+                sample = arithmetic(&operator,a.sample as u128,b.sample as u128)? as% u64;
+                let neutral = plus || equal(&operator,b"^^^") || equal(&operator,b"|||");
+                if neutral && a.kind == 0 && bits(a) == 0 { return Some(with_sample(b,sample)); }
+                if b.kind == 0 && bits(b) == 0 &&
+                   (neutral || minus || equal(&operator,b">>>") || equal(&operator,b"<<<")) {
+                    return Some(with_sample(a,sample));
+                }
+            },
+        }
+    }
+    let mut out = writer();
+    if decide { put(&mut out,b"decide ("); }
+    render(&t,&mut out,a)?;
+    put(&mut out,b" ");
+    put(&mut out,&operator);
+    put(&mut out,b" ");
+    render(&t,&mut out,b)?;
+    if decide { put(&mut out,b")"); }
+    let expr = finish(out)?;
+    let eq = Equation { width:width, sum:plus || minus, subtract:minus, left:a, right:b };
+    let value = record(&mut t,&expr,eq,sample)?;
+    Some(value)
+}
+
+pub fn inv(t: &mut Terms, a: Word) -> Option<Word> {
+    if a.width != 0 || a.kind > 2 { return None; }
+    if a.kind == 0 { return Some(boolean(bits(a) == 0)); }
+    let mut out = writer();
+    put(&mut out,b"!");
+    render(&t,&mut out,a)?;
+    let expr = finish(out)?;
+    let value = bind(&mut t,&expr,0,if a.sample == 0 { 1u64 } else { 0u64 })?;
+    Some(value)
+}
+
+pub fn choose(t: &mut Terms, guard: Word, yes: Word, no: Word) -> Option<Word> {
+    if guard.width != 0 || guard.kind > 2 || yes.kind > 2 || no.kind > 2 || yes.width != no.width { return None; }
+    let v = if guard.sample != 0 { yes } else { no };
+    if guard.kind == 0 || same(yes,no) { return Some(v); }
+    let mut out = writer();
+    put(&mut out,b"if ");
+    render(&t,&mut out,guard)?;
+    put(&mut out,b" then ");
+    render(&t,&mut out,yes)?;
+    put(&mut out,b" else ");
+    render(&t,&mut out,no)?;
+    let expr = finish(out)?;
+    let value = bind(&mut t,&expr,yes.width,v.sample)?;
+    Some(value)
+}
+
+pub fn binders(t: &Terms) -> Option<Vec<u8>> {
+    if t.widths.len() != size(&t.variables) { return None; }
+    let mut out = writer();
+    for i in 0usize..(t.widths.len()) {
+        if i != 0 { put(&mut out,b" "); }
+        let key = entry(&t.variables,i)?;
+        put(&mut out,b"(");
+        put(&mut out,&key);
+        put(&mut out,b" : ");
+        typename(&mut out,t.widths[i]);
+        put(&mut out,b")");
+    }
+    if t.memory { put(&mut out,b" (initialBytes : BitVec 64 → BitVec 8)"); }
+    let order = ordered(&t.extra_memories)?;
+    for i in 0usize..(order.len()) {
+        if i >= order.len() { return None; }
+        let key = entry(&t.extra_memories,order[i])?;
+        put(&mut out,b" (");
+        put(&mut out,&key);
+        put(&mut out,b" : BitVec 64 → BitVec 8)");
+    }
+    let bytes = finish(out)?;
+    if bytes.len() == 0 && t.widths.len() != 0 { return None; }
+    Some(bytes)
+}
+
+fn bindings(t: &Terms, out: &mut Writer, json: bool, numeric: bool) -> Option<()> uses alloc {
+    if t.equations.len() != size(&t.expressions) { return None; }
+    for i in 0usize..(t.equations.len()) {
+        let raw = entry(&t.expressions,i)?;
+        let mut at = 0usize;
+        while at < raw.len() && raw[at] != 58 decreases raw.len()-at { at = at+1; }
+        if at >= raw.len() { return None; }
+        if json {
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,b"[\"v");
+            number(&mut out,i as u64);
+            if numeric {
+                put(&mut out,b"\",");
+                number(&mut out,t.equations[i].width as u64);
+                put(&mut out,b",");
+            } else {
+                put(&mut out,b"\",\"");
+                typename(&mut out,t.equations[i].width);
+                put(&mut out,b"\",");
+            }
+            let text = encode(&raw[at+1..raw.len()])?;
+            put(&mut out,&text);
+            put(&mut out,b"]");
+        } else {
+            put(&mut out,b"let v");
+            number(&mut out,i as u64);
+            put(&mut out,b" : ");
+            typename(&mut out,t.equations[i].width);
+            put(&mut out,b" := ");
+            put(&mut out,&raw[at+1..raw.len()]);
+            put(&mut out,b"\n  ");
+        }
+    }
+    Some(())
+}
+
+pub fn lines(t: &Terms) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    bindings(&t,&mut out,true,false)?;
+    put(&mut out,b"]");
+    let bytes = finish(out)?;
+    if bytes.len() < 2 { return None; }
+    Some(bytes)
+}
+
+pub fn proposition(t: &Terms, claim: Word) -> Option<Vec<u8>> {
+    if claim.width != 0 { return None; }
+    let mut out = writer();
+    bindings(&t,&mut out,false,false)?;
+    render(&t,&mut out,claim)?;
+    put(&mut out,b" = true");
+    finish(out)
+}
+
+pub fn theorem(t: &Terms, key: &[u8], claim: Word, tactic: &[u8]) -> Option<Vec<u8>> {
+    if key.len() == 0 || tactic.len() == 0 || claim.width != 0 { return None; }
+    let args = binders(&t)?;
+    let body = proposition(&t,claim)?;
+    let mut out = writer();
+    put(&mut out,b"theorem ");
+    put(&mut out,&key);
+    put(&mut out,b" ");
+    put(&mut out,&args);
+    put(&mut out,b" :\n  ");
+    put(&mut out,&body);
+    put(&mut out,b" := by\n  ");
+    put(&mut out,&tactic);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+struct Affine {
+    factors: Vec<u64>,
+    names: std::byte_pool::Pool,
+    atoms: Vec<Word>,
+    coefficients: Vec<u64>,
+    constant: u64,
+}
+
+fn collect(t: &Terms, a: &mut Affine, x: Word, coefficient: u64, before: usize) -> Option<()> uses alloc {
+    if x.width != 64 || x.kind > 2 { return None; }
+    if x.kind == 0 {
+        a.constant = a.constant +% (coefficient *% (x.literal as% u64));
+    } else if x.kind == 2 && x.id < t.equations.len() && t.equations[x.id].sum {
+        if x.id >= before || x.id >= a.factors.len() { return None; }
+        a.factors[x.id] = a.factors[x.id] +% coefficient;
+    } else {
+        let key = name(&t,x)?;
+        let slot = intern(&mut a.names,&key)?;
+        if slot == a.atoms.len() {
+            let ok = vec_try_reserve(&mut a.atoms,1);
+            if !ok { return None; }
+            vec_push(&mut a.atoms,x);
+            let room = vec_try_reserve(&mut a.coefficients,1);
+            if !room { return None; }
+            vec_push(&mut a.coefficients,0);
+        }
+        if slot >= a.atoms.len() || slot >= a.coefficients.len() || !same(a.atoms[slot],x) { return None; }
+        a.coefficients[slot] = a.coefficients[slot] +% coefficient;
+    }
+    Some(())
+}
+
+pub fn address(t: &mut Terms, index: Word) -> Option<Word> {
+    if index.width != 64 { return None; }
+    let mut a = Affine { factors:vec_new(), names:pool(), atoms:vec_new(), coefficients:vec_new(), constant:0 };
+    for i in 0usize..(t.equations.len()) {
+        let room = vec_try_reserve(&mut a.factors,1);
+        if !room { return None; }
+        vec_push(&mut a.factors,0);
+    }
+    let mut pos = t.equations.len();
+    collect(&t,&mut a,index,1,pos)?;
+    // Accumulate coefficients in reverse dependency order. A shared
+    // subexpression contributes as many times as it occurs in the DAG.
+    while pos > 0 decreases pos {
+        pos = pos-1;
+        if pos >= a.factors.len() || pos >= t.equations.len() { return None; }
+        let c = a.factors[pos];
+        if c != 0 {
+            let eq = t.equations[pos];
+            if !eq.sum { return None; }
+            collect(&t,&mut a,eq.left,c,pos)?;
+            collect(&t,&mut a,eq.right,if eq.subtract { 0u64 -% c } else { c },pos)?;
+        }
+    }
+    let mut total = lit(a.constant);
+    let order = ordered(&a.names)?;
+    for i in 0usize..(order.len()) {
+        if i >= order.len() { return None; }
+        let slot = order[i];
+        if slot >= a.atoms.len() || slot >= a.coefficients.len() { return None; }
+        let c = a.coefficients[slot];
+        if c != 0 {
+            let mut atom = a.atoms[slot];
+            if c != 1 { atom = op(&mut t,atom,b"*",lit(c))?; }
+            total = op(&mut t,total,b"+",atom)?;
+        }
+    }
+    if total.width != 64 { return None; }
+    Some(Word { kind:total.kind, id:total.id, width:64, literal:total.literal, high:total.high, sample:index.sample })
+}
+
+pub fn variables(t: &Terms) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..(t.widths.len()) {
+        if i != 0 { put(&mut out,b","); }
+        let key = entry(&t.variables,i)?;
+        let encoded = encode(&key)?;
+        put(&mut out,b"[");
+        put(&mut out,&encoded);
+        put(&mut out,b",");
+        number(&mut out,t.widths[i] as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let bytes = finish(out)?;
+    if bytes.len() < 2 { return None; }
+    Some(bytes)
+}
+
+pub fn widths(t: &Terms) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    bindings(&t,&mut out,true,true)?;
+    put(&mut out,b"]");
+    let bytes = finish(out)?;
+    if bytes.len() < 2 { return None; }
+    Some(bytes)
+}
+
+pub fn conjoin(t: &mut Terms, items: &[Word], sort: bool, unique: bool) -> Option<Word> {
+    let mut acc = boolean(true);
+    let mut keys = pool();
+    let mut counts: Vec<usize> = vec_new();
+    let mut values: Vec<Word> = vec_new();
+    for i in 0usize..(items.len()) {
+        let v = items[i];
+        if v.kind > 2 || v.width != 0 { return None; }
+        if !sort && !unique {
+            acc = op(&mut t,acc,b"&&",v)?;
+        } else {
+            let key = name(&t,v)?;
+            let j = intern(&mut keys,&key)?;
+            if j == values.len() {
+                let room = vec_try_reserve(&mut values,1);
+                if !room { return None; }
+                vec_push(&mut values,v);
+                let ok = vec_try_reserve(&mut counts,1);
+                if !ok { return None; }
+                vec_push(&mut counts,0);
+            }
+            if j >= counts.len() || j >= values.len() || !same(values[j],v) || counts[j] == usize::MAX { return None; }
+            counts[j] = if unique { 1usize } else { counts[j]+1 };
+        }
+    }
+    if sort || unique {
+        let order = ordered(&keys)?;
+        for i in 0usize..(order.len()) {
+            if i >= order.len() { return None; }
+            let j = if sort { order[i] } else { i };
+            if j >= counts.len() || j >= values.len() { return None; }
+            let v = values[j];
+            let count = counts[j];
+            for k in 0usize..count {
+                acc = op(&mut t,acc,b"&&",v)?;
+            }
+        }
+    }
+    if acc.width != 0 { return None; }
+    Some(acc)
+}

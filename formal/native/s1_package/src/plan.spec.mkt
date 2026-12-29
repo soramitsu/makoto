@@ -1,0 +1,53 @@
+/// Construct dependency layers from the checked sources, using the S1
+/// one-line import convention. Reject cycles and missing local modules.
+pub fn schedule(doc: &[u8], modules: &std::json_object::Index) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => doc.len() > 0 && modules.keys.len() > 0, None => true, };
+
+example schedule(b"{}",std::json_object::Index { keys:[], names:[] }) admits None;
+example schedule(b"",std::json_object::Index { keys:[], names:[] }) forbids Some([]);
+
+/// A stale object invalidates all modules importing it, transitively.
+/// List a module once even if several of its dependencies have changed.
+pub fn affected(doc: &[u8], modules: &std::json_object::Index, changed: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => doc.len() > 0 && modules.keys.len() > 0, None => true, };
+
+example affected(b"{}",std::json_object::Index { keys:[], names:[] },b"X\n") admits None;
+example affected(b"",std::json_object::Index { keys:[], names:[] },b"") forbids Some([]);
+
+/// Visit roots and imports in source order. Each dependency appears
+/// exactly once before its first importer. Reject missing names and cycles.
+pub fn postorder(doc: &[u8], modules: &std::json_object::Index, roots: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => doc.len() > 0 && modules.keys.len() > 0 && roots.len() > 0, None => true, };
+
+example postorder(b"{}",std::json_object::Index { keys:[], names:[] },b"X\n") admits None;
+example postorder(b"",std::json_object::Index { keys:[], names:[] },b"") forbids Some([]);
+
+/// Stage the transitive imports of the newline-separated roots. Use
+/// generated and trusted checkout sources only. Emit one module and
+/// relative source path per line in serial dependency order.
+pub fn collect(s1: &[u8], tree: &[u8], roots: &[u8], layered: bool) -> Option<Vec<u8>> uses fs,alloc
+    ensures match result { Some(_) => s1.len() > 0 && tree.len() > 0 && roots.len() > 0, None => true, };
+
+example collect(b".",b".",b"../X\n",false) admits None;
+example collect(b".",b".",b"",true) admits None;
+example collect(b"",b"",b"",true) forbids Some([]);
+
+/// Traverse imports in first-use order. Require every reachable source but
+/// leave unrelated source fragments out of the proof closure.
+pub fn closure(doc: &[u8], modules: &std::json_object::Index, roots: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => doc.len() > 0 && modules.keys.len() > 0 && roots.len() > 0, None => true, };
+example closure(b"{}",std::json_object::Index { keys:[], names:[] },b"X\n") admits None;
+example closure(b"",std::json_object::Index { keys:[], names:[] },b"") forbids Some([]);
+
+/// The one-line S1 import convention excludes Lean, Std and Init.
+pub fn dependencies(source: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(v) => v.len() <= source.len(), None => true, };
+example dependencies(b"import Init.X A B A\n") admits Some([65,10,66,10,65,10]);
+example dependencies(b"") forbids Some([65]);
+
+/// Schedule only an incremental stage. Imports outside the stage must
+/// already be present in the Lean tree and are checked when Lean runs.
+pub fn incremental(doc: &[u8], modules: &std::json_object::Index) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => doc.len() > 0 && modules.keys.len() > 0, None => true, };
+example incremental(b"{}",std::json_object::Index { keys:[], names:[] }) admits None;
+example incremental(b"",std::json_object::Index { keys:[], names:[] }) forbids Some([]);

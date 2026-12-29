@@ -1,0 +1,360 @@
+// Rebuild the active support from the observed matrices. The theorem
+// printer uses only the hand-selected original premise, guard or
+// counterexample assigned to that row, never an inferred replacement.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::decimal::parse_u128;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json::count;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+
+struct Slots {
+    pairs: Vec<usize>,
+    args: Vec<u8>,
+    intro: Vec<u8>,
+    values: Vec<u8>,
+    hyps: usize,
+}
+
+struct Block {
+    rows: Vec<u8>,
+    weights: Vec<u8>,
+    step: Vec<u8>,
+}
+
+fn scalar(doc: &[u8], pair: usize) -> bool {
+    is_value(&doc,item(&doc,pair,1),b"\"Int\"")
+}
+
+fn slots(doc: &[u8], goal: usize) -> Option<Slots> uses alloc {
+    let pairs = array_offsets(&doc,field(&doc,goal,b"binders"))?;
+    let hyps = field(&doc,goal,b"hyps");
+    let n = count(&doc,hyps)?;
+    let mut args = writer();
+    let mut values = writer();
+    let mut intro = writer();
+    let mut first = true;
+    put(&mut values,b"[");
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        let pair = pairs[i];
+        if count(&doc,pair)? != 2 { return None; }
+        let name = string(&doc,item(&doc,pair,0))?;
+        if i != 0 {
+            put(&mut values,b",");
+            put(&mut intro,b" ");
+        }
+        put(&mut intro,&name);
+        if scalar(&doc,pair) {
+            put(&mut values,&name);
+            if !first { put(&mut args,b" "); }
+            put(&mut args,&name);
+            first = false;
+        } else { put(&mut values,b"0"); }
+    }
+    put(&mut values,b"]");
+    for i in 0usize..n {
+        put(&mut intro,b" h");
+        number(&mut intro,(i+1) as u64);
+    }
+    Some(Slots { pairs: pairs, args: finish(args)?, values: finish(values)?, intro: finish(intro)?, hyps: hyps })
+}
+
+fn literal(doc: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    if p >= doc.len() { return None; }
+    if doc[p] == 34 { return string(&doc,p); }
+    let stop = end(&doc,p);
+    if stop <= p || stop > doc.len() { return None; }
+    let mut out = writer();
+    put(&mut out,&doc[p..stop]);
+    finish(out)
+}
+
+fn row(doc: &[u8], at: usize, env: &Slots, direct: bool) -> Option<Vec<u8>> uses alloc {
+    let values = array_offsets(&doc,at)?;
+    if values.len() == 0 || values.len()-1 != env.pairs.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let text = literal(&doc,values[i])?;
+        if text.len() == 0 { return None; }
+        let shift = if text[0] == 45 { 1usize } else { 0usize };
+        if shift >= text.len() { return None; }
+        let magnitude = parse_u128(&text[shift..text.len()])?;
+        if text.len() > 1 && text[shift] == 48 { return None; }
+        if i == 0 {
+            if direct && !equal(&text,b"-1") { return None; }
+        } else {
+            if i-1 >= env.pairs.len() { return None; }
+            if magnitude != 0 && (direct || !scalar(&doc,env.pairs[i-1])) { return None; }
+            put(&mut out,b", ");
+        }
+        put(&mut out,&text);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn title(index: usize, j: usize, k: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"justifies");
+    number(&mut out,index as u64);
+    put(&mut out,b"_");
+    number(&mut out,j as u64);
+    put(&mut out,b"_");
+    number(&mut out,k as u64);
+    finish(out)
+}
+
+fn justify(lemmas: &mut Writer, chain: &mut Writer, doc: &[u8], env: &Slots, plan: &[u8],
+           origin: usize, failure: usize, role: usize, name: &[u8], values: &[u8], template: &[u8])
+    -> Option<()> uses alloc
+{
+    put(&mut chain,b"cons (");
+    put(&mut chain,&name);
+    put(&mut chain,b" ");
+    put(&mut chain,&env.args);
+    let premise = if is_value(&plan,origin,b"\"F\"") {
+        put(&mut chain,b" fail");
+        string(&plan,failure)?
+    } else if is_value(&plan,origin,b"\"G\"") {
+        put(&mut chain,b" tested");
+        let mut guard = writer();
+        if role == 25 { put(&mut guard,b"x1_left \xe2\x89\xa4 0"); }
+        else { put(&mut guard,b"x1_left > 0"); }
+        finish(guard)?
+    } else {
+        let n = unsigned(&plan,origin)?;
+        if n == 0 || n > 65536 { return None; }
+        put(&mut chain,b" h");
+        number(&mut chain,n);
+        string(&doc,item(&doc,env.hyps,(n-1) as usize))?
+    };
+    put(&mut chain,b") (");
+    let a = replace_unique(&template,b"@name@",&name)?;
+    let b = replace_unique(&a,b"@args@",&env.args)?;
+    let c = replace_unique(&b,b"@premise@",&premise)?;
+    let d = replace_unique(&c,b"@row@",&values)?;
+    let text = replace_unique(&d,b"@values@",&env.values)?;
+    put(&mut lemmas,&text);
+    Some(())
+}
+
+fn application(role: usize, j: usize, rows: &[u8], chain: &[u8], n: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut out = writer();
+    put(&mut out,b"  \xc2\xb7 apply ");
+    if role == 19 || role == 24 { put(&mut out,b"Int.lt_of_not_ge"); }
+    else { put(&mut out,b"Int.le_of_not_gt"); }
+    put(&mut out,b"\n    intro fail\n    apply rejected (List.map Prefix.rowOf ");
+    put(&mut out,&rows);
+    put(&mut out,b") (by exact ");
+    if j != 0 { put(&mut out,b"List.mem_cons_of_mem _ "); }
+    put(&mut out,b"List.mem_cons_self)\n    exact ");
+    put(&mut out,&chain);
+    put(&mut out,b"empty");
+    for i in 0usize..n { put(&mut out,b")"); }
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn branch(lemmas: &mut Writer, doc: &[u8], matrix: usize, ws: usize, env: &Slots, plan: &[u8],
+          rule: usize, role: usize, index: usize, j: usize, template: &[u8]) -> Option<Block> uses alloc
+{
+    let entries = array_offsets(&doc,matrix)?;
+    let weights = array_offsets(&doc,ws)?;
+    if entries.len() != weights.len() { return None; }
+    let direct = field(&plan,rule,b"direct") < plan.len();
+    let origins = item(&plan,field(&plan,rule,b"origin"),j);
+    let failure = item(&plan,field(&plan,rule,b"failure"),j);
+    let expected = if direct { 1usize } else { count(&plan,origins)? };
+    let mut active = writer();
+    let mut signed = writer();
+    let mut chain = writer();
+    put(&mut active,b"[");
+    put(&mut signed,b"[");
+    let mut k = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() || i >= weights.len() { return None; }
+        let w = unsigned(&doc,weights[i])?;
+        if w != 0 {
+            if k >= expected || direct && w != 1 { return None; }
+            let values = row(&doc,entries[i],&env,direct)?;
+            if k != 0 {
+                put(&mut active,b", ");
+                put(&mut signed,b", ");
+            }
+            number(&mut active,w);
+            put(&mut signed,&values);
+            if !direct {
+                let name = title(index,j,k)?;
+                let checked = justify(&mut lemmas,&mut chain,&doc,&env,&plan,item(&plan,origins,k),
+                                      failure,role,&name,&values,&template)?;
+            }
+            k += 1;
+        }
+    }
+    if k != expected { return None; }
+    put(&mut active,b"]");
+    put(&mut signed,b"]");
+    let rows = finish(signed)?;
+    let terms = finish(chain)?;
+    let step = application(role,j,&rows,&terms,k)?;
+    Some(Block { rows: rows, weights: finish(active)?, step: step })
+}
+
+fn tactics(plan: &[u8], rule: usize, role: usize, index: usize, grouped: bool, values: &[u8],
+           first: &[u8], second: &[u8]) -> Option<Vec<u8>> uses alloc
+{
+    let mut out = writer();
+    let direct = field(&plan,rule,b"direct");
+    if direct < plan.len() {
+        let tactic = string(&plan,direct)?;
+        put(&mut out,b"  ");
+        if grouped && index == 18 { put(&mut out,b"exact h34 h32"); }
+        else if grouped && (index == 23 || index == 24) {
+            put(&mut out,b"exact (unreachable_arm h31 h32 h37 h38).elim");
+        } else { put(&mut out,&tactic); }
+        put(&mut out,b"\n");
+        return finish(out);
+    }
+    if role == 21 {
+        put(&mut out,b"  rw [h14] at h15\n  have tested := of_decide_eq_true h15\n");
+    }
+    if role == 25 {
+        put(&mut out,b"  rw [h14] at h15\n  have tested : x1_left \xe2\x89\xa4 0 := by simpa using h15\n");
+    }
+    put(&mut out,b"  have rejected := excludes");
+    number(&mut out,index as u64);
+    put(&mut out,b" ");
+    put(&mut out,&values);
+    put(&mut out,b" rfl\n");
+    if role == 17 || role == 22 || role == 25 {
+        put(&mut out,b"  apply Int.le_antisymm\n");
+        put(&mut out,&second);
+        put(&mut out,&first);
+    } else {
+        put(&mut out,b"  constructor\n");
+        if role == 19 || role == 24 { put(&mut out,b"  \xc2\xb7 exact h11.1\n"); }
+        put(&mut out,&first);
+        put(&mut out,&second);
+    }
+    finish(out)
+}
+
+fn header(template: &[u8], grouped: bool) -> Option<Vec<u8>> uses alloc {
+    if grouped {
+        let a = replace_unique(&template,b"@imports@",b"import LoanCanonicalRelease\nimport LoanRecognizeReleaseRun@i@")?;
+        let b = replace_all(&a,b"@scope@",b"Makoto.S1.Bridge.LoanGoals.LoanWeights.Released")?;
+        let c = replace_unique(&b,b"@open@",b"open Makoto.S1.Bridge.LoanGoals.LoanWeights.Sparse\n")?;
+        let d = replace_unique(&c,b"@receipts@",b"Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.Combined.Third")?;
+        let e = replace_unique(&d,b"@claims@",b"Makoto.S1.Loans.Nested.Borrow.Joint.Combined.Structured.Nested.Canonical.Release")?;
+        return replace_all(&e,b"@goal@",b"claim");
+    }
+    let a = replace_unique(&template,b"@imports@",b"import LoanNestedClaims")?;
+    let b = replace_all(&a,b"@scope@",b"Makoto.S1.Bridge.LoanGoals.LoanWeights.Sparse")?;
+    let c = replace_unique(&b,b"@open@",b"")?;
+    let d = replace_unique(&c,b"@receipts@",b"Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.Link.Combined.Second")?;
+    let e = replace_unique(&d,b"@claims@",b"Makoto.S1.Loans.Nested.Borrow.Sequence.Certificates.NestedReceipt")?;
+    replace_all(&e,b"@goal@",b"goal")
+}
+
+fn digits(n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,n as u64);
+    finish(out)
+}
+
+fn role_for(index: usize, grouped: bool) -> usize {
+    if !grouped || index < 24 { return index; }
+    if index == 24 { return 23; }
+    if index == 25 { return 22; }
+    index-2
+}
+
+fn module_text(doc: &[u8], t: usize, plan: &[u8], index: usize, grouped: bool,
+               source: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc
+{
+    let role = role_for(index,grouped);
+    if role < 17 || role > 27 { return None; }
+    let rule = item(&plan,field(&plan,0,b"roles"),role-17);
+    let direct = field(&plan,rule,b"direct") < plan.len();
+    let expected = if direct { 1usize } else { count(&plan,field(&plan,rule,b"origin"))? };
+    let branches = field(&doc,t,b"branches");
+    let ws = field(&doc,t,b"weights");
+    if expected == 0 || expected > 2 || count(&doc,branches)? != expected || count(&doc,ws)? != expected {
+        return None;
+    }
+    let env = slots(&doc,field(&doc,t,b"goal"))?;
+    let mut lemmas = writer();
+    let mut rows = writer();
+    let mut weights = writer();
+    let mut later = writer();
+    let first = branch(&mut lemmas,&doc,item(&doc,branches,0),item(&doc,ws,0),&env,
+                       &plan,rule,role,index,0,&template)?;
+    put(&mut rows,b"[");
+    put(&mut rows,&first.rows);
+    put(&mut weights,b"[");
+    put(&mut weights,&first.weights);
+    if expected == 2 {
+        let second = branch(&mut lemmas,&doc,item(&doc,branches,1),item(&doc,ws,1),&env,
+                            &plan,rule,role,index,1,&template)?;
+        put(&mut rows,b", ");
+        put(&mut rows,&second.rows);
+        put(&mut weights,b", ");
+        put(&mut weights,&second.weights);
+        put(&mut later,&second.step);
+    }
+    put(&mut rows,b"]");
+    put(&mut weights,b"]");
+    let suffix = finish(later)?;
+    let script = tactics(&plan,rule,role,index,grouped,&env.values,&first.step,&suffix)?;
+    let signed = finish(rows)?;
+    let active = finish(weights)?;
+    let proofs = finish(lemmas)?;
+    let n = digits(env.pairs.len())?;
+    let i = digits(index)?;
+    let a = replace_all(&source,b"@i@",&i)?;
+    let b = replace_all(&a,b"@width@",&n)?;
+    let c = replace_unique(&b,b"@rows@",&signed)?;
+    let d = replace_unique(&c,b"@weights@",&active)?;
+    let e = replace_unique(&d,b"@lemmas@",&proofs)?;
+    let f = replace_unique(&e,b"@intro@",&env.intro)?;
+    replace_unique(&f,b"@proof@",&script)
+}
+
+pub fn support(raw: &[u8], traces: &[u8], source: &[u8], row_template: &[u8], grouped: bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 || traces.len() == 0 { return None; }
+    let plan = compact(&raw)?;
+    let doc = compact(&traces)?;
+    let entries = array_offsets(&doc,0)?;
+    let n = if grouped { 29usize } else { 27usize };
+    if entries.len() != n || count(&plan,field(&plan,0,b"roles"))? != 11 { return None; }
+    let template = header(&source,grouped)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 16usize..n {
+        if i >= entries.len() { return None; }
+        let text = module_text(&doc,entries[i],&plan,i+1,grouped,&template,&row_template)?;
+        let quoted = encode(&text)?;
+        if i != 16 { put(&mut out,b","); }
+        put(&mut out,&quoted);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

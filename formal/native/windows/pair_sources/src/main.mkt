@@ -1,0 +1,550 @@
+use std::source_text::balanced_apply;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn text(d: &[u8], p: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&d, field(&d, p, &key))
+}
+
+fn value(d: &[u8], key: &[u8]) -> Option<usize> {
+    let n = unsigned(&d, field(&d, 0, &key))?;
+    if n > 4294967295 { return None; }
+    Some(n as usize)
+}
+
+fn quote(out: &mut Writer, data: &[u8]) -> Option<bool> uses alloc {
+    let quoted = encode(&data)?;
+    put(&mut out, &quoted);
+    Some(true)
+}
+
+fn num(out: &mut Writer, i: usize) uses alloc {
+    number(&mut out, i as u64);
+}
+
+fn concat(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, &a);
+    put(&mut out, &b);
+    put(&mut out, &c);
+    finish(out)
+}
+
+fn label(a: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, &a);
+    num(&mut out, n);
+    finish(out)
+}
+
+fn add(items: &mut Vec<Vec<u8>>, name: Vec<u8>) -> Option<bool> uses alloc {
+    let ok = vec_try_reserve(&mut items, 1);
+    if !ok || items.len() >= vec_capacity(&items) { return None; }
+    vec_push(&mut items, name);
+    Some(true)
+}
+
+fn cut(out: &mut Writer, arm: bool) uses alloc {
+    if arm { put(&mut out, b"4032"); } else { put(&mut out, b"3912"); }
+}
+
+fn flag(out: &mut Writer, arm: bool) uses alloc {
+    if arm { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+}
+
+// A terminal frame must be reached with a unique request size and outcome.
+// A nonempty successor list denotes a write instead of a terminal.
+struct Node { writes: bool, request: usize, ending: usize }
+
+struct Graph {
+    rows: Vec<Node>,
+    base: usize,
+    size: usize,
+}
+
+fn reject(error: &mut Writer, reason: &[u8]) -> Option<Graph> uses alloc {
+    put(&mut error, &reason);
+    None
+}
+
+fn graph(d: &[u8], error: &mut Writer) -> Option<Graph> uses alloc {
+    let n = value(&d, b"frames")?;
+    let links = array_offsets(&d, field(&d, 0, b"links"))?;
+    if links.len() == 0 || links.len() != n { return reject(&mut error, b"expected a nonempty diagnostic table"); }
+    let first = array_offsets(&d, links[0])?;
+    if first.len() < 3 { return reject(&mut error, b"expected a nonempty diagnostic table"); }
+    let size = first.len()-2;
+    let base = unsigned(&d, first[0])?;
+    let mut rows: Vec<Node> = vec_new();
+    let ok = vec_try_reserve(&mut rows, n);
+    if !ok { return None; }
+    for i in 0usize..n {
+        if rows.len() >= vec_capacity(&rows) { return None; }
+        vec_push(&mut rows, Node { writes: false, request: 0, ending: 3 });
+    }
+    for i in 0usize..links.len() {
+        if i >= links.len() || i >= rows.len() { return None; }
+        let children = array_offsets(&d, links[i])?;
+        if children.len() == 0 { continue; }
+        if children.len() < 3 || children.len()-2 > size { return reject(&mut error, b"unexpected terminal write size"); }
+        rows[i].writes = true;
+        let request = children.len()-2;
+        for j in 0usize..3 {
+            if children.len() < 3 { return None; }
+            let at = if j == 2 { children.len()-1 } else { j };
+            if at >= children.len() { return None; }
+            let dest = unsigned(&d, children[at])?;
+            if dest >= rows.len() as u64 { return reject(&mut error, b"unexpected terminal frame inventory"); }
+            let k = dest as usize;
+            if k >= rows.len() { return None; }
+            if rows[k].ending != 3 && (rows[k].ending != j || rows[k].request != request) {
+                return reject(&mut error, b"inconsistent final responses");
+            }
+            rows[k].ending = j;
+            rows[k].request = request;
+        }
+    }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if rows[i].writes != (rows[i].ending == 3) {
+            return reject(&mut error, b"unexpected terminal frame inventory");
+        }
+    }
+    Some(Graph { rows: rows, base: base as usize, size: size })
+}
+
+fn outcome(out: &mut Writer, kind: usize) uses alloc {
+    if kind == 0 { put(&mut out, b"failure"); }
+    else if kind == 1 { put(&mut out, b"stalled"); }
+    else { put(&mut out, b"complete"); }
+}
+
+fn terminals(out: &mut Writer, g: &Graph, arm: bool) -> Option<bool> uses alloc {
+    for i in 0usize..3 {
+        put(&mut out, b"\nprivate theorem exit_");
+        outcome(&mut out, i);
+        put(&mut out, b" (sent request : Nat) (_lt : sent < ");
+        num(&mut out, g.size);
+        put(&mut out, b")\n    (_total : sent + request = ");
+        num(&mut out, g.size);
+        put(&mut out, b") (err : List Nat) (value : Nat) :\n    diagnosticNext parsed live (patchFrame ");
+        cut(&mut out, arm);
+        put(&mut out, b" value\n      (terminalFrame ");
+        flag(&mut out, arm);
+        put(&mut out, b" frame");
+        num(&mut out, g.base);
+        put(&mut out, b" sent request err .");
+        outcome(&mut out, i);
+        put(&mut out, b")) = some [] := by\n  apply terminal_of_exit rfl\n  cbv\n");
+    }
+    for i in 0usize..g.rows.len() {
+        if i >= g.rows.len() { return None; }
+        if g.rows[i].writes { continue; }
+        let request = g.rows[i].request;
+        if request > g.size { return None; }
+        let sent = g.size-request;
+        put(&mut out, b"\ntheorem terminal");
+        num(&mut out, i);
+        put(&mut out, b" (value : Nat) :\n    diagnosticNext parsed live (patchFrame ");
+        cut(&mut out, arm);
+        put(&mut out, b" value frame");
+        num(&mut out, i);
+        put(&mut out, b") = some [] := by\n  have shape : frame");
+        num(&mut out, i);
+        put(&mut out, b" = terminalFrame ");
+        flag(&mut out, arm);
+        put(&mut out, b" frame");
+        num(&mut out, g.base);
+        put(&mut out, b" ");
+        num(&mut out, sent);
+        put(&mut out, b" ");
+        num(&mut out, request);
+        put(&mut out, b"\n      frame");
+        num(&mut out, i);
+        put(&mut out, b".state.err .");
+        outcome(&mut out, g.rows[i].ending);
+        put(&mut out, b" := by decide +kernel\n  rw [shape]\n  exact exit_");
+        outcome(&mut out, g.rows[i].ending);
+        put(&mut out, b" ");
+        num(&mut out, sent);
+        put(&mut out, b" ");
+        num(&mut out, request);
+        put(&mut out, b" (by decide) (by decide) frame");
+        num(&mut out, i);
+        put(&mut out, b".state.err value\n");
+    }
+    Some(true)
+}
+
+
+struct Context { name: Vec<u8>, prelude: Vec<u8>, arm: bool, kind: usize }
+
+fn header(out: &mut Writer, ctx: &Context, imports: &[u8]) uses alloc {
+    put(&mut out, b"import ");
+    put(&mut out, &ctx.name);
+    put(&mut out, &imports);
+    put(&mut out, &ctx.prelude);
+}
+
+fn stable_part(ctx: &Context, rows: &[Node], start: usize, stop: usize, batch: usize,
+               names: &mut Vec<Vec<u8>>) -> Option<Vec<u8>> uses alloc {
+    if start >= stop || stop > rows.len() || batch == 0 { return None; }
+    let mut out = writer();
+    header(&mut out, &ctx, b"Terminals\nimport PatchGraph\n");
+    let mut at = start;
+    while at < stop
+        invariant at <= stop
+        decreases stop - at
+    {
+        if at >= rows.len() { return None; }
+        let name = label(b"stable", at)?;
+        put(&mut out, b"\ntheorem ");
+        put(&mut out, &name);
+        add(&mut names, name)?;
+        put(&mut out, b" : StableRange parsed live ");
+        cut(&mut out, ctx.arm);
+        put(&mut out, b" lookupFrame ");
+        num(&mut out, at);
+        if !rows[at].writes {
+            put(&mut out, b" 1 :=\n  stableExit (get := lookupFrame) (i := ");
+            num(&mut out, at);
+            put(&mut out, b") terminal");
+            num(&mut out, at);
+            put(&mut out, b"\n");
+            at += 1;
+            continue;
+        }
+        let mut limit = at+1;
+        while limit < stop
+            invariant at < limit && limit <= stop
+            decreases stop - limit
+        {
+            if limit >= rows.len() || limit-at >= batch || !rows[limit].writes { break; }
+            limit += 1;
+        }
+        if limit <= at || limit > stop { return None; }
+        put(&mut out, b" ");
+        num(&mut out, limit-at);
+        put(&mut out, b" := by\n  have h := stableRetry (p := normalized parsed) (live := live) (cut := ");
+        cut(&mut out, ctx.arm);
+        put(&mut out, b")\n    (get := lookupFrame) (start := ");
+        num(&mut out, at);
+        put(&mut out, b") (len := ");
+        num(&mut out, limit-at);
+        put(&mut out, b") (by decide +kernel)\n  rw [normalized_eq] at h\n  exact h\n");
+        at = limit;
+    }
+    finish(out)
+}
+
+fn stable(ctx: &Context, g: &Graph, part: usize, batch: usize) -> Option<Vec<u8>> uses alloc {
+    if part == 0 || batch == 0 { return None; }
+    let mut out = writer();
+    let mut exits = writer();
+    header(&mut exits, &ctx, b"Parsed\nimport ReadExecution\nimport Terminal\n");
+    terminals(&mut exits, &g, ctx.arm)?;
+    let body = finish(exits)?;
+    put(&mut out, b"[");
+    quote(&mut out, &body)?;
+    put(&mut out, b",{");
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let mut combined = writer();
+    let mut at = 0usize;
+    let n = g.rows.len();
+    while at < n
+        invariant at <= n
+        decreases n - at
+    {
+        let stop = if part > n-at { n } else { at+part };
+        let code = stable_part(&ctx, &g.rows, at, stop, batch, &mut names)?;
+        let part_name = label(b"StablePart", at)?;
+        let key = concat(&ctx.name, &part_name, b"")?;
+        if at != 0 { put(&mut out, b","); }
+        quote(&mut out, &key)?;
+        put(&mut out, b":");
+        quote(&mut out, &code)?;
+        put(&mut combined, b"import ");
+        put(&mut combined, &key);
+        put(&mut combined, b"\n");
+        if stop <= at || stop > n { return None; }
+        at = stop;
+    }
+    let expression = balanced_apply(&names, b"joinStable")?;
+    put(&mut combined, &ctx.prelude);
+    put(&mut combined, b"\ntheorem stable_graph : StableRange parsed live ");
+    cut(&mut combined, ctx.arm);
+    put(&mut combined, b" lookupFrame 0 ");
+    num(&mut combined, n);
+    put(&mut combined, b" :=\n  ");
+    put(&mut combined, &expression);
+    put(&mut combined, b"\n\n#print axioms stable_graph\n");
+    let result_text = finish(combined)?;
+    put(&mut out, b"},");
+    quote(&mut out, &result_text)?;
+    put(&mut out, b"]");
+    finish(out)
+}
+
+// Nonfatal arrivals cover EOF, a symbolic byte, handle EOF and a broken
+// pipe. A fatal second read retains its two excluded status hypotheses.
+fn path(i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if i == 0 { put(&mut out, b"Eof"); }
+    else if i == 1 { put(&mut out, b"Byte"); }
+    else if i == 2 { put(&mut out, b"Handle"); }
+    else if i == 3 { put(&mut out, b"Pipe"); }
+    else if i == 4 { put(&mut out, b"Fatal"); }
+    else { return None; }
+    finish(out)
+}
+
+fn event(out: &mut Writer, i: usize, second: bool) uses alloc {
+    if i == 0 { put(&mut out, b".eof"); }
+    else if i == 1 && second { put(&mut out, b".byte (y % 256)"); }
+    else if i == 1 { put(&mut out, b".byte (x % 256)"); }
+    else if i == 2 { put(&mut out, b".error 38"); }
+    else if i == 3 { put(&mut out, b".error 109"); }
+    else { put(&mut out, b".error (e % 2^32)"); }
+}
+
+fn reached(out: &mut Writer, ctx: &Context) uses alloc {
+    put(&mut out, b"PairReached parsed frame0 ");
+    cut(&mut out, ctx.arm);
+    if ctx.kind == 0 { put(&mut out, b" 0 (none)"); }
+    else if ctx.kind == 1 { put(&mut out, b" 1 (some 0)"); }
+    else { put(&mut out, b" 2 (some 1)"); }
+}
+
+fn arrival(ctx: &Context, i: usize, j: usize, suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    header(&mut out, &ctx, b"Parsed\nimport PairFailures\nimport HandleCalls\n");
+    put(&mut out, b"\nset_option cbv.maxSteps 50000000\n\ntheorem reached");
+    put(&mut out, &suffix);
+    if i == 1 { put(&mut out, b" (x : Nat)"); }
+    if j == 1 { put(&mut out, b" (y : Nat)"); }
+    if j == 4 { put(&mut out, b" (e : Nat) (h38 : e % 2^32 ≠ 38) (h109 : e % 2^32 ≠ 109)"); }
+    put(&mut out, b" :\n    ");
+    reached(&mut out, &ctx);
+    put(&mut out, b" (");
+    event(&mut out, i, false);
+    put(&mut out, b") (");
+    event(&mut out, j, true);
+    put(&mut out, b") := by\n  unfold PairReached\n  apply exists_patch\n  ");
+    if i == 1 || j == 1 || j == 4 { put(&mut out, b"cbv\n"); }
+    else { put(&mut out, b"decide +kernel\n"); }
+    finish(out)
+}
+
+fn fatal_join(out: &mut Writer, ctx: &Context) uses alloc {
+    put(&mut out, b"(e : Fin (2^32)) (good : a.value 23 ≠ none) (h38 : e.val ≠ 38) (h109 : e.val ≠ 109) :\n    ");
+    reached(&mut out, &ctx);
+    put(&mut out, b" a.input (.error e.val) := by\n  suffices h : ∀ n : Nat, n % 2^32 ≠ 38 → n % 2^32 ≠ 109 →\n      ");
+    reached(&mut out, &ctx);
+    put(&mut out, b" a.input (.error (n % 2^32)) by\n    specialize h e.val\n");
+    put(&mut out, b"    rw [Nat.mod_eq_of_lt e.isLt] at h\n    exact h h38 h109\n  intro n h38 h109\n");
+    put(&mut out, b"  exact read_passes (P := fun i => ");
+    reached(&mut out, &ctx);
+    put(&mut out, b" i (.error (n % 2^32)))\n    (reachedEofFatal n h38 h109) (fun x => reachedByteFatal x n h38 h109)\n");
+    put(&mut out, b"    (reachedHandleFatal n h38 h109) (reachedPipeFatal n h38 h109) a good\n");
+}
+
+fn normal_join(out: &mut Writer, ctx: &Context) -> Option<bool> uses alloc {
+    put(&mut out, b"(b : ReadEvent) (good : a.value 23 ≠ none) (next : b.value 7 ≠ none) :\n    ");
+    reached(&mut out, &ctx);
+    put(&mut out, b" a.input b.input := by\n  refine read_passes (P := fun i => ");
+    reached(&mut out, &ctx);
+    put(&mut out, b" i b.input) ?_ ?_ ?_ ?_ a good\n");
+    for i in 0usize..4 {
+        let first = path(i)?;
+        put(&mut out, b"  · ");
+        if i == 1 { put(&mut out, b"intro x\n    "); }
+        put(&mut out, b"exact read_passes (P := fun j => ");
+        reached(&mut out, &ctx);
+        put(&mut out, b" (");
+        event(&mut out, i, false);
+        put(&mut out, b") j)\n     ");
+        for j in 0usize..4 {
+            let second = path(j)?;
+            put(&mut out, b" (reached");
+            put(&mut out, &first);
+            put(&mut out, &second);
+            if i == 1 { put(&mut out, b" x"); }
+            put(&mut out, b")");
+        }
+        put(&mut out, b" b next\n");
+    }
+    Some(true)
+}
+
+fn arrivals(ctx: &Context) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut group = writer();
+    put(&mut out, b"[{");
+    let n = if ctx.kind == 0 { 1usize } else { 4usize };
+    for i in 0usize..4 {
+        let first = path(i)?;
+        for k in 0usize..n {
+            let j = if ctx.kind == 0 { 4usize } else { k };
+            let second = path(j)?;
+            let suffix = concat(&first, &second, b"")?;
+            let key = concat(&ctx.name, &suffix, b"")?;
+            let code = arrival(&ctx, i, j, &suffix)?;
+            if i != 0 || k != 0 { put(&mut out, b","); }
+            quote(&mut out, &key)?;
+            put(&mut out, b":");
+            quote(&mut out, &code)?;
+            put(&mut group, b"import ");
+            put(&mut group, &key);
+            put(&mut group, b"\n");
+        }
+    }
+    put(&mut group, &ctx.prelude);
+    put(&mut group, b"\ntheorem all_arrivals (a : ReadEvent) ");
+    if ctx.kind == 0 { fatal_join(&mut group, &ctx); }
+    else { normal_join(&mut group, &ctx)?; }
+    let conclusion = finish(group)?;
+    put(&mut out, b"},");
+    quote(&mut out, &conclusion)?;
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn conclusion(ctx: &Context, case_name: &[u8], size: usize) -> Option<Vec<u8>> uses alloc {
+    let title = if ctx.kind == 0 { concat(&case_name, b"_fatal", b"")? }
+        else { concat(&case_name, b"_failure", b"")? };
+    let mut src = writer();
+    put(&mut src, b"import ");
+    put(&mut src, &ctx.name);
+    put(&mut src, b"Arrivals\nimport ");
+    put(&mut src, &ctx.name);
+    put(&mut src, b"Stable\n");
+    header(&mut src, &ctx, b"Result\n");
+    put(&mut src, b"\ntheorem ");
+    put(&mut src, &title);
+    put(&mut src, b" (cfg : Scenario) ");
+    if ctx.kind == 0 { put(&mut src, b"(a : ReadEvent) (e : Fin (2^32))"); }
+    else { put(&mut src, b"(a b : ReadEvent)"); }
+    put(&mut src, b" (tail : List Input)\n    (good : a.value 23 ≠ none) ");
+    if ctx.kind == 0 { put(&mut src, b"(h38 : e.val ≠ 38) (h109 : e.val ≠ 109)"); }
+    else {
+        put(&mut src, b"(next : b.value 7 ≠ none)\n    ");
+        if ctx.kind == 1 { put(&mut src, b"(failed : failsAt cfg 0 = true)"); }
+        else { put(&mut src, b"(allocated : failsAt cfg 0 = false) (failed : failsAt cfg 1 = true)"); }
+    }
+    put(&mut src, b" :\n    Checks program {cfg with input := a.input :: ");
+    if ctx.kind == 0 { put(&mut src, b".error e.val"); }
+    else { put(&mut src, b"b.input"); }
+    put(&mut src, b" :: tail}\n      ⟨[], 1, writeOutput cfg [] 0 [message], live⟩ :=\n");
+    put(&mut src, b"  pair_diagnostic parsed_eq root (by decide : 0 < ");
+    num(&mut src, size);
+    put(&mut src, b") closed stable_graph\n    (all_arrivals a ");
+    if ctx.kind == 0 { put(&mut src, b"e good h38 h109) cfg tail (by intro i h; omega)"); }
+    else {
+        put(&mut src, b"b good next) cfg tail ");
+        if ctx.kind == 1 { put(&mut src, b"(first_fails cfg failed)"); }
+        else { put(&mut src, b"(second_fails cfg allocated failed)"); }
+    }
+    put(&mut src, b"\n\n#print axioms ");
+    put(&mut src, &title);
+    put(&mut src, b"\n");
+    let code = finish(src)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    quote(&mut out, &title)?;
+    put(&mut out, b",");
+    quote(&mut out, &code)?;
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn control(out: &mut Writer, d: &[u8], p: usize, key: &[u8], scope: &[u8]) -> Option<bool> uses alloc {
+    let title = text(&d, p, &key)?;
+    put(&mut out, b"    @");
+    put(&mut out, &scope);
+    put(&mut out, &title);
+    put(&mut out, b"\n");
+    Some(true)
+}
+
+fn coverage(d: &[u8], prelude: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let p = field(&d, 0, b"controls");
+    let mut out = writer();
+    put(&mut out, b"import PairCoverage\nimport PairNonfatal\nimport PairFirstReadFatal\n");
+    put(&mut out, b"import PairSecondReadAll\nimport PairFirstAllocAll\nimport PairSecondAllocAll\n");
+    put(&mut out, &prelude);
+    put(&mut out, b"\ntheorem pair_all (cfg : Scenario) (a b : ReadEvent) (tail : List Input) :\n");
+    put(&mut out, b"    Checks program {cfg with input := a.input :: b.input :: tail} (pairObservation cfg a b) :=\n");
+    put(&mut out, b"  pair_controls (file := program)\n");
+    control(&mut out, &d, p, b"pair", b"")?;
+    control(&mut out, &d, p, b"pair_first_read", b"")?;
+    control(&mut out, &d, p, b"pair_second_read", b"PairSecondRead.")?;
+    control(&mut out, &d, p, b"pair_first_alloc", b"PairFirstAlloc.")?;
+    control(&mut out, &d, p, b"pair_second_alloc", b"PairSecondAlloc.")?;
+    put(&mut out, b"    cfg a b tail\n\n#print axioms pair_all\n");
+    finish(out)
+}
+
+fn run(error: &mut Writer) -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut extra = [0u8; 1];
+    let argc = os_arg(2, &mut extra);
+    if argc != -2 { return None; }
+    let raw = read_argument(1, 16777216)?;
+    let d = compact(&raw)?;
+    let task = field(&d, 0, b"task");
+    let arch = field(&d, 0, b"arch");
+    let arm = is_value(&d, arch, b"\"aarch64\"");
+    if is_value(&d, task, b"\"coverage\"") { let opening = text(&d, 0, b"prelude")?; return coverage(&d, &opening); }
+    if arch == d.len() && !is_value(&d, task, b"\"conclude\"") { return None; }
+    if arch < d.len() && !arm && !is_value(&d, arch, b"\"x86_64\"") { return None; }
+    if is_value(&d, task, b"\"terminal\"") {
+        let g = graph(&d, &mut error)?;
+        let mut out = writer();
+        terminals(&mut out, &g, arm)?;
+        return finish(out);
+    }
+    let prelude = text(&d, 0, b"prelude")?;
+    let name = text(&d, 0, b"module")?;
+    let case_name = text(&d, 0, b"case")?;
+    let kind = if equal(&case_name, b"pair_second_read") { 0usize }
+        else if equal(&case_name, b"pair_first_alloc") { 1usize }
+        else if equal(&case_name, b"pair_second_alloc") { 2usize } else { return None; };
+    if (kind == 0 && !equal(&name, b"PairSecondRead")) ||
+       (kind == 1 && !equal(&name, b"PairFirstAlloc")) ||
+       (kind == 2 && !equal(&name, b"PairSecondAlloc")) { return None; }
+    let ctx = Context { name: name, prelude: prelude, arm: arm, kind: kind };
+    if is_value(&d, task, b"\"arrivals\"") { return arrivals(&ctx); }
+    if is_value(&d, task, b"\"conclude\"") { return conclusion(&ctx, &case_name, value(&d, b"size")?); }
+    if !is_value(&d, task, b"\"stable\"") { return None; }
+    let g = graph(&d, &mut error)?;
+    stable(&ctx, &g, value(&d, b"part")?, value(&d, b"batch")?)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    let mut error = writer();
+    let result_bytes = run(&mut error);
+    match result_bytes {
+        Some(text) => { print_bytes(&text); 0 },
+        None => {
+            match finish(error) {
+                Some(msg) => {
+                    if msg.len() == 0 { eprint_bytes(b"invalid pair sources\n"); }
+                    else { eprint_bytes(&msg); }
+                },
+                None => { eprint_bytes(b"cannot render pair sources\n"); },
+            }
+            1
+        },
+    }
+}

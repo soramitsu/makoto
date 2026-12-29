@@ -1,0 +1,266 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::little_endian::load32;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::little_endian::store16;
+use std::little_endian::store32;
+use std::source_text::replace_all;
+
+// Offline COFF reader controls. The inputs are the three clock sections
+// and the yield section for each target, in model order. All layouts,
+// relocation sites and imports belong to these fixed test cases.
+fn section(d: &[u8], row: usize, index: usize, arm: bool) -> Option<Vec<u8>> uses alloc {
+    let hex = string(&d, item(&d, row, index))?;
+    let bytes = decode(&hex)?;
+    let wanted = if index == 0 { 28usize }
+        else if index == 3 { if arm { 104usize } else { 84usize } }
+        else if arm { 68usize } else { 52usize };
+    if bytes.len() != wanted { return None; }
+    Some(bytes)
+}
+
+fn u16le(out: &mut Writer, value: u16) uses alloc {
+    let mut b = [0u8; 2];
+    let ok = store16(&mut b, 0, value);
+    if ok { put(&mut out, &b); }
+}
+
+fn u32le(out: &mut Writer, value: u32) uses alloc {
+    let mut b = [0u8; 4];
+    let ok = store32(&mut b, 0, value);
+    if ok { put(&mut out, &b); }
+}
+
+fn text(out: &mut Writer, arm: bool, start: usize, size: usize, refs: u16) uses alloc
+    requires start <= 640 && size <= 104
+{
+    let padding = [0u8; 11];
+    put(&mut out, b".text");
+    put(&mut out, &padding);
+    u32le(&mut out, size as u32);
+    u32le(&mut out, start as u32);
+    u32le(&mut out, (start + size) as u32);
+    u32le(&mut out, 0);
+    u16le(&mut out, refs);
+    u16le(&mut out, 0);
+    u32le(&mut out, if arm { 0x60301020 } else { 0x60501020 });
+}
+
+fn fix(out: &mut Writer, pos: u32, symbol: u32, kind: u16) uses alloc {
+    u32le(&mut out, pos);
+    u32le(&mut out, symbol);
+    u16le(&mut out, kind);
+}
+
+fn symbol(table: &mut Writer, names: &mut Vec<u8>, name: &[u8], section: u16, value: u32, local: bool) -> Option<()> uses alloc {
+    if names.len() > 640 { return None; }
+    u32le(&mut table, 0);
+    u32le(&mut table, (4 + names.len()) as u32);
+    u32le(&mut table, value);
+    u16le(&mut table, section);
+    u16le(&mut table, if section != 0 && !local { 32 } else { 0 });
+    // Storage class and zero auxiliary symbol count.
+    u16le(&mut table, if local { 3 } else { 2 });
+    let ok = append(&mut names, &name);
+    let nul = [0u8; 1];
+    let last = append(&mut names, &nul);
+    if ok && last { Some(()) } else { None }
+}
+
+fn object(arm: bool, headers: Writer, body: Writer, symbols: Writer, n: Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let h = finish(headers)?;
+    let b = finish(body)?;
+    let s = finish(symbols)?;
+    if h.len() > 120 || b.len() > 640 || s.len() > 126 || n.len() > 640 { return None; }
+    let mut out = writer();
+    u16le(&mut out, if arm { 0xaa64 } else { 0x8664 });
+    u16le(&mut out, (h.len()/40) as u16);
+    u32le(&mut out, 0);
+    u32le(&mut out, (20 + h.len() + b.len()) as u32);
+    u32le(&mut out, (s.len()/18) as u32);
+    u32le(&mut out, 0);
+    put(&mut out, &h);
+    put(&mut out, &b);
+    put(&mut out, &s);
+    u32le(&mut out, (4 + n.len()) as u32);
+    put(&mut out, &n);
+    finish(out)
+}
+
+fn example_source(out: &mut Writer, arm: bool, index: usize, data: &[u8]) uses alloc {
+    put(&mut out, b"example : codeSection ");
+    if arm { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+    if index == 0 { put(&mut out, b" .steady"); }
+    if index == 1 { put(&mut out, b" .ms"); }
+    if index == 2 { put(&mut out, b" .seconds"); }
+    put(&mut out, b" = (");
+    number(&mut out, data.len() as u64);
+    put(&mut out, b", 0x");
+    hex_bytes(&mut out, &data, true);
+    put(&mut out, b") := rfl\n");
+}
+
+fn clock(out: &mut Writer, lean: &mut Writer, d: &[u8], row: usize, arm: bool) -> Option<()> uses alloc {
+    let mut h = writer();
+    let mut b = writer();
+    let mut s = writer();
+    let mut n: Vec<u8> = vec_new();
+    put(&mut out, b"\"edits\":[");
+    let mut start = 140usize;
+    for i in 0usize..3 {
+        let code = section(&d, row, i, arm)?;
+        if start > 640 || code.len() > 104 { return None; }
+        example_source(&mut lean, arm, i, &code);
+        let rel = start + code.len();
+        text(&mut h, arm, start, code.len(), if arm { 2 } else { 1 });
+        put(&mut b, &code);
+        let target = if i == 0 { 3u32 } else { 4u32 };
+        if arm {
+            fix(&mut b, 4, target, 4);
+            fix(&mut b, if i == 0 { 8 } else { 12 }, target, 7);
+        } else {
+            fix(&mut b, if i == 0 { 6 } else { 11 }, target, 4);
+        }
+        // One independent edit per instruction byte, section permission
+        // and relocation field. Include both fixups on ARM64.
+        if i != 0 { put(&mut out, b","); }
+        for j in 0usize..code.len() {
+            number(&mut out, (start + j) as u64);
+            put(&mut out, b",");
+        }
+        number(&mut out, (59 + 40 * i) as u64);
+        let count = if arm { 2usize } else { 1usize };
+        start = rel + 10 * count;
+        for j in 0usize..count {
+            for k in 0usize..3 {
+                put(&mut out, b",");
+                number(&mut out, (rel + 10 * j + 4 * k) as u64);
+            }
+        }
+    }
+    symbol(&mut s, &mut n, b"mk_os_steady_ms", 1, 0, false)?;
+    symbol(&mut s, &mut n, b"mk_os_unix_ms", 2, 0, false)?;
+    symbol(&mut s, &mut n, b"mk_os_unix_seconds", 3, 0, false)?;
+    symbol(&mut s, &mut n, b"__imp_GetTickCount64", 0, 0, false)?;
+    symbol(&mut s, &mut n, b"__imp_GetSystemTimeAsFileTime", 0, 0, false)?;
+    let obj = object(arm, h, b, s, n)?;
+    if obj.len() == 0 { return None; }
+    put(&mut out, b"],\"clock\":\"");
+    hex_bytes(&mut out, &obj, false);
+    let tick = replace_all(&obj, b"TickCount", b"TickClock")?;
+    let ms = replace_all(&obj, b"mk_os_unix_ms", b"mk_os_unix_us")?;
+    put(&mut out, b"\",\"bad\":[\"");
+    hex_bytes(&mut out, &obj[0..obj.len()-1], false);
+    put(&mut out, b"\",\"");
+    hex_bytes(&mut out, &tick, false);
+    put(&mut out, b"\",\"");
+    hex_bytes(&mut out, &ms, false);
+    put(&mut out, b"\"]");
+    Some(())
+}
+
+fn scheduler(out: &mut Writer, lean: &mut Writer, d: &[u8], row: usize, arm: bool) -> Option<()> uses alloc {
+    let code = section(&d, row, 3, arm)?;
+    if code.len() > 104 { return None; }
+    example_source(&mut lean, arm, 3, &code);
+    let mut h = writer();
+    let mut b = writer();
+    let mut s = writer();
+    let mut n: Vec<u8> = vec_new();
+    text(&mut h, arm, 100, code.len(), if arm { 10 } else { 6 });
+    put(&mut h, b".bss");
+    let name_pad = [0u8; 12];
+    put(&mut h, &name_pad);
+    u32le(&mut h, if arm { 184 } else { 8 });
+    let empty = [0u8; 16];
+    put(&mut h, &empty);
+    u32le(&mut h, if arm { 0xc0501080 } else { 0xc0401080 });
+    put(&mut b, &code);
+    symbol(&mut s, &mut n, b"workers", 2, if arm { 72 } else { 0 }, true)?;
+    symbol(&mut s, &mut n, b"mk_rt_yield", 1, 0, false)?;
+    symbol(&mut s, &mut n, b"__imp_ReleaseSemaphore", 0, 0, false)?;
+    symbol(&mut s, &mut n, b"__imp_Sleep", 0, 0, false)?;
+    symbol(&mut s, &mut n, b"__imp_WaitForSingleObject", 0, 0, false)?;
+    symbol(&mut s, &mut n, b"exit", 0, 0, false)?;
+    if arm {
+        symbol(&mut s, &mut n, b"_MergedGlobals", 2, 0, true)?;
+        fix(&mut b, 4, 6, 4);
+        fix(&mut b, 8, 6, 7);
+        fix(&mut b, 16, 2, 4);
+        fix(&mut b, 28, 2, 7);
+        fix(&mut b, 40, 3, 4);
+        fix(&mut b, 48, 3, 7);
+        fix(&mut b, 56, 6, 7);
+        fix(&mut b, 64, 4, 4);
+        fix(&mut b, 72, 4, 7);
+        fix(&mut b, 96, 5, 3);
+    } else {
+        fix(&mut b, 7, 0, 4);
+        fix(&mut b, 26, 2, 4);
+        fix(&mut b, 38, 3, 4);
+        fix(&mut b, 45, 0, 4);
+        fix(&mut b, 61, 4, 4);
+        fix(&mut b, 80, 5, 4);
+    }
+    put(&mut out, b",\"table\":");
+    let obj = object(arm, h, b, s, n)?;
+    number(&mut out, load32(&obj, 8) as u64);
+    put(&mut out, b",\"scheduler\":\"");
+    hex_bytes(&mut out, &obj, false);
+    put(&mut out, b"\"}");
+    Some(())
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut extra = [0u8; 1];
+    let last = os_arg(2, &mut extra);
+    if last != -2 { return None; }
+    let raw = read_argument(1, 8192)?;
+    let d = compact(&raw)?;
+    let mut out = writer();
+    let mut clocks = writer();
+    let mut permits = writer();
+    put(&mut clocks, b"\nopen Windows.ClockMachine\n");
+    put(&mut permits, b"\nopen Windows.SchedulerMachine\n");
+    for i in 0usize..2 {
+        let arm = i == 1;
+        if arm { put(&mut out, b",\"aarch64\":{"); }
+        else { put(&mut out, b"{\"x86_64\":{"); }
+        let row = if arm { field(&d, 0, b"aarch64") } else { field(&d, 0, b"x86_64") };
+        let sections = array_offsets(&d, row)?;
+        if sections.len() != 4 { return None; }
+        clock(&mut out, &mut clocks, &d, row, arm)?;
+        scheduler(&mut out, &mut permits, &d, row, arm)?;
+    }
+    put(&mut clocks, b"\n#print axioms Windows.ClockMachine.steady\n\n#print axioms Windows.ClockMachine.ms\n\n#print axioms Windows.ClockMachine.seconds\n");
+    put(&mut permits, b"#print axioms Windows.SchedulerMachine.checked\n#print axioms Windows.SchedulerMachine.permits\n#print axioms Windows.SchedulerMachine.interleaved\n");
+    let c = finish(clocks)?;
+    let p = finish(permits)?;
+    let clock_body = encode(&c)?;
+    let scheduler_body = encode(&p)?;
+    put(&mut out, b",\"clock_lean\":");
+    put(&mut out, &clock_body);
+    put(&mut out, b",\"scheduler_lean\":");
+    put(&mut out, &scheduler_body);
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"unexpected clock or scheduler sections\n"); 1 },
+    }
+}

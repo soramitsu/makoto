@@ -1,0 +1,126 @@
+// The archive checker and the live producer share the same validation.
+// A matching report digest never substitutes for checking the bindings.
+use storage::read;
+use storage::document;
+use storage::sorted;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::json_value::member_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_lines::strings;
+use std::json_edit::union;
+use std::json_order::sorted_utf8;
+
+fn lines(job: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let text = read(&job,&file)?;
+    strings(&text)
+}
+
+fn release(job: &[u8], name: &[u8], coverage: &mut Vec<u8>, replayed: &mut Vec<u8>)
+    -> Option<()> uses alloc,fs
+{
+    let root = storage::join(&job,&name)?;
+    let row = document(&root,b"coverage")?;
+    let log = lines(&root,b"want")?;
+    add(&mut coverage,&name,&row,false)?;
+    add(&mut replayed,&name,&log,false)?;
+    Some(())
+}
+
+fn expected(job: &[u8], plan: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut coverage: Vec<u8> = vec_new();
+    let mut replayed: Vec<u8> = vec_new();
+    release(&job,b"steps",&mut coverage,&mut replayed)?;
+    release(&job,b"product",&mut coverage,&mut replayed)?;
+    release(&job,b"chain",&mut coverage,&mut replayed)?;
+    let counts = sorted(&coverage)?;
+    let observations = sorted(&replayed)?;
+    let inputs = document(&job,b"inputs")?;
+    let files = document(&job,b"files.json")?;
+    let rejected = lines(&job,b"answers")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"inputs",&inputs,false)?;
+    add(&mut fields,b"files",&files,false)?;
+    add(&mut fields,b"coverage",&counts,false)?;
+    add(&mut fields,b"replayed",&observations,false)?;
+    add(&mut fields,b"rejected",&rejected,false)?;
+    add_value(&mut fields,b"changed",&plan,field(&plan,0,b"changed"))?;
+    add_value(&mut fields,b"contracts",&plan,field(&plan,0,b"contracts"))?;
+    add_value(&mut fields,b"linked",&plan,field(&plan,0,b"linked"))?;
+    sorted(&fields)
+}
+
+fn failures(job: &[u8], expected: &[u8]) -> Option<()> uses alloc,fs {
+    let contracts = lines(&job,b"contracts")?;
+    if !same_encoded(&expected,field(&expected,0,b"contracts"),&contracts,0) { return None; }
+    let changed = member_offsets(&expected,field(&expected,0,b"changed"))?;
+    for i in 0usize..changed.len() {
+        if i >= changed.len() { return None; }
+        let label = string(&expected,changed[i].key)?;
+        if !std::lean_tokens::identifier(&label,false) { return None; }
+        let file = concat(&label,b".json")?;
+        let log = document(&job,&file)?;
+        if !same_encoded(&expected,changed[i].value,&log,0) { return None; }
+    }
+    Some(())
+}
+
+pub fn body(job: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let baseline = expected(&job,&plan)?;
+    failures(&job,&baseline)?;
+    let imports = document(&job,b"replay")?;
+    let instance = document(&job,b"instance")?;
+    let logs = union(&imports,&instance)?;
+    let corpus = lines(&job,b"corpus")?;
+    let audit = lines(&job,b"audit")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"proof",&logs,false)?;
+    add(&mut fields,b"corpus",&corpus,false)?;
+    add(&mut fields,b"audit",&audit,false)?;
+    let live = sorted(&fields)?;
+    union(&baseline,&live)
+}
+
+fn compare(report: &[u8], expected: &[u8]) -> bool {
+    same_encoded(&report,field(&report,0,b"inputs"),&expected,0)
+}
+
+fn source_control(report: &[u8], inputs: &[u8], key: &[u8]) -> Option<()> uses alloc {
+    let entries = member_offsets(&inputs,field(&inputs,0,&key))?;
+    if entries.len() == 0 { return None; }
+    let zero = b"\"0000000000000000000000000000000000000000000000000000000000000000\"";
+    let changed = std::json_edit::replace_value(&inputs,entries[0].value,&zero)?;
+    if compare(&report,&changed) { return None; }
+    Some(())
+}
+
+pub fn validate(job: &[u8], plan: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let data = std::json_object::checked(&raw)?;
+    let report = sorted_utf8(&data)?;
+    let inputs = document(&job,b"inputs")?;
+    if !compare(&report,&inputs) { return None; }
+    source_control(&report,&inputs,b"lean")?;
+    source_control(&report,&inputs,b"rust")?;
+    let baseline = expected(&job,&plan)?;
+    let entries = member_offsets(&baseline,0)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let key = string(&baseline,entries[i].key)?;
+        if !same_encoded(&report,field(&report,0,&key),&baseline,entries[i].value) { return None; }
+    }
+    transcript::summary(&job,&report)
+}
+
+pub fn pinned(plan: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let pin = string(&plan,field(&plan,0,b"pin"))?;
+    let hash = std::sha256::hex(&raw);
+    if !equal(&pin,&hash) { return None; }
+    concat(&hash,b"\n")
+}

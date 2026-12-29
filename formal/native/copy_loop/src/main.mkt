@@ -1,0 +1,146 @@
+// The forward-copy induction requires exactly this ABI, bound, access
+// order and induction step. Source locations and proof-only statements
+// do not affect the rule. Never select the first of multiple enum tags.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json::only_member;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+
+fn abi(d: &[u8]) -> Option<()> uses alloc {
+    if !is_value(&d,field(&d,0,b"params"),
+        b"[{\"local\":0,\"mode\":\"RefMut\"},{\"local\":1,\"mode\":\"Value\"},{\"local\":2,\"mode\":\"Ref\"}]") ||
+        !is_value(&d,field(&d,0,b"ret"),b"\"Unit\"") { return None; }
+    let locals = array_offsets(&d,field(&d,0,b"locals"))?;
+    if locals.len() != 12 { return None; }
+    for i in 0usize..12 {
+        if i >= locals.len() { return None; }
+        let ty = field(&d,locals[i],b"ty");
+        let ok = if i == 0 || i == 2 { is_value(&d,ty,b"{\"Slice\":{\"Int\":\"U8\"}}") }
+            else if i == 5 { is_value(&d,ty,b"\"Bool\"") }
+            else if i == 9 { is_value(&d,ty,b"{\"Int\":\"U8\"}") }
+            else { is_value(&d,ty,b"{\"Int\":\"Usize\"}") };
+        if !ok { return None; }
+    }
+    Some(())
+}
+
+// Erase only the Lift and View wrappers. Encode all other constructors
+// explicitly, so no spelling of a local can stand in for a compound term.
+fn term(out: &mut Writer, d: &[u8], p: usize, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let k = only_member(&d,field(&d,p,b"kind"))?;
+    let v = k.value;
+    if is_value(&d,k.key,b"\"Lift\"") || is_value(&d,k.key,b"\"View\"") {
+        return term(&mut out,&d,v,fuel-1);
+    }
+    if is_value(&d,k.key,b"\"Local\"") {
+        if v >= d.len() || d[v] < 48 || d[v] > 57 { return None; }
+        return put_json(&mut out,&d,v);
+    }
+    if is_value(&d,k.key,b"\"SeqLen\"") {
+        put(&mut out,b"[\"len\",");
+        term(&mut out,&d,v,fuel-1)?;
+    } else if is_value(&d,k.key,b"\"Binary\"") && count(&d,v)? == 3 {
+        put(&mut out,b"[");
+        put_json(&mut out,&d,item(&d,v,0))?;
+        put(&mut out,b",");
+        term(&mut out,&d,item(&d,v,1),fuel-1)?;
+        put(&mut out,b",");
+        term(&mut out,&d,item(&d,v,2),fuel-1)?;
+    } else { return None; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn precondition(d: &[u8]) -> Option<bool> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"requires"))?;
+    if rows.len() != 1 { return Some(false); }
+    let mut out = writer();
+    term(&mut out,&d,field(&d,rows[0],b"prop"),256)?;
+    let prop = finish(out)?;
+    Some(equal(&prop,b"[\"And\",[\"Le\",1,[\"len\",0]],[\"Le\",[\"len\",2],[\"Sub\",[\"len\",0],1]]]"))
+}
+
+fn executable(d: &[u8], p: usize) -> Option<Vec<usize>> uses alloc {
+    let statements = array_offsets(&d,p)?;
+    let mut ops: Vec<usize> = vec_new();
+    for i in 0usize..statements.len() {
+        if i >= statements.len() { return None; }
+        let kind = field(&d,statements[i],b"kind");
+        let tag = only_member(&d,kind)?;
+        if !is_value(&d,tag.key,b"\"Ghost\"") {
+            let ok = vec_try_reserve(&mut ops,1); if !ok { return None; }
+            vec_push(&mut ops,kind);
+        }
+    }
+    Some(ops)
+}
+
+fn entry(d: &[u8]) -> Option<usize> uses alloc {
+    let ops = executable(&d,field(&d,0,b"body"))?;
+    if ops.len() != 3 ||
+        !is_value(&d,ops[0],b"{\"Let\":{\"dst\":3,\"rv\":{\"Use\":{\"Const\":{\"Int\":{\"ty\":\"Usize\",\"value\":\"0\"}}}}}}") ||
+        !is_value(&d,ops[2],b"{\"Return\":{\"value\":null}}") { return None; }
+    let loop_at = field(&d,ops[1],b"While");
+    if loop_at >= d.len() { return None; }
+    Some(loop_at)
+}
+
+fn condition(d: &[u8], p: usize) -> Option<()> uses alloc {
+    let h = executable(&d,field(&d,p,b"head"))?;
+    if h.len() != 2 ||
+        !is_value(&d,h[0],b"{\"Let\":{\"dst\":4,\"rv\":{\"Len\":{\"local\":2,\"proj\":[]}}}}") ||
+        !is_value(&d,h[1],b"{\"Let\":{\"dst\":5,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":3},\"op\":\"Lt\",\"rhs\":{\"Copy\":4}}}}}") ||
+        !is_value(&d,field(&d,p,b"cond"),b"{\"Copy\":5}") { return None; }
+    Some(())
+}
+
+fn step(d: &[u8], p: usize) -> Option<()> uses alloc {
+    let b = executable(&d,field(&d,p,b"body"))?;
+    if b.len() != 8 ||
+        !is_value(&d,b[0],b"{\"Let\":{\"dst\":6,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":1},\"op\":\"Add\",\"rhs\":{\"Copy\":3}}}}}") ||
+        !is_value(&d,b[1],b"{\"BoundsCheck\":{\"dst\":7,\"index\":{\"Copy\":6},\"place\":{\"local\":0,\"proj\":[]}}}") ||
+        !is_value(&d,b[2],b"{\"BoundsCheck\":{\"dst\":8,\"index\":{\"Copy\":3},\"place\":{\"local\":2,\"proj\":[]}}}") ||
+        !is_value(&d,b[3],b"{\"Let\":{\"dst\":9,\"rv\":{\"Load\":{\"local\":2,\"proj\":[{\"Index\":8}]}}}}") ||
+        !is_value(&d,b[4],b"{\"Assign\":{\"place\":{\"local\":0,\"proj\":[{\"Index\":7}]},\"src\":{\"Copy\":9}}}") ||
+        !is_value(&d,b[5],b"{\"Let\":{\"dst\":10,\"rv\":{\"Load\":{\"local\":3,\"proj\":[]}}}}") ||
+        !is_value(&d,b[6],b"{\"Let\":{\"dst\":11,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":10},\"op\":\"Add\",\"rhs\":{\"Const\":{\"Int\":{\"ty\":\"Usize\",\"value\":\"1\"}}}}}}}") ||
+        !is_value(&d,b[7],b"{\"Assign\":{\"place\":{\"local\":3,\"proj\":[]},\"src\":{\"Copy\":11}}}") { return None; }
+    Some(())
+}
+
+fn check(d: &[u8]) -> u8 uses io, alloc {
+    if abi(&d) == None { eprint_bytes(b"copy loop ABI or local type changed\n"); return 1; }
+    match precondition(&d) {
+        None => { eprint_bytes(b"unexpected copy precondition\n"); return 1; },
+        Some(ok) => { if !ok { eprint_bytes(b"copy loop preconditions changed\n"); return 1; } },
+    }
+    let p = match entry(&d) {
+        None => { eprint_bytes(b"unexpected copy loop entry or exit\n"); return 1; },
+        Some(p) => p,
+    };
+    if condition(&d,p) == None { eprint_bytes(b"unexpected copy loop condition\n"); return 1; }
+    if step(&d,p) == None { eprint_bytes(b"unexpected Core byte access or loop update\n"); return 1; }
+    print_bytes(b"ok\n");
+    0
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let data = match read_argument(1,16777216) { Some(raw) => raw, None => { return 2; } };
+    match sorted_ascii(&data) {
+        Some(d) => check(&d),
+        None => { eprint_bytes(b"invalid Core byte-copy function\n"); 1 },
+    }
+}

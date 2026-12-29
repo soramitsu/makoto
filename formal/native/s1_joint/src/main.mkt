@@ -1,0 +1,217 @@
+mod resume;
+mod diagnostics;
+mod fragments;
+mod ledger;
+mod weights;
+mod packet;
+mod rotation;
+mod storage;
+mod machine;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn ordered(index: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let file = path_argument(index)?;
+    std::json_file::read(&file,67108864,false)
+}
+
+fn run() -> Option<Vec<u8>> uses env,alloc,fs {
+    let action = path_argument(1)?;
+    if equal(&action,b"scan") || equal(&action,b"collect") || equal(&action,b"edits") {
+        let folder = path_argument(2)?;
+        if equal(&action,b"edits") {
+            let raw = read_argument(3,67108864)?;
+            let data = std::json_text::compact(&raw)?;
+            let prefix = path_argument(4)?;
+            return resume::edits(&folder,&data,&prefix);
+        }
+        let sources = ordered(3)?;
+        return resume::install(&folder,&sources,equal(&action,b"collect"));
+    }
+    if equal(&action,b"inspect") {
+        let folder = path_argument(2)?;
+        let sources = ordered(3)?;
+        let objects = ordered(4)?;
+        let extras = ordered(5)?;
+        let header = path_argument(6)?;
+        let files = read_argument(7,4194304)?;
+        let parent = path_argument(8)?;
+        if equal(&parent,b"-") {
+            return resume::inspect(&folder,&sources,&objects,&extras,&header,&files,b"");
+        }
+        return resume::inspect(&folder,&sources,&objects,&extras,&header,&files,&parent);
+    }
+    if equal(&action,b"first") || equal(&action,b"hashes") || equal(&action,b"alter") {
+        let doc = ordered(2)?;
+        if equal(&action,b"alter") {
+            let index = std::decimal::argument(3,5)?;
+            return diagnostics::alter(&doc,index as usize);
+        }
+        return diagnostics::first(&doc,equal(&action,b"hashes"));
+    }
+    if equal(&action,b"groups") || equal(&action,b"ofudas") || equal(&action,b"select") {
+        if equal(&action,b"ofudas") {
+            let first = read_argument(2,16777216)?;
+            let next = read_argument(3,16777216)?;
+            return diagnostics::digest_list(&first,&next);
+        }
+        let data = ordered(2)?;
+        let keys = ordered(3)?;
+        if equal(&action,b"groups") { return diagnostics::groups(&data,&keys); }
+        let names = std::json_members::sorted_keys(&keys)?;
+        let part = std::json_members::select_fields(&data,0,&names)?;
+        return std::json_file::ordered(&part,false);
+    }
+    if equal(&action,b"lines") {
+        let raw = read_argument(2,16777216)?;
+        return std::json_text::from_lines(&raw);
+    }
+    if equal(&action,b"release-edits") {
+        let source = read_argument(2,1048576)?;
+        return fragments::release_edits(&source);
+    }
+    if equal(&action,b"suffix") {
+        let prefix = path_argument(2)?;
+        let data = ordered(3)?;
+        return fragments::suffix(&prefix,&data);
+    }
+    if equal(&action,b"requests") || equal(&action,b"fragments") {
+        let job = path_argument(2)?;
+        let plan = ordered(3)?;
+        let n = std::decimal::argument(4,29)?;
+        if n != 27 && n != 29 { return None; }
+        if equal(&action,b"requests") { return fragments::requests(&job,&plan,n == 29); }
+        return fragments::fragments(&job,&plan,n == 29);
+    }
+    if equal(&action,b"issuance") {
+        let data = ordered(2)?;
+        let start = std::decimal::argument(3,29)?;
+        let end = std::decimal::argument(4,29)?;
+        return ledger::issuance(&data,start as usize,end as usize);
+    }
+    if equal(&action,b"checked") || equal(&action,b"comparison") || equal(&action,b"hints") {
+        let first = ordered(2)?;
+        let second = ordered(3)?;
+        if equal(&action,b"checked") { return ledger::checked(&first,&second); }
+        if equal(&action,b"comparison") { return ledger::selected(&first,&second); }
+        let key = path_argument(4)?;
+        return ledger::hints(&first,&second,&key);
+    }
+    if equal(&action,b"weights-controls") || equal(&action,b"weights-modules") {
+        let job = path_argument(2)?;
+        let data = ordered(3)?;
+        if equal(&action,b"weights-controls") { return weights::controls(&job,&data); }
+        return weights::modules(&job,&data);
+    }
+    if equal(&action,b"record") { return packet::record(2); }
+    if equal(&action,b"value") || equal(&action,b"string") || equal(&action,b"words") ||
+       equal(&action,b"keys") || equal(&action,b"size") {
+        let data = ordered(2)?;
+        let pointer = path_argument(3)?;
+        return packet::get(&data,&pointer,&action);
+    }
+    if equal(&action,b"guard") {
+        let file = path_argument(2)?;
+        let key = path_argument(3)?;
+        let info = match std::file_snapshot::digest(&file,536870912) {
+            Ok(v) => v, Err(_) => { return None; },
+        };
+        if !equal(&key,&info.hash) { return None; }
+        return Some(key);
+    }
+    if equal(&action,b"surface") {
+        let dir = path_argument(2)?;
+        let plan = ordered(3)?;
+        let generated = ordered(4)?;
+        return packet::surface(&dir,&plan,&generated);
+    }
+    if equal(&action,b"prior") || equal(&action,b"omit") {
+        let closure = ordered(2)?;
+        let modules = ordered(3)?;
+        return packet::prior(&closure,&modules,equal(&action,b"prior"));
+    }
+    if equal(&action,b"rotation-controls") || equal(&action,b"rotation-inputs") {
+        let job = path_argument(2)?;
+        if equal(&action,b"rotation-controls") { return rotation::controls(&job); }
+        let release = path_argument(3)?;
+        return rotation::production(&job,&release);
+    }
+    if equal(&action,b"rotate") || equal(&action,b"rotation") {
+        let job = path_argument(2)?;
+        let file = path_argument(3)?;
+        let plan = std::json_file::read(&file,65536,false)?;
+        if equal(&action,b"rotation") { return rotation::report(&job,&plan); }
+        let prior = path_argument(4)?;
+        let release = path_argument(5)?;
+        return rotation::prepare(&job,&prior,&release,&plan);
+    }
+    if equal(&action,b"machine-inputs") {
+        let job = path_argument(2)?;
+        return machine::inputs(&job);
+    }
+    if equal(&action,b"machine-release") || equal(&action,b"machine-sources") ||
+       equal(&action,b"machine-check") || equal(&action,b"machine-report") {
+        let dir = path_argument(2)?;
+        let file = path_argument(3)?;
+        let plan = std::json_file::read(&file,65536,false)?;
+        if equal(&action,b"machine-release") { return machine::release(&dir,&plan); }
+        if equal(&action,b"machine-sources") {
+            let s1 = path_argument(4)?;
+            let template = read_argument(5,65536)?;
+            return machine::sources(&dir,&plan,&s1,&template);
+        }
+        if equal(&action,b"machine-check") {
+            let archive = read_argument(4,67108864)?;
+            return machine::report(&dir,&plan,&archive,true);
+        }
+        return machine::report(&dir,&plan,b"",false);
+    }
+    if equal(&action,b"sources") {
+        let dir = path_argument(2)?;
+        return std::lean_sources::tree(&dir,4096,16,67108864);
+    }
+    if equal(&action,b"selected") {
+        let dir = path_argument(2)?;
+        let names = read_argument(3,65536)?;
+        return std::lean_sources::selected(&dir,&names,67108864);
+    }
+    if equal(&action,b"subset") || equal(&action,b"exact") {
+        let map = read_argument(2,67108864)?;
+        let doc = std::json_file::ordered(&map,false)?;
+        let list = read_argument(3,4194304)?;
+        let keys = std::json_lines::strings(&list)?;
+        let part = std::json_members::select_fields(&doc,0,&keys)?;
+        if equal(&action,b"exact") && std::json::count(&doc,0)? != std::json::count(&part,0)? {
+            return None;
+        }
+        return std::json_file::ordered(&part,false);
+    }
+    if equal(&action,b"merge") || equal(&action,b"extend") || equal(&action,b"dependencies") {
+        let a = read_argument(2,67108864)?;
+        let b = read_argument(3,67108864)?;
+        let left = std::json_file::ordered(&a,false)?;
+        let right = std::json_file::ordered(&b,false)?;
+        if equal(&action,b"dependencies") {
+            let mut fields: Vec<u8> = vec_new();
+            std::json_members::add(&mut fields,b"inputs",&left,false)?;
+            std::json_members::add(&mut fields,b"reports",&right,false)?;
+            return std::json_members::object(&fields);
+        }
+        let combined = std::json_edit::union(&left,&right)?;
+        if equal(&action,b"extend") {
+            let n = std::json::count(&left,0)?;
+            let m = std::json::count(&right,0)?;
+            if n > usize::MAX-m || std::json::count(&combined,0)? != n+m { return None; }
+        }
+        return std::json_file::ordered(&combined,false);
+    }
+    None
+}
+
+fn main() -> u8 uses env,alloc,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"Invalid combined release, source tree or replay record\n"); 1 },
+    }
+}

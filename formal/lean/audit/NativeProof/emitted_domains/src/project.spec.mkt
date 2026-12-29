@@ -1,0 +1,55 @@
+use types::Table;
+use expression::Projection;
+use expression::Call;
+use declarations::Declaration;
+
+pub struct Unit {
+    pub text: Vec<u8>,
+    pub count: usize,
+    pub dependencies: usize,
+}
+
+pub struct Signature {
+    pub binders: Vec<u8>,
+    pub args: Vec<u8>,
+    pub ret: Vec<u8>,
+}
+
+pub fn signature(d: &[u8], t: &Table, fn_data: &Projection) -> Option<Signature> uses alloc
+    ensures match result { Some(_) => fn_data.ret < d.len(), None => true, };
+
+example signature(b"\"Bool\"",Table { types:[], functions:[] },Projection {
+    name:[], index:0, recursive:false, params:[], ret:0, guard:[], rank:[], value:[],
+    proposition_if:false, paths:[], sites:[], failure:0 })
+    == Some(Signature { binders:[], args:[], ret:[80,114,111,112] });
+example signature(b"",Table { types:[], functions:[] },Projection {
+    name:[], index:0, recursive:false, params:[], ret:0, guard:[], rank:[], value:[],
+    proposition_if:false, paths:[], sites:[], failure:0 })
+    != Some(Signature { binders:[], args:[], ret:[] });
+
+/// Reconstruct the full recursive argument from each enclosing let.
+/// The caller may use this only for the single-site controls.
+pub fn argument(p: &Projection) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => p.sites.len() == 1, None => true, };
+
+example argument(Projection {
+    name:[], index:0, recursive:false, params:[], ret:0, guard:[], rank:[], value:[],
+    proposition_if:false, paths:[], sites:[Call { path:0, arguments:[97] }], failure:0 }) == Some([97]);
+example argument(Projection {
+    name:[], index:0, recursive:false, params:[], ret:0, guard:[], rank:[], value:[],
+    proposition_if:false, paths:[], sites:[], failure:0 }) != Some([]);
+
+/// Generate source equations, guarded call theorems and assumption checks
+/// after the proof of the emitted declarations and original statements.
+pub fn recursive(d: &[u8], t: &Table, declared: &[Declaration], qualified: &[u8], template: &[u8])
+    -> Option<Unit> uses alloc
+    ensures match result { Some(u) => u.count == declared.len() && declared.len() > 0, None => true, };
+example recursive(b"",Table { types:[],functions:[] },[],b"",b"") == None;
+example recursive(b"",Table { types:[],functions:[] },[],b"",b"") != Some(Unit { text:[], count:1, dependencies:0 });
+
+/// Match every nonrecursive body to its printed definition, checking
+/// complete coverage and reporting all reachable nonrecursive callees.
+pub fn ordinary(d: &[u8], t: &Table, defs: &[u8], template: &[u8]) -> Option<Unit> uses alloc
+    ensures match result { Some(u) => u.dependencies <= t.functions.len(), None => true, };
+example ordinary(b"{}",Table { types:[],functions:[0] },b"",b"") == None;
+example ordinary(b"",Table { types:[],functions:[] },b"",b"") != Some(Unit { text:[], count:0, dependencies:1 });

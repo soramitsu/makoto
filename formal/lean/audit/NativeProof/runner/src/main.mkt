@@ -1,0 +1,726 @@
+// Supervisor for independent audit commands and Lean module checks. Only this
+// process updates the ready set. Workers cannot start a dependent until the
+// compiler and the standalone checker for its import have both succeeded.
+mod atom;
+mod change;
+mod countdown;
+mod carriers;
+mod declarations;
+mod intern;
+mod listing;
+mod prefix;
+mod refusal;
+mod rust_source;
+mod sources;
+mod splice;
+mod worklist;
+mod writer;
+
+use atom::atom;
+use countdown::countdown;
+use declarations::declarations;
+use intern::intern;
+use listing::listing;
+use listing::ledger;
+use prefix::prefix;
+use refusal::inventory;
+use refusal::refusals;
+use sources::scoped_render;
+use sources::slice_claim;
+use splice::splice;
+use worklist::worklist;
+use writer::extract;
+use writer::table;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::argument;
+use std::fs::read;
+use std::shell_words::split;
+
+const WAITING: usize = 0;
+const RUNNING: usize = 1;
+const PASSED: usize = 2;
+const FAILED: usize = 3;
+
+struct Job {
+    first: usize,
+    last: usize,
+    needed: usize,
+    state: usize,
+}
+
+fn space(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+
+fn skip(data: &[u8], pos: usize) -> usize {
+    let mut i = pos;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        if !space(data[i]) {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn catalog(data: &[u8], modules: bool) -> Option<Vec<Job>>
+    uses alloc
+{
+    let mut list: Vec<Job> = vec_new();
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let first = skip(&data, pos);
+        if first >= data.len() {
+            break;
+        }
+        let mut last = first;
+        while last < data.len()
+            decreases data.len() - last
+        {
+            if data[last] == 10 || data[last] == 13 {
+                break;
+            }
+            last += 1;
+        }
+        if last <= pos || last > data.len() {
+            return None;
+        }
+        pos = last;
+        if !modules && data[first] == 35 {
+            continue;
+        }
+        while last > first
+            invariant last <= data.len()
+            decreases last - first
+        {
+            if !space(data[last - 1]) {
+                break;
+            }
+            last -= 1;
+        }
+        let room = vec_try_reserve(&mut list, 1);
+        if !room || first >= last {
+            return None;
+        }
+        vec_push(&mut list, Job { first: first, last: last, needed: 0, state: WAITING });
+    }
+    Some(list)
+}
+
+fn index(data: &[u8], jobs: &[Job], name: &[u8]) -> Option<usize> {
+    for i in 0usize..jobs.len() {
+        let a = jobs[i].first;
+        let b = jobs[i].last;
+        if a >= b || b > data.len() {
+            return None;
+        }
+        if equal(&data[a..b], &name) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn module_text(name: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc
+{
+    if name.len() == 0 {
+        return None;
+    }
+    for i in 0usize..name.len() {
+        let x = name[i];
+        if x == 47 || x == 0 || space(x) {
+            return None;
+        }
+    }
+    let mut path: Vec<u8> = vec_new();
+    let a = append(&mut path, b"audit/NativeProof/");
+    let b = append(&mut path, &name);
+    let c = append(&mut path, b".lean");
+    if !a || !b || !c {
+        return None;
+    }
+    match read(&path, 67108864) {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    }
+}
+
+// Edges point from each imported module to its consumer. Duplicate
+// imports contribute only once to the consumer's outstanding count.
+fn connect(edges: &mut Vec<[usize; 2]>, from: usize, to: usize) -> bool
+    uses alloc
+{
+    let mut i = edges.len();
+    while i > 0
+        decreases i
+    {
+        if i > edges.len() {
+            return false;
+        }
+        i -= 1;
+        let pair = edges[i];
+        if pair[1] != to {
+            break;
+        }
+        if pair[0] == from {
+            return true;
+        }
+    }
+    let room = vec_try_reserve(&mut edges, 1);
+    if !room {
+        return false;
+    }
+    vec_push(&mut edges, [from, to]);
+    true
+}
+
+fn imports(
+    source: &[u8],
+    name: &[u8],
+    data: &[u8],
+    jobs: &[Job],
+    to: usize,
+    edges: &mut Vec<[usize; 2]>,
+) -> bool
+    uses alloc, io
+{
+    let mut line = 0usize;
+    while line < source.len()
+        decreases source.len() - line
+    {
+        let end = find(&source, b"\n", line);
+        if end < line || end > source.len() {
+            return false;
+        }
+        let start = line;
+        if end == source.len() {
+            line = end;
+        } else {
+            line = end + 1;
+        }
+        if end - start <= 6
+            || !equal(&source[start..start + 6], b"import")
+            || !space(source[start + 6]) {
+            continue;
+        }
+        let mut p = start + 6;
+        while p < end
+            decreases end - p
+        {
+            let a = skip(&source, p);
+            if a >= end {
+                break;
+            }
+            let mut b = a;
+            while b < end
+                invariant b <= end
+                decreases end - b
+            {
+                if space(source[b]) {
+                    break;
+                }
+                b += 1;
+            }
+            if b <= p || b < a || b > end {
+                return false;
+            }
+            p = b;
+            if b - a < 18 || !equal(&source[a..a + 18], b"audit.NativeProof.") {
+                continue;
+            }
+            let from = match index(&data, &jobs, &source[a + 18..b]) {
+                Some(i) => i,
+                None => {
+                    print_str("E ");
+                    print_bytes(&name);
+                    print_str(" imports missing module ");
+                    print_bytes(&source[a + 18..b]);
+                    println();
+                    return false;
+                },
+            };
+            let ok = connect(&mut edges, from, to);
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn graph(data: &[u8], jobs: &mut Vec<Job>, edges: &mut Vec<[usize; 2]>) -> bool
+    uses io, fs, alloc
+{
+    let n = jobs.len();
+    for i in 0usize..n {
+        if i >= jobs.len() {
+            return false;
+        }
+        let a = jobs[i].first;
+        let b = jobs[i].last;
+        if a >= b || b > data.len() {
+            return false;
+        }
+        let source = match module_text(&data[a..b]) {
+            Some(text) => text,
+            None => {
+                print_str("E Cannot read ");
+                print_bytes(&data[a..b]);
+                println();
+                return false;
+            },
+        };
+        let before = edges.len();
+        let ok = imports(&source, &data[a..b], &data, &jobs, i, &mut edges);
+        if !ok || edges.len() < before || i >= jobs.len() {
+            return false;
+        }
+        jobs[i].needed = edges.len() - before;
+    }
+    true
+}
+
+fn ready(jobs: &[Job]) -> usize {
+    for i in 0usize..jobs.len() {
+        if jobs[i].state == WAITING && jobs[i].needed == 0 {
+            return i;
+        }
+    }
+    jobs.len()
+}
+
+fn release(jobs: &mut Vec<Job>, edges: &[[usize; 2]], done: usize) -> bool {
+    for k in 0usize..edges.len() {
+        let pair = edges[k];
+        if pair[0] == done {
+            let child = pair[1];
+            if child >= jobs.len() || jobs[child].needed == 0 {
+                return false;
+            }
+            jobs[child].needed = jobs[child].needed - 1;
+        }
+    }
+    true
+}
+
+// Check the entire graph before exposing even a disconnected root.
+fn acyclic(jobs: &[Job], edges: &[[usize; 2]]) -> bool
+    uses alloc
+{
+    let mut copy: Vec<Job> = vec_new();
+    for i in 0usize..jobs.len() {
+        let room = vec_try_reserve(&mut copy, 1);
+        if !room {
+            return false;
+        }
+        vec_push(&mut copy, Job { first: 0, last: 0, needed: jobs[i].needed, state: WAITING });
+    }
+    for i in 0usize..jobs.len() {
+        let next = ready(&copy);
+        if next >= copy.len() {
+            return false;
+        }
+        copy[next].state = PASSED;
+        let ok = release(&mut copy, &edges, next);
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+// The command channel carries a word count and that many NUL-terminated
+// arguments. Even a quoted empty word survives the handoff to the host.
+fn start(command: &[u8], id: usize, modules: bool) -> bool
+    uses io, alloc
+{
+    print_str("O Checking ");
+    if modules {
+        print_str("audit.NativeProof.");
+    }
+    print_bytes(&command);
+    println();
+    if modules {
+        print_str("L ");
+        print_uint(id as u64);
+        print_str(" ");
+        print_bytes(&command);
+        println();
+        return true;
+    }
+    let words = match split(&command) {
+        Some(v) => v,
+        None => {
+            print_str("O Could not start ");
+            print_bytes(&command);
+            print_str(" (invalid command)");
+            println();
+            return false;
+        },
+    };
+    let mut count = 0usize;
+    for i in 0usize..words.len()
+        invariant count <= i
+    {
+        if i >= words.len() {
+            return false;
+        }
+        if words[i] == 0 {
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return false;
+    }
+    print_str("J ");
+    print_uint(id as u64);
+    print_str(" ");
+    print_uint(count as u64);
+    println();
+    print_bytes(&words);
+    println();
+    true
+}
+
+fn number(delimiter: u8) -> Option<usize>
+    uses io
+{
+    let mut n = 0usize;
+    for i in 0usize..21 {
+        let c = read_byte()?;
+        if c == delimiter && i > 0 {
+            return Some(n);
+        }
+        if c < 48 || c > 57 || n > 1844674407370955160 {
+            return None;
+        }
+        n = n * 10 + (c as usize - 48);
+    }
+    None
+}
+
+fn outcome(command: &[u8], status: usize, modules: bool)
+    uses io
+{
+    if status == 0 {
+        if modules {
+            print_str("O Replayed audit.NativeProof.");
+        } else {
+            print_str("O Passed ");
+        }
+    } else {
+        print_str("O Failed (status ");
+        print_uint(status as u64);
+        print_str(") ");
+        if modules {
+            print_str("audit.NativeProof.");
+        }
+    }
+    print_bytes(&command);
+    println();
+}
+
+fn schedule(
+    data: &[u8],
+    jobs: &mut Vec<Job>,
+    edges: &[[usize; 2]],
+    limit: usize,
+    modules: bool,
+) -> bool
+    uses io, alloc
+{
+    let n = jobs.len();
+    let mut active = 0usize;
+    let mut failed = false;
+    if n == usize::MAX {
+        return false;
+    }
+    for round in 0usize..n + 1 {
+        // Fill all available slots, then consume whichever worker finishes
+        // first. A failed command does not suppress its independent siblings.
+        for j in 0usize..n {
+            if active >= limit || (modules && failed) {
+                break;
+            }
+            let id = ready(&jobs);
+            if id >= jobs.len() {
+                break;
+            }
+            let a = jobs[id].first;
+            let b = jobs[id].last;
+            if a >= b || b > data.len() {
+                return false;
+            }
+            let launched = start(&data[a..b], id, modules);
+            if launched {
+                jobs[id].state = RUNNING;
+                if active == usize::MAX {
+                    return false;
+                }
+                active += 1;
+            } else {
+                jobs[id].state = FAILED;
+                failed = true;
+            }
+        }
+        if active == 0 {
+            break;
+        }
+        let id = match number(32) {
+            Some(i) => i,
+            None => {
+                return false;
+            },
+        };
+        let status = match number(10) {
+            Some(i) => i,
+            None => {
+                return false;
+            },
+        };
+        if id >= jobs.len() || jobs[id].state != RUNNING {
+            return false;
+        }
+        active -= 1;
+        let a = jobs[id].first;
+        let b = jobs[id].last;
+        if a >= b || b > data.len() {
+            return false;
+        }
+        outcome(&data[a..b], status, modules);
+        if status == 0 {
+            jobs[id].state = PASSED;
+            let ok = release(&mut jobs, &edges, id);
+            if !ok {
+                return false;
+            }
+        } else {
+            jobs[id].state = FAILED;
+            failed = true;
+        }
+    }
+    if failed {
+        print_str("E Failed checks:");
+        println();
+    }
+    for i in 0usize..n {
+        if i >= jobs.len() {
+            return false;
+        }
+        if jobs[i].state == FAILED {
+            let a = jobs[i].first;
+            let b = jobs[i].last;
+            if a >= b || b > data.len() {
+                return false;
+            }
+            print_str("E ");
+            print_bytes(&data[a..b]);
+            println();
+        } else if !failed && jobs[i].state != PASSED {
+            return false;
+        }
+    }
+    if failed || active != 0 {
+        return false;
+    }
+    if modules {
+        print_str("S Compiled and independently checked ");
+    } else {
+        print_str("S Passed ");
+    }
+    print_uint(n as u64);
+    if modules {
+        print_str(" NativeProof modules.");
+    } else {
+        print_str(" audit commands.");
+    }
+    println();
+    true
+}
+
+fn supervise(modules: bool) -> Option<u64>
+    uses io, alloc, env, fs
+{
+    let limit = match argument(2, u64::MAX) {
+        Some(n) => n,
+        None => 0,
+    };
+    let size = argument(3, 67108864)? as usize;
+    if limit == 0 {
+        print_str("E MAKOTO_AUDIT_JOBS must be positive");
+        println();
+        return None;
+    }
+    let mut data: Vec<u8> = vec_new();
+    for i in 0usize..size {
+        let c = read_byte()?;
+        if c == 0 {
+            return None;
+        }
+        let room = vec_try_reserve(&mut data, 1);
+        if !room {
+            return None;
+        }
+        vec_push(&mut data, c);
+    }
+    let mut jobs = catalog(&data, modules)?;
+    if jobs.len() == 0 {
+        if modules {
+            print_str("E No NativeProof modules found");
+        } else {
+            print_str("E Empty audit stage");
+        }
+        println();
+        return None;
+    }
+    let mut edges: Vec<[usize; 2]> = vec_new();
+    if modules {
+        let complete = graph(&data, &mut jobs, &mut edges);
+        if !complete {
+            return None;
+        }
+        let good = acyclic(&jobs, &edges);
+        if !good {
+            print_str("E Cycle in local NativeProof imports");
+            println();
+            return None;
+        }
+    }
+    let ok = schedule(&data, &mut jobs, &edges, limit as usize, modules);
+    if ok { Some(jobs.len() as u64) } else { None }
+}
+
+fn input(path: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc
+{
+    let bytes = read(&path, 67108864);
+    match bytes {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    }
+}
+
+fn run(mode: &[u8]) -> Option<bool>
+    uses io, alloc, env, fs
+{
+    if equal(&mode, b"group") || equal(&mode, b"modules") {
+        let completed = supervise(equal(&mode, b"modules"));
+        return match completed {
+            Some(_) => Some(true),
+            None => Some(false),
+        };
+    }
+    if equal(&mode, b"vector_slice") || equal(&mode, b"field_slice") {
+        let mutations = argument(2, 1)?;
+        let ok = slice_claim(equal(&mode, b"vector_slice"), mutations as usize);
+        return Some(ok);
+    }
+    if equal(&mode, b"scoped_render") {
+        let mutation = argument(2, 4)?;
+        let ok = scoped_render(mutation as usize);
+        return Some(ok);
+    }
+    if equal(&mode, b"intern_cases") {
+        let mutation = argument(2, 4)?;
+        let src = input(b"lower.rs")?;
+        let ok = intern(&src, mutation);
+        return Some(ok);
+    }
+    if equal(&mode, b"countdown") {
+        let code = argument(2, 4)?;
+        let valid = countdown(code as usize);
+        return Some(valid);
+    }
+    if equal(&mode, b"declarations") {
+        let code = argument(2, 11)?;
+        let valid = declarations(code as usize);
+        return Some(valid);
+    }
+    if equal(&mode, b"ledger") {
+        let code = argument(2, 1)?;
+        let valid = ledger(code as usize);
+        return Some(valid);
+    }
+    if equal(&mode, b"listing") {
+        let code = argument(2, 1)?;
+        let valid = listing(code as usize);
+        return Some(valid);
+    }
+    if equal(&mode, b"atom") {
+        let code = argument(2, 7)?;
+        let valid = atom(code as usize);
+        return Some(valid);
+    }
+    if equal(&mode, b"prefix") {
+        let code = argument(2, 5)?;
+        let variant = argument(3, 5)?;
+        let valid = prefix(code as usize, variant as usize);
+        return Some(valid);
+    }
+    if equal(&mode, b"worklist") {
+        let task = argument(2, 4)?;
+        let mutation = argument(3, 6)?;
+        let ok = worklist(task, mutation as usize);
+        return Some(ok);
+    }
+    if equal(&mode, b"writer") {
+        let mutation = argument(2, 3)?;
+        let src = input(b"canon.rs")?;
+        let digest = input(b"digest.rs")?;
+        let expected = input(b"paths.txt")?;
+        let ok = extract(&src, &digest, &expected, mutation);
+        return Some(ok);
+    }
+    if equal(&mode, b"table") {
+        let data = input(b"observed")?;
+        let ok = table(&data);
+        return Some(ok);
+    }
+    if equal(&mode, b"splice") {
+        let mutations = argument(2, 1)?;
+        let front = input(b"linear4.rs")?;
+        let split = input(b"contiguous.rs")?;
+        let ok = splice(&front, &split, mutations == 1);
+        return Some(ok);
+    }
+    if equal(&mode, b"refusals") {
+        let mutations = argument(2, 1)?;
+        let src = input(b"lower.rs")?;
+        let terms = input(b"term.rs")?;
+        let ok = refusals(&src, &terms, mutations == 1);
+        return Some(ok);
+    }
+    if equal(&mode, b"inventory") {
+        let raw = match read(b"inventory", 1073741824) {
+            Ok(v) => v,
+            Err(_) => {
+                return None;
+            },
+        };
+        let ok = inventory(&raw);
+        return Some(ok);
+    }
+    None
+}
+
+fn main() -> u8
+    uses io, alloc, env, fs
+{
+    let mut mode = [0u8; 16];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 || n > 16 {
+        return 2;
+    }
+    let completed = run(&mode[0..n as usize]);
+    match completed {
+        Some(ok) => if ok { 0 } else { 1 },
+        None => 2,
+    }
+}

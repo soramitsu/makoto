@@ -1,0 +1,368 @@
+// Compare constructor spelling and order independently of compiler output.
+// Rust enum payloads do not participate in the constructor-name audit.
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_text::compact;
+use std::source_text::words;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut p = [0u8; 4096];
+    let n = os_arg(i, &mut p);
+    if n <= 0 { return None; }
+    match read(&p[0..n as usize], 16777216) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn number(s: &[u8], p: usize) -> Option<usize> {
+    let stop = end(&s, p);
+    if p >= stop || stop > s.len() { return None; }
+    let n = parse_u64(&s[p..stop])?;
+    if n > 65536 { return None; }
+    Some(n as usize)
+}
+
+fn string(s: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&s, p);
+    if p >= stop || stop > s.len() || stop-p < 2 || s[p] != 34 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut at = p+1;
+    while at < stop-1
+        decreases stop-at
+    {
+        let mut c = s[at];
+        if c == 92 {
+            at += 1;
+            if at >= stop-1 { return None; }
+            c = if s[at] == 110 { 10u8 } else { s[at] };
+        }
+        let b = [c];
+        let ok = append(&mut out, &b);
+        if !ok { return None; }
+        at += 1;
+    }
+    Some(out)
+}
+
+fn matches(r: &[u8], p: usize, v: &[u8]) -> bool {
+    let q = end(&r, p);
+    p < q && q <= r.len() && q-p >= 2 && r[p] == 34 && equal(&r[p+1..q-1], &v)
+}
+
+fn strip(s: &[u8], marker: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let first = append(&mut out, b"\n");
+    if !first { return None; }
+    let mut at = 0usize;
+    while at < s.len()
+        decreases s.len()-at
+    {
+        let cut = find(&s, &marker, at);
+        if cut < at || cut > s.len() { return None; }
+        let ok = append(&mut out, &s[at..cut]);
+        if !ok { return None; }
+        if cut == s.len() { break; }
+        let next = find(&s, b"\n", cut);
+        if next <= cut || next > s.len() { return None; }
+        at = next;
+    }
+    Some(out)
+}
+
+fn ident(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (c >= 48 && c <= 57)
+}
+
+fn skip(s: &[u8], p: usize) -> usize {
+    let mut i = p;
+    while i < s.len() && s[i] <= 32
+        decreases s.len()-i
+    { i += 1; }
+    i
+}
+
+fn token(s: &[u8], p: usize) -> usize {
+    let mut i = p;
+    while i < s.len() && ident(s[i])
+        decreases s.len()-i
+    { i += 1; }
+    i
+}
+
+fn occurrences(s: &[u8], key: &[u8], whole: bool) -> Option<usize> {
+    let mut at = 0usize;
+    let mut n = 0usize;
+    while at < s.len()
+        decreases s.len()-at
+    {
+        let start = find(&s, &key, at);
+        if start == s.len() { break; }
+        if start < at || start >= s.len() || key.len() == 0 || key.len() > s.len()-start { return None; }
+        at = start+key.len();
+        if !whole || at == s.len() || !ident(s[at]) {
+            if n >= 65536 { return None; }
+            n += 1;
+        }
+    }
+    Some(n)
+}
+
+fn variants(s: &[u8], r: &[u8], expected: usize) -> Option<bool> {
+    let mut at = 0usize;
+    for i in 0usize..256 {
+        let mut start = skip(&s, at);
+        if start < s.len() && s.len()-start >= 8 && equal(&s[start..start+8], b"#[serde(") {
+            let attr = find(&s, b"]", start);
+            if attr >= s.len() { return None; }
+            start = skip(&s, attr+1);
+        }
+        let name = item(&r, expected, i);
+        if start == s.len() { return Some(name == r.len()); }
+        let stop = token(&s, start);
+        if stop <= start || stop > s.len() || !matches(&r, name, &s[start..stop]) { return None; }
+        at = skip(&s, stop);
+        if at < s.len() && (s[at] == 40 || s[at] == 123) {
+            let close = if s[at] == 40 { 41u8 } else { 125u8 };
+            let needle = [close];
+            let last = find(&s, &needle, at);
+            if last <= at || last >= s.len() { return None; }
+            at = skip(&s, last+1);
+        }
+        if at == s.len() { return Some(item(&r, expected, i+1) == r.len()); }
+        if at >= s.len() || s[at] != 44 { return None; }
+        at += 1;
+    }
+    None
+}
+
+fn mappings(s: &[u8], r: &[u8], expected: usize, pair: bool) -> Option<bool> {
+    let mut at = 0usize;
+    for i in 0usize..256 {
+        let next = find(&s, b"=>", at);
+        let rule = item(&r, expected, i);
+        if next == s.len() { return Some(rule == r.len()); }
+        if next < at || next >= s.len() || s.len()-next < 2 { return None; }
+        let mut stop = next;
+        while stop > 0 && s[stop-1] <= 32
+            invariant stop <= next
+            decreases stop
+        { stop -= 1; }
+        let mut start = stop;
+        while start > 0 && ident(s[start-1])
+            invariant start <= stop
+            decreases start
+        { start -= 1; }
+        let name = if pair { item(&r, rule, 0) } else { rule };
+        if start >= stop || !matches(&r, name, &s[start..stop]) { return None; }
+        at = next+2;
+        if pair {
+            let a = skip(&s, at);
+            if a >= s.len() || s[a] != 34 { return None; }
+            let b = find(&s, b"\"", a+1);
+            if b <= a || b >= s.len() || !matches(&r, item(&r, rule, 1), &s[a+1..b]) { return None; }
+        }
+    }
+    None
+}
+
+fn lean_end(s: &[u8], start: usize) -> Option<usize> {
+    if start >= s.len() { return None; }
+    let mut line = start;
+    while line > 0 && s[line-1] == 32
+        invariant line <= start
+        decreases line
+    { line -= 1; }
+    if line == 0 || s[line-1] != 10 { return None; }
+    let indent = start-line;
+    let mut at = find(&s, b"\n", start);
+    if at >= s.len() || at < 6 || !equal(&s[at-6..at], b" where") { return None; }
+    while at < s.len()
+        decreases s.len()-at
+    {
+        let next = find(&s, b"\n", at+1);
+        let head = skip(&s, at+1);
+        if next <= at || next > s.len() || head <= at { return None; }
+        if head < next && head-at-1 <= indent { return Some(at); }
+        at = next;
+    }
+    Some(at)
+}
+
+fn heap(s: &[u8], r: &[u8], expected: usize) -> Option<bool> {
+    let mut seen = [false;17];
+    let mut at = 0usize;
+    for i in 0usize..17 {
+        let bar = find(&s, b"|", at);
+        if bar >= s.len() { return None; }
+        let dot = skip(&s, bar+1);
+        if dot >= s.len() || s[dot] != 46 { return None; }
+        let stop = token(&s, dot+1);
+        if stop <= dot || stop > s.len() { return None; }
+        let arrow = find(&s, b"=>", stop);
+        if arrow >= s.len() || s.len()-arrow < 2 { return None; }
+        let p = skip(&s, arrow+2);
+        let q = token(&s, p);
+        if p >= q || q > s.len() { return None; }
+        let mut found = false;
+        for j in 0usize..17 {
+            let rule = item(&r, expected, j);
+            if matches(&r, item(&r, rule, 0), &s[dot+1..stop]) {
+                if seen[j] || !is_value(&r, item(&r, rule, 1), &s[p..q]) { return None; }
+                seen[j] = true;
+                found = true;
+            }
+        }
+        if !found { return None; }
+        at = stop;
+    }
+    Some(find(&s, b"|", at) == s.len())
+}
+
+fn constructors(s: &[u8], r: &[u8], expected: usize) -> Option<bool> {
+    let mut at = 0usize;
+    for i in 0usize..256 {
+        let bar = find(&s, b"|", at);
+        let name = item(&r, expected, i);
+        if bar == s.len() { return Some(name == r.len()); }
+        if bar >= s.len() { return None; }
+        let start = skip(&s, bar+1);
+        let stop = token(&s, start);
+        if start >= stop || stop > s.len() || !matches(&r, name, &s[start..stop]) { return None; }
+        at = stop;
+    }
+    None
+}
+
+fn targets(full: &[u8], s: &[u8], r: &[u8], expected: usize) -> Option<bool> uses alloc {
+    for i in 0usize..128 {
+        let pos = item(&r, expected, i);
+        if pos == r.len() { return Some(i > 0); }
+        let name = string(&r, pos)?;
+        let mut arm: Vec<u8> = vec_new();
+        let mut derived: Vec<u8> = vec_new();
+        let a = append(&mut arm, b"| ");
+        let b = append(&mut arm, &name);
+        let c = append(&mut derived, b"\ndef Code.");
+        let d = append(&mut derived, &name);
+        if !a || !b || !c || !d { return None; }
+        if occurrences(&s, &arm, true)? == 0 && occurrences(&full, &derived, true)? == 0 { return None; }
+    }
+    None
+}
+
+fn verify(s: &[u8], r: &[u8], rule: usize) -> Option<bool> uses alloc {
+    let kind = item(&r, rule, 1);
+    let key = string(&r, item(&r, rule, 2))?;
+    let wanted = item(&r, rule, 4);
+    if is_value(&r, kind, b"\"count\"") {
+        return Some(occurrences(&s, &key, false)? == number(&r, wanted)?);
+    }
+    if is_value(&r, kind, b"\"public\"") {
+        let flat = words(&s)?;
+        return Some(occurrences(&flat, &key, true)? == number(&r, wanted)?);
+    }
+    let lean = is_value(&r, kind, b"\"lean\"") || is_value(&r, kind, b"\"targets\"");
+    if occurrences(&s, &key, lean)? != 1 { return None; }
+    let mut p = find(&s, &key, 0);
+    while lean && p < s.len() && key.len() < s.len()-p && ident(s[p+key.len()])
+        decreases s.len()-p
+    {
+        let next = find(&s, &key, p+1);
+        if next <= p { return None; }
+        p = next;
+    }
+    if p >= s.len() || key.len() > s.len()-p { return None; }
+    let start = p+key.len();
+    let limit = string(&r, item(&r, rule, 3))?;
+    let stop = if lean { lean_end(&s, p)? } else { find(&s, &limit, start) };
+    if start >= stop || stop > s.len() || (!lean && stop == s.len()) { return None; }
+    if is_value(&r, kind, b"\"enum\"") { return variants(&s[start..stop], &r, wanted); }
+    if is_value(&r, kind, b"\"lean\"") { return constructors(&s[start..stop], &r, wanted); }
+    if is_value(&r, kind, b"\"targets\"") { return targets(&s, &s[start..stop], &r, wanted); }
+    if is_value(&r, kind, b"\"heap\"") { return heap(&s[start..stop], &r, wanted); }
+    if is_value(&r, kind, b"\"words\"") {
+        let actual = words(&s[start..stop])?;
+        return Some(matches(&r, wanted, &actual));
+    }
+    mappings(&s[start..stop], &r, wanted, is_value(&r, kind, b"\"pairs\""))
+}
+
+fn check(src: &[u8], r: &[u8], lean: bool) -> Option<usize> uses alloc {
+    let s = if lean { strip(&src, b"--")? } else { strip(&src, b"//")? };
+    let checks = field(&r, 0, b"checks");
+    for i in 0usize..256 {
+        let rule = item(&r, checks, i);
+        if rule == r.len() && i > 0 { return Some(0); }
+        match verify(&s, &r, rule) {
+            Some(true) => {},
+            _ => { return Some(item(&r, rule, 0)); },
+        }
+    }
+    None
+}
+
+fn changed(src: &[u8], r: &[u8], edit: usize) -> Option<Vec<u8>> uses alloc {
+    let before = string(&r, item(&r, edit, 1))?;
+    let after = string(&r, item(&r, edit, 2))?;
+    let p = find(&src, &before, 0);
+    if p >= src.len() || before.len() > src.len()-p { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let a = append(&mut out, &src[0..p]);
+    let b = append(&mut out, &after);
+    let c = append(&mut out, &src[p+before.len()..src.len()]);
+    if !a || !b || !c { return None; }
+    Some(out)
+}
+
+fn run() -> Option<bool> uses io, fs, alloc, env {
+    let rules = input(1)?;
+    let r = compact(&rules)?;
+    let src = input(2)?;
+    let mut name = [0u8; 64];
+    let n = os_arg(3, &mut name);
+    if n <= 0 { return None; }
+    let lean = equal(&name[0..n as usize], b"lean");
+    let failed = check(&src, &r, lean)?;
+    if failed != 0 {
+        let label = string(&r, failed)?;
+        eprint_bytes(&label); eprint_bytes(b" inventory changed\n");
+        return Some(false);
+    }
+    let mut flag = [0u8; 64];
+    let mode = os_arg(4, &mut flag);
+    if mode > 0 {
+        let controls = field(&r, 0, b"controls");
+        for i in 0usize..256 {
+            let edit = item(&r, controls, i);
+            if edit == r.len() { print_uint(i as u64); return Some(true); }
+            let mutation = changed(&src, &r, edit)?;
+            let bad = check(&mutation, &r, lean)?;
+            if bad == 0 { return None; }
+            let got = string(&r, bad)?;
+            if !matches(&r, item(&r, edit, 0), &got) {
+                eprint_bytes(&got); eprint_bytes(b" unexpected control verdict\n"); return None;
+            }
+        }
+        return None;
+    }
+    print_uint(0);
+    Some(true)
+}
+
+fn main() -> u8 uses io, fs, alloc, env {
+    match run() {
+        Some(true) => 0,
+        Some(false) => 1,
+        None => { eprint_bytes(b"invalid S1 inventory input or control\n"); 1 },
+    }
+}

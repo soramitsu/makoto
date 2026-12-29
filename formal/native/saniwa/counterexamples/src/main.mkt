@@ -1,0 +1,439 @@
+// Mutation inputs are fixed by the suite. The observer provides the
+// checked entry ranges and regenerates propositions from changed bytes.
+// This tool never invokes the verifier or executes the image.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::equal;
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::fs::read;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::decimal::parse_u64;
+fn read_arg(i: usize) -> Option<Vec<u8>>
+    uses env, alloc, fs
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 16 * 1024 * 1024) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn string(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    decode(&d[p..q])
+}
+
+fn lookup(d: &[u8], key: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    string(&d, field(&d, 0, &key))
+}
+
+fn num(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if p >= q || q > d.len() { return None; }
+    parse_u64(&d[p..q])
+}
+
+fn arg(d: &[u8], row: usize, i: usize) -> Option<u32> {
+    let n = num(&d, item(&d, row, i))?;
+    if n > 0xffffffff { return None; }
+    Some(n as u32)
+}
+
+fn label(d: &[u8], row: usize, i: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    string(&d, item(&d, row, i))
+}
+
+fn replacement(op: &[u8], word: u32, expected: u32, value: u32, pc: u64, data: &[u8]) -> Option<u32> {
+    if equal(&op, b"fixed") && word == expected { return Some(value); }
+    if equal(&op, b"xor") { return Some(word ^ value); }
+    if equal(&op, b"add") && word <= u32::MAX - value { return Some(word + value); }
+    if equal(&op, b"sub") && word >= value { return Some(word - value); }
+    if equal(&op, b"call") {
+        let target = num(&data, field(&data, 0, b"memcpy"))?;
+        if target > 0xffffffff || pc > 0xffffffff || target % 4 != 0 || pc % 4 != 0 {
+            return None;
+        }
+        let delta = (0x100000000 + target - pc) / 4;
+        return Some(0x94000000 | ((delta % 67108864) as u32));
+    }
+    None
+}
+
+fn record(at: u64, before: u32, after: u32, reg: u32) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    put(&mut out, b"{\"pc\":");
+    number(&mut out, at);
+    put(&mut out, b",\"before\":");
+    number(&mut out, before as u64);
+    put(&mut out, b",\"after\":");
+    number(&mut out, after as u64);
+    put(&mut out, b",\"original\":\"0x");
+    hexadecimal(&mut out, before as u64, 0);
+    put(&mut out, b"\",\"replacement\":\"0x");
+    hexadecimal(&mut out, after as u64, 0);
+    put(&mut out, b"\",\"register\":");
+    number(&mut out, reg as u64);
+    put(&mut out, b"}\n");
+    finish(out)
+}
+
+// The linked table must have one unambiguous occurrence. Preserve the
+// surrounding three bytes of the selected literal.
+fn table(image: &mut [u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let pattern = [170u8, 238, 119, 109, 103, 221, 65, 208, 113, 68, 34, 158,
+                   47, 62, 237, 86, 56, 34, 17, 207, 23, 159, 118, 43];
+    let p = find(&image, &pattern, 0);
+    if p >= image.len() || image.len() - p < 24 { return None; }
+    if find(&image, &pattern, p + 24) != image.len() { return None; }
+    image[p + 16] = image[p + 16] ^ 32;
+    record(0, 0, 0, 0)
+}
+
+fn patch(image: &mut [u8], d: &[u8], data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let n = num(&data, field(&data, 0, b"case"))?;
+    if n >= 10 { return None; }
+    let row = item(&d, field(&d, 0, b"cases"), n as usize);
+    let kind = label(&d, row, 3)?;
+    if equal(&kind, b"table") { return table(&mut image); }
+    let name = label(&d, row, 1)?;
+    let ranges = field(&data, 0, b"entries");
+    let r = field(&data, ranges, &name);
+    let pc = num(&data, item(&data, r, 0))?;
+    let start = num(&data, item(&data, r, 1))?;
+    let size = num(&data, item(&data, r, 2))?;
+    let index = arg(&d, row, 2)?;
+    let expected = arg(&d, row, 4)?;
+    let operand = arg(&d, row, 5)?;
+    if start > image.len() as u64 || size > image.len() as u64 - start
+        || start > 0xffffffff || size > 0xffffffff || pc > 0xffffffff {
+        return None;
+    }
+    let mut offset = (index as u64) * 4;
+    let mut register = 0u32;
+    if equal(&name, b"encoder::write_length") {
+        let base = num(&data, field(&data, 0, b"loop"))?;
+        if base < pc || base - pc > size || base > 0xffffffff || base % 4 != 0 || pc % 4 != 0 {
+            return None;
+        }
+        if index > 3 || size - (base - pc) < 16 || offset > 12 { return None; }
+        let first = start + (base - pc);
+        register = load32(&image, (first + 4) as usize) % 32;
+        offset += base - pc;
+    }
+    if offset > size || size - offset < 4 { return None; }
+    let at = (start + offset) as usize;
+    let word = load32(&image, at);
+    let after = replacement(&kind, word, expected, operand, pc + offset, &data)?;
+    if word == after { return None; }
+    let ok = store32(&mut image, at, after);
+    if !ok || load32(&image, at) != after { return None; }
+    record(pc + offset, word, after, register)
+}
+
+fn entry_args(out: &mut Writer, d: &[u8], row: usize, obs: &[u8], at: usize) -> Option<bool>
+    uses alloc
+{
+    let vars = item(&obs, at, 3);
+    let memory = item(&obs, at, 4);
+    let byte = arg(&d, row, 7)?;
+    let mut matched = 0usize;
+    let goal = if byte == 0 { 1usize } else { 2usize };
+    for i in 0usize..256 {
+        let p = item(&obs, vars, i);
+        if p == obs.len() { break; }
+        let key = string(&obs, p)?;
+        if i > 0 { put(&mut out, b" "); }
+        if (byte == 0 && equal(&key, b"a1"))
+            || (byte != 0 && (equal(&key, b"a0len") || equal(&key, b"a2"))) {
+            if matched >= goal { return None; }
+            matched += 1;
+            let x = arg(&d, row, 6)?;
+            number(&mut out, x as u64);
+        } else {
+            put(&mut out, b"0");
+        }
+    }
+    if matched != goal || item(&obs, vars, 256) != obs.len() { return None; }
+    if is_value(&obs, memory, b"true") {
+        put(&mut out, b" (fun _ => ");
+        number(&mut out, byte as u64);
+        put(&mut out, b")");
+    } else if !is_value(&obs, memory, b"false") {
+        return None;
+    }
+    Some(true)
+}
+
+fn padding(out: &mut Writer, d: &[u8], row: usize) -> Option<bool>
+    uses alloc
+{
+    put(&mut out, b"  intro h\n");
+    if is_value(&d, item(&d, row, 6), b"null") {
+        put(&mut out, b"  exact Bool.noConfusion h.1\n");
+        return Some(true);
+    }
+    let at = arg(&d, row, 6)?;
+    put(&mut out, b"  have obs0 := congrFun h.2.2 ");
+    if is_value(&d, item(&d, row, 7), b"null") {
+        put(&mut out, b"(fun _ => 255)\n  have obs1 := congrFun obs0 (fun r j => BitVec.ofNat 8 (8*r+j))");
+    } else {
+        let start = arg(&d, row, 7)?;
+        number(&mut out, start as u64);
+        put(&mut out, b"\n  have obs1 := congrFun obs0 (fun _ => 255)");
+    }
+    put(&mut out, b"\n  have obs2 := congrFun obs1 (");
+    number(&mut out, at as u64);
+    put(&mut out, b" : Int)\n  exact (by decide +kernel : _ ≠ _) obs2\n");
+    Some(true)
+}
+
+fn tail(out: &mut Writer, d: &[u8], row: usize) -> Option<bool>
+    uses alloc
+{
+    let layout = arg(&d, row, 7)?;
+    put(&mut out, b"  intro agreed\n  have sample := agreed (fun r => if r=0 then 4096 else if r=3 then ");
+    number(&mut out, layout as u64);
+    put(&mut out, b" else 0) 16384\n    (fun a => (a+1).setWidth 8)\n  have difference := congrArg (fun z => ");
+    if is_value(&d, item(&d, row, 6), b"null") {
+        put(&mut out, b"z.1");
+    } else {
+        let reg = arg(&d, row, 6)?;
+        put(&mut out, b"z.2.1 ");
+        number(&mut out, reg as u64);
+    }
+    put(&mut out, b") sample\n  exact (by decide +kernel : _ ≠ _) difference\n");
+    Some(true)
+}
+
+fn iteration(out: &mut Writer, d: &[u8], row: usize, obs: &[u8], at: usize) -> Option<bool>
+    uses alloc
+{
+    let before = arg(&obs, at, 1)?;
+    let register = arg(&obs, at, 2)?;
+    let value = arg(&d, row, 6)?;
+    let index = arg(&d, row, 2)?;
+    if register >= 32 || index > 3 { return None; }
+    put(&mut out, b"  intro h\n  have one := congrFun h.2.1 (fun i => if i = ");
+    number(&mut out, register as u64);
+    put(&mut out, b" then ");
+    number(&mut out, value as u64);
+    put(&mut out, b" else 0)\n  have impossible := congrArg (fun (s : Int × (Nat → BitVec 64)) => ");
+    if index == 3 {
+        put(&mut out, b"s.1");
+    } else {
+        put(&mut out, b"s.2 ");
+        number(&mut out, (before % 32) as u64);
+    }
+    put(&mut out, b") one\n  exact (by decide +kernel : _ ≠ _) impossible\n");
+    Some(true)
+}
+
+fn theorem(out: &mut Writer, d: &[u8], row: usize, obs: &[u8], at: usize, family: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let name = label(&d, row, 0)?;
+    let entry = label(&d, row, 1)?;
+    let claim = label(&obs, at, 0)?;
+    if name.len() == 0 || claim.len() == 0 { return None; }
+    put(&mut out, b"theorem ");
+    put(&mut out, &name);
+    put(&mut out, b" : ¬ (");
+    put(&mut out, &claim);
+    put(&mut out, b") := by\n");
+    if equal(&family, b"guards") {
+        put(&mut out, b"  intro h\n  have bad := h (fun _ => 0) 0 (fun x => x)\n  contradiction\n");
+        return Some(true);
+    }
+    if equal(&family, b"crc-step") {
+        put(&mut out, b"  intro universal\n  exact Bool.noConfusion (universal 0 0 0 0 0 0)\n");
+    } else if equal(&family, b"tails") {
+        let ok = tail(&mut out, &d, row);
+        if !ok? { return None; }
+    } else if equal(&family, b"padding") {
+        let ok = padding(&mut out, &d, row);
+        if !ok? { return None; }
+    } else if equal(&entry, b"encoder::write_length") {
+        let ok = iteration(&mut out, &d, row, &obs, at);
+        if !ok? { return None; }
+    } else {
+        put(&mut out, b"  intro everyInput\n  exact Bool.noConfusion (everyInput ");
+        if equal(&family, b"entry") {
+            let ok = entry_args(&mut out, &d, row, &obs, at);
+            if !ok? { return None; }
+        } else {
+            let inputs = label(&d, row, 6)?;
+            put(&mut out, &inputs);
+        }
+        put(&mut out, b")\n");
+    }
+    put(&mut out, b"#print axioms ");
+    put(&mut out, &name);
+    put(&mut out, b"\n");
+    Some(true)
+}
+
+fn render(d: &[u8], obs: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let family = lookup(&d, b"family")?;
+    let mut out = writer();
+    let mut count = 0usize;
+    if equal(&family, b"guards") {
+        count = 3;
+        put(&mut out, b"import Lean\n");
+    } else if equal(&family, b"tails") {
+        count = 7;
+        put(&mut out, b"import Lean\nset_option maxRecDepth 8192\nset_option maxHeartbeats 500000\n");
+    } else {
+        if equal(&family, b"entry") {
+            count = 4;
+            put(&mut out, b"import Std\n");
+        } else {
+            put(&mut out, b"import Lean\n");
+        }
+        put(&mut out, b"set_option linter.unusedVariables false\n");
+        if equal(&family, b"crc-step") {
+            count = 4;
+            put(&mut out, b"set_option maxRecDepth 65536\n");
+        } else if equal(&family, b"padding") {
+            count = 8;
+            put(&mut out, b"set_option maxRecDepth 4096\n");
+        } else if equal(&family, b"widths") {
+            count = 10;
+        }
+    }
+    let list = field(&d, 0, b"cases");
+    if count == 0 || item(&obs, 0, count) != obs.len() || item(&d, list, count) != d.len() {
+        return None;
+    }
+    for i in 0usize..count {
+        let row = item(&d, list, i);
+        let at = item(&obs, 0, i);
+        if row >= d.len() || at >= obs.len() { return None; }
+        let ok = theorem(&mut out, &d, row, &obs, at, &family);
+        if !ok? { return None; }
+    }
+    finish(out)
+}
+
+// The host observes the selected Core field, then applies this checked
+// scalar replacement before the independent interpreter sees the program.
+fn source_edit(d: &[u8], data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let n = num(&data, field(&data, 0, b"case"))?;
+    if n >= 10 { return None; }
+    let row = item(&d, field(&d, 0, b"cases"), n as usize);
+    let kind = label(&d, row, 3)?;
+    let observed = num(&data, field(&data, 0, b"observed"))?;
+    let before = arg(&d, row, 4)?;
+    let after = arg(&d, row, 5)?;
+    if !equal(&kind, b"source") || before as u64 != observed || before == after {
+        return None;
+    }
+    let mut out = writer();
+    number(&mut out, after as u64);
+    finish(out)
+}
+
+// Darwin reserves X8 for the indirect result. Force a ninth argument
+// into the stack domain or extend the layout enum outside the schema.
+fn abi(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let side = lookup(&data, b"side")?;
+    let list = field(&data, 0, b"values");
+    let mut out = writer();
+    put(&mut out, b"[");
+    let mut count = 0usize;
+    let mut last = 0usize;
+    for i in 0usize..9 {
+        let p = item(&data, list, i);
+        if p == data.len() { break; }
+        let q = end(&data, p);
+        if p >= q || q > data.len() { return None; }
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, &data[p..q]);
+        count = i + 1;
+        last = p;
+    }
+    if count == 0 || count > 8 { return None; }
+    if equal(&side, b"enum") {
+        put(&mut out, b",\"Extra\"");
+    } else if equal(&side, b"wrapper") || equal(&side, b"callee") {
+        let q = end(&data, last);
+        if q > data.len() || last >= q { return None; }
+        for i in count..9 {
+            put(&mut out, b",");
+            put(&mut out, &data[last..q]);
+        }
+    } else {
+        return None;
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    match run() {
+        Some(body) => { print_bytes(&body); 0 },
+        None => { eprint_bytes(b"invalid counterexample, entry range or observation\n"); 1 },
+    }
+}
+
+fn run() -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    let mut cmd = [0u8; 32];
+    let n = os_arg(1, &mut cmd);
+    if n <= 0 { return None; }
+    let input = read_arg(2)?;
+    let d = compact(&input)?;
+    let obs = read_arg(3)?;
+    let data = compact(&obs)?;
+    if equal(&cmd[0..n as usize], b"abi") { return abi(&data); }
+    if equal(&cmd[0..n as usize], b"source") { return source_edit(&d, &data); }
+    if equal(&cmd[0..n as usize], b"render") { return render(&d, &data); }
+    if equal(&cmd[0..n as usize], b"patch") {
+        let mut image = read_arg(4)?;
+        let header = patch(&mut image, &d, &data);
+        let metadata = header?;
+        let mut out = writer();
+        put(&mut out, &metadata);
+        put(&mut out, &image);
+        return finish(out);
+    }
+    None
+}

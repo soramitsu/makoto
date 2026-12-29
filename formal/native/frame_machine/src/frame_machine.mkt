@@ -1,0 +1,384 @@
+use word_terms::op;
+use word_terms::num;
+use word_terms::resize;
+use word_terms::lit;
+use word_terms::boolean;
+use word_terms::inv;
+use word_terms::choose;
+use word_terms::same;
+use std::bit_fields::relative;
+use std::bit_fields::sign_extend;
+
+pub fn opaque(kind: u8, id: usize) -> Word {
+    Word { kind:kind, id:id, width:64, literal:0, high:0, sample:0 }
+}
+
+pub fn offset(t: &mut Terms, base: Word, delta: Word) -> Option<Word> {
+    if base.kind > 6 || delta.kind > 2 { return None; }
+    if base.kind <= 2 {
+        let x = op(&mut t,base,b"+",delta)?;
+        return Some(x);
+    }
+    if delta.kind != 0 || delta.width != 64 { return None; }
+    if base.kind == 3 {
+        let next = relative(base.id as u64,delta.literal,64,0)?;
+        if next > 4096 { return None; }
+        return Some(opaque(3,next as usize));
+    }
+    if (base.kind == 5 || base.kind == 6) && base.id <= 1 && delta.literal <= 1 {
+        return Some(opaque(base.kind,base.id+(delta.literal as usize)));
+    }
+    None
+}
+
+pub fn spill(cells: &mut [Cell], sp: Word, p: Word, size: usize, value: Word) -> bool {
+    if sp.kind != 3 || p.kind != 3 || p.id < sp.id || p.id > cells.len() ||
+       size == 0 || size > 16 || size > cells.len()-p.id || value.kind == 8 { return false; }
+    for j in 0usize..size {
+        if j >= size || p.id > cells.len() || size > cells.len()-p.id { return false; }
+        cells[p.id+j] = Cell { value:value, lane:j };
+    }
+    true
+}
+
+pub fn reload(t: &mut Terms, cells: &[Cell], sp: Word, p: Word, size: usize) -> Option<Word> {
+    if sp.kind != 3 || p.kind != 3 || p.id < sp.id || p.id >= cells.len() ||
+       size == 0 || size > 16 || size > cells.len()-p.id { return None; }
+    let first = cells[p.id];
+    if first.value.kind == 8 || first.lane > 15 { return None; }
+    for j in 0usize..size {
+        if j >= size || p.id > cells.len() || size > cells.len()-p.id { return None; }
+        let cell = cells[p.id+j];
+        if !same(cell.value,first.value) || cell.value.sample != first.value.sample ||
+           cell.lane != first.lane+j { return None; }
+    }
+    let mut v = first.value;
+    if first.lane != 0 {
+        let shift = num((first.lane as u128)*8,v.width);
+        v = op(&mut t,v,b">>>",shift)?;
+    }
+    if size < 8 {
+        v = resize(&mut t,v,8*(size as u32))?;
+        v = resize(&mut t,v,64)?;
+    }
+    Some(v)
+}
+
+fn get(regs: &[Word], r: usize, sp: bool) -> Option<Word> {
+    if r == 31 && !sp { return Some(lit(0)); }
+    if r >= regs.len() || regs[r].kind == 8 { return None; }
+    Some(regs[r])
+}
+
+fn cond(t: &mut Terms, regs: &[Word], k: u32) -> Option<Word> uses alloc {
+    if k == 0 { return get(&regs,65,false); }
+    if k == 2 { return get(&regs,64,false); }
+    if k == 1 || k == 8 {
+        let z = get(&regs,65,false)?;
+        let nz = inv(&mut t,z)?;
+        if k == 1 { return Some(nz); }
+        let carry = get(&regs,64,false)?;
+        let hi = op(&mut t,carry,b"&&",nz)?;
+        return Some(hi);
+    }
+    if k == 3 || k == 9 {
+        let carry = get(&regs,64,false)?;
+        let nc = inv(&mut t,carry)?;
+        if k == 3 { return Some(nc); }
+        let z = get(&regs,65,false)?;
+        let ls = op(&mut t,nc,b"||",z)?;
+        return Some(ls);
+    }
+    None
+}
+
+fn action(kind: u8, target: u64, data: Word) -> Step {
+    Step { kind:kind, target:target, data:data, reg:0, second:64, size:0, load:false }
+}
+
+fn transfer(addr: Word, r: usize, second: usize, size: usize, load: bool) -> Step {
+    Step { kind:4, target:0, data:addr, reg:r, second:second, size:size, load:load }
+}
+
+fn narrow(t: &mut Terms, a: Word) -> Option<Word> uses alloc {
+    let short = resize(&mut t,a,32)?;
+    let wide = resize(&mut t,short,64)?;
+    Some(wide)
+}
+
+fn mask(w: u32) -> Option<u64> {
+    let width = if w >> 31 != 0 { 64u32 } else { 32u32 };
+    let n = (w >> 22)&1;
+    let s = (w >> 10)&63;
+    let r = (w >> 16)&63;
+    let bits = (n <<% 6) | (!s & 63);
+    if bits < 2 || (width == 32 && n != 0) { return None; }
+    let mut size = 2u32;
+    for i in 2u32..7u32 {
+        let span = 1u32 <<% i;
+        if bits >= span { size = span; }
+    }
+    if size < 2 || size > width { return None; }
+    let end = s & (size-1);
+    if end >= size-1 { return None; }
+    let run = (1u128 <<% (end+1)) -% 1;
+    let rotate = r & (size-1);
+    if rotate >= size { return None; }
+    let block = ((run >> rotate) | (run <<% (size-rotate))) & ((1u128 <<% size) -% 1);
+    let mut out = 0u64;
+    for i in 0u32..(width/size) {
+        let shift = i *% size;
+        if shift >= 64 { return None; }
+        out = out | ((block as% u64) <<% shift);
+    }
+    Some(out)
+}
+
+fn add_sub(t: &mut Terms, regs: &mut [Word], w: u32, d: usize, n: usize, m: usize) -> Option<()> uses alloc {
+    let imm = (w & 0x1f800000) == 0x11000000;
+    let narrow_op = w >> 31 == 0;
+    let subtract = ((w >> 30)&1) != 0;
+    let flags = ((w >> 29)&1) != 0;
+    let shift = if ((w >> 22)&1) == 0 { 0u32 } else { 12u32 };
+    let mut a = get(&regs,n,imm)?;
+    let mut b = if imm { lit((((w >> 10)&4095) as u64) <<% shift) } else { get(&regs,m,false)? };
+    if narrow_op {
+        a = resize(&mut t,a,32)?;
+        b = resize(&mut t,b,32)?;
+    }
+    let mut value = a;
+    if subtract {
+        if a.kind == 3 {
+            if b.kind != 0 || b.width != 64 { return None; }
+            value = offset(&mut t,a,lit(0u64 -% b.literal))?;
+        } else {
+            value = op(&mut t,a,b"-",b)?;
+        }
+    } else {
+        value = offset(&mut t,a,b)?;
+    }
+    if flags {
+        let mut carry = boolean(false);
+        if subtract { carry = op(&mut t,a,b">=",b)?; }
+        else { carry = op(&mut t,value,b"<",a)?; }
+        let zero = op(&mut t,value,b"==",num(0,a.width))?;
+        if regs.len() != 66 { return None; }
+        regs[64] = carry;
+        regs[65] = zero;
+    }
+    if d != 31 {
+        if narrow_op { value = resize(&mut t,value,64)?; }
+        if d >= 31 || d >= regs.len() { return None; }
+        regs[d] = value;
+    } else if !flags {
+        if !imm || value.kind != 3 || regs.len() <= 31 { return None; }
+        regs[31] = value;
+    }
+    Some(())
+}
+
+fn compare(t: &mut Terms, regs: &mut [Word], w: u32, n: usize, m: usize) -> Option<()> uses alloc {
+    let pred = cond(&mut t,&regs,(w >> 12)&15)?;
+    let mut b = if ((w >> 11)&1) == 1 { lit(m as u64) } else { get(&regs,m,false)? };
+    let mut a = get(&regs,n,false)?;
+    if w >> 31 == 0 {
+        a = resize(&mut t,a,32)?;
+        b = resize(&mut t,b,32)?;
+    }
+    let eq = op(&mut t,a,b"==",b)?;
+    let z = choose(&mut t,pred,eq,boolean((w&4) != 0))?;
+    let ge = op(&mut t,a,b">=",b)?;
+    let c = choose(&mut t,pred,ge,boolean((w&2) != 0))?;
+    if regs.len() != 66 { return None; }
+    regs[65] = z;
+    regs[64] = c;
+    Some(())
+}
+
+fn mem(w: u32) -> bool {
+    let a = w & 0xffc00000;
+    a == 0xf9400000 || a == 0xf9000000 || a == 0x39000000 || a == 0x39400000 || a == 0x79000000 ||
+    a == 0xb9400000 || a == 0xb9000000 || a == 0x3dc00000 || a == 0x3d800000
+}
+
+fn memory(t: &mut Terms, regs: &[Word], w: u32, d: usize, n: usize, m: usize) -> Option<Step> uses alloc {
+    if d >= 32 { return None; }
+    let a = w & 0xffc00000;
+    let load = ((w >> 22)&1) != 0;
+    let base = get(&regs,n,true)?;
+    if a == 0xad000000 || a == 0xa9000000 || a == 0xa9400000 || a == 0x29000000 {
+        let vec = a == 0xad000000;
+        let size = if vec { 16usize } else if w >> 30 == 0 { 4usize } else { 8usize };
+        let first = if vec { 32usize } else { 0usize };
+        let other = ((w >> 10)&31) as usize;
+        if other >= 32 || first > 32 { return None; }
+        let displacement = sign_extend(((w >> 15)&127) as u64,7)?;
+        let delta = (displacement as% u64) *% (size as u64);
+        let p = offset(&mut t,base,lit(delta))?;
+        return Some(transfer(p,first+d,first+other,size,load));
+    }
+    let form = w & 0xffe00c00;
+    if form == 0xb8000000 || form == 0x38400000 {
+        let delta = sign_extend(((w >> 12)&511) as u64,9)?;
+        let p = offset(&mut t,base,lit(delta as% u64))?;
+        return Some(transfer(p,d,64,if load { 1usize } else { 4usize },load));
+    }
+    let indexed = w & 0xffe0fc00;
+    if indexed == 0x38606800 || indexed == 0x38206800 || w == 0xf8696873 {
+        let x = get(&regs,n,false)?;
+        let y = get(&regs,m,false)?;
+        let p = offset(&mut t,x,y)?;
+        return Some(transfer(p,d,64,if w == 0xf8696873 { 8usize } else { 1usize },load));
+    }
+    if !mem(w) { return None; }
+    let vec = ((w >> 26)&1) != 0;
+    let size = if vec { 16usize } else { 1usize <<% (w >> 30) };
+    let delta = (size as u64) *% (((w >> 10)&4095) as u64);
+    let p = offset(&mut t,base,lit(delta))?;
+    Some(transfer(p,if vec { d+32 } else { d },64,size,load))
+}
+
+fn value(t: &mut Terms, regs: &[Word], w: u32, n: usize, m: usize) -> Option<Word> uses alloc {
+    if (w & 0xffe0ffe0) == 0x2a0003e0 {
+        let v = get(&regs,m,false)?;
+        let resized = narrow(&mut t,v)?;
+        return Some(resized);
+    }
+    if (w & 0x7f800000) == 0x12000000 || (w & 0x7f800000) == 0x32000000 {
+        let mut a = get(&regs,n,false)?;
+        if w >> 31 == 0 { a = narrow(&mut t,a)?; }
+        let b = lit(mask(w)?);
+        let mut answer = a;
+        if ((w >> 29)&1) == 1 { answer = op(&mut t,a,b"|||",b)?; }
+        else { answer = op(&mut t,a,b"&&&",b)?; }
+        return Some(answer);
+    }
+    let ubfx = w & 0xfffffc00;
+    if ubfx == 0xd3482c00 || ubfx == 0xd3441c00 || (w & 0xffc0fc00) == 0xd340fc00 {
+        let a = get(&regs,n,false)?;
+        let b = lit(((w >> 16)&63) as u64);
+        let shifted = op(&mut t,a,b">>>",b)?;
+        if ubfx != 0xd3482c00 && ubfx != 0xd3441c00 { return Some(shifted); }
+        let nibble = op(&mut t,shifted,b"&&&",lit(15))?;
+        return Some(nibble);
+    }
+    if (w & 0xffff0fe0) == 0x1a9f07e0 {
+        let c = cond(&mut t,&regs,(w >> 12)&15)?;
+        let yes = inv(&mut t,c)?;
+        let v = choose(&mut t,yes,lit(1),lit(0))?;
+        return Some(v);
+    }
+    let mux = w & 0xffe00c00;
+    if mux == 0x1a800400 || mux == 0x9a800000 || mux == 0x1a800000 {
+        let c = cond(&mut t,&regs,(w >> 12)&15)?;
+        let mut a = get(&regs,n,false)?;
+        let mut b = get(&regs,m,false)?;
+        if mux == 0x1a800400 {
+            a = resize(&mut t,a,32)?;
+            b = resize(&mut t,b,32)?;
+            b = op(&mut t,b,b"+",num(1,32))?;
+        }
+        let mut v = choose(&mut t,c,a,b)?;
+        if mux == 0x1a800400 { v = resize(&mut t,v,64)?; }
+        else if w >> 31 == 0 { v = narrow(&mut t,v)?; }
+        return Some(v);
+    }
+    let mov = w & 0xffe0ffe0;
+    if mov == 0xaa0003e0 || mov == 0xaa2003e0 || (w & 0xffe0fc00) == 0xca000000 {
+        let b = get(&regs,m,false)?;
+        if mov == 0xaa0003e0 { return Some(b); }
+        let a = if mov == 0xaa2003e0 { lit(u64::MAX) } else { get(&regs,n,false)? };
+        let v = op(&mut t,a,b"^^^",b)?;
+        return Some(v);
+    }
+    let literal = w & 0xff800000;
+    if literal == 0x52800000 || literal == 0x92800000 || literal == 0xd2800000 {
+        let v = (((w >> 5)&65535) as u64) <<% (16 *% ((w >> 21)&3));
+        return Some(lit(if literal == 0x92800000 { !v } else { v }));
+    }
+    None
+}
+
+fn branch(t: &mut Terms, regs: &[Word], w: u32, at: u64, d: usize) -> Option<Step> uses alloc {
+    if (w & 0xff000010) == 0x54000000 {
+        let v = cond(&mut t,&regs,w&15)?;
+        let target = relative(at,((w >> 5)&0x7ffff) as u64,19,2)?;
+        return Some(action(1,target,v));
+    }
+    let mut a = get(&regs,d,false)?;
+    let mut width = 19u32;
+    let mut disp = (w >> 5)&0x7ffff;
+    if (w & 0x7e000000) == 0x36000000 {
+        let bit = ((w >> 31) <<% 5) | ((w >> 19)&31);
+        a = op(&mut t,a,b"&&&",lit(1u64 <<% bit))?;
+        width = 14;
+        disp = disp & 0x3fff;
+    } else if w >> 31 == 0 {
+        a = narrow(&mut t,a)?;
+    }
+    let mut test = boolean(false);
+    if ((w >> 24)&1) == 0 { test = op(&mut t,a,b"==",lit(0))?; }
+    else { test = op(&mut t,a,b"!=",lit(0))?; }
+    let target = relative(at,disp as u64,width,2)?;
+    Some(action(1,target,test))
+}
+
+fn execute(t: &mut Terms, regs: &mut [Word], at: u64, w: u32) -> Option<Step> uses alloc {
+    if regs.len() != 66 || at%4 != 0 { return None; }
+    let d = (w&31) as usize;
+    let n = ((w >> 5)&31) as usize;
+    let m = ((w >> 16)&31) as usize;
+    if d >= 32 || n >= 32 || m >= 32 { return None; }
+    let done = action(0,0,lit(0));
+    if w == 0xd65f03c0 { return Some(action(3,0,get(&regs,30,false)?)); }
+    if (w & 0x7c000000) == 0x14000000 {
+        let target = relative(at,(w & 0x3ffffff) as u64,26,2)?;
+        if w >> 31 == 0 { return Some(action(5,target,lit(0))); }
+        if regs[31].kind != 3 || regs[31].id%16 != 0 { return None; }
+        return Some(action(2,target,lit(0)));
+    }
+    if (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 ||
+       (w & 0x7e000000) == 0x36000000 {
+        let jump = branch(&mut t,&regs,w,at,d)?;
+        return Some(jump);
+    }
+    if (w & 0xffffffe0) == 0x6f00e400 {
+        if d >= 8 && d < 16 { return None; }
+        regs[32+d] = num(0,128);
+        return Some(done);
+    }
+    let a = w & 0xffc00000;
+    let b = w & 0xffe00c00;
+    let c = w & 0xffe0fc00;
+    if mem(w) || a == 0xad000000 || a == 0xa9000000 || a == 0xa9400000 || a == 0x29000000 ||
+       b == 0xb8000000 || b == 0x38400000 || c == 0x38606800 || c == 0x38206800 || w == 0xf8696873 {
+        let next = memory(&mut t,&regs,w,d,n,m)?;
+        if next.load && ((next.reg >= 40 && next.reg < 48) || (next.second >= 40 && next.second < 48)) { return None; }
+        return Some(next);
+    }
+    if (w & 0x7fe00c10) == 0x7a400000 || (w & 0x7fe00c10) == 0x7a400800 {
+        compare(&mut t,&mut regs,w,n,m)?;
+    } else if (w & 0xfffffc1f) == 0xf2401c1f {
+        let x = get(&regs,n,false)?;
+        let v = op(&mut t,x,b"&&&",lit(255))?;
+        let z = op(&mut t,v,b"==",lit(0))?;
+        if regs.len() != 66 { return None; }
+        regs[65] = z;
+        regs[64] = boolean(false);
+    } else if (w & 0x1f800000) == 0x11000000 || (w & 0x1fe0fc00) == 0x0b000000 {
+        add_sub(&mut t,&mut regs,w,d,n,m)?;
+    } else {
+        let v = value(&mut t,&regs,w,n,m)?;
+        if d != 31 {
+            if d >= regs.len() { return None; }
+            regs[d] = v;
+        }
+    }
+    Some(done)
+}
+
+pub fn step(t: &mut Terms, regs: &mut [Word], at: u64, w: u32) -> Option<Step> {
+    if regs.len() != 66 || at%4 != 0 { return None; }
+    let action = execute(&mut t,&mut regs,at,w)?;
+    Some(action)
+}

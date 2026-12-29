@@ -14,7 +14,7 @@ equal, the result is empty. The returned `Vec<[u8; 2]>` contains at most
 
 ## Train and replay
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and `jq`.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -69,22 +69,23 @@ covers the enumerated inputs.
 ## Native benchmarks
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree.json"
-python3 -B "$pkg/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree-all.json"
 ```
 
-The [driver](benchmark.py) checks all 65,536 possible leaves at a budget
+The [driver](benchmark.sh) checks all 65,536 possible leaves at a budget
 of 257. It computes the expected length independently by rounding half
 the positive supply gap upward and applying the step limit. The eight
 timed workloads include 172 trees, with step budgets up to 131,073.
 Both implementations also run on a 64 KiB worker stack, including a
 zigzag chain of depth 262,144.
 
-The [shared checks](../learn-stop-graph/stop.py) verify native selection
-and replay the proof. Each report preserves 16 randomized timing pairs
-per workload, including allocation, length checks, copying and freeing
-the vector. Ratios above one favor the fitted code. See the
+The [Makoto validator](../learn-fold/bench/src/validation.mkt) checks
+the stopping rule and proof scope. The launcher also verifies native
+selection and replays the proof. Each report preserves 16 randomized
+timing pairs per workload, including allocation, length checks, copying
+and freeing the vector. Ratios above one favor the fitted code. See the
 [graph example](../learn-stop-graph/README.md) for a constant threshold
 and an unrolled loop.

@@ -1,0 +1,90 @@
+use storage::document;
+use storage::read;
+use storage::digest;
+use storage::sorted;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json::field;
+use std::json::item;
+use std::bytes::equal;
+use std::bytes::concat;
+
+fn checked(tree: &[u8], report: &[u8], offsets: usize) -> Option<()> uses alloc,fs {
+    let members = member_offsets(&report,offsets)?;
+    if members.len() == 0 { return None; }
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let name = string(&report,members[i].key)?;
+        let file = std::lean_tokens::module_path(&name)?;
+        let expected = string(&report,members[i].value)?;
+        let actual = read(&tree,&file)?;
+        let hash = std::sha256::hex(&actual);
+        if !equal(&expected,&hash) { return None; }
+    }
+    Some(())
+}
+
+pub fn parent(plan: &[u8], tree: &[u8]) -> Option<Vec<u8>> {
+    if tree.len() == 0 { return None; }
+    let pin = string(&plan,field(&plan,0,b"pin"))?;
+    let raw = read(&tree,b"report.json")?;
+    let hash = std::sha256::hex(&raw);
+    if !equal(&pin,&hash) { return None; }
+    let report = std::json_object::checked(&raw)?;
+    let inputs = field(&report,0,b"inputs");
+    checked(&tree,&report,field(&report,inputs,b"imports"))?;
+    checked(&tree,&report,field(&report,inputs,b"proof"))?;
+    std::bytes::copy(b"ok\n")
+}
+
+// Compare two independent reads of every package before binding the
+// census verdicts. In a live replay also check each Lean transcript.
+pub fn report(folder: &[u8], live: bool) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let rows = document(&folder,b"rows")?;
+    let folders = document(&folder,b"folders")?;
+    let inventory = document(&folder,b"inventory")?;
+    let outputs = array_offsets(&rows,0)?;
+    let paths = array_offsets(&folders,0)?;
+    if outputs.len() != 11 || paths.len() != outputs.len() { return None; }
+    let mut files: Vec<u8> = vec_new();
+    let mut results: Vec<u8> = vec_new();
+    for i in 0usize..outputs.len() {
+        if i >= outputs.len() || i >= paths.len() { return None; }
+        let row = outputs[i];
+        let key = string(&rows,item(&rows,row,0))?;
+        let name = string(&folders,item(&folders,paths[i],0))?;
+        if !equal(&key,&name) { return None; }
+        let verdict = item(&rows,row,1);
+        if live {
+            let num = std::decimal::digits(i as u64)?;
+            let log = concat(b"vm-",&num)?;
+            let raw = read(&folder,&log)?;
+            let text = std::unicode::trim(&raw)?;
+            let actual = std::json_lines::strings(&text)?;
+            let wanted = std::json_value::encoded(&rows,verdict)?;
+            if !equal(&wanted,&actual) { return None; }
+        }
+        add_value(&mut results,&key,&rows,verdict)?;
+        add_value(&mut files,&key,&rows,item(&rows,row,2))?;
+    }
+    let packages = sorted(&files)?;
+    if !equal(&inventory,&packages) { return None; }
+    let vm = sorted(&results)?;
+    let controls = document(&folder,b"controls")?;
+    let script = read(&folder,b"vm")?;
+    let mut scripts: Vec<u8> = vec_new();
+    digest(&mut scripts,b"CombinedCensusVM.lean",&script)?;
+    add_value(&mut scripts,b"combined_controls.py",&controls,field(&controls,0,b"combined_controls"))?;
+    let sources = sorted(&scripts)?;
+    let prelude = read(&folder,b"prelude")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"packages",&packages,false)?;
+    add(&mut fields,b"scripts",&sources,false)?;
+    add(&mut fields,b"vm",&vm,false)?;
+    digest(&mut fields,b"prelude",&prelude)?;
+    sorted(&fields)
+}

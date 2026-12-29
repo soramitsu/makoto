@@ -5,14 +5,14 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-import effect_a32_runtime as shifts
+import terminal_boot as shifts
 import effect_mops as mops
 from open_operands import abi, check, read
 from operand_proofs import digest, serialized
 
 MODEL = "a743e9631c37fe596d7ae91a8286aed38433edb5f9603cbe152d11b3e481da09"
 OBJECT = "23ad1b4765a49d5b81f92d68b976d64802c6f287a47313f127054f5d17f7f3b9"
-RUNTIME = shifts.native.reset.NEW_RUNTIME | {"sail.c":shifts.FIXED}
+RUNTIME = shifts.reset.NEW_RUNTIME | {"sail.c":shifts.SHIFT_FIXED}
 MAIN = b"""extern int armv9main(int, char **);
 int main(int argc, char **argv) { return armv9main(argc, argv); }
 """
@@ -43,8 +43,9 @@ def choices(model):
 
 def inputs(packet,arm):
     model,diff = choices(original(arm))
-    files,patch = shifts.runtime(packet)
-    files["sail.c"] = shifts.repair(files["sail.c"])
+    files = shifts.library(packet)
+    patch = shifts.shift_runtime("patch",files["sail.c"])
+    files["sail.c"] = shifts.shift_runtime("repair",files["sail.c"])
     check({k:digest(v) for k,v in files.items()}==RUNTIME,"wrong runtime")
     return model,files,{"choices.patch":diff,"arith-shiftr.patch":patch}
 
@@ -155,7 +156,7 @@ def main():
     check(digest(output)=="88431e70b862a9aaffd1c31726f77d98427abca07b5a87a5df403d7dee7413c0",
           "wrong emulator interface")
     items.update({"main.c":MAIN,"help.txt":output})
-    manifest = dict(original=abi.dec.MODEL,originalRuntime=shifts.BASE,model=MODEL,
+    manifest = dict(original=abi.dec.MODEL,originalRuntime=shifts.SHIFT_BASE,model=MODEL,
                     executable=EXECUTABLE,object=OBJECT,runtime=RUNTIME,comparison=comparison,
                     files={name:digest(v) for name,v in items.items()})
     items["report.json"] = serialized(manifest)

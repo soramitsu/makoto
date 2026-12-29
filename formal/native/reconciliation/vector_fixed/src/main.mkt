@@ -1,0 +1,70 @@
+mod binding;
+mod support;
+mod rounding;
+mod saturation;
+mod unpacking;
+mod assignments;
+mod matching;
+mod expression;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"expression") {
+        let source = read_argument(2,4096)?;
+        return expression::parse(&source);
+    }
+    if equal(&mode,b"writes") {
+        let source = read_argument(2,1048576)?;
+        let target = path_argument(3)?;
+        let rows = assignments::read(&source)?;
+        return assignments::writes(&rows,&target,false);
+    }
+    if equal(&mode,b"unpacking") {
+        let sail = read_argument(2,1048576)?;
+        let body = read_argument(3,1048576)?;
+        return unpacking::unpack(&sail,&body);
+    }
+    if equal(&mode,b"signed") || equal(&mode,b"unsigned") {
+        let sail = read_argument(2,1048576)?;
+        let body = read_argument(3,1048576)?;
+        return saturation::check(&sail,&body,equal(&mode,b"unsigned"));
+    }
+    if equal(&mode,b"rounding") {
+        let sail = read_argument(2,1048576)?;
+        let body = read_argument(3,1048576)?;
+        return rounding::check(&sail,&body);
+    }
+    if equal(&mode,b"runtime") {
+        let text = read_argument(2,1048576)?;
+        return support::runtime(&text);
+    }
+    if equal(&mode,b"functions") {
+        return std::bytes::copy(b"[\"zFPToFixed\",\"zFPUnpack__1\",\"zFPUnpackBase\",\"zFPUnpackBase__1\",\"zSignedSatQ\",\"zUnsignedSatQ\",\"zSatQ\",\"zFPProcessException\",\"zAArch64_FPTrappedException\",\"zExceptionSyndrome\",\"z_get_FPCRType_FIZ\",\"z_get_FPCRType_AH\",\"z_get_FPCRType_FZ16\",\"z_get_FPCRType_FZ\",\"z_get_FPCRType_AHP\",\"zinteger_subrange\",\"zinteger_access\"]");
+    }
+    if equal(&mode,b"bind") {
+        let a = read_argument(2,16777216)?;
+        let b = read_argument(3,16777216)?;
+        let model = std::json_object::checked(&a)?;
+        let policy = std::json_object::checked(&b)?;
+        let runtime = read_argument(4,1048576)?;
+        let base = read_argument(5,25165824)?;
+        let prelude = read_argument(6,25165824)?;
+        let stubs = read_argument(7,25165824)?;
+        let config = read_argument(8,25165824)?;
+        let current = binding::assemble(&model,&runtime,&base,&prelude,&stubs,&config)?;
+        let changed = binding::assemble(&policy,&runtime,&base,&prelude,&stubs,&config)?;
+        if !equal(&current,&changed) { return None; }
+        return Some(current);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(output) => { print_bytes(&output); 0 },
+        None => { eprint_bytes(b"invalid FPToFixed source or binding\n"); 1 },
+    }
+}

@@ -33,7 +33,11 @@ def clause (kind : Host.Range) (clock : Bool) (ts : List Term) (out z : Term) :
   | .seal | .decrypt => none
 
 def expected (op : HostOp) :=
-  clause (Host.shape (HostDispatch.record op)).status (op == .SteadyMs)
+  clause (Host.shape (HostDispatch.record op)).status (op == .SteadyMs || op == .SteadyNs)
+
+-- Both steady clock contracts spell the success test as result >= 0.
+example (z : Term) : expected .SteadyNs [] (.int 0) z =
+    some (.bin .or (failure z) (.bin .ge z (.int 0))) := rfl
 
 variable [Meaning] {p : Schema.Program} {ρ : Valuation} {kind : Host.Range}
     {clock : Bool} {ts : List Term} {out result t : Term} {z : Int} {len n : Nat}

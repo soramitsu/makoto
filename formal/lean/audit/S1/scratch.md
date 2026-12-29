@@ -30,7 +30,7 @@ Lean modules and both canonical Core files used below.
 ```sh
 audit=formal/lean/audit/S1
 work=/tmp/s1-workspace
-python3 -B "$audit/real_goals.py" --work "$work" --suite windows-reader \
+sh "$audit/real_goals.sh" --work "$work" --suite windows-reader \
   --makotoc target/release/makotoc --print-controls
 export LEAN_PATH="$work/lean"
 lean --run "$audit/ReadInputs.lean" "$work/inputs"

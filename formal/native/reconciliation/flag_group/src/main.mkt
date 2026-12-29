@@ -1,0 +1,137 @@
+mod vector;
+mod interface;
+mod feature_report;
+mod storage;
+mod bank_edits;
+mod bank_code;
+mod config;
+mod features;
+mod reset;
+mod emit;
+mod execute;
+mod layout;
+mod sail;
+mod parts;
+
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+fn doc(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,16777216)?;
+    std::json_object::checked(&raw)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"schedule") { return layout::schedule(3); }
+    if equal(&mode,b"sail") {
+        let text = read_argument(2,33554432)?;
+        return sail::validate(&text);
+    }
+    if equal(&mode,b"first") {
+        let text = read_argument(2,33554432)?;
+        let name = read_argument(3,256)?;
+        return sail::first(&text,&name);
+    }
+    if equal(&mode,b"extract") {
+        let model = read_argument(2,536870912)?;
+        return parts::extract(&model);
+    }
+    if equal(&mode,b"samples") || equal(&mode,b"expected") {
+        let inventory = doc(2)?;
+        return vector::samples(&inventory,equal(&mode,b"expected"));
+    }
+    if equal(&mode,b"vector-edits") {
+        let actual = read_argument(2,1048576)?;
+        return vector::controls(&actual);
+    }
+    if equal(&mode,b"vector-report") {
+        let meta = doc(2)?;
+        let inventory = doc(3)?;
+        let driver = read_argument(4,1048576)?;
+        let actual = read_argument(5,1048576)?;
+        return vector::report(&meta,&inventory,&driver,&actual);
+    }
+    if equal(&mode,b"interface") {
+        let source = read_argument(2,12582912)?;
+        let boot = read_argument(3,12582912)?;
+        let model = read_argument(4,536870912)?;
+        let harness = read_argument(5,1048576)?;
+        return interface::generate(&source,&boot,&model,&harness);
+    }
+    if equal(&mode,b"feature-report") {
+        let bundle = doc(2)?;
+        let inventory = doc(3)?;
+        let bodies = doc(4)?;
+        return feature_report::report(&bundle,&inventory,&bodies);
+    }
+    if equal(&mode,b"storage") {
+        let inventory = doc(2)?;
+        let model = read_argument(3,536870912)?;
+        return storage::extract(&inventory,&model);
+    }
+    if equal(&mode,b"controls") || equal(&mode,b"validate") {
+        let inventory = doc(2)?;
+        let bodies = doc(3)?;
+        return bank_edits::validate(&inventory,&bodies,equal(&mode,b"controls"));
+    }
+    if equal(&mode,b"template") {
+        let inventory = doc(2)?;
+        let which = read_argument(3,16)?;
+        let i = std::decimal::canonical_u64(&which)?;
+        let bank = features::bank(&inventory)?;
+        return bank_code::template(&bank,i as usize);
+    }
+    if equal(&mode,b"config") {
+        let inventory = doc(2)?;
+        return config::generate(&inventory);
+    }
+    if equal(&mode,b"features") {
+        let text = read_argument(2,33554432)?;
+        return features::source(&text);
+    }
+    if equal(&mode,b"current") {
+        let text = read_argument(2,33554432)?;
+        let inventory = doc(3)?;
+        if !features::current(&text,&inventory) { return None; }
+        return std::bytes::copy(b"ok");
+    }
+    if equal(&mode,b"driver") {
+        let machine = read_argument(2,1048576)?;
+        return reset::driver(&machine);
+    }
+    if equal(&mode,b"inspect") {
+        let trials = doc(2)?;
+        return reset::inspect(&trials);
+    }
+    if equal(&mode,b"report") {
+        let bundle = doc(2)?;
+        return reset::report(&bundle);
+    }
+    if equal(&mode,b"emit") {
+        let parsed = doc(2)?;
+        return emit::generate(&parsed);
+    }
+    if equal(&mode,b"project") {
+        let code = read_argument(2,16)?;
+        let i = std::decimal::canonical_u64(&code)?;
+        let parsed = doc(3)?;
+        return execute::project(i as usize,&parsed);
+    }
+    if equal(&mode,b"msr") {
+        let raw = read_argument(2,1048576)?;
+        return parts::msr(&raw);
+    }
+    if equal(&mode,b"normalize") {
+        let body = read_argument(2,1048576)?;
+        return parts::normalize(&body);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid flag proof\n"); 1 },
+    }
+}

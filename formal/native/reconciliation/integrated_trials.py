@@ -6,13 +6,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 import effect_a32 as a32
-import effect_conversion_trials as convert
-import effect_predicate as predicate
-import effect_predicate_trials as predicates
-import effect_remaining as remaining
-import effect_remaining_trials as other
+import effect_ranges as ranges
+import effect_vector as effects
 import effect_search as search
-import effect_vector_trials as vector
 import inner_effects as count
 import integrated_build as build
 from open_operands import abi, check, dims, read
@@ -28,25 +24,24 @@ def suites(args,model):
     _,data = dims.pinned(args.inner/"effects",count.REPORT)
     rows = json.loads(data["rows.json"])
     calls = json.loads(data["calls.json"])
-    driver = count.trials.harness(model,rows,calls)
-    raw,expected,groups = count.trials.cases(rows,json.loads(data["counts.json"]))
-    count.trials.checked_traps(data["traps.bin"])
+    driver = count.harness(model,rows,calls)
+    raw,expected,groups = count.cases(rows,json.loads(data["counts.json"]))
+    count.checked_traps(data["traps.bin"])
     check(expected==data["observed.bin"] and driver==data["effects.c"],"count observations")
     yield "count",driver,raw,data["traps.bin"]+expected,dict(enabled=sum(groups.values()),disabled=len(rows))
 
-    for name,lib,fn in (("vector",vector.proof,vector),("predicate",predicate,predicates),
-                        ("remaining",remaining,other)):
-        _,data = dims.pinned(root/name,lib.REPORT)
+    for name in ("vector","predicate","remaining"):
+        pin = effects.REPORT if name=="vector" else effects.STAGES[name]["report"]
+        _,data = dims.pinned(root/name,pin)
         rows = json.loads(data["rows.json"])
-        driver = fn.harness(model,rows)
-        raw,expected,labels = fn.records(rows)
+        driver = effects.trial_harness(name,model,rows)
+        raw,expected,labels = effects.trial_records(name,rows)
         if name=="vector":
-            _,data = dims.pinned(root/"vector-native",vector.REPORT)
+            _,data = dims.pinned(root/"vector-native",effects.TRIAL_REPORT)
             denied = data["traps.bin"]
-            vector.verify(denied,data["observed.bin"],expected,labels)
         else:
             denied = data["denied.bin"]
-            lib.verify(labels,expected,data["observed.bin"],denied)
+        effects.verify(name,labels,expected,data["observed.bin"],denied)
         check(driver==data["driver.c"],"different driver "+name)
         yield name,driver,raw,denied+expected,dict(enabled=len(labels),disabled=len(rows))
 
@@ -56,12 +51,11 @@ def suites(args,model):
     names = {"dn":"d","v":"g"}
     row = dict(target=search.TARGET,domain={names.get(k,k):v for k,v in sig["finite"].items()},
                parameters=[[names.get(k,k),*tail] for k,*tail in sig["parameters"]])
-    driver = predicates.harness(model,[row])
+    driver = effects.trial_harness("search",model,[row])
     raw,expected,_ = search.records(sig["finite"])
     observed = data["observed.bin"]
-    check(driver==data["driver.c"] and observed[672:]==expected and
-          observed[:336]==observed[336:672] and observed[:16]==search.struct.pack("<QQ",1,0x66000000),
-          "search results")
+    check(driver==data["driver.c"],"different search driver")
+    effects.native("verify-predicate",[1,5120],expected,observed[672:],observed[:672])
     yield "search",driver,raw,observed,dict(enabled=5120,disabled=1)
 
     _,data = dims.pinned(root/"a32",a32.REPORT)
@@ -72,9 +66,9 @@ def suites(args,model):
     a32.trials.compare(data["clamped.bin"],expected,details)
     yield "a32",driver,raw,expected,dict(results)
 
-    _,data = dims.pinned(root/"ranges",convert.ranges.REPORT)
-    raw,expected,_,inside,outside = convert.trials(json.loads(data["patterns.json"]))
-    yield "lp64",convert.DRIVER,raw,expected,dict(inside=inside,outside=outside)
+    _,data = dims.pinned(root/"ranges",ranges.REPORT)
+    raw,expected,_,inside,outside = ranges.conversion_trials(data["patterns.json"])
+    yield "lp64",(ranges.CONVERSIONS/"trial.c.in").read_bytes(),raw,expected,dict(inside=inside,outside=outside)
 
 
 def main():

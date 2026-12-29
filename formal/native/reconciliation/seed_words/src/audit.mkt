@@ -1,0 +1,103 @@
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::sha256::hex;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::member;
+use std::json_edit::remove_member;
+use std::json_edit::replace_value;
+use std::json_edit::swap_values;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use std::json_text::indented;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+
+fn pinned(doc: &[u8]) -> Option<bool> uses alloc {
+    let text = indented(&doc,2)?;
+    let raw = concat(&text,b"\n")?;
+    let sum = hex(&raw);
+    Some(equal(&sum,b"b1e54b103c75bb0666c46e4262fe2397e8f8a2ee7f00493ffa60c7635eeda022"))
+}
+
+fn increment(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let n = unsigned(&doc,pos)?;
+    if n == u64::MAX { return None; }
+    let text = digits(n+1)?;
+    replace_value(&doc,pos,&text)
+}
+
+fn altered(doc: &[u8], key: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    if pos >= doc.len() { return None; }
+    if equal(&key,b"visits") {
+        return swap_values(&doc,item(&doc,pos,37),item(&doc,pos,97));
+    }
+    if equal(&key,b"sums") { return increment(&doc,item(&doc,pos,1)); }
+    if equal(&key,b"execution_edits") { return remove_member(&doc,pos,b"stride"); }
+    if equal(&key,b"decisions") {
+        let p = field(&doc,pos,b"payment");
+        let n = unsigned(&doc,p)?;
+        if n == 0 { return None; }
+        let text = digits(n-1)?;
+        let first = replace_value(&doc,p,&text)?;
+        return increment(&first,field(&first,pos,b"maintenance"));
+    }
+    if equal(&key,b"remaining") { return replace_value(&doc,pos,b"false"); }
+    if doc[pos] == 34 {
+        // The only strings in this record are ASCII digests.
+        let value = string(&doc,pos)?;
+        let mut reversed = copy(&value)?;
+        for i in 0usize..value.len() {
+            if i >= reversed.len() || i >= value.len() { return None; }
+            reversed[i] = value[value.len()-1-i];
+        }
+        let text = encode(&reversed)?;
+        return replace_value(&doc,pos,&text);
+    }
+    increment(&doc,pos)
+}
+
+fn rejected(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if count(&doc,0)? != 19 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut pos = 1usize;
+    for i in 0usize..19usize {
+        let m = member(&doc,pos)?;
+        let key = string(&doc,m.key)?;
+        let candidate = altered(&doc,&key,m.value)?;
+        if pinned(&candidate)? { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,m.key)?;
+        pos = m.next;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn validate(data: &[u8], controls: bool) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let doc = sorted_ascii(&data)?;
+    if !pinned(&doc)? {
+        eprint_bytes(b"changed generator report\n");
+        return None;
+    }
+    if controls { return rejected(&doc); }
+    copy(b"true")
+}
+
+pub fn difference(left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+    if left.len() != 10752 || right.len() != 10752 { return None; }
+    for i in 0usize..10752usize {
+        if left[i] != right[i] { return digits((i/168) as u64); }
+    }
+    copy(b"null")
+}

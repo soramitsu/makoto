@@ -1,0 +1,179 @@
+#!/bin/sh
+# This fixture needs neither a Rust toolchain nor historical source trees.
+set -eu
+here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+if [ "$#" -gt 0 ] && [ "$1" != --archive ] && [ "$1" != --snapshot ]; then
+    case $1 in /*) bin=$1;; *) bin=$PWD/$1;; esac
+    shift
+else
+    cp -R "$here/Kamotsu.toml" "$here/src" "$tmp/"
+    "${KAMOTSU:-kamotsu}" --package "$tmp" build >&2
+    bin=$tmp/target/debug/raw_runs
+fi
+reject() {
+    code=0
+    "$bin" "$@" >"$tmp/out" 2>"$tmp/err" || code=$?
+    if [ "$code" != 1 ] || [ -s "$tmp/out" ] || ! grep -q 'Invalid raw' "$tmp/err"; then
+        echo "Expected failure for $*" >&2
+        exit 1
+    fi
+}
+printf '%s' '{"z":340282366920938463463374607431768211455,"a":"\u96ea"}' >"$tmp/doc"
+printf '%s' '{"a":"雪","z":340282366920938463463374607431768211455}' >"$tmp/expected"
+"$bin" "$tmp/doc" canonical | cmp - "$tmp/expected"
+printf '%s' '{"a":2,"\u0061":1}' >"$tmp/duplicate"
+reject "$tmp/duplicate" canonical
+reject "$tmp/doc" instrument
+reject "$tmp/doc" canonical extra
+# Four ordered runs of 12 programs. The first position chooses a
+# branch, the second stops before an action completes.
+for program in a b c d e f g h i j k l; do
+    for run in 0 1 2 3; do
+        printf 'R %s 7 2\nP 0 1 1 0 0 4\nV 3\nA 2\nP 0 1 1 0 1 5\nF %s 2\n' "$program" "$run"
+    done
+done >"$tmp/events"
+{
+    printf '['
+    for run in 0 1 2 3; do
+        if [ "$run" != 0 ]; then printf ','; fi
+        printf '[7,2,%s,2,[[0,1,1,0,0,4,2,3],[0,1,1,0,1,5,11,0]]]' "$run"
+    done
+    printf ']'
+} >"$tmp/expected"
+for program in a e l; do "$bin" "$tmp/events" traces "$program" | cmp - "$tmp/expected"; done
+reject "$tmp/events" traces absent
+for edit in '1d' '2d' '4d' '1s/7/x/' '2s/P/A/' '3s/V/Q/' '4s/A/V/' \
+            '5s/1 5$/1/' '6s/F/R/' '6s/2$/18446744073709551616/' '6d' "\$d"; do
+    sed "$edit" "$tmp/events" >"$tmp/bad"
+    reject "$tmp/bad" traces a
+done
+echo 'Matched three four-run traces. Refused 12 event edits, an absent case, duplicate keys, missing anchors and an extra argument.'
+# A tiny arithmetic trace exercises signed right shift separately from
+# division, checks the fault site, and includes an invalid integer type.
+printf '%s' '{"fns":[{"body":[{"site":3}],"name":{"name":"shr"}}]}' >"$tmp/word"
+printf '%s' '[[0,5,[[[[2,"-3","I8"],[2,"1","I8"]],"return",[2,"-2","I8"],2,[]],[[[2,"1","I8"],[2,"8","I8"]],"shift",3,1,[]]]]]' >"$tmp/runs"
+[ "$("$bin" "$tmp/word" differences "$tmp/runs")" = 0 ]
+sed 's/"-2"/"-1"/;s/"shift",3/"shift",4/' "$tmp/runs" >"$tmp/wrong"
+[ "$("$bin" "$tmp/word" differences "$tmp/wrong")" = 2 ]
+sed 's/I8/I7/g' "$tmp/runs" >"$tmp/wrong"
+reject "$tmp/word" differences "$tmp/wrong"
+printf '[]' >"$tmp/wrong"
+reject "$tmp/word" differences "$tmp/wrong"
+reject "$tmp/wrong" differences "$tmp/wrong"
+reject "$tmp/word" swap
+reject "$tmp" full
+printf 'uncaught exception: int_I8 function 15: Rust return in 2 steps, Lean returned in 2 steps\n' >"$tmp/log"
+printf 'Comparison rejected RoundToZero in int_I8: Rust return in 2 steps, Lean returned in 2 steps\n' >"$tmp/line"
+"$bin" "$tmp/log" compared RoundToZero int_I8 | cmp - "$tmp/line"
+reject "$tmp/log" compared RoundToZero int_U8
+printf 'import DataFullNumber\ntheorem countedError : True := by\n  trivial\n\nother\n' >"$tmp/in"
+printf 'import DataFullNumber\ntheorem countedError : True := by\n  trivial\nend Makoto.S1.Raw.Full\n' >"$tmp/cut"
+"$bin" "$tmp/in" theorem "$here/full.controls.json" ShiftBound | cmp - "$tmp/cut"
+printf 'DataFullArith.lean:3:2: error: bad proof\n' >"$tmp/log"
+[ "$("$bin" "$tmp/in" theorem "$here/full.controls.json" ShiftBound "$tmp/log")" = 'countedError rejected ShiftBound' ]
+printf 'DataFullArith.lean:4:2: error: bad proof\n' >>"$tmp/log"
+reject "$tmp/in" theorem "$here/full.controls.json" ShiftBound "$tmp/log"
+reject "$tmp/in" lean-edit "$here/full.controls.json" ShiftBound
+reject "$tmp/in" rust-edit "$here/full.controls.json" ShiftBound
+echo 'Checked scalar arithmetic, source locations and interpreter comparisons.'
+# Skip a builtin, count a projection in both verdicts and check that
+# the observation names the executable body. Core is canonical.
+mkdir "$tmp/validator" "$tmp/goals" "$tmp/changed"
+casefile=$tmp/validator/local
+core='{"fns":[{"body":null},{"body":[{"kind":{"Drop":{"place":{"proj":[1]}}}}],"name":{"name":"carry"}}]}'
+printf '%s' "$core" >"$casefile.accepted.json"
+printf '%s' "$core" >"$casefile.refused.json"
+printf '%s' '[[[]],[[1,[["return",0,1]]]]]' >"$casefile.accepted.seen"
+printf '%s' '[[],[[1,["E0918"]]]]' >"$casefile.refused.seen"
+"$bin" "$tmp/validator" static >"$tmp/census"
+grep -qF '"functions":{"accepted":1,"refused":1}' "$tmp/census"
+grep -qF '"statements":{"Drop":2,"Drop of a part":2}' "$tmp/census"
+grep -qF '"codes":{"E0918":1}' "$tmp/census"
+for invalid in '[[],[[0,["E0918"]]]]' '[[],[[1,[]]]]' '[[],[[1,["E091X"]]]]'; do
+    printf '%s' "$invalid" >"$casefile.refused.seen"
+    reject "$tmp/validator" static
+done
+printf '%s' '[[],[[1,["E0918"]]]]' >"$casefile.refused.seen"
+printf '%s' '[[[]],[[1,[]]]]' >"$casefile.accepted.seen"
+reject "$tmp/validator" static
+printf '%s' "$core" >"$tmp/goals/case.json"
+printf '%s' "$core" >"$tmp/goals/outside_push.json"
+printf 'function 1\n#s1.postcondition.1 [] [] true\n' >"$tmp/goals/case.goals"
+"$bin" "$tmp/goals" goals >"$tmp/summary"
+grep -qF '"batches":{"case":{"functions":1,"obligations":1}}' "$tmp/summary"
+grep -qF '"classes":{"postcondition":1}' "$tmp/summary"
+grep -qF '"outside":["outside_push"]' "$tmp/summary"
+printf 'case function 1 differs: 1 obligations, Ukehi 0\n' >"$tmp/log"
+[ "$("$bin" "$tmp/goals" contrast "$tmp/log" NoOverflow carry)" = 'Changed Ukehi NoOverflow differs in 1 functions, among them carry' ]
+reject "$tmp/goals" contrast "$tmp/log" NoOverflow missing
+printf 'case function 1 differs:\n  Lean  #one\n  Ukehi #two\n' >"$tmp/log"
+"$bin" "$tmp/goals" contrast "$tmp/log" Changed carry >/dev/null
+sed 's/function 1/function 7/' "$tmp/log" >"$tmp/other"
+reject "$tmp/goals" contrast "$tmp/other" Changed carry
+reject "$tmp/goals" changed-goals "$tmp/goals" "$tmp/changed"
+for invalid in 'function 0' 'function 1\n#bad' 'function 1\nfunction 1'; do
+    printf '%b\n' "$invalid" >"$tmp/goals/case.goals"
+    reject "$tmp/goals" goals
+done
+echo 'Checked validator coverage, Ukehi counts, function identities and mismatch diagnostics.'
+# One executable body after a builtin. A sidecar is mandatory on every
+# accepted batch once any sidecar is present.
+mkdir "$tmp/calls" "$tmp/split"
+group=$tmp/calls/case_pair.accepted
+printf '%s' "$core" >"$group.json"
+printf '%s' '[[1,5,[[]],[[]],[["return",0,1]]]]' >"$group.seen"
+printf '%s' '[[1,2,[0]]]' >"$group.duty"
+"$bin" "$tmp/calls" calls >"$tmp/summary"
+grep -qF '"goals":[1,1,0]' "$tmp/summary"
+grep -qF '"groups":{"accepted":1}' "$tmp/summary"
+"$bin" "$tmp/calls" pack-duty case_pair.accepted >"$tmp/record"
+"$bin" "$tmp/split" unpack-duty case_pair.accepted "$tmp/record"
+for ext in json seen duty; do cmp "$group.$ext" "$tmp/split/case_pair.accepted.$ext"; done
+reject "$tmp/split" unpack-duty case_pair.accepted "$tmp/record"
+reject "$tmp/split" unpack case_pair.accepted "$tmp/record"
+cp "$group.json" "$tmp/calls/case_other.accepted.json"
+cp "$group.seen" "$tmp/calls/case_other.accepted.seen"
+reject "$tmp/calls" calls
+for invalid in '[]' '[[0,1,[[]],[],[]]]' '[[1,1,[["E0904"]],[],[]]]' '[[1,1,[[]],[[]],[]]]'; do
+    printf '%s' "$invalid" >"$tmp/split/case_pair.accepted.seen"
+    reject "$tmp/split" calls
+done
+printf 'case_pair.accepted function 1 accepted by Rust only: \n' >"$tmp/log"
+printf 'case_pair.accepted group 1 accepted by Rust: 0 returns 0 faults 0 limits 1 invalid 0 unmet 1 internal\nFinished.\n' >>"$tmp/log"
+[ "$("$bin" "$tmp/log" call-validator Changed pair)" = 'Changed validator Changed: Rust alone accepts 1 functions. Ill-formed runs in case_pair.' ]
+reject "$tmp/log" call-validator Changed 'pair another'
+sed 's/1 invalid/0 invalid/' "$tmp/log" >"$tmp/bad"
+reject "$tmp/bad" call-validator Changed pair
+printf 'case_pair.accepted function 1 accepted by Rust only: \n' >"$tmp/log"
+reject "$tmp/log" call-record OtherDepth pair
+printf 'uncaught exception: case_pair.accepted group 1 row 3: Rust depth in 2 steps, Lean limit at 1 in 2 steps\n' >>"$tmp/log"
+"$bin" "$tmp/log" call-record OtherDepth pair >"$tmp/answer"
+grep -qF 'Comparison rejected OtherDepth: case_pair.accepted group 1 row 3:' "$tmp/answer"
+reject "$tmp/log" call-record OtherDepth other
+printf 'uncaught exception: case_pair.accepted unrelated failure\n' >"$tmp/bad"
+reject "$tmp/bad" call-record OtherDepth pair
+echo 'Checked group order, duties, sidecar bytes and targeted validator and VM failures.'
+if [ "$#" = 2 ] && [ "$1" = --snapshot ]; then
+    export S1_RAW_RUNS="$bin"
+    sh "$here/../../lean/audit/S1/data_full.sh" --snapshot --archive "$2"
+    exit 0
+fi
+[ "$#" -gt 0 ] || exit 0
+[ "$#" = 3 ] && [ "$1" = --archive ] || exit 1
+export S1_RAW_RUNS="$bin"
+s1=$here/../../lean/audit/S1
+sh "$s1/raw_semantics.sh" --archive "$2"
+sh "$s1/raw_data.sh" --archive "$3" --parent "$2"
+mkdir "$tmp/core" "$tmp/data"
+cp -R "$2/observed" "$tmp/core/"
+cp -R "$3/previous" "$3/actual" "$tmp/data/"
+"$bin" "$tmp/core/observed" control >"$tmp/before"
+"$bin" "$tmp/data" data >"$tmp/results"
+printf '\n' >>"$tmp/core/observed/trap.runs"
+reject "$tmp/core/observed" control
+cp "$tmp/data/actual/fields.runs" "$tmp/data/previous/"
+reject "$tmp/data" data
+echo 'Refused a changed control transcript and a lost ownership diagnostic.'

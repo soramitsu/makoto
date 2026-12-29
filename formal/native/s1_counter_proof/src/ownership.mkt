@@ -1,0 +1,311 @@
+use storage::read;
+use storage::document;
+use storage::write;
+use storage::digest;
+use storage::join;
+use storage::sorted;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::find;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_string::encode;
+
+// Only use modules returned by the package import collector. Paths for
+// this part of the S1 development are unqualified Lean identifiers.
+pub fn mutable_sources(folder: &[u8], list: &[u8]) -> Option<Vec<u8>> {
+    let mut fields: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < list.len() decreases list.len()-pos {
+        let row = line(&list,pos)?;
+        if row.start >= row.end || row.end > list.len() || row.next <= pos || row.next > list.len() {
+            return None;
+        }
+        let name = std::byte_fields::identifier(&list,row.start)?;
+        if name.start != row.start || name.end >= row.end || list[name.end] != 32 { return None; }
+        let file = concat(&list[row.start..name.end],b".lean")?;
+        if !equal(&file,&list[name.end+1..row.end]) { return None; }
+        let source = read(&folder,&file)?;
+        add(&mut fields,&list[row.start..name.end],&source,true)?;
+        pos = row.next;
+    }
+    let result_doc = sorted(&fields)?;
+    if field(&result_doc,0,b"MutRelease") >= result_doc.len() { return None; }
+    Some(result_doc)
+}
+
+struct Listing {
+    paths: Writer,
+    folders: Writer,
+    rows: Writer,
+    hashes: Vec<u8>,
+    total: usize,
+}
+
+fn emits(s: &[u8]) -> bool {
+    s.len() > 0 && find(&s,b"\n",0) == s.len() && find(&s,b"\r",0) == s.len() && find(&s,b"\x00",0) == s.len()
+}
+
+fn release(list: &mut Listing, name: &[u8], dir: &[u8], expected: u64, local: &[u8]) -> Option<()> uses fs,alloc {
+    if !emits(&name) || !emits(&dir) { return None; }
+    let pkg = encode(&name)?;
+    let folder = encode(&dir)?;
+    let proofs = join(&dir,b"arith.evidence")?;
+    let names = std::file_manifest::tree(&proofs,512,0,67108864)?;
+    let keys = member_offsets(&names,0)?;
+    if keys.len() as u64 != expected || keys.len() == 0 || list.total >= 64 { return None; }
+    let core = read(&dir,b"core.json")?;
+    let ofuda = read(&dir,b"arith.ofuda")?;
+    let mut files: Vec<u8> = vec_new();
+    digest(&mut files,b"core.json",&core)?;
+    digest(&mut files,b"arith.ofuda",&ofuda)?;
+    if list.total != 0 { put(&mut list.folders,b","); }
+    if list.total >= 64 { return None; }
+    list.total += 1;
+    put(&mut list.folders,b"[");
+    put(&mut list.folders,&pkg);
+    put(&mut list.folders,b",");
+    put(&mut list.folders,&folder);
+    put(&mut list.folders,b"]");
+    put(&mut list.paths,&name);
+    put(&mut list.paths,b"\n");
+    put(&mut list.paths,&dir);
+    put(&mut list.paths,b"\n");
+    number(&mut list.paths,expected);
+    put(&mut list.paths,b"\n");
+    if local.len() > 0 {
+        let id = encode(&local)?;
+        put(&mut list.rows,b"[");
+        put(&mut list.rows,&id);
+        put(&mut list.rows,b",");
+        put(&mut list.rows,&folder);
+        put(&mut list.rows,b",[");
+    }
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let file = string(&names,keys[i].key)?;
+        if !emits(&file) { return None; }
+        if local.len() > 0 {
+            if i != 0 { put(&mut list.rows,b","); }
+            let label = encode(&file)?;
+            put(&mut list.rows,&label);
+        }
+        let path = concat(b"arith.evidence/",&file)?;
+        add_value(&mut files,&path,&names,keys[i].value)?;
+        put(&mut list.paths,&file);
+        put(&mut list.paths,b"\n");
+    }
+    if local.len() > 0 { put(&mut list.rows,b"]]"); }
+    let hashes = sorted(&files)?;
+    add(&mut list.hashes,&name,&hashes,false)?;
+    Some(())
+}
+
+fn scalar(list: &mut Listing, plan: &[u8], bundle: &[u8]) -> Option<()> uses alloc,fs {
+    let ordered = b"Count Guarded Nested Branch Else First Join Loop Math";
+    let mut pos = 0usize;
+    while pos < ordered.len() decreases ordered.len()-pos {
+        let id = word(&ordered,pos)?;
+        if id.start >= id.end || id.end > ordered.len() || id.next <= pos || id.next > ordered.len() { return None; }
+        let name = copy(&ordered[id.start..id.end])?;
+        let key = concat(b"scalar/",&name)?;
+        let n = unsigned(&plan,field(&plan,field(&plan,0,b"cases"),&key))?;
+        let root = if std::byte_fields::contains_word(b"Count Guarded Nested",&name) {
+            join(&bundle,b"mixed")?
+        } else { join(&bundle,b"structured/bundle")? };
+        let dir = join(&root,&name)?;
+        release(&mut list,&key,&dir,n,b"")?;
+        pos = id.next;
+    }
+    Some(())
+}
+
+fn family(list: &mut Listing, cases: &[u8], label: &[u8], folder: &[u8], prefix: bool)
+    -> Option<()> uses alloc,fs {
+    let members = member_offsets(&cases,field(&cases,field(&cases,0,&label),b"cases"))?;
+    let tag = concat(&label,b"/")?;
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let key = string(&cases,members[i].key)?;
+        let n = unsigned(&cases,members[i].value)?;
+        let dir = join(&folder,&key)?;
+        let name = if prefix { concat(&tag,&key)? } else { copy(&key)? };
+        release(&mut list,&name,&dir,n,b"")?;
+    }
+    Some(())
+}
+
+pub fn listing(plan: &[u8], cases: &[u8], folder: &[u8], bundle: &[u8],
+               loans: &[u8], boxes: &[u8], releases: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let root = string(&plan,field(&plan,0,b"root"))?;
+    let mut all = Listing { paths:writer(),folders:writer(),rows:writer(),hashes:vec_new(),total:0 };
+    put(&mut all.folders,b"[");
+    if equal(&root,b"Combined") {
+        scalar(&mut all,&plan,&bundle)?;
+        let left = join(&loans,b"releases")?;
+        family(&mut all,&cases,b"loans",&left,true)?;
+        let right = join(&boxes,b"releases")?;
+        family(&mut all,&cases,b"boxes",&right,true)?;
+        family(&mut all,&cases,b"combined",&releases,true)?;
+    } else if equal(&root,b"OpenLoans") {
+        family(&mut all,&cases,b"loans",&releases,false)?;
+    } else if equal(&root,b"OpenBoxes") || equal(&root,b"BoxAgreement") {
+        family(&mut all,&cases,b"boxes",&releases,false)?;
+    } else { return None; }
+    if count(&plan,field(&plan,0,b"cases"))? != all.total { return None; }
+    put(&mut all.folders,b"]");
+    let folders = std::byte_writer::take(&mut all.folders)?;
+    let commands = std::byte_writer::take(&mut all.paths)?;
+    let files = sorted(&all.hashes)?;
+    write(&folder,b"folders",&folders)?;
+    write(&folder,b"inventory",&files)?;
+    Some(commands)
+}
+
+pub fn inputs(plan: &[u8], folder: &[u8], parent: &[u8]) -> Option<Vec<u8>> {
+    if parent.len() != 64 { return None; }
+    let root = string(&plan,field(&plan,0,b"root"))?;
+    let imported = document(&folder,b"imports")?;
+    let checked = document(&folder,b"proof-digests")?;
+    projection::vm_imports(&folder,&checked)?;
+    let audit = read(&folder,b"audit")?;
+    let walk = read(&folder,b"scan")?;
+    let vm = read(&folder,b"vm")?;
+    let mut scripts: Vec<u8> = vec_new();
+    digest(&mut scripts,b"audit",&audit)?;
+    digest(&mut scripts,b"walk",&walk)?;
+    digest(&mut scripts,b"vm",&vm)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"parent",&parent,true)?;
+    add(&mut fields,b"imports",&imported,false)?;
+    add(&mut fields,b"proof",&checked,false)?;
+    if equal(&root,b"OpenLoans") {
+        let tools = document(&folder,b"tools")?;
+        add_value(&mut fields,b"compiler",&tools,field(&tools,0,b"compiler"))?;
+        add_value(&mut fields,b"observer",&tools,field(&tools,0,b"observer"))?;
+    }
+    if equal(&root,b"Combined") {
+        let inventory = document(&folder,b"inventory")?;
+        add(&mut fields,b"inventory",&inventory,false)?;
+    }
+    if !equal(&root,b"BoxAgreement") {
+        let prelude = read(&folder,b"prelude")?;
+        let releases = document(&folder,b"releases")?;
+        add(&mut fields,b"releases",&releases,false)?;
+        digest(&mut fields,b"prelude",&prelude)?;
+        let producers = document(&folder,b"producers")?;
+        let base = sorted(&scripts)?;
+        let merged = std::json_edit::union(&base,&producers)?;
+        add(&mut fields,b"scripts",&merged,false)?;
+    } else {
+        let base = sorted(&scripts)?;
+        add(&mut fields,b"scripts",&base,false)?;
+    }
+    sorted(&fields)
+}
+
+fn lines(logs: &[u8], key: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let raw = read(&logs,&key)?;
+    let text = std::unicode::trim(&raw)?;
+    std::json_lines::strings(&text)
+}
+
+pub fn body(folder: &[u8], logs: &[u8]) -> Option<Vec<u8>> {
+    let inputs = document(&folder,b"inputs")?;
+    let replay = document(&logs,b"replay")?;
+    if find(&replay,b"sorryAx",0) < replay.len() || find(&replay,b"error:",0) < replay.len() { return None; }
+    let assumptions = lines(&logs,b"assumptions")?;
+    let dependencies = lines(&logs,b"dependencies")?;
+    let folders = document(&folder,b"folders")?;
+    let paths = array_offsets(&folders,0)?;
+    let mut vm: Vec<u8> = vec_new();
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        let key = string(&folders,item(&folders,paths[i],0))?;
+        let num = std::decimal::digits(i as u64)?;
+        let name = concat(b"vm-",&num)?;
+        let observed = lines(&logs,&name)?;
+        add(&mut vm,&key,&observed,false)?;
+    }
+    let results = sorted(&vm)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"inputs",&inputs,false)?;
+    add(&mut fields,b"reports",&replay,false)?;
+    add(&mut fields,b"assumptions",&assumptions,false)?;
+    add(&mut fields,b"dependencies",&dependencies,false)?;
+    add(&mut fields,b"vm",&results,false)?;
+    sorted(&fields)
+}
+
+// Include unlisted complete releases in the refusal check, even when their
+// directories are nested below another release.
+fn check_tree(plan: &[u8], at: usize, paths: &[u8]) -> Option<()> uses alloc {
+    let mut seen = std::byte_pool::pool();
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    while pos < paths.len() decreases paths.len()-pos {
+        let end = find(&paths,b"\x00",pos);
+        if end <= pos || end >= paths.len() || total >= paths.len() { return None; }
+        let name = copy(&paths[pos..end])?;
+        let n = std::byte_pool::intern(&mut seen,&name)?;
+        if n != total || field(&plan,at,&name) >= plan.len() { return None; }
+        total += 1;
+        pos = end+1;
+    }
+    if count(&plan,at)? != total { return None; }
+    Some(())
+}
+
+fn census_group(list: &mut Listing, plan: &[u8], family: &[u8], root: &[u8], folder: &[u8]) -> Option<()> uses alloc,fs {
+    let at = field(&plan,0,&family);
+    let members = member_offsets(&plan,at)?;
+    let paths = read(&folder,&family)?;
+    check_tree(&plan,at,&paths)?;
+    let tag = concat(&family,b"/")?;
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let name = string(&plan,members[i].key)?;
+        let dir = join(&root,&name)?;
+        let key = concat(&tag,&name)?;
+        let n = unsigned(&plan,members[i].value)?;
+        if i > 0 { put(&mut list.rows,b","); }
+        release(&mut list,&key,&dir,n,&name)?;
+    }
+    Some(())
+}
+
+pub fn census(plan: &[u8], folder: &[u8], fixtures: &[u8], dispatch: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let mut all = Listing { paths:writer(),folders:writer(),rows:writer(),hashes:vec_new(),total:0 };
+    put(&mut all.folders,b"[");
+    put(&mut all.rows,b"{\"fixtures\":[");
+    census_group(&mut all,&plan,b"fixtures",&fixtures,&folder)?;
+    put(&mut all.rows,b"],\"dispatch\":[");
+    census_group(&mut all,&plan,b"dispatch",&dispatch,&folder)?;
+    put(&mut all.rows,b"]}");
+    put(&mut all.folders,b"]");
+    let folders = std::byte_writer::take(&mut all.folders)?;
+    let listing = std::byte_writer::take(&mut all.rows)?;
+    let commands = std::byte_writer::take(&mut all.paths)?;
+    let files = sorted(&all.hashes)?;
+    write(&folder,b"folders",&folders)?;
+    write(&folder,b"listing",&listing)?;
+    write(&folder,b"inventory",&files)?;
+    Some(commands)
+}

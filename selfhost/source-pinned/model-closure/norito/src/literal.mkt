@@ -1,0 +1,177 @@
+fn prefix_crc(prefix: &[u8], end: usize) -> u16
+    requires end <= prefix.len()
+    ensures result == crc(prefix.subrange(0, end))
+{
+    let mut crc: u16 = 0xffff;
+    let mut i: usize = 0;
+    while i < end
+        invariant i <= end <= prefix.len()
+        invariant crc == literal::crc(prefix.subrange(0, i))
+        decreases end - i
+    {
+        crc ^= (prefix[i] as u16) << 8;
+        let mut bit: usize = 0;
+        while bit < 8
+            invariant bit <= 8
+            invariant crc
+                == bits(literal::crc(prefix.subrange(0, i)) ^ ((prefix[i] as u16) << 8), bit as int)
+            decreases 8 - bit
+        {
+            let high = (crc & 0x8000) != 0;
+            crc = crc <<% 1;
+            if high {
+                crc ^= 0x1021;
+            }
+            bit += 1;
+        }
+        i += 1;
+    }
+    crc
+}
+
+pub fn checksum(prefix: &[u8]) -> u16 {
+    prefix_crc(&prefix, prefix.len())
+}
+
+fn digit(crc: u16, index: usize) -> u8
+    requires index < 4
+    ensures result == hex_digit(crc, index as int)
+{
+    let shift = ((3 - index) as u32) * 4;
+    let nibble = ((crc >> shift) & 15) as u8;
+    if nibble < 10 { 48 + nibble } else { 55 + nibble }
+}
+
+pub fn format(out: &mut [u8], tag: &[u8], body: &[u8]) -> Option<usize> {
+    if out.len() < 6 || tag.len() > out.len() - 6 || body.len() > out.len() - 6 - tag.len() {
+        return None;
+    }
+    if !simdutf8::valid_utf8(&tag, 0, tag.len()) || !simdutf8::valid_utf8(&body, 0, body.len()) {
+        return None;
+    }
+    let start = tag.len() + 1;
+    let end = start + body.len();
+    let mut i: usize = 0;
+    while i < tag.len()
+        invariant i <= tag.len()
+        invariant forall |j in 0..i| out[j] == tag[j]
+        invariant forall |j in end + 5..out.len()| out[j] == old(out)[j]
+        decreases tag.len() - i
+    {
+        out[i] = tag[i];
+        i += 1;
+    }
+    out[tag.len()] = 58;
+    let mut j: usize = 0;
+    while j < body.len()
+        invariant j <= body.len()
+        invariant forall |i in 0..tag.len()| out[i] == tag[i]
+        invariant out[tag.len()] == 58
+        invariant forall |i in 0..j| out[start + i] == body[i]
+        invariant forall |i in end + 5..out.len()| out[i] == old(out)[i]
+        decreases body.len() - j
+    {
+        out[start + j] = body[j];
+        j += 1;
+    }
+    let crc = prefix_crc(&out, end);
+    out[end] = 35;
+    let mut k: usize = 0;
+    while k < 4
+        invariant k <= 4
+        invariant forall |i in 0..tag.len()| out[i] == tag[i]
+        invariant out[tag.len()] == 58 && out[end] == 35
+        invariant forall |i in 0..body.len()| out[start + i] == body[i]
+        invariant forall |i in end + 5..out.len()| out[i] == old(out)[i]
+        invariant crc == literal::crc(out.subrange(0, end))
+        invariant forall |i in 0..k| out[end + 1 + i] == hex_digit(crc, i)
+        decreases 4 - k
+    {
+        out[end + 1 + k] = digit(crc, k);
+        k += 1;
+    }
+    Some(end + 5)
+}
+
+pub fn parse(tag: &[u8], candidate: &[u8]) -> Option<Span> {
+    // The fixed-width suffix locates the last '#' even when the body contains '#'.
+    if candidate.len() < 7 || tag.len() > candidate.len() - 7 {
+        return None;
+    }
+    let end = candidate.len() - 5;
+    if candidate[tag.len()] != 58 || candidate[end] != 35 {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < tag.len()
+        invariant i <= tag.len()
+        invariant forall |j in 0..i| candidate[j] == tag[j]
+        decreases tag.len() - i
+    {
+        if candidate[i] != tag[i] {
+            return None;
+        }
+        i += 1;
+    }
+    // The ASCII colon separates the two UTF-8 spans.
+    if !simdutf8::valid_utf8(&candidate, 0, end) {
+        return None;
+    }
+    let crc = prefix_crc(&candidate, end);
+    let mut k: usize = 0;
+    while k < 4
+        invariant k <= 4
+        invariant forall |i in 0..k| candidate[end + 1 + i] == hex_digit(crc, i)
+        decreases 4 - k
+    {
+        if candidate[end + 1 + k] != digit(crc, k) {
+            return None;
+        }
+        k += 1;
+    }
+    Some(Span { start: tag.len() + 1, end: end })
+}
+
+#[test]
+fn literal_and_standard_checks() {
+    let digits = b"123456789";
+    let hash = b"hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149";
+    let standard = checksum(&digits);
+    let published = checksum(&hash);
+    assert standard == 0x29b1 && published == 0xa2f0;
+}
+
+#[test]
+fn literal_roundtrip_and_capacity() {
+    let tag = b"x";
+    let body = b"a#b:c";
+    let mut out = [0u8; 12];
+    let used = format(&mut out, &tag, &body);
+    let span = parse(&tag, &out);
+    assert used == Some(12) && out == b"x:a#b:c#1303";
+    assert span == Some(Span { start: 2, end: 7 });
+    let mut small = [99u8; 11];
+    let refused = format(&mut small, &tag, &body);
+    assert refused == None && small == [99u8; 11];
+    let bad = [255u8];
+    let invalid = format(&mut out, &tag, &bad);
+    assert invalid == None && out == b"x:a#b:c#1303";
+}
+
+#[test]
+fn literal_spelling_and_invalid_text() {
+    let tag = b"x";
+    let good = b"x:6#01FE";
+    let lower = b"x:6#01fe";
+    let signed = b"x:6#+1FE";
+    let empty = b"x:#0BE6";
+    let invalid = [107u8, 58, 255, 35, 53, 51, 65, 56];
+    let k = b"k";
+    let ok = parse(&tag, &good);
+    let a = parse(&tag, &lower);
+    let b = parse(&tag, &signed);
+    let c = parse(&tag, &empty);
+    let d = parse(&k, &invalid);
+    assert ok == Some(Span { start: 2, end: 3 });
+    assert a == None && b == None && c == None && d == None;
+}

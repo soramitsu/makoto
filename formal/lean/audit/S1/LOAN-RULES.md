@@ -68,14 +68,14 @@ fuel, available slots and expected tree. Seven synthetic tests passed,
 including a sequence of 64 dispatches. These controls check the Boolean
 test separately from the interface proofs.
 
-Use the same `prior`, `s` and `work` variables as in
+Use Kamotsu built from this checkout and the same `prior`, `s` and `work` variables as in
 [the counter replay](LOAN-CANONICAL.md). From the repository root,
 compare the saved report and reconstructed inputs without running Lean.
 
 ```sh
 x=formal/lean/audit/S1
 run_counter_rules() {
-  python3.12 -OBS "$x/loan_canonical_rules.py" --bundle "$prior/s1" --dispatch "$s" "$@"
+  bash "$x/loan_recognize.sh" --rules --bundle "$prior/s1" --dispatch "$s" "$@"
 }
 run_counter_rules --archive "$s/canonical-rules"
 ```

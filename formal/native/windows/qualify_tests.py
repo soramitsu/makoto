@@ -14,8 +14,6 @@ import zipfile
 import approval
 import compare_targets
 import compare_tests
-import provenance
-import qualify
 import receipt
 import release_bundle
 
@@ -23,7 +21,7 @@ import release_bundle
 class QualificationTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for arch in provenance.RUNNERS:
+        for arch in receipt.MACHINES:
             for group in ("inputs", "reader", "reviewed", "provider"):
                 (self.root / group / arch).mkdir(parents=True)
             self.release(arch)
@@ -44,15 +42,15 @@ class QualificationTests(unittest.TestCase):
         # Test the join independently of the cryptographic and ZIP inventory checks.
         origin = {"manifest_sha256": "digest"}
         proofs = self.root / "proofs"
-        with patch.object(provenance, "verify", return_value=origin) as verify, \
-             patch.object(qualify, "proof_claims", return_value={"checked": True}) as claims, \
-             patch.object(qualify, "reader_claims", return_value={"reviewed": False}) as readers, \
+        with patch.object(receipt, "verify_inputs", return_value=origin) as verify, \
+             patch.object(compare_targets, "proof_claims", return_value={"checked": True}) as claims, \
+             patch.object(compare_targets, "reader_claims", return_value={"reviewed": False}) as readers, \
              patch.object(release_bundle, "check_group") as check, \
              patch.object(release_bundle, "GROUPS", {"reviewed": {"mask"}, "provider": set()}), \
              patch.object(release_bundle, "COUNTS", {"mask": 2}):
-            result = qualify.qualification(self.root, "123", "2", "0" * 64, proofs=proofs, unsigned=unsigned,
+            result = compare_targets.qualification(self.root, "123", "2", "0" * 64, proofs=proofs, unsigned=unsigned,
                                            operator=operator, delegated=delegated)
-            expected = {arch: {"unsigned": True} if unsigned else origin for arch in provenance.RUNNERS}
+            expected = {arch: {"unsigned": True} if unsigned else origin for arch in receipt.MACHINES}
             claims.assert_called_once_with(self.root / "inputs", proofs, expected)
             readers.assert_called_once_with(self.root / "reader", proofs, expected)
             self.assertEqual(verify.call_count, 0 if unsigned else 8)
@@ -66,6 +64,46 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual(report["stage"], "S0")
             self.assertEqual(report["proofs"], {"checked": True})
             return report
+
+    def test_hosted_manifest_io(self):
+        reference = json.loads(Path(__file__).with_name("build_identity").joinpath("reference.json").read_bytes())
+        directory = self.root / "export"
+        directory.mkdir()
+        for suffix in ("exe", "ofuda", "json"):
+            (directory / f"demo.{suffix}").write_bytes(suffix.encode())
+        commit = reference["manifest"]["commit"]
+        workflow = f"{receipt.REPO}/.github/workflows/kamotsu-package-tests.yml@refs/heads/master"
+        with patch.dict(receipt.os.environ, GITHUB_WORKFLOW_REF=workflow,
+                        GITHUB_EVENT_NAME="push", GITHUB_SHA=commit, GITHUB_RUN_ID="123",
+                        GITHUB_RUN_ATTEMPT="2", RUNNER_ENVIRONMENT="github-hosted",
+                        RUNNER_OS="Windows", RUNNER_ARCH="ARM64"):
+            receipt.run_checker(receipt.IDENTITY, ["create", "aarch64", directory], [])
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                receipt.run_checker(receipt.IDENTITY, ["create", "aarch64", directory], [])
+        manifest = directory / receipt.MANIFEST
+        self.assertEqual(hashlib.sha256(manifest.read_bytes()).hexdigest(), reference["digest"])
+        run = "https://github.com/soramitsu/makoto/actions/runs/123/attempts/2"
+        cert = dict(runInvocationURI=run, buildTrigger="push")
+        subject = dict(name=manifest.name, digest=dict(sha256=reference["digest"]))
+        reply = dict(signature=dict(certificate=cert), statement=dict(subject=[subject]))
+        with patch.object(receipt.subprocess, "check_output") as gh:
+            gh.return_value = json.dumps([dict(verificationResult=reply)]).encode()
+            args = directory, "aarch64", 123, 2, commit
+            self.assertEqual(receipt.verify_inputs(*args)["manifest_sha256"], reference["digest"])
+            command = reference["command"]
+            command[3] = str(manifest.resolve())
+            gh.assert_called_once_with(command)
+            gh.side_effect = receipt.subprocess.CalledProcessError(1, command)
+            with self.assertRaises(receipt.subprocess.CalledProcessError):
+                receipt.verify_inputs(*args)
+            gh.reset_mock()
+            (directory / "demo.json").write_bytes(b"modified")
+            with self.assertRaises(ValueError):
+                receipt.verify_inputs(*args)
+            (directory / "extra").mkdir()
+            with self.assertRaisesRegex(ValueError, "unexpected entry"):
+                receipt.verify_inputs(*args)
+            gh.assert_not_called()
 
     def test_review_mode_is_bound(self):
         self.assertEqual(self.check()["review"], "fixture")
@@ -110,26 +148,26 @@ class QualificationTests(unittest.TestCase):
 
     def test_proofs_required_to_issue_or_verify(self):
         for action in ("--output", "--verify"):
-            args = ["qualify.py", "--inputs", ".", "--run-id", "123", "--attempt", "1", "--commit", "a" * 40,
-                    action, qualify.REPORT]
+            args = ["compare_targets.py", "--qualify", "--inputs", ".", "--run-id", "123", "--attempt", "1", "--commit", "a" * 40,
+                    action, compare_targets.REPORT]
             with patch.object(sys, "argv", args), contextlib.redirect_stderr(io.StringIO()) as err, \
                  self.assertRaises(SystemExit):
-                qualify.main()
+                compare_targets.main()
             self.assertIn("--proofs", err.getvalue().splitlines()[-1])
 
 
 class ProofClaimTests(unittest.TestCase):
     def test_unreviewed_reader_requires_identical_core_and_ordered_goals(self):
-        origins = {arch: {"unsigned": True} for arch in provenance.RUNNERS}
+        origins = {arch: {"unsigned": True} for arch in receipt.MACHINES}
         report = {"entries": {"octet": {"toolchain": "build"}}}
         self.enterContext(patch.object(compare_targets, "read_report", return_value=(report, "digest")))
-        check = self.enterContext(patch.object(qualify.reader, "check_archive"))
+        check = self.enterContext(patch.object(compare_targets.refine, "check_reader_archive"))
         for raw, goals in ((b"same", ["b", "a"]), (b"different", ["a", "b"])):
             check.side_effect = [(b"same", ["a", "b"], "left"), (raw, goals, "right")]
             with self.assertRaisesRegex(ValueError, "differ across targets"):
-                qualify.reader_claims(Path("inputs"), Path("proofs"), origins)
+                compare_targets.reader_claims(Path("inputs"), Path("proofs"), origins)
         check.side_effect = [(b"same", ["a", "b"], digest) for digest in ("left", "right")]
-        claim = qualify.reader_claims(Path("inputs"), Path("proofs"), origins)
+        claim = compare_targets.reader_claims(Path("inputs"), Path("proofs"), origins)
         self.assertIs(claim["reviewed"], False)
         self.assertEqual(claim["reports_sha256"], {"x86_64": "left", "aarch64": "right"})
 
@@ -153,13 +191,13 @@ class ProofClaimTests(unittest.TestCase):
             if kind != "entries":
                 digest = hashlib.sha256((root / "results.json").read_bytes()).hexdigest()
                 report.update(architecture=arch, report_sha256=digest)
-            (directory / "results.json").write_bytes(qualify.canonical(report))
+            (directory / "results.json").write_bytes(receipt.encoded(report))
         return parent["provenance"]
 
     def test_proof_archive_binding(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         proofs = root / "proofs"
-        origins = {arch: self.archive(arch, proofs / arch) for arch in provenance.RUNNERS}
+        origins = {arch: self.archive(arch, proofs / arch) for arch in receipt.MACHINES}
         # The comparison suite exercises reconstruction of the PE and Core terms.
         for name in ("check_bindings", "check_statuses", "check_entries", "check_controls", "check_core"):
             self.enterContext(patch.object(compare_targets, name))
@@ -168,7 +206,7 @@ class ProofClaimTests(unittest.TestCase):
             (proofs / arch / "pair.status").touch()
 
         def claims():
-            return qualify.proof_claims(root / "inputs", proofs, origins)
+            return compare_targets.proof_claims(root / "inputs", proofs, origins)
 
         with patch.dict(release_bundle.COUNTS, pair=19), self.assertRaisesRegex(ValueError, "inventory"):
             claims()
@@ -194,7 +232,7 @@ class ProofClaimTests(unittest.TestCase):
         report = json.loads(raw)
         for field, value in (("contract_theorems", {"pair": "pair_core"}), ("report_sha256", "0" * 64),
                              ("extra_theorems", {})):
-            path.write_bytes(qualify.canonical(dict(report, **{field: value})))
+            path.write_bytes(receipt.encoded(dict(report, **{field: value})))
             with self.subTest(field=field), self.assertRaises(ValueError):
                 claims()
         path.write_bytes(raw[:-1] + b',"contract_theorems":{}}')

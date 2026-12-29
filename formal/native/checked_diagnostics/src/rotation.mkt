@@ -1,0 +1,172 @@
+// Both widths have the same five executable sites. Establish their
+// operands and order before calling any retained function pointer.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_string::encode;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::decimal::digits;
+
+fn matches(doc: &[u8], p: usize, text: &[u8]) -> Option<()> uses alloc {
+    let value = encoded(&doc,p)?;
+    let sorted = std::json_order::sorted_utf8(&value)?;
+    if !equal(&sorted,&text) { return None; }
+    Some(())
+}
+
+fn rotate(core: &[u8], f: usize, width: u64, local: &[u8]) -> Option<usize> uses alloc {
+    let ty = field(&core,f,b"ret");
+    matches(&core,ty,&local)?;
+    matches(&core,field(&core,f,b"params"),b"[{\"local\":0,\"mode\":\"Value\"},{\"local\":1,\"mode\":\"Value\"}]")?;
+    let locals = field(&core,f,b"locals");
+    let body = field(&core,f,b"body");
+    if count(&core,locals)? != 6 || count(&core,body)? != 5 { return None; }
+    for i in 0usize..6 {
+        let carrier = field(&core,item(&core,locals,i),b"ty");
+        if i == 1 || i == 3 { matches(&core,carrier,b"{\"Int\":\"U32\"}")?; }
+        else { matches(&core,carrier,&local)?; }
+    }
+    let size = digits(width)?;
+    let sub = std::template::render_one(b"{\"Let\":{\"dst\":3,\"rv\":{\"Binary\":{\"lhs\":{\"Const\":{\"Int\":{\"ty\":\"U32\",\"value\":\"@0@\"}}},\"op\":\"Sub\",\"rhs\":{\"Copy\":1}}}}}",&size)?;
+    matches(&core,field(&core,item(&core,body,0),b"kind"),
+        b"{\"Let\":{\"dst\":2,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":0},\"op\":\"Shr\",\"rhs\":{\"Copy\":1}}}}}")?;
+    matches(&core,field(&core,item(&core,body,1),b"kind"),&sub)?;
+    matches(&core,field(&core,item(&core,body,2),b"kind"),
+        b"{\"Let\":{\"dst\":4,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":0},\"op\":\"ShlWrap\",\"rhs\":{\"Copy\":3}}}}}")?;
+    matches(&core,field(&core,item(&core,body,3),b"kind"),
+        b"{\"Let\":{\"dst\":5,\"rv\":{\"Binary\":{\"lhs\":{\"Copy\":2},\"op\":\"BitOr\",\"rhs\":{\"Copy\":4}}}}}")?;
+    matches(&core,field(&core,item(&core,body,4),b"kind"),b"{\"Return\":{\"value\":{\"Copy\":5}}}")?;
+    Some(body)
+}
+
+fn read(dir: &[u8], tag: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let leaf = concat(&tag,&suffix)?;
+    let path = match std::path::join(&dir,&leaf) {
+        Ok(file) => file,
+        Err(_) => { return None; },
+    };
+    match std::file_snapshot::read(&path,65536) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn diagnostic(report: &[u8], site: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&report,field(&report,0,b"blocks"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let id = string(&report,field(&report,row,b"site"))?;
+        if !equal(&id,&site) { continue; }
+        if unsigned(&report,field(&report,row,b"status"))? != 104 { return None; }
+        let message = string(&report,field(&report,row,b"message"))?;
+        return concat(&message,b"\n");
+    }
+    None
+}
+
+fn observed(out: &mut Writer, dir: &[u8], tag: &[u8], report: &[u8], name: &[u8], width: u64,
+            n: u64, site: &[u8]) -> Option<()> uses alloc,fs {
+    let status = read(&dir,&tag,b".status")?;
+    let a = read(&dir,&tag,b".out")?;
+    let b = read(&dir,&tag,b".err")?;
+    if n == 1 {
+        if !equal(&status,b"0") || b.len() != 0 { return None; }
+        if width == 32 {
+            if !equal(&a,b"3221225472\n") { return None; }
+        } else if !equal(&a,b"13835058055282163712\n") { return None; }
+    } else {
+        let message = diagnostic(&report,&site)?;
+        if !equal(&status,b"104") || !equal(&message,&b) || a.len() != 0 { return None; }
+    }
+    if !equal(&tag,b"0") { put(&mut out,b","); }
+    let label = encode(&name)?;
+    let err = encode(&b)?;
+    put(&mut out,b"{\"function\":");
+    put(&mut out,&label);
+    put(&mut out,b",\"count\":");
+    number(&mut out,n);
+    put(&mut out,b",\"site\":");
+    if n == 1 { put(&mut out,b"null"); }
+    else {
+        let id = encode(&site)?;
+        put(&mut out,&id);
+    }
+    put(&mut out,b",\"status\":");
+    put(&mut out,&status);
+    put(&mut out,b",\"stderr\":");
+    put(&mut out,&err);
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn probes(core: &[u8], report: &[u8], dir: &[u8], check: bool) -> Option<Vec<u8>> {
+    if core.len() == 0 || report.len() == 0 { return None; }
+    matches(&report,field(&report,0,b"fault_selection_all_u32_counts"),
+            b"[\"sha2::rotate_right\",\"sha512::rotate_right\"]")?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let mut out = writer();
+    let mut serial = 0u64;
+    let mut lower = false;
+    let mut upper = false;
+    if check { put(&mut out,b"["); }
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let f = fns[i];
+        let p = field(&core,f,b"name");
+        let method = string(&core,field(&core,p,b"name"))?;
+        if !equal(&method,b"rotate_right") { continue; }
+        let owner = string(&core,field(&core,p,b"module"))?;
+        let name = concat(&owner,b"::rotate_right")?;
+        let mut width = 32u64;
+        let mut body = 0usize;
+        if equal(&owner,b"sha2") {
+            if lower { return None; }
+            lower = true;
+            body = rotate(&core,f,32,b"{\"Int\":\"U32\"}")?;
+        } else if equal(&owner,b"sha512") {
+            if upper { return None; }
+            upper = true;
+            width = 64;
+            body = rotate(&core,f,64,b"{\"Int\":\"U64\"}")?;
+        } else { continue; }
+        for trial in 0usize..3 {
+            let tag = digits(serial)?;
+            let n = if trial == 0 { 1u64 } else if trial == 1 { width } else { 0u64 };
+            let pos = if trial == 2 { 2usize } else { 0usize };
+            let idx = unsigned(&core,field(&core,item(&core,body,pos),b"site"))?;
+            let numeral = digits(idx)?;
+            let site = std::template::render_two(b"@0@#s@1@.shift.1",&name,&numeral)?;
+            if check {
+                let accepted = observed(&mut out,&dir,&tag,&report,&name,width,n,&site);
+                accepted?;
+            } else {
+                put(&mut out,&tag);
+                put(&mut out,b" ");
+                number(&mut out,i as u64);
+                put(&mut out,b" ");
+                number(&mut out,width);
+                put(&mut out,b" ");
+                number(&mut out,n);
+                put(&mut out,b" ");
+                number(&mut out,fns.len() as u64);
+                put(&mut out,b"\n");
+            }
+            if serial >= 6 { return None; }
+            serial += 1;
+        }
+    }
+    if !lower || !upper || serial != 6 { return None; }
+    if check { put(&mut out,b"]"); }
+    finish(out)
+}

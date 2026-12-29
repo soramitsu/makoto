@@ -1,0 +1,248 @@
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::append;
+use std::json::field;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::store64;
+use std::source_text::balanced_apply;
+
+// The Lean evaluation proposes prefixes that need another read. Build all
+// child proofs before their parents, sorting equal depths by byte value.
+fn path_index(d: &[u8], bound: u64, duplicate: &mut bool) -> Option<Pool> uses alloc {
+    let offsets = array_offsets(&d, field(&d, 0, b"paths"))?;
+    let mut keys: Vec<Key> = vec_new();
+    let mut text: Vec<u8> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let bytes = array_offsets(&d, offsets[i])?;
+        if bytes.len() as u64 >= bound { return None; }
+        // Big-endian complement of the length puts longer keys first.
+        let mut depth = [0u8; 8];
+        let written = store64(&mut depth, 0, u64::MAX - bytes.len() as u64);
+        if !written { return None; }
+        let mut row = writer();
+        for j in 0usize..8 {
+            if j >= 8 { return None; }
+            put(&mut row, &depth[7-j..8-j]);
+        }
+        for j in 0usize..bytes.len() {
+            if j >= bytes.len() { return None; }
+            let value = unsigned(&d, bytes[j])?;
+            if value > 255 { return None; }
+            let byte = [value as u8];
+            put(&mut row, &byte);
+        }
+        let raw = finish(row)?;
+        let a = text.len();
+        let done = append(&mut text, &raw);
+        if !done { return None; }
+        let room = vec_try_reserve(&mut keys, 1);
+        if !room { return None; }
+        vec_push(&mut keys, Key { start: a, end: text.len(), value: i });
+    }
+    let unique = sort_unique(&text, &mut keys);
+    if !unique { duplicate = true; return None; }
+    let mut paths = pool();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let start = keys[i].start;
+        let stop = keys[i].end;
+        if stop > text.len() || start > stop || stop-start < 8 { return None; }
+        let id = intern(&mut paths, &text[start+8..stop])?;
+        if id != i { return None; }
+    }
+    for i in 0usize..size(&paths) {
+        let xs = entry(&paths, i)?;
+        if xs.len() != 0 {
+            match locate(&paths, &xs[0..xs.len()-1]) {
+                None => { duplicate = true; return None; },
+                Some(_) => {},
+            }
+        }
+    }
+    Some(paths)
+}
+
+fn index(out: &mut Writer, n: usize) uses alloc {
+    number(&mut out, n as u64);
+}
+
+fn tape(xs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..xs.len() {
+        if i >= xs.len() { return None; }
+        if i != 0 { put(&mut out, b", "); }
+        number(&mut out, xs[i] as u64);
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn scope(out: &mut Writer, prefix: &[u8], base: usize, count: usize) uses alloc {
+    put(&mut out, b"Range source program bound ");
+    put(&mut out, &prefix);
+    put(&mut out, b" ");
+    index(&mut out, base);
+    put(&mut out, b" ");
+    index(&mut out, count);
+}
+
+struct Modules {
+    prelude: Vec<u8>, parts: Writer, imports: Writer, body: Writer, next: usize
+}
+
+fn batch(m: &mut Modules, prefix: &[u8], base: usize, count: usize) -> Option<Vec<u8>> uses alloc {
+    let mut name = writer();
+    put(&mut name, b"batch");
+    index(&mut name, m.next);
+    let title = finish(name)?;
+    let mut src = writer();
+    put(&mut src, b"import ReaderInput\n");
+    put(&mut src, &m.prelude);
+    put(&mut src, b"\ntheorem ");
+    put(&mut src, &title);
+    put(&mut src, b" : ");
+    scope(&mut src, &prefix, base, count);
+    put(&mut src, b" := by\n  apply leaves\n  decide +kernel\n#print axioms ");
+    put(&mut src, &title);
+    put(&mut src, b"\n");
+    let source = finish(src)?;
+    let quoted = encode(&source)?;
+    if m.next != 0 { put(&mut m.parts, b","); }
+    put(&mut m.parts, b"\"");
+    put(&mut m.parts, &title);
+    put(&mut m.parts, b"\":");
+    put(&mut m.parts, &quoted);
+    put(&mut m.imports, b"import Batch");
+    index(&mut m.imports, m.next);
+    put(&mut m.imports, b"\n");
+    if m.next == usize::MAX { return None; }
+    m.next += 1;
+    Some(title)
+}
+
+fn single(prefix: &[u8], i: usize, child: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"(show ");
+    scope(&mut out, &prefix, i, 1);
+    put(&mut out, b" from single (i := ");
+    index(&mut out, i);
+    put(&mut out, b") node");
+    index(&mut out, child);
+    put(&mut out, b")");
+    finish(out)
+}
+
+fn term(terms: &mut Vec<Vec<u8>>, v: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut terms, 1);
+    if !room { return None; }
+    vec_push(&mut terms, v);
+    Some(())
+}
+
+// Every next byte belongs either to one singleton branch or to the
+// consecutive leaf interval that contains it. EOF has its own obligation.
+fn branch(m: &mut Modules, paths: &Pool, id: usize, width: usize) -> Option<()> uses alloc {
+    let mut key = entry(&paths, id)?;
+    let prefix = tape(&key)?;
+    let last = key.len();
+    let room = vec_try_reserve(&mut key, 1);
+    if !room { return None; }
+    vec_push(&mut key, 0);
+    let mut terms: Vec<Vec<u8>> = vec_new();
+    let mut start = 0usize;
+    for i in 0usize..256 {
+        if i >= 256 || start > i || last >= key.len() { return None; }
+        key[last] = i as u8;
+        match locate(&paths, &key) {
+            Some(child) => {
+                if child >= id { return None; }
+                if start < i {
+                    let leaf = batch(&mut m, &prefix, start, i-start)?;
+                    term(&mut terms, leaf)?;
+                }
+                let child_proof = single(&prefix, i, child)?;
+                term(&mut terms, child_proof)?;
+                start = i + 1;
+            },
+            None => {
+                if i+1-start == width || i == 255 {
+                    let leaf = batch(&mut m, &prefix, start, i+1-start)?;
+                    term(&mut terms, leaf)?;
+                    start = i + 1;
+                }
+            },
+        }
+    }
+    let joined = balanced_apply(&terms, b"Source.Reader.join")?;
+    put(&mut m.body, b"\nprivate theorem node");
+    index(&mut m.body, id);
+    put(&mut m.body, b" : Source.Reader.Covers source program bound ");
+    put(&mut m.body, &prefix);
+    put(&mut m.body, b" :=\n  branch (by decide +kernel) ");
+    put(&mut m.body, &joined);
+    put(&mut m.body, b"\n");
+    Some(())
+}
+
+fn proofs(paths: &Pool, prelude: Vec<u8>, width: usize) -> Option<Vec<u8>> uses alloc {
+    let mut m = Modules { prelude: prelude, parts: writer(), imports: writer(), body: writer(), next: 0 };
+    put(&mut m.imports, b"import ReaderInput\n");
+    let count = size(&paths);
+    for i in 0usize..count {
+        branch(&mut m, &paths, i, width)?;
+    }
+    put(&mut m.body, b"\ntheorem translation : Validated released program bound := by\n");
+    put(&mut m.body, b"  obtain ⟨_, _, encoded, decoded⟩ := projected\n");
+    put(&mut m.body, b"  exact validate encoded decoded ");
+    if count == 0 {
+        put(&mut m.body, b"(leaf (by decide +kernel))");
+    } else {
+        put(&mut m.body, b"node");
+        index(&mut m.body, count-1);
+    }
+    put(&mut m.body, b"\n#print axioms translation\n");
+    let parts = take(&mut m.parts)?;
+    let nodes = take(&mut m.body)?;
+    put(&mut m.imports, &m.prelude);
+    put(&mut m.imports, &nodes);
+    let source = take(&mut m.imports)?;
+    let conclusion = encode(&source)?;
+    let mut out = writer();
+    put(&mut out, b"{\"parts\":{");
+    put(&mut out, &parts);
+    put(&mut out, b"},\"proof\":");
+    put(&mut out, &conclusion);
+    put(&mut out, b"}");
+    finish(out)
+}
+
+pub fn generate(raw: &[u8]) -> Option<Vec<u8>> {
+    let d = compact(&raw)?;
+    let bound = unsigned(&d, field(&d, 0, b"bound"))?;
+    let mut duplicate = false;
+    let index = path_index(&d,bound,&mut duplicate);
+    if duplicate { eprint_bytes(b"duplicate or disconnected reader branch\n"); }
+    let paths = index?;
+    let head = std::bytes::copy(b"open Windows\nset_option maxRecDepth 100000\nset_option maxHeartbeats 80000000\nopen Windows.Source.Reader\n")?;
+    let doc = proofs(&paths,head,8)?;
+    if raw.len() == 0 || doc.len() < 2 { return None; }
+    Some(doc)
+}

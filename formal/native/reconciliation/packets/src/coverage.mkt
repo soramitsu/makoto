@@ -1,0 +1,577 @@
+use std::csv::field;
+use std::csv::Field;
+use std::csv::value;
+use std::csv::encode;
+use std::byte_index::Key;
+use std::byte_index::lookup;
+use std::byte_index::sort_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_fields::Span;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::json::item;
+use std::json::end;
+use std::json::member;
+use std::json_string::decode;
+
+fn add(a: u64, b: u64) -> Option<u64> {
+    let n = a as u128 + b as u128;
+    if n > 18446744073709551615 { return None; }
+    Some(n as u64)
+}
+
+fn cell(d: &[u8], start: usize, column: usize) -> Option<Field> {
+    let mut p = start;
+    for j in 0usize..column {
+        let f = field(&d, p)?;
+        if f.last { return None; }
+        p = f.next;
+    }
+    field(&d, p)
+}
+
+fn matches(d: &[u8], start: usize, column: usize, expected: &[u8]) -> bool
+    uses alloc
+{
+    match cell(&d, start, column) {
+        Some(f) => match value(&d, f) {
+            Some(s) => equal(&s, &expected),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+fn write_cell(out: &mut Writer, text: &[u8]) -> bool
+    uses alloc
+{
+    match encode(&text) {
+        Some(bytes) => { put(&mut out, &bytes); true },
+        None => false,
+    }
+}
+
+// Re-encode even the untouched cells. File equality includes quoting,
+// embedded newlines and the LF at the end of the last record.
+fn copy_row(out: &mut Writer, d: &[u8], start: usize, columns: usize, label: u8) -> Option<usize>
+    uses alloc
+{
+    let mut p = start;
+    for i in 0usize..columns {
+        let f = field(&d, p)?;
+        p = f.next;
+        if f.last != (i + 1 == columns) { return None; }
+        if i != 0 { put(&mut out, b","); }
+        if i == 0 && label != 0 {
+            if label == 1 { put(&mut out, b"float"); }
+            else { put(&mut out, b"concrete"); }
+        } else {
+            let text = value(&d, f)?;
+            let ok = write_cell(&mut out, &text);
+            if !ok { return None; }
+        }
+    }
+    Some(p)
+}
+
+pub fn integrated(csv: &[u8]) -> Option<Vec<u8>> {
+    if csv.len() == 0 { return None; }
+    let mut out = writer();
+    let mut pos = 0usize;
+    let mut found = false;
+    let mut remaining = 0u64;
+    let mut sites = 0u64;
+    for i in 0usize..2574 {
+        let projection = i != 0 && matches(&csv, pos, 0, b"projection only");
+        let target = i != 0 && matches(&csv, pos, 3, b"zexecute_aarch64_instrs_float_convert_int");
+        if target {
+            if found || !projection || !matches(&csv, pos, 4, b"14") || !matches(&csv, pos, 5, b"56")
+                || !matches(&csv, pos, 6, b"448") || !matches(&csv, pos, 7, b"448") { return None; }
+            found = true;
+        } else if projection {
+            remaining = add(remaining, 1)?;
+            let f = cell(&csv, pos, 5)?;
+            let calls = value(&csv, f)?;
+            sites = add(sites, parse_u64(&calls)?)?;
+        }
+        let next = copy_row(&mut out, &csv, pos, 13, if target { 1u8 } else { 0u8 });
+        pos = next?;
+        put(&mut out, b"\n");
+    }
+    if pos != csv.len() || !found || remaining != 2090 || sites != 8802 { return None; }
+    finish(out)
+}
+
+fn index(csv: &[u8], columns: usize, key: usize) -> Option<Vec<Key>>
+    uses alloc
+{
+    let mut keys: Vec<Key> = vec_new();
+    let mut pos = 0usize;
+    for i in 0usize..2574 {
+        let f = cell(&csv, pos, key)?;
+        if i > 0 {
+            let ok = vec_try_reserve(&mut keys, 1);
+            if !ok { return None; }
+            vec_push(&mut keys, Key { start: f.start, end: f.end, value: i - 1 });
+        }
+        if columns == 0 { return None; }
+        let last = cell(&csv, pos, columns - 1)?;
+        if !last.last { return None; }
+        pos = last.next;
+    }
+    let unique = sort_unique(&csv, &mut keys);
+    if !unique || pos != csv.len() { return None; }
+    Some(keys)
+}
+
+fn token(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    decode(&d[p..q])
+}
+
+fn numeric(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    parse_u64(&d[p..q])
+}
+
+struct Trial {
+    projection: bool,
+    family: u8,
+    first: usize,
+    second: usize,
+    helper: u64,
+    primary: Span,
+    secondary: Span,
+    steps: u64,
+    calls: u64,
+}
+
+fn trials(csv: &[u8]) -> Option<Vec<Trial>>
+    uses alloc
+{
+    let mut rows: Vec<Trial> = vec_new();
+    let head = cell(&csv, 0, 12)?;
+    let mut p = head.next;
+    for i in 0usize..2573 {
+        let last = cell(&csv, p, 12)?;
+        let projection = matches(&csv, p, 0, b"projection only");
+        let ok = vec_try_reserve(&mut rows, 1);
+        if !ok { return None; }
+        vec_push(&mut rows, Trial {
+            projection: projection, family: 0, first: 0, second: 0, helper: 0,
+            primary: Span { start: 0, end: 0, next: 0 },
+            secondary: Span { start: 0, end: 0, next: 0 }, steps: 0, calls: 0,
+        });
+        p = last.next;
+    }
+    Some(rows)
+}
+
+fn classify(csv: &[u8], keys: &[Key], rows: &mut [Trial], data: &[u8], family: u8, expected: u64) -> bool
+    uses alloc
+{
+    let result_count = families(&csv, &keys, &mut rows, &data, family);
+    match result_count {
+        Some(n) => n == expected,
+        None => false,
+    }
+}
+
+fn families(csv: &[u8], keys: &[Key], rows: &mut [Trial], d: &[u8], family: u8) -> Option<u64>
+    uses alloc
+{
+    if d.len() < 2 || (d[0] != 123 && d[0] != 91) { return None; }
+    let mut pos = 1usize;
+    let mut count = 0u64;
+    while pos < d.len()
+        decreases d.len() - pos
+    {
+        if d[pos] == 93 || d[pos] == 125 { return Some(count); }
+        let name = token(&d, pos)?;
+        let j = lookup(&csv, &keys, &name)?;
+        if j >= rows.len() || !rows[j].projection { return None; }
+        if rows[j].family == 0 {
+            rows[j].family = family;
+            count = add(count, 1)?;
+        } else if rows[j].family != family { return None; }
+        if d[0] == 123 {
+            let m = member(&d, pos)?;
+            pos = m.next;
+        } else {
+            let q = end(&d, pos);
+            if q <= pos || q >= d.len() { return None; }
+            if d[q] == 93 { return Some(count); }
+            pos = q + 1;
+        }
+    }
+    None
+}
+
+fn observations(csv: &[u8], keys: &[Key], rows: &mut [Trial], d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    if d.len() < 2 || d[0] != 91 { return None; }
+    let mut p = 1usize;
+    for i in 0usize..4180 {
+        let name = token(&d, item(&d, p, 0))?;
+        let j = lookup(&csv, &keys, &name)?;
+        let mode = numeric(&d, item(&d, p, 1))?;
+        let calls = numeric(&d, item(&d, p, 3))?;
+        if j >= rows.len() || !rows[j].projection { return None; }
+        rows[j].helper = add(rows[j].helper, calls)?;
+        if mode == 0 && rows[j].first == 0 {
+            rows[j].first = p;
+        } else if mode == 1 && rows[j].second == 0 {
+            rows[j].second = p;
+        } else { return None; }
+        let q = end(&d, p);
+        if q >= d.len() || (d[q] == 93) != (i == 4179) { return None; }
+        p = q + 1;
+    }
+    Some(p == d.len())
+}
+
+fn integer(d: &[u8], s: &Span) -> Option<u64> {
+    if s.end <= s.start || s.end > d.len() { return None; }
+    parse_u64(&d[s.start..s.end])
+}
+
+fn six(d: &[u8], i: usize) -> Option<Span>
+    ensures match result { Some(s) => s.start < s.end && s.end <= d.len(), None => true, }
+{
+    let a = word(&d, 0)?;
+    if integer(&d, &a)? != i as u64 { return None; }
+    let b = word(&d, a.next)?;
+    let c = word(&d, b.next)?;
+    let x = word(&d, c.next)?;
+    let y = word(&d, x.next)?;
+    let tag = word(&d, y.next)?;
+    match word(&d, tag.next) { Some(_) => { return None; }, None => {}, }
+    Some(tag)
+}
+
+fn trailing(log: &[u8], p: usize, count: usize) -> bool {
+    let mut start = p;
+    for i in 0usize..count {
+        match line(&log, start) {
+            Some(s) => { start = s.next; },
+            None => { return false; },
+        }
+    }
+    start == log.len()
+}
+
+// The independent logs are in symbol order, twice, whereas the output
+// retains the order of the earlier CSV. The replay has six extra controls.
+fn independent(keys: &[Key], rows: &mut [Trial], cases: &[u8], log: &[u8], replay: bool) -> Option<bool>
+    uses alloc
+{
+    let mut p = 0usize;
+    let mut ordinal = 0usize;
+    for mode in 0usize..2 {
+        for k in 0usize..keys.len() {
+            let j = keys[k].value;
+            if j >= rows.len() { return None; }
+            if rows[j].projection != replay { continue; }
+            let s = line(&log, p)?;
+            let tag = six(&log[s.start..s.end], ordinal)?;
+            let a = word(&log, p)?;
+            let b = word(&log, a.next)?;
+            let c = word(&log, b.next)?;
+            let start = s.start + tag.start;
+            let stop = s.start + tag.end;
+            if stop <= start || stop > log.len() { return None; }
+            if replay {
+                let q = if mode == 0 { rows[j].first } else { rows[j].second };
+                if q == 0 { return None; }
+                let expected = token(&cases, item(&cases, q, 6))?;
+                if !equal(&expected, &log[start..stop]) { return None; }
+            }
+            let result_tag = Span { start: start, end: stop, next: stop };
+            if mode == 0 { rows[j].primary = result_tag; }
+            else { rows[j].secondary = result_tag; }
+            rows[j].steps = add(rows[j].steps, integer(&log, &b)?)?;
+            rows[j].calls = add(rows[j].calls, integer(&log, &c)?)?;
+            p = s.next;
+            if ordinal >= 5146 { return None; }
+            ordinal += 1;
+        }
+    }
+    Some(trailing(&log, p, if replay { 6usize } else { 0usize }))
+}
+
+fn outcome(out: &mut Writer, data: &[u8], f: &Span) -> bool
+    uses alloc
+{
+    if f.start >= f.end || f.end > data.len() { return false; }
+    put(&mut out, b",");
+    write_cell(&mut out, &data[f.start..f.end])
+}
+
+fn count(out: &mut Writer, n: u64)
+    uses alloc
+{
+    put(&mut out, b",");
+    number(&mut out, n);
+}
+
+pub fn concrete(csv: &[u8], scalar: &[u8], vector: &[u8], cases: &[u8], replay: &[u8], supplement: &[u8]) -> Option<Vec<u8>> {
+    if csv.len() == 0 { return None; }
+    let keys = index(&csv, 13, 3)?;
+    let mut rows = trials(&csv)?;
+    let integers = classify(&csv, &keys, &mut rows, &scalar, 1, 127);
+    let vectors = classify(&csv, &keys, &mut rows, &vector, 2, 174);
+    let seen = observations(&csv, &keys, &mut rows, &cases);
+    if !integers || !vectors || !seen? { return None; }
+    let a = independent(&keys, &mut rows, &cases, &replay, true);
+    let b = independent(&keys, &mut rows, &cases, &supplement, false);
+    if !a? || !b? { return None; }
+    let mut out = writer();
+    let head = copy_row(&mut out, &csv, 0, 13, 0);
+    let mut pos = head?;
+    put(&mut out, b",supplement,primary_outcome,secondary_outcome,helper_replay_calls,independent_steps,independent_calls\n");
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        let projection = rows[j].projection;
+        let next = copy_row(&mut out, &csv, pos, 13, if projection { 2u8 } else { 0u8 });
+        pos = next?;
+        put(&mut out, b",");
+        if rows[j].family == 1 { put(&mut out, b"integer"); }
+        if rows[j].family == 2 { put(&mut out, b"vector"); }
+        let first = if projection {
+            let ok = outcome(&mut out, &replay, &rows[j].primary); ok
+        } else {
+            let ok = outcome(&mut out, &supplement, &rows[j].primary); ok
+        };
+        let second = if projection {
+            let ok = outcome(&mut out, &replay, &rows[j].secondary); ok
+        } else {
+            let ok = outcome(&mut out, &supplement, &rows[j].secondary); ok
+        };
+        if !first || !second { return None; }
+        put(&mut out, b",");
+        if projection { number(&mut out, rows[j].helper); }
+        count(&mut out, rows[j].steps);
+        count(&mut out, rows[j].calls);
+        put(&mut out, b"\n");
+    }
+    finish(out)
+}
+
+struct Event {
+    write: bool,
+    address: u64,
+    data: u64,
+}
+
+fn events(d: &[u8]) -> Option<Vec<Event>>
+    uses alloc
+{
+    let id = word(&d, 0)?;
+    let n = word(&d, id.next)?;
+    let total = integer(&d, &n)?;
+    if total > d.len() as u64 { return None; }
+    let mut p = n.next;
+    let mut result_rows: Vec<Event> = vec_new();
+    for j in 0usize..total as usize {
+        let op = word(&d, p)?;
+        let a = word(&d, op.next)?;
+        let v = word(&d, a.next)?;
+        let write = equal(&d[op.start..op.end], b"W");
+        if !write && !equal(&d[op.start..op.end], b"R") { return None; }
+        let address = integer(&d, &a)?;
+        let data = integer(&d, &v)?;
+        let ok = vec_try_reserve(&mut result_rows, 1);
+        if !ok { return None; }
+        vec_push(&mut result_rows, Event { write: write, address: address, data: data });
+        p = v.next;
+    }
+    match word(&d, p) { Some(_) => None, None => Some(result_rows), }
+}
+
+// Compare operation and address, independently of values. A shortened
+// trace is permitted only for a zero read followed by a suppressed write
+// for each byte. Totals are checked per instruction, not just globally.
+fn suppressed(previous: &[u8], now: &[Event]) -> Option<u64>
+    uses alloc
+{
+    let prior = events(&previous)?;
+    let changed = prior.len() != now.len();
+    if changed && (now.len() == 0 || prior.len() as u128 != 2 * now.len() as u128) { return None; }
+    for i in 0usize..now.len() {
+        if i >= prior.len() || prior[i].write != now[i].write || prior[i].address != now[i].address {
+            return None;
+        }
+        if changed && (now[i].write || prior[i].data != 0) { return None; }
+    }
+    if !changed { return Some(0); }
+    if now.len() > prior.len() { return None; }
+    for i in now.len()..prior.len() {
+        if i >= prior.len() || !prior[i].write { return None; }
+    }
+    Some(now.len() as u64)
+}
+
+struct Bank {
+    start: usize,
+    calls: u64,
+    changed: u64,
+    steps: u64,
+    reads: u64,
+    writes: u64,
+    suppressed: u64,
+}
+
+fn banks_for(csv: &[u8]) -> Option<Vec<Bank>>
+    uses alloc
+{
+    let mut rows: Vec<Bank> = vec_new();
+    let head = cell(&csv, 0, 18)?;
+    let mut p = head.next;
+    for i in 0usize..2573 {
+        let last = cell(&csv, p, 18)?;
+        let ok = vec_try_reserve(&mut rows, 1);
+        if !ok { return None; }
+        vec_push(&mut rows, Bank {
+            start: p, calls: 0, changed: 0, steps: 0, reads: 0, writes: 0, suppressed: 0,
+        });
+        p = last.next;
+    }
+    Some(rows)
+}
+
+fn registers(bank: &[u8]) -> Option<u64> {
+    let mut p = 0usize;
+    let mut changes = 0u64;
+    while p < bank.len()
+        decreases bank.len() - p
+    {
+        let q = find(&bank, b" reg ", p);
+        if q == bank.len() { break; }
+        if q < p || bank.len() - q < 5 { return None; }
+        p = q + 5;
+        changes = add(changes, 1)?;
+    }
+    Some(changes)
+}
+
+fn observe(csv: &[u8], keys: &[Key], rows: &mut [Bank], i: usize, bank: &[u8], verdict: &[u8], ram: &[Event], omitted: u64) -> Option<bool>
+    uses alloc
+{
+    let num = word(&bank, 0)?;
+    let x = word(&bank, num.next)?;
+    let phase = word(&bank, x.next)?;
+    let name = word(&bank, phase.next)?;
+    let j = lookup(&csv, &keys, &bank[name.start..name.end])?;
+    let v = word(&verdict, 0)?;
+    let steps = word(&verdict, v.next)?;
+    let tag = six(&verdict, i)?;
+    if j >= rows.len() { return None; }
+    if !equal(&bank[num.start..num.end], &verdict[v.start..v.end]) { return None; }
+    let paired = i >= 5146 && i % 2 == 1;
+    if integer(&bank, &phase)? != (if paired { 1u64 } else { 0u64 }) { return None; }
+    if i < 5146 {
+        let col = if rows[j].calls == 0 { 14usize } else { 15usize };
+        if rows[j].calls >= 2 || tag.start > tag.end || tag.end > verdict.len() { return None; }
+        if !matches(&csv, rows[j].start, col, &verdict[tag.start..tag.end]) { return None; }
+    } else if rows[j].calls < 2 { return None; }
+    rows[j].steps = add(rows[j].steps, integer(&verdict, &steps)?)?;
+    rows[j].calls = add(rows[j].calls, 1)?;
+    rows[j].changed = add(rows[j].changed, registers(&bank)?)?;
+    rows[j].suppressed = add(rows[j].suppressed, omitted)?;
+    for k in 0usize..ram.len() {
+        if ram[k].write {
+            rows[j].writes = add(rows[j].writes, 1)?;
+        } else {
+            rows[j].reads = add(rows[j].reads, 1)?;
+        }
+    }
+    Some(true)
+}
+
+fn bank_table(csv: &[u8], rows: &[Bank], comparisons: u64) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    let head = copy_row(&mut out, &csv, 0, 19, 0);
+    let mut p = head?;
+    put(&mut out, b",full_bank_calls,paired_calls,full_bank_comparisons,changed_registers,full_bank_steps,ram_reads,ram_writes,single_writes_suppressed\n");
+    let mut small = 0u64;
+    let mut large = 0u64;
+    let mut total = 0u64;
+    for i in 0usize..rows.len() {
+        let next = copy_row(&mut out, &csv, p, 19, 0);
+        p = next?;
+        let calls = rows[i].calls;
+        if calls < 2 || calls > 16777216 { return None; }
+        let checks = 1391 * calls;
+        total = add(total, checks)?;
+        count(&mut out, calls);
+        count(&mut out, calls - 2);
+        count(&mut out, checks);
+        count(&mut out, rows[i].changed);
+        count(&mut out, rows[i].steps);
+        count(&mut out, rows[i].reads);
+        count(&mut out, rows[i].writes);
+        let n = rows[i].suppressed;
+        if n == 16 { small = add(small, 1)?; }
+        else if n == 32 { large = add(large, 1)?; }
+        else if n != 0 { return None; }
+        count(&mut out, n);
+        put(&mut out, b"\n");
+    }
+    if small != 1 || large != 2 || total != comparisons { return None; }
+    finish(out)
+}
+
+pub fn closure(csv: &[u8], comparisons: u64, banks: &[u8], memory: &[u8], verdicts: &[u8], replay: &[u8], supplement: &[u8]) -> Option<Vec<u8>> {
+    if csv.len() == 0 { return None; }
+    let keys = index(&csv, 19, 2)?;
+    let mut rows = banks_for(&csv)?;
+    let mut bp = 0usize;
+    let mut mp = 0usize;
+    let mut vp = 0usize;
+    let mut rp = 0usize;
+    let mut sp = 0usize;
+    let mut i = 0usize;
+    while bp < banks.len()
+        decreases banks.len() - bp
+    {
+        let bank = line(&banks, bp)?;
+        let mem = line(&memory, mp)?;
+        let v = line(&verdicts, vp)?;
+        let ram = events(&memory[mem.start..mem.end])?;
+        let mut omitted = 0u64;
+        if i < 5146 {
+            if rp < replay.len() {
+                let prior = line(&replay, rp)?;
+                omitted = suppressed(&replay[prior.start..prior.end], &ram)?;
+                rp = prior.next;
+            } else {
+                let prior = line(&supplement, sp)?;
+                omitted = suppressed(&supplement[prior.start..prior.end], &ram)?;
+                sp = prior.next;
+            }
+        }
+        let ok = observe(&csv, &keys, &mut rows, i, &banks[bank.start..bank.end], &verdicts[v.start..v.end], &ram, omitted);
+        if !ok? || i >= banks.len() { return None; }
+        i += 1;
+        bp = bank.next;
+        mp = mem.next;
+        vp = v.next;
+    }
+    if i < 5146 || rp != replay.len() || sp != supplement.len() || mp != memory.len()
+        || !trailing(&verdicts, vp, 8) { return None; }
+    bank_table(&csv, &rows, comparisons)
+}

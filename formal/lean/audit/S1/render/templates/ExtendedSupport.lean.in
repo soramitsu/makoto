@@ -1,0 +1,36 @@
+import FlowExtended
+namespace Makoto.S1.Bridge.EdgeCases
+
+theorem weaken {g : Goal} (hs : List Term) (sub : hs ⊆ g.hyps)
+    (valid : ∀ ρ, Holds hs ρ → g.claim.holds ρ) : g.valid :=
+  fun ρ _ hyps => valid ρ fun t h => hyps t (sub h)
+
+-- The procedure under test occupies slot five, immediately after the builtins.
+theorem zero {ds : Table} (ok : Correct (program ds))
+    (input : ((program ds).lookup 5).pre = fun s =>
+      ∃ xs, s = initial xs ∧ xs.length = 1 ∧ (∀ x ∈ xs, wf x) ∧ clauses s none [])
+    (output : ((program ds).lookup 5).post = fun s _ v =>
+      wf v ∧ clauses s (some v) [.binary .eq .result (.num 0)])
+    (x : Int) (range : wf x) :
+    let p := program ds
+    Terminates p (p.lookup 5).body (initial [x]) ∧
+    (∃ t g, Run p (p.lookup 5).body (initial [x]) t (.ret 0) g ∧ g) ∧
+    ∀ v, (∃ t g, Run p (p.lookup 5).body (initial [x]) t (.ret v) g) ↔ v = 0 := by
+  have ready : ((program ds).lookup 5).pre (initial [x]) := by
+    rw [input]
+    exact ⟨[x],rfl,rfl,by simpa using range,by simp [clauses]⟩
+  have value {t v} (postcond : ((program ds).lookup 5).post (initial [x]) t v) : v = 0 := by
+    rw [output] at postcond
+    simpa [eval,compute] using (postcond.2 _ List.mem_cons_self).2
+  obtain ⟨term,t,v,g,run,checked,postcond⟩ := ok.total _ _ ready (total _ _)
+  have returned := value postcond
+  subst v
+  refine ⟨term,⟨t,g,run,checked⟩,fun y => ⟨?_,?_⟩⟩
+  · rintro ⟨u,h,exec⟩
+    obtain ⟨w,same,spec⟩ := (ok.safe _ _ ready _ _ _ exec).2.resolve_left (by simp)
+    cases same
+    exact value spec
+  · rintro rfl
+    exact ⟨t,g,run⟩
+
+end Makoto.S1.Bridge.EdgeCases

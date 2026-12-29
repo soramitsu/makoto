@@ -152,7 +152,7 @@ with the bytes used in the first replay.
   --sail "$src/instrs64.sail" --snapshot "$snapshot" \
   --out "$work/generated" --sources-only
 cmp "$memory/memory-calls.json" "$work/generated/memory-calls.json"
-"$py" -OB "$d/memory_guards_tests.py" --archive "$bundle" \
+"$py" -OB "$d/memory_controls.py" --guards --archive "$bundle" \
   --sail "$src/instrs64.sail" --snapshot "$snapshot"
 ```
 
@@ -166,13 +166,17 @@ from the presence of matching source files. The recorded extension run
 used this mode with one worker and ran Lean and leanchecker afresh on
 all 14 new modules.
 
-For a quick [integrity check](memory_calls_tests.py) of the archived
-extension and reports, run the following without Lean. It exercises 12
+The [report checker](memory_reports/README.md) and
+[alignment controls](memory_guards/README.md) have portable fixtures.
+Use the Kamotsu built from this checkout. The final command reads the
+archived extension and reports without invoking Lean. It exercises 12
 failures involving altered programs, dependencies, cache entries and
 theorem reports.
 
 ```sh
-python3.12 -OB "$d/memory_calls_tests.py" --archive "$bundle" --memory "$memory"
+sh "$d/memory_reports/test.sh"
+sh "$d/memory_guards/test.sh"
+python3.12 -OB "$d/memory_calls.py" --controls --archive "$bundle" --memory "$memory"
 ```
 
 ## Changed inputs and limits
@@ -187,7 +191,7 @@ immediate address. Sixteen one-sided changes fail the symbolic checks,
 including a wrong UXTX type, wrong shift suffix, wrong alignment
 endpoint, stale reply and shifted byte loop.
 
-The separate [guard tests](memory_guards_tests.py) change the bodies
+The separate [guard tests](memory_guards/README.md) change the bodies
 in memory after source authentication. Six coordinated changes still
 pass pairwise comparison but fail the independent request checks.
 They alter privilege, tag checking, the SIMD hint, the syndrome,

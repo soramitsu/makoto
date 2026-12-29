@@ -14,6 +14,7 @@ inductive Record where
   | chachaSeal | chachaOpen | argon2id | blsSign | fileSnapshot | envGet | unixMs | sleepUntil
   | listen | localPort | accept | recv | send | shutdown | netClose | tlsClient | tlsAlpn | tlsServer
   | hardenProcess | fileStat | tlsServerNoClientAuth | tcpNodelay | unixConnect | pathStat | signalWait
+  | steadyNs
   deriving DecidableEq
 
 inductive Range where
@@ -47,7 +48,7 @@ def shape : Record → Shape
   | .fileSnapshot => ⟨some .fs,.fixed 64,.all⟩
   | .fileStat | .pathStat => ⟨some .fs,.fixed 64,.stat⟩
   | .sleep | .sleepUntil => ⟨some .time,.zero,.absent⟩
-  | .steadyMs => ⟨some .time,.nonnegative,.absent⟩
+  | .steadyMs | .steadyNs => ⟨some .time,.nonnegative,.absent⟩
   | .unixMs | .unixSeconds => ⟨some .time,.any,.absent⟩
   | .random => ⟨some .rand,.zero,.count⟩
   | .connect | .listen | .accept | .unixConnect => ⟨some .net,.positive,.absent⟩

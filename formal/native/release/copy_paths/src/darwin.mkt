@@ -1,0 +1,252 @@
+use std::bit_fields::relative;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::hex::decode;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::little_endian::load32;
+use std::statistics::sort_u64;
+
+const ZERO: usize = 0;
+const COPY: usize = 1;
+const MOVE: usize = 2;
+const SLICE: usize = 0;
+const FIELD: usize = 1;
+const SPAN: usize = 2;
+const TEXT: usize = 7;
+
+struct Site {
+    caller: usize,
+    callee: usize,
+    pc: u64,
+    target: u64,
+}
+
+fn caller(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == SLICE { return copy(b"payload::copy_bytes"); }
+    if i == FIELD { return copy(b"payload::finish_field"); }
+    if i == SPAN { return copy(b"payload::put_span"); }
+    if i == 3 { return copy(b"sha2::clear_tail"); }
+    if i == 4 { return copy(b"sha2::finalize"); }
+    if i == 5 { return copy(b"sha512::clear_tail"); }
+    if i == 6 { return copy(b"sha512::finalize"); }
+    if i == TEXT { return copy(b"text::write"); }
+    None
+}
+
+fn domain(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == SLICE { return copy(b"bounded output cursor and full source slice, disjoint transferred spans"); }
+    if i == FIELD { return copy(b"one writable payload, verified right-shift within capacity with 0 < shift < child length"); }
+    if i == SPAN { return copy(b"prefix capacity, disjoint writable output and readable byte slice"); }
+    if i == 3 { return copy(b"mutable block of 64 bytes, start below 64"); }
+    if i == 4 { return copy(b"private 160-byte frame, padding block at 32, every typed tag and counter residue"); }
+    if i == 5 { return copy(b"mutable block of 128 bytes, start below 128"); }
+    if i == 6 { return copy(b"private 272-byte frame, padding block at 64, every typed tag and counter residue"); }
+    if i == TEXT { return copy(b"prefix capacity, disjoint writable output and readable 65544-byte Text object with used ≤ 65535"); }
+    None
+}
+
+fn symbols(d: &[u8]) -> Option<Vec<[u64; 2]>> uses alloc {
+    let entries = array_offsets(&d, item(&d, 0, 0))?;
+    if entries.len() < 3 || entries.len() > 1024 { return None; }
+    let mut targets: Vec<[u64; 2]> = vec_new();
+    let mut last = 0u64;
+    for j in 0usize..entries.len() {
+        if j >= entries.len() { return None; }
+        let pos = entries[j];
+        if count(&d, pos)? != 2 { return None; }
+        let target = unsigned(&d, item(&d, pos, 0))?;
+        if target <= last || target % 4 != 0 { return None; }
+        let name = item(&d, pos, 1);
+        let id = if is_value(&d, name, b"\"_bzero\"") { ZERO }
+            else if is_value(&d, name, b"\"_memcpy\"") { COPY }
+            else if is_value(&d, name, b"\"_memmove\"") { MOVE }
+            else { return None; };
+        let room = vec_try_reserve(&mut targets, 1);
+        if !room { return None; }
+        vec_push(&mut targets, [target, id as u64]);
+        last = target;
+    }
+    Some(targets)
+}
+
+// Both B and BL can name an import. Only an unambiguous returning BL
+// has a matching ABI contract. Record calls in instruction order.
+fn scan(sites: &mut Vec<Site>, code: &[u8], base: u64, i: usize, targets: &[[u64; 2]]) -> Option<[usize; 3]> uses alloc {
+    if code.len() == 0 || code.len() > 8192 || code.len()%4 != 0 || base%4 != 0 { return None; }
+    let mut offsets = [usize::MAX; 3];
+    for j in 0usize..code.len()/4 {
+        if j >= 2048 || base > u64::MAX-8192 { return None; }
+        let pc = base + (4*j) as u64;
+        let w = load32(&code, 4*j);
+        if w >> 26 == 5 || w >> 26 == 37 {
+            let target = relative(pc, (w & 0x3ffffff) as u64, 26, 2)?;
+            for pos in 0usize..targets.len() {
+                if pos >= targets.len() { return None; }
+                if targets[pos][0] == target {
+                    let k = targets[pos][1] as usize;
+                    if k >= 3 { return None; }
+                    if w >> 26 != 37 || offsets[k] != usize::MAX { return None; }
+                    offsets[k] = 4*j;
+                    let ok = vec_try_reserve(&mut sites, 1);
+                    if !ok { return None; }
+                    vec_push(&mut sites, Site { caller: i, callee: k, pc: pc, target: target });
+                }
+            }
+        }
+    }
+    let sha = i >= 3 && i <= 6;
+    if (offsets[ZERO] != usize::MAX) != sha || (offsets[COPY] == usize::MAX) != sha ||
+       (offsets[MOVE] == usize::MAX) != sha { return None; }
+    Some(offsets)
+}
+
+fn reached(d: &[u8], pos: usize, offset: usize, limit: usize, step: usize) -> Option<bool> uses alloc {
+    let visits = array_offsets(&d, pos)?;
+    if visits.len() == 0 || visits.len() > limit || step == 0 { return None; }
+    let mut last = 0u64;
+    let mut found = false;
+    for i in 0usize..visits.len() {
+        if i >= visits.len() { return None; }
+        let pc = unsigned(&d, visits[i])?;
+        if pc >= limit as u64 || pc % (step as u64) != 0 || (i > 0 && pc <= last) { return None; }
+        found = found || pc == offset as u64;
+        last = pc;
+    }
+    Some(found)
+}
+
+fn hypotheses(out: &mut Writer, d: &[u8], extra: usize, i: usize, code: &[u8],
+              base: u64, offsets: &[usize; 3]) -> Option<()> uses alloc {
+    if i == SLICE {
+        // The copy interpreter indexes instructions. The field lift
+        // records byte offsets, including the overlapping memmove.
+        if count(&d, extra)? != 2 { return None; }
+        for p in 0usize..2 {
+            let row = item(&d, extra, p);
+            if reached(&d, row, offsets[COPY]/4, code.len()/4, 1)? != (p == 1) ||
+               reached(&d, row, offsets[MOVE]/4, code.len()/4, 1)? { return None; }
+        }
+    } else if i == FIELD {
+        if !reached(&d, extra, offsets[MOVE], code.len(), 4)? ||
+           reached(&d, extra, offsets[COPY], code.len(), 4)? { return None; }
+    } else if i == SPAN || i == TEXT {
+        if !is_value(&d, extra, b"null") { return None; }
+        // The admitted prefix preserves the count in X19. The Text
+        // byte store is the only permitted instruction reading W19 here.
+        let entry = if i == TEXT { 0x150usize } else { 0x13cusize };
+        if entry >= code.len() { return None; }
+        for j in 36usize..entry/4 {
+            if j >= 84 { return None; }
+            let w = load32(&code, j*4);
+            if w & 31 == 19 && w != 0x39000153 { return None; }
+        }
+        for p in 0usize..2 {
+            let candidate = bulk::lift(&code, i == TEXT, p == 1, offsets[COPY])?;
+            put(&mut out, &candidate.source);
+            put(&mut out, b"\n");
+        }
+    } else {
+        let width = if i < 5 { 64u64 } else { 128u64 };
+        let pc = offsets[ZERO] as u64;
+        if base > u64::MAX-pc { return None; }
+        let candidate = if i == 3 || i == 5 {
+            if unsigned(&d, extra)? != width { return None; }
+            padding::clear(&code, width, pc)?
+        } else {
+            padding::finalize(&d, extra, width, base + pc)?
+        };
+        put(&mut out, &candidate);
+        put(&mut out, b"\n");
+    }
+    Some(())
+}
+
+fn record(out: &mut Writer, s: &Site) -> Option<()> uses alloc {
+    let name = caller(s.caller)?;
+    let loan = domain(s.caller)?;
+    let reached = s.callee == ZERO || (s.callee == MOVE) == (s.caller == FIELD);
+    put(&mut out, b"{\"caller\":\"");
+    put(&mut out, &name);
+    put(&mut out, b"\",\"callee\":\"");
+    if s.callee == ZERO { put(&mut out, b"_bzero"); }
+    else if s.callee == COPY { put(&mut out, b"_memcpy"); }
+    else { put(&mut out, b"_memmove"); }
+    put(&mut out, b"\",\"pc\":");
+    number(&mut out, s.pc);
+    put(&mut out, b",\"target\":");
+    number(&mut out, s.target);
+    put(&mut out, b",\"status\":\"");
+    if reached { put(&mut out, b"reached"); }
+    else { put(&mut out, b"unreachable"); }
+    put(&mut out, b"\",\"domain\":\"");
+    put(&mut out, &loan);
+    put(&mut out, b"\"}");
+    Some(())
+}
+
+fn report(sites: &[Site]) -> Option<Vec<u8>> uses alloc {
+    if sites.len() != 12 { return None; }
+    let mut pcs = [0u64; 12];
+    for i in 0usize..12 { pcs[i] = sites[i].pc; }
+    sort_u64(&mut pcs);
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..12 {
+        if i != 0 {
+            if pcs[i] == pcs[i-1] { return None; }
+            put(&mut out, b",");
+        }
+        for j in 0usize..12 {
+            if sites[j].pc == pcs[i] { record(&mut out, &sites[j])?; }
+        }
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+pub fn memory(doc: &[u8], model: &[u8]) -> Option<Proof> {
+    if doc.len() == 0 || model.len() == 0 || count(&doc, 0)? != 2 { return None; }
+    let targets = symbols(&doc)?;
+    let rows = array_offsets(&doc, item(&doc, 0, 1))?;
+    if rows.len() != 8 { return None; }
+    let mut sites: Vec<Site> = vec_new();
+    let mut out = writer();
+    put(&mut out, &model);
+    put(&mut out, b"\n");
+    for i in 0usize..8 {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&doc, row)? != 4 { return None; }
+        let name = string(&doc, item(&doc, row, 0))?;
+        let expected = caller(i)?;
+        if !equal(&name, &expected) { return None; }
+        let base = unsigned(&doc, item(&doc, row, 1))?;
+        let body = string(&doc, item(&doc, row, 2))?;
+        let code = decode(&body)?;
+        let start = sites.len();
+        let calls = scan(&mut sites, &code, base, i, &targets)?;
+        hypotheses(&mut out, &doc, item(&doc, row, 3), i, &code, base, &calls)?;
+        if start > sites.len() { return None; }
+        for j in start..sites.len() {
+            if j >= sites.len() || sites[j].pc < base { return None; }
+            let off = (sites[j].pc - base) as usize;
+            let w = load32(&code, off);
+            put(&mut out, b"example : (");
+            number(&mut out, w as u64);
+            put(&mut out, b" : Nat) = 37*2^26+");
+            number(&mut out, (w & 0x3ffffff) as u64);
+            put(&mut out, b" := by decide +kernel\n");
+        }
+    }
+    Some(Proof { source: finish(out)?, report: report(&sites)? })
+}

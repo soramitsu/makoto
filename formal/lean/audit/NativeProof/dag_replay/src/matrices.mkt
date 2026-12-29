@@ -1,0 +1,118 @@
+use std::bytes::copy;
+use std::bytes::join;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+use std::decimal::digits;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use terms::add;
+
+fn array(parts: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let body = join(&parts,b", ")?;
+    render_one(b"[@0@]",&body)
+}
+
+fn numbers(d: &[u8], pos: usize, zero: bool) -> Option<Vec<u8>> uses alloc {
+    let indices = array_offsets(&d,pos)?;
+    if indices.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..indices.len() {
+        if i >= indices.len() { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        let n = unsigned(&d,indices[i])?;
+        number(&mut out,if zero { 0u64 } else { n });
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn rows(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let indices = array_offsets(&d,pos)?;
+    let mut rows_out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..indices.len() {
+        if i >= indices.len() { return None; }
+        let cells = terms::row(&d,indices[i])?;
+        let mut entries: Vec<Vec<u8>> = vec_new();
+        for j in 0usize..cells.len() {
+            if j >= cells.len() { return None; }
+            let n = std::signed_decimal::format_integer(cells[j])?;
+            add(&mut entries,n)?;
+        }
+        let row = array(&entries)?;
+        add(&mut rows_out,row)?;
+    }
+    array(&rows_out)
+}
+
+pub fn request(d: &[u8], index: usize) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let matrix = rows(&d,item(&d,field(&d,0,b"branches"),index))?;
+    let weights = numbers(&d,item(&d,field(&d,0,b"weights"),index),false)?;
+    render_two(b"{\"rows\":@0@,\"weights\":@1@}\n",&matrix,&weights)
+}
+
+fn matches(d: &[u8], call: usize, expected: &[u8]) -> bool {
+    std::json::is_value(&d,call,&expected)
+}
+
+pub fn accepted(d: &[u8], index: usize, expected: &[u8], entry: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let call = item(&d,field(&d,0,b"calls"),index);
+    if !matches(&d,call,&expected) { return None; }
+    let pos = item(&d,field(&d,0,b"branches"),index);
+    let selected = array_offsets(&d,pos)?;
+    let cols = unsigned(&d,field(&d,call,b"columns"))?;
+    if cols == 0 || cols > 65536 || selected.len() == 0 { return None; }
+    let mut xs: Vec<Vec<u8>> = vec_new();
+    let mut binders: Vec<Vec<u8>> = vec_new();
+    let mut facts: Vec<Vec<u8>> = vec_new();
+    let mut patterns: Vec<Vec<u8>> = vec_new();
+    let mut cases = writer();
+    let count = (cols-1) as usize;
+    for i in 0usize..count {
+        let n = digits(i as u64)?;
+        let name = render_one(b"v@0@",&n)?;
+        let binder = render_one(b"(@0@ : Int)",&name)?;
+        add(&mut xs,name)?;
+        add(&mut binders,binder)?;
+    }
+    for k in 0usize..selected.len() {
+        if k >= selected.len() { return None; }
+        let prop = terms::nonnegative(&d,selected[k],&xs)?;
+        let fact = render_one(b"(@0@)",&prop)?;
+        add(&mut facts,fact)?;
+        let rfl = copy(b"rfl")?;
+        add(&mut patterns,rfl)?;
+        if k != 0 { put(&mut cases,b"\n"); }
+        put(&mut cases,b"  \xc2\xb7 change ");
+        put(&mut cases,&prop);
+        put(&mut cases,b"\n    exact satisfied");
+        for j in 0usize..k { put(&mut cases,b".2"); }
+        if k+1 != selected.len() { put(&mut cases,b".1"); }
+    }
+    let params = [digits(index as u64)?, rows(&d,pos)?, numbers(&d,item(&d,field(&d,0,b"weights"),index),false)?,
+        numbers(&d,field(&d,call,b"cells"),false)?, numbers(&d,field(&d,call,b"weights"),false)?, digits(cols)?,
+        copy(&entry)?, join(&binders,b" ")?, join(&facts,b" \xe2\x88\xa7 ")?, array(&xs)?, join(&patterns,b" | ")?, finish(cases)?];
+    render(&template,&params)
+}
+
+pub fn wrong_weights(expected: &[u8], entry: &[u8]) -> Option<Vec<u8>> {
+    if expected.len() == 0 { return None; }
+    let mut flipped = copy(&expected)?;
+    let cells = field(&expected,0,b"cells");
+    let first = item(&expected,cells,0);
+    if first >= flipped.len() || (flipped[first] != 48 && flipped[first] != 49) { return None; }
+    flipped[first] = if flipped[first] == 48 { 49u8 } else { 48u8 };
+    if matches(&flipped,0,&expected) { return None; }
+    let columns = unsigned(&expected,field(&expected,0,b"columns"))?;
+    let params = [copy(&entry)?,numbers(&expected,cells,false)?,numbers(&expected,field(&expected,0,b"weights"),true)?,digits(columns)?];
+    render(b"example : observe actual 8192 @0@ [(.words @1@), (.words @2@), (.word @3@)] none = some (.flag true,none) := by decide +kernel\n",&params)
+}

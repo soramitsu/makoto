@@ -1,0 +1,49 @@
+mod audit;
+mod changes;
+mod model;
+mod reader;
+use audit::validate;
+use audit::difference;
+use changes::inputs;
+use changes::edits;
+use model::replay;
+use reader::reader_edits;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::file_snapshot::read;
+use std::json_text::compact;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"report") { return replay(0,b""); }
+    if equal(&mode,b"trace") {
+        let path = path_argument(2)?;
+        let data = match read(&path,201326592) { Ok(bytes) => bytes, Err(_) => { return None; }, };
+        return replay(1,&data);
+    }
+    let raw = read_argument(2,1048576)?;
+    if equal(&mode,b"reader") {
+        let log = read_argument(3,1048576)?;
+        let doc = compact(&raw)?;
+        return reader_edits(&doc,&log);
+    }
+    if equal(&mode,b"check") || equal(&mode,b"controls") {
+        return validate(&raw,equal(&mode,b"controls"));
+    }
+    if equal(&mode,b"difference") {
+        let other = read_argument(3,1048576)?;
+        return difference(&raw,&other);
+    }
+    if equal(&mode,b"sample") { return replay(2,&raw); }
+    if equal(&mode,b"edits") && raw.len() == 580 { return edits(&raw); }
+    if equal(&mode,b"inputs") {
+        let source = read_argument(3,1048576)?;
+        return inputs(&raw,&source);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

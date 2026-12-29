@@ -339,6 +339,7 @@ def audit(image, sail, proof, cadical=None, mutations=False):
     digest, code = selected(data)
     masks = isa_sail.audit(sail, code)
     model = Model()
+    changes = cross.control_words() if mutations else {}
     regions, rejected = {}, {}
     addresses = set()
     if cadical:
@@ -365,8 +366,8 @@ def audit(image, sail, proof, cadical=None, mutations=False):
                 receipts[label] = path_evidence.certify(problem, proof/label, cadical, 600)
                 pending.clear()
             totals.update(words=1, pcode=ops, local_paths=branches, ext=ext, unsat=1)
-            if mutations and (name, i) in cross.CONTROLS:
-                old, new, _ = cross.CONTROLS[name, i]
+            if (name, i) in changes:
+                old, new, _ = changes[name, i]
                 check(struct.unpack("<I", raw)[0] == old, "stale control")
                 try:
                     compare(model, struct.pack("<I", new), effect)
@@ -382,6 +383,39 @@ def audit(image, sail, proof, cadical=None, mutations=False):
                 pypcode=version("pypcode"), language=LANGUAGE, sla=SLA, pspec=PSPEC,
                 sail=masks, stop_pc=isa_runtime.STOP, solver=z.get_version_string(), certificates=receipts,
                 runtime_rejected=isa_runtime.controls(data) if mutations else {}, rejected=rejected)
+
+
+class Reader:
+    """Call SLEIGH and its circuit front end for the native checks."""
+
+    def __init__(self):
+        self.model = Model()
+        self.gates = Circuit()
+
+    def observe(self, command, *args):
+        if command == "arithmetic":
+            expr = arithmetic(args[0], [const(v, 8) for v in args[1:]], 8)
+            return z.simplify(expr).as_long()
+        if command == "bits":
+            x, y = (const(v, 8) for v in args)
+            return [self.gates.word(expr) for expr in (x < y, x > y, z.Xor(x == 1, y == 2),
+                                                        x*y, z.RepeatBitVec(4, x))]
+        if command == "effect":
+            word, edit = args
+            raw = struct.pack("<I", word)
+            op, = cross.decode(raw, 0x1000)
+            if edit:
+                if edit[0] == "reverse":
+                    op.memory.reverse()
+                elif edit[0] == "xor":
+                    op.changes[edit[1]] ^= 1 << edit[2]
+                elif edit[0] == "replace":
+                    op.changes[edit[1]] = const(edit[2])
+                else:
+                    raise ValueError("unknown instruction edit")
+            compare(self.model, raw, op)
+            return
+        raise ValueError("unknown SLEIGH request")
 
 
 if __name__ == "__main__":

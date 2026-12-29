@@ -1,0 +1,636 @@
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::json_string::encode;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+
+struct Buffer {
+    data: Vec<u8>,
+    ok: bool,
+}
+
+fn buffer() -> Buffer
+    uses alloc
+{
+    Buffer { data: vec_new(), ok: true }
+}
+
+fn put(out: &mut Buffer, text: &[u8])
+    uses alloc
+{
+    let done = append(&mut out.data, &text);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn number(out: &mut Buffer, n: u64)
+    uses alloc
+{
+    let done = append_decimal(&mut out.data, n);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn num(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    parse_u64(&d[p..q])
+}
+
+fn string(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    decode(&d[p..q])
+}
+
+fn finish(out: Buffer) -> Option<Vec<u8>> uses alloc {
+    let mut state = out;
+    if !state.ok {
+        return None;
+    }
+    let data = mem_replace(&mut state.data, vec_new());
+    Some(data)
+}
+
+fn template(d: &[u8], key: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    string(&d, field(&d, field(&d, 0, b"templates"), &key))
+}
+
+fn contains_name(d: &[u8], list: usize, name: &[u8]) -> bool
+    uses alloc
+{
+    for i in 0usize..256 {
+        let p = item(&d, list, i);
+        if p == d.len() {
+            return false;
+        }
+        match string(&d, p) {
+            Some(s) => {
+                if equal(&name, &s) {
+                    return true;
+                }
+            },
+            None => { return false; },
+        }
+    }
+    false
+}
+
+fn complete(d: &[u8], list: usize, output: &[u8]) -> Option<bool>
+    uses alloc
+{
+    for i in 0usize..256 {
+        let p = item(&d, list, i);
+        if p == d.len() {
+            return Some(true);
+        }
+        let name = string(&d, p)?;
+        if field(&output, 0, &name) == output.len() {
+            return None;
+        }
+    }
+    None
+}
+
+// The host supplies the two symbolic interpreters' terms separately.
+// Count memory binders only for the general scalar equivalence schema.
+fn equivalent(d: &[u8], row: usize, scalar: bool, rotation: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let t = field(&d, row, b"terms");
+    let mut count = num(&d, field(&d, t, b"vars"))?;
+    if scalar {
+        let extra = num(&d, field(&d, t, b"memories"))?;
+        if extra > 18446744073709551615u64 - count {
+            return None;
+        }
+        count += extra;
+    }
+    let args = string(&d, field(&d, t, b"args"))?;
+    let claim = string(&d, field(&d, t, b"claim"))?;
+    let shape = template(&d, b"equivalent")?;
+    let a = replace_unique(&shape, b"@ARGS@", &args)?;
+    let lean = replace_unique(&a, b"@CLAIM@", &claim)?;
+    let prop = encode(&lean)?;
+    let mut out = buffer();
+    put(&mut out, b"{\"kind\":\"Equivalent\",\"address\":");
+    number(&mut out, num(&d, field(&d, row, b"address"))?);
+    put(&mut out, b",\"binders\":");
+    number(&mut out, count);
+    put(&mut out, b",\"proposition\":");
+    put(&mut out, &prop);
+    if rotation < d.len() {
+        let width = num(&d, rotation)?;
+        if width != 32 && width != 64 {
+            return None;
+        }
+        put(&mut out, b",\"rotate_width\":");
+        number(&mut out, width);
+    }
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn unit_leaf(d: &[u8], row: usize, name: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let pc = num(&d, field(&d, row, b"address"))?;
+    let n = num(&d, field(&d, row, b"bytes"))?;
+    if n != 8 || !is_value(&d, field(&d, row, b"closed"), b"true") {
+        return None;
+    }
+    if equal(&name, b"_norito_generated_main") {
+        if pc != num(&d, field(&d, row, b"export"))? {
+            return None;
+        }
+    }
+    if equal(&name, b"main::main") {
+        if !is_value(&d, field(&d, row, b"entry"), b"true")
+            || !is_value(&d, field(&d, row, b"body"), b"[{\"Return\":{\"value\":null}}]")
+        {
+            return None;
+        }
+    }
+    let mut out = buffer();
+    put(&mut out, b"{\"kind\":\"Unit\",\"offset\":");
+    number(&mut out, num(&d, field(&d, row, b"offset"))?);
+    put(&mut out, b",\"address\":");
+    number(&mut out, pc);
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn scalars(d: &[u8], scalar: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let leaves = field(&d, 0, b"leaves");
+    let required = field(&d, 0, b"required");
+    let rotations = field(&d, 0, b"rotations");
+    let entries = field(&d, 0, b"entries");
+    if item(&d, required, 0) == d.len() || (scalar && item(&d, leaves, 0) == d.len()) {
+        return None;
+    }
+    let mut out = buffer();
+    put(&mut out, b"{");
+    for i in 0usize..4096 {
+        let row = item(&d, entries, i);
+        if row == d.len() {
+            break;
+        }
+        let name = string(&d, field(&d, row, b"name"))?;
+        let length = num(&d, field(&d, row, b"bytes"))?;
+        let unit = scalar && (contains_name(&d, leaves, &name)
+            || (is_value(&d, field(&d, row, b"closed"), b"true") && length == 8));
+        let rotation = field(&d, rotations, &name);
+        if !unit && !contains_name(&d, required, &name)
+            && !(scalar && rotation < d.len() && length == 8)
+        {
+            continue;
+        }
+        if field(&out.data, 0, &name) != out.data.len() {
+            return None;
+        }
+        let label = encode(&name)?;
+        let record = if unit {
+            unit_leaf(&d, row, &name)?
+        } else {
+            equivalent(&d, row, scalar, rotation)?
+        };
+        if out.data.len() > 1 {
+            put(&mut out, b",");
+        }
+        put(&mut out, &label);
+        put(&mut out, b":");
+        put(&mut out, &record);
+    }
+    if item(&d, entries, 4096) < d.len() {
+        return None;
+    }
+    put(&mut out, b"}");
+    let output = finish(out)?;
+    let all = complete(&d, required, &output)?;
+    if scalar {
+        let units = complete(&d, leaves, &output)?;
+        if !units {
+            return None;
+        }
+    }
+    if !all {
+        return None;
+    }
+    Some(output)
+}
+
+// Match a complete one-field Core operand. Accepting extra fields here
+// would allow a different copy or callee to masquerade as this one.
+fn operand(d: &[u8], at: usize, key: &[u8], value: u64) -> bool
+    uses alloc
+{
+    let mut expected = buffer();
+    put(&mut expected, &key);
+    number(&mut expected, value);
+    put(&mut expected, b"}");
+    expected.ok && is_value(&d, at, &expected.data)
+}
+
+fn layout(d: &[u8], row: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let body = field(&d, row, b"wrapper");
+    let tag = field(&d, item(&d, body, 0), b"Let");
+    let cmp = field(&d, item(&d, body, 1), b"Let");
+    let call = field(&d, item(&d, body, 2), b"Call");
+    let ret = field(&d, item(&d, body, 3), b"Return");
+    let variant = field(&d, field(&d, tag, b"rv"), b"Variant");
+    let index = num(&d, field(&d, variant, b"index"))?;
+    let test = field(&d, field(&d, cmp, b"rv"), b"Binary");
+    let op = field(&d, test, b"op");
+    let arg = item(&d, field(&d, call, b"args"), 2);
+    let callee = num(&d, field(&d, 0, b"target"))?;
+    let tag_id = num(&d, field(&d, tag, b"dst"))?;
+    let cmp_id = num(&d, field(&d, cmp, b"dst"))?;
+    let call_id = num(&d, field(&d, call, b"dst"))?;
+    let mut expected = buffer();
+    put(&mut expected, b"{\"Value\":{\"Copy\":");
+    number(&mut expected, cmp_id);
+    put(&mut expected, b"}}");
+    if index > 2 || item(&d, body, 4) < d.len()
+        || !operand(&d, field(&d, call, b"callee"), b"{\"Fn\":", callee)
+        || !operand(&d, field(&d, test, b"lhs"), b"{\"Copy\":", 2)
+        || !operand(&d, field(&d, test, b"rhs"), b"{\"Copy\":", tag_id)
+        || !expected.ok || !is_value(&d, arg, &expected.data)
+        || !operand(&d, field(&d, ret, b"value"), b"{\"Copy\":", call_id)
+    {
+        return None;
+    }
+    let mut out = buffer();
+    if is_value(&d, op, b"\"Eq\"") {
+        put(&mut out, b"layout.val == ");
+    } else if is_value(&d, op, b"\"Ne\"") {
+        put(&mut out, b"layout.val != ");
+    } else {
+        return None;
+    }
+    number(&mut out, index);
+    finish(out)
+}
+
+// Three layouts and three independent boolean inputs. The unit return
+// occupies the high 64 bits after the five low decision bits.
+fn decisions(d: &[u8], row: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let rows = field(&d, row, b"rows");
+    if item(&d, rows, 24) < d.len() {
+        return None;
+    }
+    let mut out = buffer();
+    put(&mut out, b"[");
+    for i in 0usize..24 {
+        let p = item(&d, rows, i);
+        let q = end(&d, p);
+        if p >= q || q > d.len() {
+            return None;
+        }
+        for j in p..q {
+            if d[j] < 48 || d[j] > 57 {
+                return None;
+            }
+        }
+        if i > 0 {
+            put(&mut out, b", ");
+        }
+        put(&mut out, &d[p..q]);
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn transfer(d: &[u8], name: &[u8], table: &[u8], mode: &[u8], length: &[u8], bridge: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let instruction = template(&d, b"span_native")?;
+    let native = replace_unique(&instruction, b"@TABLE@", &table)?;
+    let invocation = template(&d, b"span_source")?;
+    let a = replace_unique(&invocation, b"@MODE@", &mode)?;
+    let source = replace_unique(&a, b"@LENGTH@", &length)?;
+    let shape = template(&d, b"span_claim")?;
+    let b = replace_unique(&shape, b"@NATIVE@", &native)?;
+    let goal = replace_unique(&b, b"@SOURCE@", &source)?;
+    if !bridge {
+        return Some(goal);
+    }
+    let tactic = template(&d, b"span_transfer")?;
+    let script = replace_all(&tactic, b"\n", b"\n  ")?;
+    let thm = template(&d, b"span_theorem")?;
+    let c = replace_all(&thm, b"@NAME@", &name)?;
+    let e = replace_all(&c, b"@MODE@", &mode)?;
+    let f = replace_unique(&e, b"@NATIVE@", &native)?;
+    let g = replace_unique(&f, b"@SOURCE@", &source)?;
+    let h = replace_unique(&g, b"@GOAL@", &goal)?;
+    replace_unique(&h, b"@SCRIPT@", &script)
+}
+
+fn spans(d: &[u8], decision: bool, bridge: bool) -> Option<Vec<u8>>
+    uses alloc, io
+{
+    if !is_value(&d, field(&d, 0, b"update"), b"\"bb8d5acfe322da6c3a83a1334fa226d38ba6ba5e6f130e523118a282de6e5893\"") {
+        eprint_bytes(b"different signed cursor/failure/length update\n");
+        return None;
+    }
+    let entries = field(&d, 0, b"entries");
+    let mut out = buffer();
+    if !bridge {
+        put(&mut out, b"{");
+    }
+    for i in 0usize..2 {
+        let name = if i == 0 { b"field" } else { b"bytes" };
+        let row = field(&d, entries, &name);
+        let address = num(&d, field(&d, row, b"address"))?;
+        let mode = layout(&d, row)?;
+        let table = decisions(&d, row)?;
+        let length = string(&d, field(&d, row, b"length"))?;
+        if !equal(&length, b"true") && !equal(&length, b"false") {
+            return None;
+        }
+        let term = if decision {
+            let template_text = template(&d, b"span_decision")?;
+            let a = replace_unique(&template_text, b"@TABLE@", &table)?;
+            let b = replace_unique(&a, b"@LENGTH@", &length)?;
+            replace_unique(&b, b"@MODE@", &mode)?
+        } else {
+            transfer(&d, &name, &table, &mode, &length, bridge)?
+        };
+        if bridge {
+            if i != 0 {
+                put(&mut out, b"\n");
+            }
+            put(&mut out, &term);
+        } else {
+            if i != 0 {
+                put(&mut out, b",");
+            }
+            put(&mut out, b"\"encoder::write_");
+            put(&mut out, &name);
+            put(&mut out, b"\":{\"kind\":");
+            if decision {
+                put(&mut out, b"\"Span\"");
+            } else {
+                put(&mut out, b"\"SpanTransfer\"");
+            }
+            put(&mut out, b",\"address\":");
+            number(&mut out, address);
+            put(&mut out, b",\"proposition\":");
+            let quoted = encode(&term)?;
+            put(&mut out, &quoted);
+            put(&mut out, b"}");
+        }
+    }
+    if bridge {
+        let body = finish(out)?;
+        let base = template(&d, b"span_transfer_bridge")?;
+        return replace_unique(&base, b"ENTRY_THEOREMS", &body);
+    }
+    put(&mut out, b"}");
+    finish(out)
+}
+
+// Reconstruct the six epilogue instructions from linked words. Leave
+// shifts, source registers and both PC-relative targets visible to Lean.
+fn substitute(text: &[u8], marker: &[u8], n: u64) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut digits: Vec<u8> = vec_new();
+    let ok = append_decimal(&mut digits, n);
+    if !ok {
+        return None;
+    }
+    replace_all(&text, &marker, &digits)
+}
+
+fn guard_instruction(steps: &mut Buffer, valid: &mut Buffer, pc: u64, i: u64, word: u64) -> Option<bool>
+    uses alloc
+{
+    if i > 5 || pc > 18446744073709551591u64 || word > 4294967295 {
+        return None;
+    }
+    if i != 0 {
+        put(&mut steps, b"\n  ");
+    }
+    put(&mut steps, b"let w");
+    number(&mut steps, i);
+    put(&mut steps, b" : Nat := ");
+    number(&mut steps, word);
+    put(&mut steps, b"\n  ");
+    let at = pc + i * 4;
+    let mut value = buffer();
+    let mut checks = buffer();
+    if word & 0x9f000000 == 0x90000000 {
+        put(&mut checks, b"(w# &&& 0x9f000000 == 0x90000000) && ((w# % 32) < 31) && ");
+        put(&mut value, b"slide + BitVec.ofInt 64 (");
+        number(&mut value, at - at % 4096);
+        put(&mut value, b" + 4096*(sx (((w# >>> 29) % 4) + 4*((w# >>> 5)%2^19)) 21))");
+    } else if word & 0xffc00000 == 0xf9400000 {
+        put(&mut checks, b"(w# &&& 0xffc00000 == 0xf9400000) && ((w# % 32) < 31) && (((w# >>> 5) % 32) < 31) && ");
+        put(&mut value, b"mem (r# ((w# >>> 5) % 32) + BitVec.ofNat 64 (8*((w# >>> 10)%4096)))");
+    } else if word & 0xffe00c00 == 0xf8400000 {
+        put(&mut checks, b"(w# &&& 0xffe00c00 == 0xf8400000) && ((w# % 32) < 31) && (((w# >>> 5) % 32) < 31) && ");
+        put(&mut value, b"mem (r# ((w# >>> 5) % 32) + BitVec.ofInt 64 (sx ((w# >>> 12)%512) 9))");
+    } else if i == 4 {
+        put(&mut checks, b"(w4 &&& 0xffe0fc1f == 0xeb00001f) && (((w4 >>> 5) % 32) < 31) && (((w4 >>> 16)%32) < 31) && ");
+        put(&mut steps, b"let equal := r4 ((w4 >>> 5) % 32) == r4 ((w4 >>> 16)%32)");
+    } else if i == 5 {
+        put(&mut checks, b"(w5 &&& 0xff00001f == 0x54000001) && ");
+        put(&mut steps, b"let branch : Int := ");
+        number(&mut steps, at);
+        put(&mut steps, b" + 4*sx ((w5 >>> 5)%2^19) 19");
+    } else {
+        return None;
+    }
+    let tests = finish(checks)?;
+    let rule = substitute(&tests, b"#", i)?;
+    put(&mut valid, &rule);
+    let rhs = finish(value)?;
+    if rhs.len() > 0 {
+        let line = substitute(&rhs, b"#", i)?;
+        put(&mut steps, b"let r");
+        number(&mut steps, i + 1);
+        put(&mut steps, b" := put r");
+        number(&mut steps, i);
+        put(&mut steps, b" (w");
+        number(&mut steps, i);
+        put(&mut steps, b" % 32) (");
+        put(&mut steps, &line);
+        put(&mut steps, b")");
+    }
+    Some(true)
+}
+
+fn guard_claim(d: &[u8], row: usize, pc: u64, edit: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let raw = field(&d, row, b"words");
+    let failure = num(&d, field(&d, row, b"failure"))?;
+    let spill = num(&d, field(&d, row, b"spill"))?;
+    let terminal = num(&d, field(&d, 0, b"terminal"))?;
+    let slot = num(&d, field(&d, 0, b"slot"))?;
+    let mut call = num(&d, field(&d, row, b"call"))?;
+    if pc > 18446744073709551591u64 || call > 4294967295 || item(&d, raw, 6) < d.len() {
+        return None;
+    }
+    let mut steps = buffer();
+    let mut valid = buffer();
+    for i in 0usize..6 {
+        let mut word = num(&d, item(&d, raw, i))?;
+        if i == 4 && edit == 1 {
+            word = (word & 0xffe0ffff) | (((word >> 5) & 31) << 16);
+        }
+        if i == 5 && edit == 2 {
+            word = word ^ 1;
+        }
+        let ok = guard_instruction(&mut steps, &mut valid, pc, i as u64, word)?;
+        if !ok {
+            return None;
+        }
+    }
+    if edit == 3 {
+        call = call ^ 1;
+    }
+    let text = template(&d, b"guard_proposition")?;
+    let ops = finish(steps)?;
+    let tests = finish(valid)?;
+    let a = replace_unique(&text, b"@STEPS@", &ops)?;
+    let b = replace_unique(&a, b"@VALID@", &tests)?;
+    let c = substitute(&b, b"@CALL@", call)?;
+    let e = substitute(&c, b"@FAIL@", failure)?;
+    let f = substitute(&e, b"@SLOT@", slot)?;
+    let g = substitute(&f, b"@SPILL@", spill)?;
+    let h = substitute(&g, b"@NEXT@", pc + 24)?;
+    let term = substitute(&h, b"@TERMINAL@", terminal)?;
+    encode(&term)
+}
+
+fn guards(d: &[u8], controls: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let entries = field(&d, 0, b"entries");
+    let names = field(&d, 0, b"required");
+    let mut out = buffer();
+    put(&mut out, b"{");
+    for i in 0usize..256 {
+        let row = item(&d, entries, i);
+        if row == d.len() {
+            break;
+        }
+        let name = string(&d, field(&d, row, b"name"))?;
+        if !contains_name(&d, names, &name) || field(&out.data, 0, &name) != out.data.len() {
+            return None;
+        }
+        let pc = num(&d, field(&d, row, b"pc"))?;
+        let claim = guard_claim(&d, row, pc, 0)?;
+        let label = encode(&name)?;
+        if i > 0 {
+            put(&mut out, b",");
+        }
+        put(&mut out, &label);
+        put(&mut out, b":{\"kind\":\"Guard\",\"address\":");
+        number(&mut out, pc);
+        put(&mut out, b",\"proposition\":");
+        put(&mut out, &claim);
+        put(&mut out, b"}");
+    }
+    put(&mut out, b"}");
+    let goals = finish(out)?;
+    let ok = complete(&d, names, &goals)?;
+    let first = item(&d, entries, 0);
+    if !ok || first == d.len() || item(&d, entries, 256) < d.len() {
+        return None;
+    }
+    if !controls {
+        return Some(goals);
+    }
+    let pc = num(&d, field(&d, first, b"pc"))?;
+    let compare = guard_claim(&d, first, pc, 1)?;
+    let branch = guard_claim(&d, first, pc, 2)?;
+    let callee = guard_claim(&d, first, pc, 3)?;
+    let mut edits = buffer();
+    put(&mut edits, b"{\"wrongCompare\":");
+    put(&mut edits, &compare);
+    put(&mut edits, b",\"invertedCondition\":");
+    put(&mut edits, &branch);
+    put(&mut edits, b",\"wrongCallee\":");
+    put(&mut edits, &callee);
+    put(&mut edits, b"}");
+    finish(edits)
+}
+
+fn run() -> Option<Vec<u8>>
+    uses alloc, env, io, fs
+{
+    let data = input(1)?;
+    let mut extra = [0u8; 1];
+    let n = os_arg(2, &mut extra);
+    if n != -2 {
+        return None;
+    }
+    let d = compact(&data)?;
+    let family = string(&d, field(&d, 0, b"family"))?;
+    if equal(&family, b"guards") || equal(&family, b"guard-controls") {
+        return guards(&d, equal(&family, b"guard-controls"));
+    }
+    if equal(&family, b"spans") || equal(&family, b"span-transfer") || equal(&family, b"bridge") {
+        return spans(&d, equal(&family, b"spans"), equal(&family, b"bridge"));
+    }
+    if equal(&family, b"scalar") || equal(&family, b"widths") || equal(&family, b"crc-step") {
+        return scalars(&d, equal(&family, b"scalar"));
+    }
+    None
+}
+
+fn main() -> u8
+    uses alloc, env, io, fs
+{
+    match run() {
+        Some(data) => {
+            print_bytes(&data);
+            0
+        },
+        None => {
+            eprint_bytes(b"invalid portable goal inputs\n");
+            1
+        },
+    }
+}

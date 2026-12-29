@@ -23,8 +23,6 @@ import local_ref
 import mixes
 import paired_stats
 import seed_checks
-import driver
-import wrapper
 
 require, digest = mixes.require, mixes.digest
 ROWS, BLOCKS = seed_checks.ROWS, 16
@@ -120,9 +118,9 @@ def linked(path, body, control):
     """Identify the exact two recorded arms and both references from each loop."""
     require(mixes.arm.linked(path) == body, "different linked batch")
     image = mixes.arm.Image(path)
-    entry, target, raw = wrapper.linked(path)
-    wrapper.project(entry, target, raw)
-    rust, code = driver.unique(image, "_4main6corpus10ref_record")
+    entry, target, raw = mixes.arm.adapter_link(path)
+    mixes.arm.adapter_project(entry, target, raw)
+    rust, code = mixes.arm.unique(image, "_4main6corpus10ref_record")
     size, end, pin = RUST[control]
     require(len(code) == size * 4 and sha256(code[:end * 4]).hexdigest() == pin,
             "different matched Rust loop")
@@ -130,7 +128,7 @@ def linked(path, body, control):
             "relocation in Rust reference")
     result = {"reference": sha256(code).hexdigest(), "adapter": sha256(raw).hexdigest()}
     for flag, destination in ((0, rust), (1, entry)):
-        start, data = driver.unique(image, f"_4main6corpus5batchKb{flag}_EB4_")
+        start, data = mixes.arm.unique(image, f"_4main6corpus5batchKb{flag}_EB4_")
         require(not any(start - 8 < p < start + len(data) for p in image.patches),
                 "relocation in timing loop")
         calls = [start + 4 * (i + mixes.arm.signed(word & 0x3ffffff, 26))

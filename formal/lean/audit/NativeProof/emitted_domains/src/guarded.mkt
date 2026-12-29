@@ -1,0 +1,108 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::template::render_two;
+use std::template::render_three;
+
+fn top(d: &[u8]) -> Option<usize> {
+    let mut level = 0usize;
+    for i in 0usize..d.len() {
+        if i >= d.len() { return None; }
+        if level == 0 && starts_with(&d[i..d.len()],b"\xe2\x88\xa7") { return Some(i); }
+        if d[i] == 40 {
+            if level == usize::MAX { return None; }
+            level += 1;
+        } else if d[i] == 41 {
+            if level == 0 { return None; }
+            level -= 1;
+        }
+    }
+    if level != 0 { return None; }
+    Some(d.len())
+}
+
+fn visit(d: &[u8], construct: bool, n: &mut usize, fuel: usize) -> Option<Vec<u8>> uses alloc decreases fuel {
+    if d.len() == 0 || fuel == 0 { return None; }
+    if d.len() > 1 && d[0] == 40 && declarations::atom(&d,0)? == d.len() {
+        return visit(&d[1..d.len()-1],construct,&mut n,fuel-1);
+    }
+    let split = top(&d)?;
+    if split < d.len() {
+        if d.len()-split < 3 { return None; }
+        let left = std::unicode::trim(&d[0..split])?;
+        let right = std::unicode::trim(&d[split+3..d.len()])?;
+        let a = visit(&left,construct,&mut n,fuel-1)?;
+        let b = visit(&right,construct,&mut n,fuel-1)?;
+        return render_two(b"\xe2\x9f\xa8@0@,@1@\xe2\x9f\xa9",&a,&b);
+    }
+    if n == usize::MAX { return None; }
+    n += 1;
+    if construct { return copy(b"(by first | assumption | omega)"); }
+    let id = std::decimal::digits(n as u64)?;
+    concat(b"h",&id)
+}
+
+pub fn pattern(domain: &[u8], construct: bool) -> Option<Vec<u8>> {
+    if domain.len() == 0 { return None; }
+    let mut count = 0usize;
+    visit(&domain,construct,&mut count,domain.len())
+}
+
+fn prepare(name: &[u8], arguments: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    if equal(&name,b"m_simdutf8.sf_scan") {
+        return copy(b"have word : 0 \xe2\x89\xa4 b4_word \xe2\x88\xa7 b4_word \xe2\x89\xa4 18446744073709551615 := \xe2\x9f\xa8Makoto.Word.le_bor (n := 64) (s := false) (by decide), Makoto.Word.bor_le (n := 64) (s := false) (by decide)\xe2\x9f\xa9; ");
+    }
+    if equal(&name,b"m_simdutf8.sf_walk") {
+        for i in 0usize..arguments.len() {
+            if i < arguments.len() && equal(&arguments[i],b"b5_stop") {
+                return copy(b"have upper : b5_stop \xe2\x89\xa4 x0_end := (by by_cases h : b5_stop \xe2\x89\xa4 x0_end; exact h; simp [h] at c7); dsimp only [b5_stop,b4_lead] at *; ");
+            }
+        }
+    }
+    copy(b"")
+}
+
+fn invocation(out: &mut Writer, d: &Declaration, arguments: &[Vec<u8>]) -> Option<()> uses alloc {
+    if arguments.len() != d.params.len() { return None; }
+    put(&mut out,b"(invoke \xe2\x9f\xa8");
+    for i in 0usize..arguments.len() {
+        if i >= arguments.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&arguments[i]);
+    }
+    put(&mut out,b"\xe2\x9f\xa9 (");
+    if equal(&d.name,b"m_literal.sf_crc") {
+        put(&mut out,b"by dsimp only [domain,rank]; exact \xe2\x9f\xa8prefix_domain x0_data (fun x => 0 \xe2\x89\xa4 x \xe2\x88\xa7 x \xe2\x89\xa4 255) g0, Source.prefix_descent _ (by have := Makoto.Seq.len_nonneg x0_data; omega)\xe2\x9f\xa9");
+    } else {
+        let lhs = pattern(&d.domain,false)?;
+        let rhs = pattern(&d.domain,true)?;
+        let prep = prepare(&d.name,&arguments)?;
+        let callee = render_three(b"by dsimp only [domain,rank]; rcases g0 with @0@; @1@exact \xe2\x9f\xa8@2@, by omega\xe2\x9f\xa9",&lhs,&prep,&rhs)?;
+        put(&mut out,&callee);
+    }
+    put(&mut out,b"))");
+    Some(())
+}
+
+pub fn body(d: &Declaration) -> Option<Vec<u8>> {
+    if d.calls.len() == 0 { return None; }
+    let mut out = writer();
+    let mut last = 0usize;
+    for i in 0usize..d.calls.len() {
+        if i >= d.calls.len() { return None; }
+        let start = d.calls[i].start;
+        let stop = d.calls[i].end;
+        if last > start || start >= stop || stop > d.body.len() { return None; }
+        put(&mut out,&d.body[last..start]);
+        invocation(&mut out,&d,&d.calls[i].arguments)?;
+        last = stop;
+    }
+    if last > d.body.len() { return None; }
+    put(&mut out,&d.body[last..d.body.len()]);
+    finish(out)
+}

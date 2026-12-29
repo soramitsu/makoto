@@ -1,0 +1,171 @@
+use std::bench::order;
+use std::bench::summary;
+use std::bytes::find;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::fs::read;
+
+fn parse(data: &[u8], out: &mut Vec<u64>) -> bool
+    uses alloc
+{
+    let mut size = data.len();
+    if size > 0 && data[size - 1] == 10 {
+        size -= 1;
+    }
+    if size == 0 {
+        return false;
+    }
+    let mut start = 0usize;
+    for i in 0usize..size
+        invariant start <= i
+    {
+        if data[i] == 44 || i + 1 == size {
+            if data[i] == 44 && i + 1 == size {
+                return false;
+            }
+            let stop = if data[i] == 44 { i } else { i + 1 };
+            let value = match parse_u64(&data[start..stop]) {
+                Some(value) => value,
+                None => {
+                    return false;
+                },
+            };
+            let room = vec_try_reserve(&mut out, 1);
+            if !room {
+                return false;
+            }
+            vec_push(&mut out, value);
+            start = i + 1;
+        }
+    }
+    true
+}
+
+fn numbers(index: usize, out: &mut Vec<u64>) -> bool
+    uses env, alloc, fs
+{
+    let mut data = [0u8; 65535];
+    let n = os_arg(index, &mut data);
+    if n <= 0 {
+        return false;
+    }
+    if data[0] == 64 {
+        let file = match read(&data[1..n as usize], 4194304) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return false;
+            },
+        };
+        return parse(&file, &mut out);
+    }
+    parse(&data[0..n as usize], &mut out)
+}
+
+fn print_order(sides: &[u8])
+    uses io
+{
+    print_str("[");
+    for i in 0usize..sides.len() {
+        if i > 0 {
+            print_str(",");
+        }
+        print_uint(sides[i] as u64);
+    }
+    print_str("]");
+}
+
+fn statistics(items: usize) -> bool
+    uses io, env, alloc, fs
+{
+    let mut first: Vec<u64> = vec_new();
+    let mut pairs: Vec<u64> = vec_new();
+    let parsed = numbers(3, &mut first);
+    let ready = numbers(4, &mut pairs);
+    if !parsed || !ready || first.len() > 65536 || pairs.len() != 2 * first.len() {
+        return false;
+    }
+    let mut wins = 0usize;
+    for i in 0usize..first.len()
+        invariant wins <= i
+    {
+        if i >= first.len() || first[i] > 1 {
+            return false;
+        }
+        if first[i] == 1 {
+            wins += 1;
+        }
+    }
+    if wins != first.len() / 2 {
+        return false;
+    }
+    print_str("{\"first_side\":[");
+    for i in 0usize..first.len() {
+        if i > 0 {
+            print_str(",");
+        }
+        if i >= first.len() {
+            return false;
+        }
+        print_uint(first[i]);
+    }
+    print_str("],\"items\":");
+    print_uint(items as u64);
+    print_str(",");
+    let valid = summary(&pairs, items);
+    if !valid {
+        return false;
+    }
+    print_str("}");
+    println();
+    true
+}
+
+fn main() -> u8
+    uses time, env, io, fs, alloc
+{
+    let mut op = [0u8; 16];
+    let n = os_arg(1, &mut op);
+    if n == -2 {
+        let tick = os_steady_ns();
+        if tick < 0 {
+            return 1;
+        }
+        print_int(tick);
+        println();
+        return 0;
+    }
+    if n == 9 && find(&op, b"selection", 0) == 0 {
+        let mut path = [0u8; 4096];
+        let size = os_arg(2, &mut path);
+        if size <= 0 {
+            return 2;
+        }
+        let json = match read(&path[0..size as usize], 16777216) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return 1;
+            },
+        };
+        return if selection::ranked(&json) { 0u8 } else { 1u8 };
+    }
+    let count = match argument(2, u64::MAX) {
+        Some(k) => k as usize,
+        None => {
+            return 2;
+        },
+    };
+    if n == 5 && find(&op, b"order", 0) == 0 {
+        let sides = order(count);
+        if sides.len() == 0 {
+            return 2;
+        }
+        print_order(&sides);
+        println();
+        return 0;
+    }
+    if n == 7 && find(&op, b"summary", 0) == 0 {
+        let ok = statistics(count);
+        return if ok { 0u8 } else { 1u8 };
+    }
+    2
+}

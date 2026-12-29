@@ -67,7 +67,7 @@ def snapshot(directory, problem):
 
 
 def certify(problem, directory, cadical, timeout):
-    from core_lrat import replay
+    from core_binding import replay
     # The native checker reopens files by name. Do not give it paths in
     # the archive, even after checking the archive's CNF and metadata.
     with TemporaryDirectory(prefix="isa-rup-") as scratch:
@@ -91,3 +91,61 @@ def certify(problem, directory, cadical, timeout):
             with (directory / name).open("xb") as stream:
                 stream.write(data)
     return [digest(problem), digest(evidence)]
+
+
+def controls(regenerate, directory):
+    """Make independent native edits to a private formula and proof snapshot."""
+    import json
+    from core_binding import run_checker
+
+    problem = regenerate()
+    evidence = snapshot(directory, problem)
+    plan = json.loads(run_checker("reconciliation/path_controls", ["mutations"], [problem, evidence]))
+    rejected = []
+    with TemporaryDirectory(prefix="adaptive-corrupt-") as work:
+        root = Path(work)
+        for kind, name, message, start, stop, text in plan:
+            data = {"cnf": problem, "lrat": evidence}
+            original = data[kind]
+            data[kind] = original[:start] + text.encode() + original[stop:]
+            (root / "problem.cnf").write_bytes(data["cnf"])
+            (root / "refutation.lrat").write_bytes(data["lrat"])
+            try:
+                certify(regenerate(), root, None, 120)
+            except ValueError as error:
+                check(message in str(error), f"unexpected rejection for {name}: {error}")
+                rejected.append(name)
+            else:
+                raise ValueError("accepted " + name)
+    check(len(rejected) == 5, "incomplete proof controls")
+    return rejected
+
+
+if __name__ == "__main__":
+    # This harness exercises the original file and subprocess operations.
+    # Only the formula supplied independently of the archive is trusted.
+    import argparse
+    import json
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    parser = argparse.ArgumentParser(description="Exercise a proof snapshot against an independent DIMACS file")
+    parser.add_argument("--problem", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--produce", type=Path)
+    mode.add_argument("--replay", type=Path)
+    parser.add_argument("--cadical", type=Path, help="trusted local solver, only with --produce")
+    parser.add_argument("--mutations", action="store_true")
+    args = parser.parse_args()
+    if bool(args.produce) != bool(args.cadical):
+        parser.error("--cadical and --produce must be used together")
+    try:
+        folder = args.replay or args.produce
+        formula = read_regular(args.problem, PROOF_LIMIT, "invalid fixture formula")
+        hashes = certify(formula, folder, args.cadical, 120)
+        if args.mutations:
+            print(json.dumps(controls(lambda: formula, folder), separators=(",", ":")))
+        else:
+            print(json.dumps(hashes, separators=(",", ":")))
+    except ValueError as error:
+        raise SystemExit(str(error)) from error

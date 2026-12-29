@@ -1,0 +1,206 @@
+// Select complete premises, recomputing relevance after each batch.
+// Every removal is a weakening. The allocation order of a binder never
+// changes its rank relative to another premise.
+fn references(m: &[u64], p: usize, d: &mut [u64; 65535], depth: usize) -> bool
+    decreases depth
+{
+    if m.len() != 65535 || p < 4 || p > 65531 || depth == 0 || d[0] == 0 { return false; }
+    d[0] -= 1;
+    let op = m[p];
+    let l = m[p + 1] as usize;
+    let r = m[p + 2] as usize;
+    if op == 5 {
+        let start = d[1] as usize;
+        let end = d[2] as usize;
+        if l == 0 || l > 1024 || start < 1030 || start > end || end >= 65535 { return false; }
+        let mut i = start;
+        while i < end
+            decreases end - i
+        {
+            if d[i] == l as u64 { return true; }
+            i += 1;
+        }
+        d[end] = l as u64;
+        d[2] = (end + 1) as u64;
+        return true;
+    }
+    if op <= 6 || op == 28 { return true; }
+    if l >= p || r >= p || !references(&m, l, &mut d, depth - 1) { return false; }
+    if r == 0 { return true; }
+    return references(&m, r, &mut d, depth - 1);
+}
+
+pub fn select_premises(m: &[u64], goal: &mut [u64; 1026], keep: usize) -> bool {
+    if keep > 40 { return false; }
+    return choose_premises(&m, &mut goal, keep);
+}
+
+// The scalar frame profile applies its own threshold after projecting
+// eligible premises. A claim with a read retains the smaller budget.
+pub fn frame_premises(m: &[u64], goal: &mut [u64; 1026], reads: bool) -> bool {
+    let mut limit: usize = 64;
+    if reads { limit = 40; }
+    if goal[0] <= limit as u64 { return true; }
+    return choose_premises(&m, &mut goal, limit);
+}
+
+fn choose_premises(m: &[u64], goal: &mut [u64; 1026], keep: usize) -> bool {
+    if goal[0] > 1024 { return false; }
+    let mut selected: [u64; 1026] = [0; 1026];
+    if !rank_premises(&m, &goal, keep, &mut selected) || selected[0] > 64 { return false; }
+    let end = selected[0] as usize + 2;
+    let mut i: usize = 0;
+    while i < end
+        decreases end - i
+    {
+        goal[i] = selected[i];
+        i += 1;
+    }
+    return goal[0] <= keep as u64;
+}
+
+// Sparse selection follows simplification. Flattening hypotheses can
+// exceed the ordinary 1,024-slot context even for a valid source goal.
+pub fn sparse_premises(m: &[u64], goal: &[u64], selected: &mut [u64; 1026]) -> bool {
+    if m.len() != 65535 || goal.len() != 4098 || goal[0] > 4096 { return false; }
+    if goal[0] > 14 { return rank_premises(&m, &goal, 14, &mut selected); }
+    let end = goal[0] as usize + 2;
+    let mut i: usize = 0;
+    while i < end
+        decreases end - i
+    {
+        selected[i] = goal[i];
+        i += 1;
+    }
+    return selected[0] <= 14;
+}
+
+// Each variable dimension uses radix 1,025. Only the final ordinal
+// needs a larger radix. Ordering and the eight-row batch are unchanged.
+fn rank_premises(m: &[u64], goal: &[u64], keep: usize, selected: &mut [u64; 1026]) -> bool {
+    if m.len() != 65535 || keep > 64 { return false; }
+    if goal.len() != 1026 && goal.len() != 4098 { return false; }
+    if goal[0] > 4096 || goal[0] as usize + 2 > goal.len() { return false; }
+    selected[1] = goal[1];
+    let mut d: [u64; 65535] = [0; 65535];
+    let mut active: [u64; 1025] = [0; 1025];
+    let mut chosen: [u64; 4097] = [0; 4097];
+    let total = goal[0] as usize;
+    d[0] = 131072;
+    d[2] = 1030;
+    if total > 1024 { d[2] = 4102; }
+    let mut i: usize = 0;
+    while i <= total
+        decreases total + 1 - i
+    {
+        let p = goal[i + 1] as usize;
+        d[1] = d[2];
+        d[3 + i] = d[2];
+        if !references(&m, p, &mut d, 128) { return false; }
+        if i == 0 {
+            let mut v = d[1] as usize;
+            while v < d[2] as usize
+                decreases d[2] as usize - v
+            {
+                if v >= 65535 || d[v] > 1024 { return false; }
+                active[d[v] as usize] = 1;
+                v += 1;
+            }
+        }
+        i += 1;
+    }
+    d[4 + total] = d[2];
+    let mut left = keep;
+    while left > 0
+        decreases left
+    {
+        let before = left;
+        let mut top: [u64; 8] = [0; 8];
+        i = 1;
+        while i <= total
+            decreases total + 1 - i
+        {
+            if chosen[i] == 0 {
+                let p = goal[i + 1] as usize;
+                if p > 65531 { return false; }
+                let direct = goal[i + 1] == goal[1] || (m[p] == 2 && m[p + 1] == 0);
+                let start = d[3 + i] as usize;
+                let end = d[4 + i] as usize;
+                let mut h = start;
+                let mut overlap: u64 = 0;
+                while h < end
+                    decreases end - h
+                {
+                    if h >= 65535 || d[h] > 1024 { return false; }
+                    let marked = active[d[h] as usize];
+                    if marked > 1 || overlap >= 1024 { return false; }
+                    overlap += marked;
+                    h += 1;
+                }
+                if direct || overlap > 0 {
+                    let mut priority: u64 = 0;
+                    if direct { priority = 2; }
+                    if m[p] == 16 {
+                        let l = m[p + 1] as usize;
+                        if l >= p { return false; }
+                        if m[l] == 5 {
+                            if m[l + 1] > 1024 { return false; }
+                            let flag = active[m[l + 1] as usize];
+                            if flag > 1 { return false; }
+                            priority += flag;
+                        }
+                    }
+                    if priority > 3 || overlap > 1024 || end < start || end - start > 1024 { return false; }
+                    let mut key = ((priority * 1025 + overlap) * 1025 + (1024 - (end - start) as u64)) * 4097 + i as u64;
+                    let mut j: usize = 0;
+                    while j < 8 && j < left
+                        decreases 8 - j
+                    {
+                        if key > top[j] {
+                            let other = top[j];
+                            top[j] = key;
+                            key = other;
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if top[0] == 0 { left = 0; }
+        let mut j: usize = 0;
+        while j < 8 && left > 0 && top[j] != 0
+            decreases 8 - j
+        {
+            let row = (top[j] % 4097) as usize;
+            if row == 0 || row > total { return false; }
+            chosen[row] = 1;
+            let mut h = d[row + 3] as usize;
+            let end = d[row + 4] as usize;
+            while h < end
+                decreases end - h
+            {
+                if h >= 65535 || d[h] > 1024 { return false; }
+                active[d[h] as usize] = 1;
+                h += 1;
+            }
+            j += 1;
+            left -= 1;
+        }
+        if left >= before { return false; }
+    }
+    let mut n: usize = 0;
+    i = 1;
+    while i <= total
+        decreases total + 1 - i
+    {
+        if chosen[i] > 0 {
+            if n > 1023 { return false; }
+            selected[n + 2] = goal[i + 1];
+            n += 1;
+        }
+        i += 1;
+    }
+    selected[0] = n as u64;
+    return selected[0] <= keep as u64;
+}

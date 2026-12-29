@@ -1,0 +1,159 @@
+use files::bytes_equal;
+use statement::statement_tree;
+use logic::congruence_only;
+use files::append_bytes;
+use files::put_decimal;
+
+// makoto-tree-intro/1. The original sequent has one conclusion P implies Q.
+// Require a disjunction P and a scalar equality Q, so opening the single
+// implication leaves one congruence leaf and no further introductions.
+// Introduce no term binders. The additional premise is fresh, last and
+// has no occurrences because the grammar forbids named proof terms.
+pub fn intro_congruence(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    return intro_check(&s, 0);
+}
+
+// makoto-tree-intro/2 opens one implication. A conjunction contributes
+// exactly two ordered children with the same additional premise.
+// No proof of the first child is available when checking the second.
+pub fn intro_leaves(s: &[u8], pair: bool) -> bool {
+    if s.len() == 0 { return false; }
+    if pair { return intro_check(&s, 2); }
+    return intro_check(&s, 1);
+}
+
+// Check the first child alone for a mixed pair. The paired replay
+// checks the second child separately under the same opening.
+pub fn intro_first(s: &[u8]) -> bool {
+    if s.len() < 16 || s.len() > 262100 { return false; }
+    return intro_check(&s, 3);
+}
+
+// The parsed canonical statement has no quoted parentheses.
+fn intro_end(s: &[u8], start: usize) -> usize {
+    if start >= s.len() || s[start] != 40 { return 0; }
+    let mut depth: usize = 0;
+    let mut i = start;
+    while i < s.len()
+        invariant depth <= i
+        decreases s.len() - i
+    {
+        if s[i] == 40 { depth += 1; }
+        if s[i] == 41 {
+            if depth == 0 { return 0; }
+            depth -= 1;
+            if depth == 0 { return i + 1; }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+fn intro_goal(header: &[u8], goal: &[u8]) -> bool uses alloc {
+    let mut opened: Vec<u8> = vec_new();
+    if !append_bytes(&mut opened, &header) || !append_bytes(&mut opened, &goal) { return false; }
+    return congruence_only(&opened);
+}
+
+fn intro_check(s: &[u8], mode: usize) -> bool uses alloc {
+    if s.len() < 16 || s.len() > 262100 { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let root = statement_tree(&s, &mut a);
+    if root == 0 || root > 65529 || a[root] != 24 { return false; }
+    let left = a[root + 1] as usize;
+    let right = a[root + 2] as usize;
+    if left >= root || right >= root || a[left] != 23 { return false; }
+    if mode >= 2 {
+        if a[right] != 22 { return false; }
+        let first = a[right + 1] as usize;
+        let second = a[right + 2] as usize;
+        if first >= right || second >= right || a[first] < 16 || a[first] > 21
+            || a[second] < 16 || a[second] > 23 { return false; }
+    } else {
+        if a[right] != 16 { return false; }
+        if mode == 0 {
+            let value = a[right + 1] as usize;
+            let literal = a[right + 2] as usize;
+            if value >= right || literal >= right || a[value] != 5 || a[value + 4] != 1
+                || a[literal] != 1 { return false; }
+        }
+    }
+
+    // A canonical header uses one LF, followed by one LF per premise.
+    // Keep every original byte up to the last line. The parsed input
+    // establishes the top-level operator and enforces balanced grouping.
+    let mut i: usize = 0;
+    let mut start: usize = 0;
+    let mut number: u64 = 0;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        if s[i] == 10 {
+            if number >= 1024 { return false; }
+            number += 1;
+            start = i + 3;
+        }
+        i += 1;
+    }
+    if number < 2 || start >= s.len() || s[start] != 40 { return false; }
+    let split = intro_end(&s, start);
+    // Use the exact UTF-8 arrow of the original implication.
+    if split <= start || split >= s.len() || s.len() - split < 7 || s[split] != 32
+        || s[split + 1] != 226 || s[split + 2] != 134 || s[split + 3] != 146
+        || s[split + 4] != 32 || s[split + 5] != 40 { return false; }
+    let mut opened: Vec<u8> = vec_new();
+    if !append_bytes(&mut opened, &s[0..start]) || !append_bytes(&mut opened, b"(h")
+        || !put_decimal(&mut opened, number) || !append_bytes(&mut opened, b" : ")
+        || !append_bytes(&mut opened, &s[start..split]) || !append_bytes(&mut opened, b")")
+        || !append_bytes(&mut opened, &s[split..split + 4]) || !append_bytes(&mut opened, b"\n  ") { return false; }
+    let body = split + 5;
+    if mode < 2 { return intro_goal(&opened, &s[body..s.len()]); }
+    if body >= s.len() || s[body] != 40 || s[s.len() - 1] != 41 { return false; }
+    let end = intro_end(&s, body + 1);
+    if end <= body + 1 || end >= s.len() || s.len() - end < 7
+        || !bytes_equal(&s[end..end + 5], b" \xe2\x88\xa7 ") { return false; }
+    if !intro_goal(&opened, &s[body + 1..end]) { return false; }
+    if mode == 3 { return true; }
+    return intro_goal(&opened, &s[end + 5..s.len() - 1]);
+}
+
+// A positive disjunction of integer comparisons cannot introduce more
+// leaves when opening the implication. Retain the original guard.
+fn control_guard(a: &[u64], p: usize, depth: usize) -> bool
+    decreases depth
+{
+    if a.len() != 65535 || p < 6 || p > 65529 || depth == 0 { return false; }
+    let l = a[p + 1] as usize;
+    let r = a[p + 2] as usize;
+    if l < 6 || l >= p || r < 6 || r >= p { return false; }
+    if a[p] == 23 {
+        return control_guard(&a, l, depth - 1) && control_guard(&a, r, depth - 1);
+    }
+    return a[p] >= 16 && a[p] <= 19 && a[l + 4] == 1 && a[r + 4] == 1;
+}
+
+// makoto-control-congruence/1 supports no datatype splits. The only
+// consequent equates two distinct integer literals,
+// so the disjunctive guard must be impossible in the original context.
+// This is a shape check only. The caller must prove the original formula.
+pub fn control_leaf(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 262143 { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let root = statement_tree(&s, &mut a);
+    if root < 6 || root > 65529 || a[root] != 24 || a[2] > root as u64 { return false; }
+    let left = a[root + 1] as usize;
+    let right = a[root + 2] as usize;
+    if left >= root || right >= root || a[left] != 23 || a[right] != 16 { return false; }
+    let x = a[right + 1] as usize;
+    let y = a[right + 2] as usize;
+    if x < 6 || y < 6 || x >= right || y >= right || a[x] != 1 || a[y] != 1 || a[x + 1] == a[y + 1] { return false; }
+    let mut i: usize = 6;
+    while i < a[2] as usize
+        decreases a[2] as usize - i
+    {
+        if i >= root || a[i] != 5 || a[i + 4] < 1 || a[i + 4] > 3 { return false; }
+        i += 6;
+    }
+    return control_guard(&a, left, 8);
+}

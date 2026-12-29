@@ -1,0 +1,45 @@
+pub struct Variant {
+    pub name: Vec<u8>,
+    pub fields: Vec<Vec<u8>>,
+    pub types: Vec<Vec<u8>>,
+}
+
+/// Locate the unique header at a line boundary outside literals and
+/// comments. Its matching brace must close alone at the same indentation.
+pub fn body(d: &[u8], header: &[u8], nested: bool) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => header.len() > 0 && header.len() < d.len(), None => true, };
+
+example body(b"fn f() {\n x\n}\n",b"fn f() {",false) admits Some([32,120,10]);
+example body(b"  fn f() {\n  }\n",b"fn f() {",true) admits Some([]);
+example body(b"/*\nfn f() {\n}\n*/",b"fn f() {",false) admits None;
+example body(b"fn f() { f();\n}",b"fn f() {",false) admits None;
+example body(b"",b"",true) forbids Some([]);
+
+/// Collapse gaps outside literals, preserving spelling inside each token.
+pub fn compact(d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(v) => v.len() <= d.len(), None => true, };
+
+example compact(b"  x /* */ \"  \"\n") admits Some([120,32,34,32,32,34]);
+example compact(b"/*") admits None;
+example compact(b"") forbids Some([32]);
+
+/// Read a one-line-per-variant declaration with tuple or named fields.
+/// Preserve declaration order and the exact field type spellings.
+pub fn variants(d: &[u8], name: &[u8]) -> Option<Vec<Variant>>
+    uses alloc
+    ensures match result { Some(_) => name.len() > 0, None => true, };
+
+example variants(b"pub enum A {\n X,\n}\n",b"A") admits Some([Variant { name:[88], fields:[], types:[] }]);
+example variants(b"pub enum A {\n X(Y),\n}\n",b"A") admits Some([Variant { name:[88], fields:[], types:[[89]] }]);
+example variants(b"pub enum A {\n X { f: Y },\n}\n",b"A") admits Some([Variant { name:[88], fields:[[102]], types:[[89]] }]);
+example variants(b"pub enum A {\n X\n}",b"A") admits None;
+example variants(b"",b"") forbids Some([]);
+
+/// Locate a variant once in declaration order.
+pub fn locate(variants: &[Variant], name: &[u8]) -> Option<usize>
+    ensures match result { Some(i) => i < variants.len(), None => true, };
+
+example locate([],b"x") == None;
+example locate([],b"x") != Some(0);

@@ -1,0 +1,420 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::concat;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::string;
+use std::path::join;
+use std::path::relative_to;
+
+enum Reply { Data(Vec<u8>), Error(Vec<u8>) }
+
+fn reject(reason: &[u8], detail: &[u8]) -> Option<Reply> uses alloc {
+    Some(Reply::Error(concat(&reason,&detail)?))
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let encoded = encode(&text)?;
+    put(&mut out,&encoded);
+    Some(())
+}
+
+fn push(work: &mut Vec<usize>, value: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut work,1);
+    if !room { return None; }
+    vec_push(&mut work,value);
+    Some(())
+}
+
+struct Pending { values: Vec<usize>, count: usize }
+
+fn pop(work: &mut Pending) -> Option<usize> {
+    let n = work.count;
+    if n == 0 || n > work.values.len() { return None; }
+    work.count = n-1;
+    Some(work.values[n-1])
+}
+
+fn extend(work: &mut Pending, d: &[u8], at: usize) -> Option<()> uses alloc {
+    let positions = array_offsets(&d,at)?;
+    for i in 0usize..positions.len() {
+        if i >= positions.len() { return None; }
+        let n = work.count;
+        if n >= 67108864 { return None; }
+        if n < work.values.len() { work.values[n] = positions[i]; }
+        else { push(&mut work.values,positions[i])?; }
+        work.count = n+1;
+    }
+    Some(())
+}
+
+struct Roots {
+    paths: Vec<Vec<u8>>, builtins: Vec<u8>, library: Vec<u8>, project: Vec<u8>,
+}
+
+fn roots(d: &[u8]) -> Option<Roots> uses alloc {
+    let dirs = array_offsets(&d,field(&d,0,b"roots"))?;
+    let mut paths: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..dirs.len() {
+        if i >= dirs.len() { return None; }
+        let path = string(&d,dirs[i])?;
+        if path.len() == 0 { return None; }
+        let room = vec_try_reserve(&mut paths,1);
+        if !room { return None; }
+        vec_push(&mut paths,path);
+    }
+    Some(Roots {paths:paths,
+        builtins:string(&d,field(&d,0,b"builtins"))?,
+        library:string(&d,field(&d,0,b"library"))?,
+        project:string(&d,field(&d,0,b"project"))?,
+    })
+}
+
+struct Module { name: Vec<u8>, source: Vec<u8> }
+
+// All paths have been resolved by the host. The most specific artifact
+// root determines the module's name. Project support sources live beside
+// the Lake manifest, outside its compiled library directory.
+fn resolve(r: &Roots, file: &[u8]) -> Option<Module> uses alloc {
+    if !ends_with(&file,b".olean") { return None; }
+    let mut root = r.paths.len();
+    let mut length = 0usize;
+    for i in 0usize..r.paths.len() {
+        if i >= r.paths.len() { return None; }
+        if r.paths[i].len() > length {
+            match relative_to(&file,&r.paths[i]) {
+                Some(_) => { root = i; length = r.paths[i].len(); },
+                None => {},
+            }
+        }
+    }
+    if root >= r.paths.len() { return None; }
+    let rel = relative_to(&file,&r.paths[root])?;
+    if rel.len() <= 6 { return None; }
+    let suffix = concat(&rel[0..rel.len()-6],b".lean")?;
+    let mut name = copy(&rel[0..rel.len()-6])?;
+    for i in 0usize..name.len() {
+        if i >= name.len() { return None; }
+        if name[i] == 47 { name[i] = 46; }
+    }
+    let source: Vec<u8> = if equal(&r.paths[root],&r.library) {
+        match join(&r.project,&suffix) { Ok(p) => p, Err(_) => { return None; }, }
+    } else {
+        match join(&r.paths[root],&suffix) { Ok(p) => p, Err(_) => { return None; }, }
+    };
+    Some(Module {name:name,source:source})
+}
+
+// Resolve the seed names too, so a same-named import earlier on LEAN_PATH
+// cannot silently replace a checked seed.
+fn probe(d: &[u8], r: &Roots) -> Option<Reply> uses alloc {
+    let seeds = array_offsets(&d,field(&d,0,b"seeds"))?;
+    if seeds.len() == 0 { return reject(b"no compiled Lean modules in the proof archive",b""); }
+    let mut names = pool();
+    for i in 0usize..seeds.len() {
+        if i >= seeds.len() { return None; }
+        let file = string(&d,seeds[i])?;
+        let m = match resolve(&r,&file) {
+            Some(info) => info,
+            None => { return reject(b"unbound compiled import ",&file); },
+        };
+        let id = intern(&mut names,&m.name)?;
+    }
+    let ids = ordered(&names)?;
+    let mut out = writer();
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let name = entry(&names,ids[i])?;
+        put(&mut out,b"import ");
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    Some(Reply::Data(finish(out)?))
+}
+
+fn request(file: &[u8], m: &Module) -> Option<Reply> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"read\":[");
+    quoted(&mut out,&file)?;
+    put(&mut out,b",");
+    quoted(&mut out,&m.source)?;
+    put(&mut out,b",");
+    quoted(&mut out,&m.name)?;
+    put(&mut out,b"]}\n");
+    Some(Reply::Data(finish(out)?))
+}
+
+fn report(d: &[u8], names: &Pool, records: &[usize]) -> Option<Reply> uses alloc {
+    let ids = ordered(&names)?;
+    let mut out = writer();
+    put(&mut out,b"{\"archive\":{");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let id = ids[i];
+        if id >= records.len() { return None; }
+        let row = records[id];
+        let name = entry(&names,id)?;
+        let source = string(&d,item(&d,row,1))?;
+        let object = string(&d,item(&d,row,2))?;
+        if i != 0 { put(&mut out,b","); }
+        quoted(&mut out,&name)?;
+        put(&mut out,b":{\"source_sha256\":");
+        quoted(&mut out,&source)?;
+        put(&mut out,b",\"object_sha256\":");
+        quoted(&mut out,&object)?;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"}}\n");
+    Some(Reply::Data(finish(out)?))
+}
+
+// Replay each Lean --deps observation in depth-first order, stopping at
+// exactly the next unseen non-builtin module. Only finish once all imports
+// are bound and all observations have been consumed. Each item pushed on
+// the stack has its own position in the JSON input.
+fn advance(d: &[u8], r: &Roots) -> Option<Reply> uses alloc {
+    let seeds = array_offsets(&d,field(&d,0,b"seeds"))?;
+    if seeds.len() == 0 { return reject(b"no compiled Lean modules in the proof archive",b""); }
+    let mut stack = Pending {count:seeds.len(),values:seeds};
+    extend(&mut stack,&d,field(&d,0,b"imports"))?;
+    let observations = array_offsets(&d,field(&d,0,b"observations"))?;
+    let mut files = pool();
+    let mut names = pool();
+    let mut records: Vec<usize> = vec_new();
+    let mut consumed = 0usize;
+    let mut fuel = d.len();
+    while stack.count != 0
+        decreases fuel
+    {
+        if fuel == 0 { return None; }
+        fuel -= 1;
+        let at = pop(&mut stack)?;
+        let file = string(&d,at)?;
+        match relative_to(&file,&r.builtins) {
+            Some(_) => { continue; },
+            None => {},
+        }
+        let count = size(&files);
+        let file_id = intern(&mut files,&file)?;
+        if file_id < count { continue; }
+        let m = match resolve(&r,&file) {
+            Some(info) => info,
+            None => { return reject(b"unbound compiled import ",&file); },
+        };
+        if consumed >= observations.len() { return request(&file,&m); }
+        let row = observations[consumed];
+        consumed += 1;
+        let observed = string(&d,item(&d,row,0))?;
+        if !equal(&file,&observed) { return reject(b"unexpected Lean import resolution: ",&observed); }
+        let id = intern(&mut names,&m.name)?;
+        if id < records.len() {
+            let previous = records[id];
+            if !same(&d,item(&d,previous,1),item(&d,row,1)) ||
+               !same(&d,item(&d,previous,2),item(&d,row,2)) {
+                return reject(b"different compiled objects resolve ",&m.name);
+            }
+        } else {
+            if id != records.len() { return None; }
+            push(&mut records,row)?;
+        }
+        extend(&mut stack,&d,item(&d,row,3))?;
+    }
+    if consumed != observations.len() { return None; }
+    report(&d,&names,&records)
+}
+
+fn incomplete() -> Option<Reply> uses alloc {
+    reject(b"incomplete compiled-module import set",b"")
+}
+
+// The host supplies the two maps with sorted object members and the same
+// JSON spelling, preserving equality for the complete two-digest records.
+fn compare(d: &[u8]) -> Option<Reply> uses alloc {
+    let left = match index(&d,item(&d,0,0)) {
+        Some(table) => table,
+        None => { return incomplete(); },
+    };
+    let right = match index(&d,item(&d,0,1)) {
+        Some(table) => table,
+        None => { return incomplete(); },
+    };
+    if left.keys.len() == 0 || left.keys.len() != right.keys.len() { return incomplete(); }
+    let mut changed = left.keys.len();
+    for i in 0usize..left.keys.len() {
+        if i >= left.keys.len() { return None; }
+        let start = left.keys[i].start;
+        let end = left.keys[i].end;
+        if start > end || end > left.names.len() { return None; }
+        let other = match get(&right,&left.names[start..end]) {
+            Some(v) => v,
+            None => { return incomplete(); },
+        };
+        if changed == left.keys.len() && !same(&d,left.keys[i].value,other) { changed = i; }
+    }
+    if changed < left.keys.len() {
+        let start = left.keys[changed].start;
+        let end = left.keys[changed].end;
+        if start > end || end > left.names.len() { return None; }
+        return reject(b"changed Lean source or compiled module ",&left.names[start..end]);
+    }
+    Some(Reply::Data(copy(b"ok\n")?))
+}
+
+fn stale(d: &[u8]) -> Option<Reply> uses alloc {
+    let name = string(&d,item(&d,0,2))?;
+    let left = index(&d,item(&d,0,0))?;
+    let right = index(&d,item(&d,0,1))?;
+    let a = get(&left,&name)?;
+    let b = get(&right,&name)?;
+    if !same(&d,field(&d,a,b"source_sha256"),field(&d,b,b"source_sha256")) ||
+       same(&d,field(&d,a,b"object_sha256"),field(&d,b,b"object_sha256")) {
+        return reject(b"stale control did not isolate the compiled module",b"");
+    }
+    Some(Reply::Data(copy(b"ok\n")?))
+}
+
+// The process adapter resolves paths and invokes Lean. Keep the transcript
+// format shared with the in-memory clients of probe and advance.
+fn last(i: usize) -> bool uses env {
+    let mut extra = [0u8;1];
+    let n = os_arg(i,&mut extra);
+    n == -2
+}
+
+fn paths(i: usize, objects: bool) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(i,67108864)?;
+    let doc = std::json_lines::strings(&raw)?;
+    let rows = array_offsets(&doc,0)?;
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        let path = string(&doc,rows[j])?;
+        if path.len() == 0 || path[0] != 47 || (objects && !ends_with(&path,b".olean")) { return None; }
+    }
+    Some(doc)
+}
+
+fn initialize() -> Option<Reply> uses env,fs,alloc {
+    let project = std::file_args::path_argument(2)?;
+    let library = std::file_args::path_argument(3)?;
+    let builtins = std::file_args::path_argument(4)?;
+    let dirs = paths(5,false)?;
+    let seeds = paths(6,true)?;
+    let mut m: Vec<u8> = vec_new();
+    std::json_members::add(&mut m,b"project",&project,true)?;
+    std::json_members::add(&mut m,b"library",&library,true)?;
+    std::json_members::add(&mut m,b"builtins",&builtins,true)?;
+    std::json_members::add(&mut m,b"roots",&dirs,false)?;
+    std::json_members::add(&mut m,b"seeds",&seeds,false)?;
+    std::json_members::add(&mut m,b"observations",b"[]",false)?;
+    Some(Reply::Data(std::json_members::object(&m)?))
+}
+
+fn record(d: &[u8]) -> Option<Reply> uses env,fs,alloc {
+    let deps = paths(3,true)?;
+    if last(4) {
+        if field(&d,0,b"imports") != d.len() { return None; }
+        let next = std::json_edit::set_member(&d,0,b"imports",&deps)?;
+        return Some(Reply::Data(next));
+    }
+    if !last(5) { return None; }
+    let raw = read_argument(4,67108864)?;
+    let query = compact(&raw)?;
+    let read = field(&query,0,b"read");
+    let object = string(&query,item(&query,read,0))?;
+    let src = string(&query,item(&query,read,1))?;
+    let name = string(&query,item(&query,read,2))?;
+    let obj_hash = match std::file_snapshot::digest(&object,1073741824) {
+        Ok(v) => v,
+        Err(_) => { return reject(b"unbound compiled import ",&object); },
+    };
+    let src_hash = match std::file_snapshot::digest(&src,1073741824) {
+        Ok(v) => v,
+        Err(_) => { return reject(b"missing checked Lean text for ",&name); },
+    };
+    let mut row = writer();
+    put(&mut row,b"[[");
+    quoted(&mut row,&object)?;
+    put(&mut row,b",");
+    quoted(&mut row,&src_hash.hash)?;
+    put(&mut row,b",");
+    quoted(&mut row,&obj_hash.hash)?;
+    put(&mut row,b",");
+    put(&mut row,&deps);
+    put(&mut row,b"]]");
+    let extra = finish(row)?;
+    let at = field(&d,0,b"observations");
+    let stop = std::json::end(&d,at);
+    if at >= stop || stop > d.len() { return None; }
+    let all = std::json_array::concat(&d[at..stop],&extra)?;
+    let next = std::json_edit::replace_value(&d,at,&all)?;
+    Some(Reply::Data(next))
+}
+
+fn step(d: &[u8], r: &Roots) -> Option<Reply> uses env,fs,alloc {
+    let result_text = match advance(&d,&r)? {
+        Reply::Data(data) => data,
+        Reply::Error(reason) => { return Some(Reply::Error(reason)); },
+    };
+    let doc = compact(&result_text)?;
+    let archive = field(&doc,0,b"archive");
+    if archive < doc.len() {
+        let stop = std::json::end(&doc,archive);
+        if stop <= archive || stop > doc.len() { return None; }
+        let inventory = std::json_order::sorted_ascii(&doc[archive..stop])?;
+        return Some(Reply::Data(inventory));
+    }
+    let read = field(&doc,0,b"read");
+    let src = string(&doc,item(&doc,read,1))?;
+    let target = std::file_args::path_argument(3)?;
+    let saved = std::fs::write_new(&target,&doc);
+    match saved { Ok(_) => Some(Reply::Data(src)), Err(_) => None, }
+}
+
+fn run() -> Option<Reply> uses env, fs, alloc {
+    let mut mode = [0u8;10];
+    let count = os_arg(1,&mut mode);
+    if count < 0 || count > 10 { return None; }
+    let n = count as usize;
+    if n > 10 { return None; }
+    if equal(&mode[0..n],b"init") && last(7) { return initialize(); }
+    let raw = read_argument(2,67108864)?;
+    let d = compact(&raw)?;
+    if equal(&mode[0..n],b"record") { return record(&d); }
+    if equal(&mode[0..n],b"step") && last(4) {
+        let r = roots(&d)?;
+        return step(&d,&r);
+    }
+    if !last(3) { return None; }
+    if equal(&mode[0..n],b"compare") { return compare(&d); }
+    if equal(&mode[0..n],b"stale") { return stale(&d); }
+    let r = roots(&d)?;
+    if equal(&mode[0..n],b"probe") { return probe(&d,&r); }
+    if equal(&mode[0..n],b"advance") { return advance(&d,&r); }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(Reply::Data(bytes)) => { print_bytes(&bytes); 0 },
+        Some(Reply::Error(text)) => { eprint_bytes(&text); eprint_bytes(b"\n"); 1 },
+        None => { eprint_bytes(b"invalid Lean module observations\n"); 1 },
+    }
+}

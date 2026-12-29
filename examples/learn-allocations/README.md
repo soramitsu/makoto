@@ -7,7 +7,7 @@ failures is `Err(AllocError)`, distinct from `Ok([])`.
 
 ## Check and replay
 
-Run from the repository root.
+Run from the repository root with Clang and jq available.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -43,11 +43,11 @@ where different request sizes may succeed or fail independently.
 ## Run the native failure benchmark
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/retry.json"
 ```
 
-The [driver](benchmark.py) repeats the comparison and replay, checks
+The [driver](benchmark.sh) repeats the comparison and replay, checks
 the package examples natively, then compiles release C with a local
 [allocator hook](failure.h). The [harness](bench.c) checks the return
 tag, attempt count and vector layout for each call. It compares all

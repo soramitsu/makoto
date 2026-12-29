@@ -10,11 +10,25 @@ The first T16 instruction at `0x1000` is `0x2007`, a MOVS of 7 into R0. All thre
 | Two wrapper edits | 162,047,050 | `dfca2f7acb0fdc5a834a1008ea01697594e09b8db6a576d56fbb6d264025e887` |
 | Three further width edits | 162,047,178 | `3c02bada0e850f9ae1cbeadb1f0b6ace4dc5caf1635577d473531f458993dba7` |
 
-The [first patch](top_correction.py) restores the sequential T16 step and bypasses the unmatched exception fallthrough. The [additional patch](thumb_patch.py) restores the dynamic width in `NextInstrAddr` and the valid instruction-length branches of both `AArch64_ExceptionClass` and `AArch32_ExceptionClass`. Each derivative is built privately. Both patches are retained in application order, as `wrapper.patch` and `width.patch`. Neither patch changes the upstream model or compiler.
+The [first patch](top_correction.py) restores the sequential T16 step and bypasses the unmatched exception fallthrough. The [additional patch](thumb_trials/src/width.mkt) restores the dynamic width in `NextInstrAddr` and the valid instruction-length branches of both `AArch64_ExceptionClass` and `AArch32_ExceptionClass`. Each derivative is built privately. Both patches are retained in application order, as `wrapper.patch` and `width.patch`. Neither patch changes the upstream model or compiler.
 
 ## Reproduce
 
-Run from `formal/native/reconciliation` with the pinned Arm directory in `arm`, the Sail runtime directory in `lib`, the GMP prefix in `gmp`, Lean 4.30.0's executable directory in `lean_bin`, and a private workspace in `work`. Each output path must be new.
+Use a Kamotsu built from this checkout. The [Makoto reader](thumb_trials/src/main.mkt)
+checks the [case plan](thumb_trials/plan.json), parses the independent
+C machine's output and compares the trace digest with all three frozen
+profiles. It also checks that each width change reverses exactly and uses
+`std::line_diff::unified_hunks` to place the edits within the full model.
+
+Run the portable test from the repository root. It checks the three
+synthetic width edits, a measured 190-state trace, two profile outcomes
+and malformed inputs. It does not execute an archived object.
+
+```sh
+sh formal/native/reconciliation/thumb_trials/test.sh
+```
+
+For a new collection, run from `formal/native/reconciliation` with the pinned Arm directory in `arm`, the Sail runtime directory in `lib`, the GMP prefix in `gmp`, Lean 4.30.0's executable directory in `lean_bin`, and a private workspace in `work`. Each output path must be new.
 
 ```bash
 model="$arm/c/armv9.c"
@@ -26,10 +40,10 @@ python3 -BO thumb_audit.py --model "$model" --arm "$arm" \
 
 The first command recompiles all three C models and the original runtime. One worker is the default. The second can check an existing collection. It authenticates the pinned inputs and observations, reconstructs both patches, reads all four width uses, runs Lean and leanchecker, audits theorem dependencies and requires nine false recorded claims to fail.
 
-For an additional trusted local build, [`thumb_variant.py`](thumb_variant.py) can run the same cases against a supplied model and object. Its report names each frozen profile with the same observation digest. The caller is responsible for establishing that the supplied object was compiled from the stated source.
+For an additional trusted local build, [`thumb_reset.py --object`](thumb_reset.py) can run the same cases against a supplied model and object. Its report names each frozen profile with the same observation digest. The caller is responsible for establishing that the supplied object was compiled from the stated source.
 
 ```bash
-python3 -BO thumb_variant.py --model "$other/armv9.c" --object "$other/armv9.o" \
+python3 -BO thumb_reset.py --model "$other/armv9.c" --object "$other/armv9.o" \
   --runtime "$lib" --gmp "$gmp" --clang /usr/bin/clang --output "$work/other"
 ```
 

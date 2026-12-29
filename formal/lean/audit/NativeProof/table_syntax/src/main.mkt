@@ -1,0 +1,196 @@
+// Consume compact JSON from the same Clang syntax tree the C interpreter
+// executes. All offsets refer to this translation unit, never Clang addresses.
+mod expr;
+mod clock;
+use clock::audit;
+use expr::qual;
+use expr::child;
+use expr::children;
+use expr::project;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::same;
+
+fn tree(d: &[u8], p: usize, typed: bool, err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    match project(&d,p,typed) {
+        Ok(v) => Some(v),
+        Err(msg) => { put(&mut err,&msg); None },
+    }
+}
+
+// Retain one-byte subscript and dereference conversions independently of
+// calls and aggregate assignments. Merely taking the address is not a load.
+fn loads(w: &mut Writer, d: &[u8], p: usize, fuel: usize, seen: bool, err: &mut Writer)
+    -> Option<bool> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let mut any = seen;
+    if is_value(&d,field(&d,p,b"castKind"),b"\"LValueToRValue\"") {
+        let ty = field(&d,p,b"type");
+        let mut k = field(&d,ty,b"desugaredQualType");
+        if k >= d.len() { k = qual(&d,p); }
+        if is_value(&d,k,b"\"char\"") || is_value(&d,k,b"\"unsigned char\"") || is_value(&d,k,b"\"signed char\"") {
+            let v = tree(&d,p,false, &mut err)?;
+            let op = item(&v,0,0);
+            if is_value(&v,op,b"\"[]\"") || is_value(&v,op,b"\"*\"") {
+                if any { put(&mut w,b","); }
+                put(&mut w,b"[");
+                put_json(&mut w,&d,k)?;
+                put(&mut w,b","); put(&mut w,&v);
+                put(&mut w,b"]");
+                any = true;
+            }
+        }
+    }
+    let nodes = children(&d,p)?;
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        any = loads(&mut w,&d,nodes[i],fuel-1,any,&mut err)?;
+    }
+    Some(any)
+}
+
+fn signature(w: &mut Writer, d: &[u8], p: usize, parts: &[usize]) -> Option<()> uses alloc {
+    put(&mut w,b"[");
+    put_json(&mut w,&d,qual(&d,p))?;
+    put(&mut w,b",[");
+    let mut seen = false;
+    for j in 0usize..parts.len() {
+        if j >= parts.len() { return None; }
+        let q = parts[j];
+        if !is_value(&d,field(&d,q,b"kind"),b"\"ParmVarDecl\"") { continue; }
+        if seen { put(&mut w,b","); }
+        let name = field(&d,q,b"name");
+        if name >= d.len() { put(&mut w,b"null"); } else { put_json(&mut w,&d,name)?; }
+        seen = true;
+    }
+    put(&mut w,b"]]");
+    Some(())
+}
+
+fn projections(d: &[u8], declarations: &[usize], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut size = false;
+    let mut old_size = false;
+    let mut w = writer();
+    let mut used = 0usize;
+    let mut names = [0usize;512];
+    put(&mut w,b"[");
+    for i in 0usize..declarations.len() {
+        if i >= declarations.len() { return None; }
+        let p = declarations[i];
+        let kind = field(&d,p,b"kind");
+        if is_value(&d,kind,b"\"EnumDecl\"") {
+            let entries = children(&d,p)?;
+            for j in 0usize..entries.len() {
+                if j >= entries.len() { return None; }
+                let entry = entries[j];
+                let name = field(&d,entry,b"name");
+                let zero = is_value(&d,field(&d,child(&d,entry,0),b"value"),b"\"0\"");
+                if is_value(&d,name,b"\"size\"") { size = zero; }
+                if is_value(&d,name,b"\"old_size\"") { old_size = zero; }
+            }
+        }
+        if !is_value(&d,kind,b"\"FunctionDecl\"") { continue; }
+        let parts = children(&d,p)?;
+        for j in 0usize..parts.len() {
+            if j >= parts.len() || used >= 512 { return None; }
+            let body = parts[j];
+            if !is_value(&d,field(&d,body,b"kind"),b"\"CompoundStmt\"") { continue; }
+            let name = field(&d,p,b"name");
+            for h in 0usize..used {
+                if h >= 512 { return None; }
+                if same(&d,names[h],name) {
+                    put(&mut err,b"duplicate C definition");
+                    return None;
+                }
+            }
+            if used != 0 { put(&mut w,b","); }
+            names[used] = name;
+            used += 1;
+            put(&mut w,b"[");
+            put_json(&mut w,&d,name)?;
+            put(&mut w,b",");
+            signature(&mut w,&d,p,&parts)?;
+            let v = tree(&d,body,false, &mut err)?;
+            put(&mut w,b","); put(&mut w,&v);
+            put(&mut w,b",[");
+            let seen = loads(&mut w,&d,body,256,false,&mut err)?;
+            put(&mut w,b"],");
+            number(&mut w,i as u64);
+            put(&mut w,b",");
+            number(&mut w,j as u64);
+            put(&mut w,b"]");
+        }
+    }
+    if !size || !old_size {
+        put(&mut err,b"nonzero release fallback");
+        return None;
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn typed_bodies(d: &[u8], bodies: &[usize], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"[");
+    for i in 0usize..bodies.len() {
+        if i >= bodies.len() { return None; }
+        let expr = tree(&d,bodies[i],true, &mut err)?;
+        if i > 0 { put(&mut w,b","); }
+        put(&mut w,&expr);
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+fn arg(mode: &[u8]) -> bool uses env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    n > 0 && n <= 32 && equal(&name[0..n as usize],&mode)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let d = read_argument(2,33554432)?;
+    let nodes = array_offsets(&d,0)?;
+    if arg(b"typed") { return typed_bodies(&d,&nodes,&mut err); }
+    let observed = arg(b"observed") || arg(b"observed-controls");
+    let controls = arg(b"plain-controls") || arg(b"observed-controls");
+    if !observed && !controls && !arg(b"plain") { return None; }
+    let rejected = match audit(&d,observed,controls) {
+        Err(msg) => { put(&mut err,&msg); return None; },
+        Ok(n) => n,
+    };
+    let answer = projections(&d,&nodes,&mut err)?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    number(&mut w,rejected as u64);
+    put(&mut w,b",");
+    put(&mut w,&answer);
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

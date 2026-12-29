@@ -1,0 +1,199 @@
+mod binding;
+// Derive a Lean guard and an independent call-site witness from the
+// linked adapter. Do not use either to discharge a Lean obligation.
+use std::byte_fields::column;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::decimal::argument;
+use std::sha256::hex;
+use std::little_endian::load32;
+use std::source_text::replace_unique;
+
+fn address(n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"0x");
+    hexadecimal(&mut out,n,1);
+    finish(out)
+}
+
+fn column_name(out: &mut Writer, i: usize) -> Option<()> uses alloc {
+    let names = b"kind scheduled collected waived count assessedCount assessedFee flags";
+    let s = column(&names,i,32)?;
+    if s.start >= s.end || s.end > names.len() { return None; }
+    put(&mut out,&names[s.start..s.end]);
+    Some(())
+}
+
+fn project(raw: &[u8], start: u64, target: u64) -> Option<Vec<u8>> uses alloc {
+    if start > u64::MAX-284 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"expression\":\"(if lo ≤ hi then (if (hi - lo) >>> 16 = 0 then (if hi ≤ n.kind then ");
+    for i in 1usize..8usize {
+        put(&mut out,b"(if n.");
+        column_name(&mut out,i)?;
+        put(&mut out,b" = n.kind then ");
+    }
+    put(&mut out,b"some (hi - lo)");
+    for i in 0usize..10usize { put(&mut out,b" else none)"); }
+    let base = address(start)?;
+    let pc = address(start+284)?;
+    let batch = address(target)?;
+    let hash = hex(&raw);
+    put(&mut out,b"\",\"instructions\":77,\"paths\":11,\"start\":\"");
+    put(&mut out,&base);
+    put(&mut out,b"\",\"call\":\"");
+    put(&mut out,&pc);
+    put(&mut out,b"\",\"target\":\"");
+    put(&mut out,&batch);
+    put(&mut out,b"\",\"sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"frame_bytes\":160,\"descriptors\":[");
+    for i in 0usize..8usize {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"column\":\"");
+        column_name(&mut out,i)?;
+        put(&mut out,b"\",\"stride\":");
+        if i == 0 || i == 7 { put(&mut out,b"1"); } else { put(&mut out,b"8"); }
+        put(&mut out,b",\"stack_offset\":");
+        number(&mut out,16*((i as u64)+1));
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"],\"requires\":[\"Darwin ARM64 x0 Totals, x1 Columns, x2 lo, x3 hi, valid link register\",");
+    put(&mut out,b"\"Eight stable 24-byte Vec slots in column order, data at +8 and u64 length at +16\",");
+    put(&mut out,b"\"Naturally aligned readable vectors over nonwrapping declared ranges, no access required at an empty slice pointer\",");
+    put(&mut out,b"\"Exclusive initialized Totals disjoint from the columns and their data\",");
+    put(&mut out,b"\"16-byte-aligned SP with 160 private writable bytes plus the callee frame\"]}\n");
+    finish(out)
+}
+
+fn call(raw: &[u8], start: u64, target: u64, template: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if start > u64::MAX-288 { return None; }
+    let op = match binding::call(&raw,start,target) {
+        Some(w) => w,
+        None => { eprint_bytes(b"unexpected adapter extent or call\n"); return None; },
+    };
+    let word = address(op as u64)?;
+    let base = address(start)?;
+    let dest = address(target)?;
+    let pc = address(start+284)?;
+    let lr = address(start+288)?;
+    let hash = hex(&raw);
+    let a = replace_unique(&template,b"@START@",&base)?;
+    let b = replace_unique(&a,b"@BATCH@",&dest)?;
+    let c = replace_unique(&b,b"@WORD@",&word)?;
+    let mut values = writer();
+    std::byte_writer::decimal_bytes(&mut values,&raw,true);
+    let list = finish(values)?;
+    if list.len() < 2 { return None; }
+    let source = replace_unique(&c,b"@BYTES@",&list[1..list.len()-1])?;
+    let mut out = writer();
+    put(&mut out,b"{\"start\":\"");
+    put(&mut out,&base);
+    put(&mut out,b"\",\"pc\":\"");
+    put(&mut out,&pc);
+    put(&mut out,b"\",\"instruction\":\"");
+    put(&mut out,&word);
+    put(&mut out,b"\",\"batch\":\"");
+    put(&mut out,&dest);
+    put(&mut out,b"\",\"lr\":\"");
+    put(&mut out,&lr);
+    put(&mut out,b"\",\"adapter_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"words\":77,\"changed_bits\":32,\"changed_bindings\":3}\n");
+    put(&mut out,&source);
+    finish(out)
+}
+
+// The three published word lists leave the relocated BL to the call proof.
+// Parse the trusted Lean literals independently of the instruction template.
+fn words(out: &mut Writer, raw: &[u8], source: &[u8], name: &[u8], module: &[u8],
+         start: usize, stop: usize) -> Option<()> uses alloc,io {
+    if raw.len() != 308 || stop <= start || stop > 77 { return None; }
+    let prefix = std::bytes::concat(b"def ",&name)?;
+    let key = std::bytes::concat(&prefix,b" : List Nat := [")?;
+    if !std::source_text::unique(&source,&key) { return None; }
+    let list = std::source_text::section(&source,&key,b"]")?;
+    if list.len() < key.len() { return None; }
+    let spans = std::byte_fields::split_ranges(&list[key.len()..list.len()],b",")?;
+    let data = copy(&raw[4*start..4*stop])?;
+    let mut i = 0usize;
+    for j in 0usize..spans.len() {
+        if j >= spans.len() { return None; }
+        let a = spans[j].start;
+        let b = spans[j].end;
+        if key.len() > list.len() || a > b || b > list.len()-key.len() { return None; }
+        let token = std::unicode::trim(&list[key.len()+a..key.len()+b])?;
+        if token.len() == 0 { continue; }
+        if i >= stop-start { eprint_bytes(b"wrong number of words in "); eprint_bytes(&module); return None; }
+        let value = std::integer_literal::unsigned(&token)?;
+        if i >= data.len()/4 { return None; }
+        if value != load32(&data,4*i) as BigInt {
+            eprint_bytes(&module);
+            eprint_bytes(b" linked words changed\n");
+            return None;
+        }
+        i += 1;
+    }
+    if i != stop-start { eprint_bytes(b"wrong number of words in "); eprint_bytes(&module); return None; }
+    let hash = hex(&data);
+    if start != 0 { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    put(&mut out,&name);
+    put(&mut out,b"\":{\"first\":");
+    number(&mut out,start as u64);
+    put(&mut out,b",\"words\":");
+    number(&mut out,i as u64);
+    put(&mut out,b",\"sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\"}");
+    Some(())
+}
+
+fn spans() -> Option<Vec<u8>> uses alloc,io,env,fs {
+    let raw = read_argument(2,1048576)?;
+    if raw.len() != 308 { eprint_bytes(b"wrong wrapper extent\n"); return None; }
+    let guard = read_argument(3,16777216)?;
+    let setup = read_argument(4,16777216)?;
+    let exit = read_argument(5,16777216)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    words(&mut out,&raw,&guard,b"guardWords",b"AdapterGuard",0,34)?;
+    words(&mut out,&raw,&setup,b"adapterWords",b"DescriptorMemory",34,71)?;
+    words(&mut out,&raw,&exit,b"returnWords",b"AdapterExit",72,77)?;
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"spans") { return spans(); }
+    let start = argument(2,u64::MAX)?;
+    let target = argument(3,u64::MAX)?;
+    let raw = read_argument(4,1048576)?;
+    if equal(&mode,b"call") {
+        let template = read_argument(5,16777216)?;
+        return call(&raw,start,target,&template);
+    }
+    binding::check(&raw,start,target)?;
+    if equal(&mode,b"project") { return project(&raw,start,target); }
+    if equal(&mode,b"controls") {
+        binding::controls(&raw,start,target)?;
+        return copy(b"{\"wrapper_bit_mutations\":2464,\"wrapper_binding_mutations\":3}\n");
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    match run() {
+        Some(doc) => { print_bytes(&doc); 0 },
+        None => { 1 },
+    }
+}

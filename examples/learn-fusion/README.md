@@ -12,7 +12,7 @@ A zero budget always gives an empty vector.
 
 ## Train and check the fused loop
 
-Run these commands from the repository root with Clang available.
+Run these commands from the repository root with Clang and jq available.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -47,11 +47,11 @@ prevent the proof. The learned loop needs no rewrite.
 ## Native benchmarks
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/strict.json"
-python3 -B "$pkg/benchmark.py" --all-success --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --all-success --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/success.json"
-python3 -B "$pkg/benchmark.py" --finite --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --finite --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/finite.json"
 ```
 
@@ -67,7 +67,7 @@ senders directly and reserves the computed output length once. The
 [domain](domain.json) covers 1,269 inputs absent from training, with
 925 pairs and 1,850 bytes. This comparison only covers those inputs.
 
-The [driver](benchmark.py) replays each proof and checks native results
+The [driver](benchmark.sh) replays each proof and checks native results
 on 65,536 single-node self-loops and ten malformed or oversized graphs.
 The [C bridge](bench.c) checks lengths, copies the returned bytes and
 frees each vector. The reports retain 16 timing pairs per workload across

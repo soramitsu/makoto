@@ -1,0 +1,586 @@
+mod runtime;
+use runtime::instrument;
+use std::little_endian::load64;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::parse_u64;
+use std::json::end;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::signed_decimal::parse_integer;
+use std::source_text::replace_unique;
+// Each row starts a distinct child with fresh, sparse, zero-backed RAM.
+// Keep event order even across address wraparound and repeated writes.
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bigint::to_decimal;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::file_args::read_argument;
+
+struct Access {
+    write: bool,
+    address: u64,
+    value: u8,
+}
+
+struct Trace {
+    events: Vec<Access>,
+}
+
+struct Batch {
+    rows: Vec<Trace>,
+    reads: u64,
+    writes: u64,
+    nonzero: u64,
+    longest: usize,
+    patterns: [u64;4],
+}
+
+fn load(events: &[Access], address: u64) -> Option<u8> {
+    let mut i = events.len();
+    while i > 0
+        invariant i <= events.len()
+        decreases i
+    {
+        i -= 1;
+        if events[i].write && events[i].address == address { return Some(events[i].value); }
+    }
+    Some(0)
+}
+
+fn event(out: &mut Writer, write: bool, address: u128, value: u8) uses alloc {
+    if write { put(&mut out,b" W "); } else { put(&mut out,b" R "); }
+    number128(&mut out,address);
+    put(&mut out,b" ");
+    number(&mut out,value as u64);
+}
+
+fn header(out: &mut Writer, i: usize, n: usize) uses alloc {
+    number(&mut out,i as u64);
+    put(&mut out,b" ");
+    number(&mut out,n as u64);
+}
+
+fn row(batch: &mut Batch, canonical: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let index = word(&text,0)?;
+    let count = word(&text,index.next)?;
+    let i = canonical_u64(&text[index.start..index.end])?;
+    let n = canonical_u64(&text[count.start..count.end])? as usize;
+    if i != batch.rows.len() as u64 || n > text.len()/6 { return None; }
+    header(&mut canonical,batch.rows.len(),n);
+    let mut cells: Vec<Access> = vec_new();
+    let mut reads = false;
+    let mut writes = false;
+    let mut pos = count.next;
+    for j in 0usize..n {
+        let op = word(&text,pos)?;
+        let address = word(&text,op.next)?;
+        let value = word(&text,address.next)?;
+        let a = canonical_u64(&text[address.start..address.end])?;
+        let b = canonical_u64(&text[value.start..value.end])?;
+        if b >= 256 { return None; }
+        let store = equal(&text[op.start..op.end],b"W");
+        if store {
+            writes = true;
+            if batch.writes == u64::MAX { return None; }
+            batch.writes += 1;
+            if b != 0 {
+                if batch.nonzero == u64::MAX { return None; }
+                batch.nonzero += 1;
+            }
+        } else {
+            if !equal(&text[op.start..op.end],b"R") { return None; }
+            let expected = if writes { load(&cells,a)? } else { 0u8 };
+            if expected != b as u8 || batch.reads == u64::MAX { return None; }
+            batch.reads += 1;
+            reads = true;
+        }
+        event(&mut canonical,store,a as u128,b as u8);
+        let room = vec_try_reserve(&mut cells,1);
+        if !room { return None; }
+        vec_push(&mut cells,Access { write: store, address: a, value: b as u8 });
+        pos = value.next;
+    }
+    if pos != text.len() { return None; }
+    put(&mut canonical,b"\n");
+    let pattern = (if reads { 1usize } else { 0usize }) + (if writes { 2usize } else { 0usize });
+    if pattern >= 4 || batch.patterns[pattern] == u64::MAX { return None; }
+    batch.patterns[pattern] += 1;
+    if n > batch.longest { batch.longest = n; }
+    let room = vec_try_reserve(&mut batch.rows,1);
+    if !room { return None; }
+    vec_push(&mut batch.rows,Trace { events: cells });
+    Some(())
+}
+
+fn decode(data: &[u8]) -> Option<Batch> uses alloc {
+    let mut batch = Batch { rows: vec_new(), reads: 0, writes: 0, nonzero: 0, longest: 0,
+                            patterns: [0u64;4] };
+    let mut text = writer();
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len()-pos
+    {
+        let part = line(&data,pos)?;
+        row(&mut batch,&mut text,&data[part.start..part.end])?;
+        pos = part.next;
+    }
+    let canonical = finish(text)?;
+    if !equal(&canonical,&data) { return None; }
+    Some(batch)
+}
+
+fn counts(out: &mut Writer, batch: &Batch) -> Option<()> uses alloc {
+    let p = batch.patterns;
+    if p[1] > u64::MAX-p[3] || p[2] > u64::MAX-p[3] || p[1]+p[3] > u64::MAX-p[2] { return None; }
+    put(&mut out,b"{\"accessed\":");
+    number(&mut out,p[1]+p[3]+p[2]);
+    put(&mut out,b",\"written\":");
+    number(&mut out,p[2]+p[3]);
+    if batch.reads > 0 { put(&mut out,b",\"R\":"); number(&mut out,batch.reads); }
+    if batch.writes > 0 { put(&mut out,b",\"W\":"); number(&mut out,batch.writes); }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn first_pair(rows: &[Trace], write: bool) -> Option<usize> {
+    for i in 0usize..rows.len() {
+        if rows[i].events.len() >= 2 && rows[i].events[0].write == write { return Some(i); }
+    }
+    None
+}
+
+fn edit(rows: &[Trace], mode: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let r = first_pair(&rows,false)?;
+    let w = first_pair(&rows,true)?;
+    let value = equal(&mode,b"read-value") || equal(&mode,b"write-value");
+    let address = equal(&mode,b"address");
+    let op = equal(&mode,b"wrong-op");
+    let swap = equal(&mode,b"read-order") || equal(&mode,b"write-order");
+    let missing = equal(&mode,b"missing");
+    let duplicate = equal(&mode,b"duplicate");
+    let omit = equal(&mode,b"missing-row");
+    let trailing = equal(&mode,b"trailing");
+    if !value && !address && !op && !swap && !missing && !duplicate && !omit && !trailing {
+        return None;
+    }
+    let change = if equal(&mode,b"read-value") || equal(&mode,b"read-order") || address || missing { r } else { w };
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if omit && i+1 == rows.len() { break; }
+        let mut n = rows[i].events.len();
+        if i == change {
+            if n < 2 || n == usize::MAX { return None; }
+            if missing { n -= 1; }
+            if duplicate { n += 1; }
+        }
+        header(&mut out,i,n);
+        for j in 0usize..n {
+            let mut k = j;
+            if i == change {
+                if missing { k = j+1; }
+                if duplicate && j > 0 { k = j-1; }
+                if swap && j < 2 { k = 1-j; }
+            }
+            if k >= rows[i].events.len() { return None; }
+            let mut store = rows[i].events[k].write;
+            let mut a = rows[i].events[k].address as u128;
+            let mut b = rows[i].events[k].value;
+            if i == change && j == 0 {
+                if value { b = if store { b ^ 1 } else { 1u8 }; }
+                if address { a += 1; b = 0; }
+                if op { store = false; }
+            }
+            event(&mut out,store,a,b);
+        }
+        put(&mut out,b"\n");
+    }
+    if trailing { put(&mut out,b"\n"); }
+    finish(out)
+}
+
+struct Block {
+    write: bool,
+    base: u64,
+    length: usize,
+    value: BigUint,
+}
+
+// Reads visit decreasing addresses and store their lowest address.
+// Writes visit increasing addresses, least significant byte first.
+fn span(cells: &[Access], start: usize) -> Option<Block> {
+    if start >= cells.len() { return None; }
+    let store = cells[start].write;
+    let mut base = cells[start].address;
+    let mut address = base;
+    let mut value = 0BigUint;
+    let mut factor = 1BigUint;
+    let mut i = start;
+    while i < cells.len()
+        invariant start <= i && i <= cells.len()
+        decreases cells.len()-i
+    {
+        if cells[i].write != store || cells[i].address != address { break; }
+        if store {
+            value += (cells[i].value as BigUint)*factor;
+            factor <<= 8;
+            address = address +% 1;
+        } else {
+            if cells[i].value != 0 { return None; }
+            base = address;
+            address = address -% 1;
+        }
+        i += 1;
+    }
+    if i <= start { return None; }
+    Some(Block { write: store, base: base, length: i-start, value: value })
+}
+
+fn emit(json: &mut Writer, lean: &mut Writer, block: &Block) -> Option<()> uses alloc {
+    let text = match to_decimal(block.value) {
+        Ok(digits) => digits,
+        Err(_) => { return None; },
+    };
+    if block.write {
+        put(&mut json,b"[\"W\",");
+        put(&mut lean,b"wr ");
+    } else {
+        put(&mut json,b"[\"R\",");
+        put(&mut lean,b"rd ");
+    }
+    number(&mut json,block.base);
+    put(&mut json,b",");
+    number(&mut json,block.length as u64);
+    put(&mut json,b",");
+    put(&mut json,&text);
+    put(&mut json,b"]");
+    number(&mut lean,block.base);
+    put(&mut lean,b" ");
+    number(&mut lean,block.length as u64);
+    if block.write {
+        put(&mut lean,b" ");
+        put(&mut lean,&text);
+    }
+    Some(())
+}
+
+struct Table {
+    groups: Writer,
+    declarations: Writer,
+    unique: Pool,
+    spans: u64,
+    ids: Vec<usize>,
+}
+
+fn group(out: &mut Table, trace: &Trace) -> Option<()> uses alloc {
+    let mut lean = writer();
+    let mut json = writer();
+    put(&mut json,b"[");
+    let mut start = 0usize;
+    while start < trace.events.len()
+        decreases trace.events.len()-start
+    {
+        let block = span(&trace.events,start)?;
+        if block.length == 0 || block.length > trace.events.len()-start || out.spans == u64::MAX {
+            return None;
+        }
+        if start != 0 { put(&mut json,b","); put(&mut lean,b", "); }
+        emit(&mut json,&mut lean,&block)?;
+        start += block.length;
+        out.spans += 1;
+    }
+    put(&mut json,b"]");
+    let key = finish(json)?;
+    let terms = finish(lean)?;
+    if out.ids.len() > 0 { put(&mut out.groups,b","); }
+    put(&mut out.groups,&key);
+    let next = size(&out.unique);
+    let id = intern(&mut out.unique,&key)?;
+    if id == next {
+        put(&mut out.declarations,b"def row");
+        number(&mut out.declarations,id as u64);
+        put(&mut out.declarations,b" : Certified := \xe2\x9f\xa8[");
+        put(&mut out.declarations,&terms);
+        put(&mut out.declarations,b"], by decide +kernel\xe2\x9f\xa9\n");
+    }
+    let ok = vec_try_reserve(&mut out.ids,1);
+    if !ok { return None; }
+    vec_push(&mut out.ids,id);
+    Some(())
+}
+
+fn references(lean: &mut Writer, ids: &[usize]) -> Option<()> uses alloc {
+    let mut start = 0usize;
+    let mut runs = 0usize;
+    let mut chunks = 0usize;
+    while start < ids.len()
+        decreases ids.len()-start
+    {
+        let id = ids[start];
+        let mut end = start+1;
+        while end < ids.len() && ids[end] == id
+            invariant start < end && end <= ids.len()
+            decreases ids.len()-end
+        {
+            end += 1;
+        }
+        if runs%32 == 0 {
+            put(&mut lean,b"def chunk");
+            number(&mut lean,chunks as u64);
+            put(&mut lean,b" : List (Nat \xc3\x97 Certified) := [");
+            if chunks == usize::MAX { return None; }
+            chunks += 1;
+        } else {
+            put(&mut lean,b", ");
+        }
+        if end <= start || runs == usize::MAX { return None; }
+        put(&mut lean,b"(");
+        number(&mut lean,(end-start) as u64);
+        put(&mut lean,b", row");
+        number(&mut lean,id as u64);
+        put(&mut lean,b")");
+        runs += 1;
+        if runs%32 == 0 || end == ids.len() { put(&mut lean,b"]\n"); }
+        start = end;
+    }
+    put(&mut lean,b"def repeated := ");
+    for i in 0usize..chunks {
+        if i != 0 { put(&mut lean,b" ++ "); }
+        put(&mut lean,b"chunk");
+        number(&mut lean,i as u64);
+    }
+    Some(())
+}
+
+fn patterns(out: &mut Writer, p: &[u64;4]) uses alloc {
+    let mut first = true;
+    put(&mut out,b"{");
+    for i in 0usize..4 {
+        if p[i] != 0 {
+            if !first { put(&mut out,b","); }
+            first = false;
+            if i == 0 { put(&mut out,b"\"empty\":"); }
+            if i == 1 { put(&mut out,b"\"R\":"); }
+            if i == 2 { put(&mut out,b"\"W\":"); }
+            if i == 3 { put(&mut out,b"\"RW\":"); }
+            number(&mut out,p[i]);
+        }
+    }
+    put(&mut out,b"}");
+}
+
+fn render(batch: &Batch, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut table = Table { groups: writer(), declarations: writer(), spans: 0,
+                            unique: pool(), ids: vec_new() };
+    for i in 0usize..batch.rows.len() {
+        if i >= batch.rows.len() { return None; }
+        group(&mut table,&batch.rows[i])?;
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"counts\":");
+    counts(&mut out,&batch)?;
+    put(&mut out,b",\"rows\":");
+    number(&mut out,batch.rows.len() as u64);
+    put(&mut out,b",\"spans\":");
+    number(&mut out,table.spans);
+    put(&mut out,b",\"unique\":");
+    number(&mut out,size(&table.unique) as u64);
+    put(&mut out,b",\"longest\":");
+    number(&mut out,batch.longest as u64);
+    put(&mut out,b",\"nonzeroWrites\":");
+    number(&mut out,batch.nonzero);
+    put(&mut out,b",\"patterns\":");
+    patterns(&mut out,&batch.patterns);
+    put(&mut out,b"}\n[");
+    let groups = take(&mut table.groups)?;
+    put(&mut out,&groups);
+    put(&mut out,b"]\n");
+    references(&mut table.declarations,&table.ids)?;
+    let decls = take(&mut table.declarations)?;
+    let source = replace_unique(&template,b"@ROWS@",&decls)?;
+    put(&mut out,&source);
+    finish(out)
+}
+
+// File offsets are observed after the parent flushes the request header
+// and before the child flushes its report. Each probe has its own offset.
+fn markers(inputs: &[u8], plain: &[u8], targets: usize) -> Option<Vec<usize>> uses alloc {
+    if targets == 0 || targets > 2573 || inputs.len() != targets*4*280 { return None; }
+    let mut offsets: Vec<usize> = vec_new();
+    let mut at = 0usize;
+    for i in 0usize..targets*4 {
+        if i >= 10292 { return None; }
+        let pos = i*280;
+        let target = (i/2)%targets;
+        let copy = i%2;
+        if load64(&inputs,pos) != target as u64 || load64(&inputs,pos+16) != copy as u64 {
+            return None;
+        }
+        if copy == 1 {
+            if pos < 280 || pos+280 > inputs.len() { return None; }
+            if !equal(&inputs[pos-280..pos-264],&inputs[pos..pos+16]) ||
+               !equal(&inputs[pos-256..pos],&inputs[pos+24..pos+280]) { return None; }
+        }
+        let row = line(&plain,at)?;
+        if row.next > plain.len() || row.next <= at { return None; }
+        let mut prefix = writer();
+        header(&mut prefix,target,copy);
+        put(&mut prefix,b" ");
+        let label = finish(prefix)?;
+        if label.len() > row.next-at || !starts_with(&plain[at..row.next],&label) ||
+           !ends_with(&plain[at..row.next],b" status 0\n") { return None; }
+        let room = vec_try_reserve(&mut offsets,1);
+        if !room { return None; }
+        vec_push(&mut offsets,at+label.len());
+        at = row.next;
+    }
+    if at != plain.len() { return None; }
+    Some(offsets)
+}
+
+struct Probe {
+    next: usize,
+    n: usize,
+    bytes: Vec<u8>,
+}
+
+fn probe(raw: &[u8], offset: usize, cursor: usize) -> Option<Probe> uses alloc {
+    let mut out = writer();
+    let mut pos = cursor;
+    let mut n = 0usize;
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let row = line(&raw,pos)?;
+        let loc = word(&raw[pos..row.end],0)?;
+        if loc.start > loc.end || loc.end > row.end-pos { return None; }
+        let at = parse_u64(&raw[pos+loc.start..pos+loc.end])? as usize;
+        if at > offset { break; }
+        if at != offset { return None; }
+        let op = word(&raw,pos+loc.end)?;
+        let address = word(&raw,op.next)?;
+        let byte = word(&raw,address.next)?;
+        if byte.end > row.end { return None; }
+        match word(&raw[byte.end..row.end],0) { Some(extra) => { return None; }, None => (), }
+        let a = parse_u64(&raw[address.start..address.end])?;
+        let b = parse_u64(&raw[byte.start..byte.end])?;
+        let write = equal(&raw[op.start..op.end],b"W");
+        if b > 255 || (!write && !equal(&raw[op.start..op.end],b"R")) { return None; }
+        event(&mut out,write,a as u128,b as u8);
+        pos = row.next;
+        if n == usize::MAX { return None; }
+        n += 1;
+    }
+    let bytes = finish(out)?;
+    Some(Probe { next: pos, n: n, bytes: bytes })
+}
+
+fn gather(inputs: &[u8], plain: &[u8], raw: &[u8], targets: usize) -> Option<Vec<u8>> uses alloc {
+    let offsets = markers(&inputs,&plain,targets)?;
+    let mut pos = 0usize;
+    let mut out = writer();
+    if targets > 2573 || offsets.len() != targets*4 { return None; }
+    for i in 0usize..targets*2 {
+        if i >= 5146 || i*2+1 >= offsets.len() { return None; }
+        let a = probe(&raw,offsets[i*2],pos)?;
+        let b = probe(&raw,offsets[i*2+1],a.next)?;
+        if a.n != b.n || !equal(&a.bytes,&b.bytes) { return None; }
+        header(&mut out,i,a.n);
+        put(&mut out,&a.bytes);
+        put(&mut out,b"\n");
+        pos = b.next;
+    }
+    if pos != raw.len() { return None; }
+    let text = finish(out)?;
+    let checked = decode(&text)?;
+    if checked.rows.len() != targets*2 { return None; }
+    Some(text)
+}
+
+// The closure controls also encode out-of-range addresses and bytes on
+// purpose. Only the independent reader applies the RAM range restrictions.
+fn serialize(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&data,0)?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let cells = array_offsets(&data,rows[i])?;
+        header(&mut out,i,cells.len());
+        for j in 0usize..cells.len() {
+            if j >= cells.len() { return None; }
+            let parts = array_offsets(&data,cells[j])?;
+            if parts.len() != 3 { return None; }
+            let kind = string(&data,parts[0])?;
+            put(&mut out,b" ");
+            put(&mut out,&kind);
+            for k in 1usize..3 {
+                if k >= parts.len() { return None; }
+                let a = parts[k];
+                let b = end(&data,a);
+                if a >= b || b > data.len() { return None; }
+                let parsed = parse_integer(&data[a..b])?;
+                put(&mut out,b" ");
+                put(&mut out,&data[a..b]);
+            }
+        }
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
+    let data = read_argument(2,64*1024*1024)?;
+    if equal(&mode,b"instrument") {
+        let suffix = read_argument(3,65536)?;
+        return instrument(&data,&suffix);
+    }
+    if equal(&mode,b"serialize") {
+        let doc = compact(&data)?;
+        return serialize(&doc);
+    }
+    if equal(&mode,b"gather") {
+        let plain = read_argument(3,64*1024*1024)?;
+        let raw = read_argument(4,64*1024*1024)?;
+        let count = read_argument(5,32)?;
+        return gather(&data,&plain,&raw,canonical_u64(&count)? as usize);
+    }
+    let batch = decode(&data)?;
+    if equal(&mode,b"proof") {
+        let template = read_argument(3,65536)?;
+        return render(&batch,&template);
+    }
+    if equal(&mode,b"validate") {
+        let mut out = writer();
+        put(&mut out,b"[");
+        number(&mut out,batch.rows.len() as u64);
+        put(&mut out,b",");
+        counts(&mut out,&batch)?;
+        put(&mut out,b"]\n");
+        return finish(out);
+    }
+    edit(&batch.rows,&mode)
+}
+
+fn main() -> u8 uses alloc, env, io, fs {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid memory trace or control\n"); 1 },
+    }
+}

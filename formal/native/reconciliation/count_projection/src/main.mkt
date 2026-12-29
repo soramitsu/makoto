@@ -1,0 +1,133 @@
+// Restrict each edit to a single projection. Reconstruct the source before
+// accepting Lean's diagnostic, including the location of the final rfl.
+use std::byte_fields::normalize_newlines;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::diagnostics::position;
+use std::file_args::read_argument;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_unique;
+use std::utf8::valid;
+
+fn rejection(out: &mut Writer, trial: u8) uses alloc {
+    put(&mut out,b"Rejected ");
+    match trial {
+        1 => put(&mut out,b"late writeback"),
+        2 => put(&mut out,b"missed restore"),
+        3 => put(&mut out,b"repeated restore MOV"),
+        4 => put(&mut out,b"skipped count read"),
+        _ => put(&mut out,b"reversed CCMP HS"),
+    }
+    if trial <= 3 { put(&mut out,b" in entryProjection\n"); }
+    else { put(&mut out,b" in rowProjection\n"); }
+}
+
+fn change(text: &[u8], trial: u8) -> Option<Vec<u8>> uses alloc {
+    if trial == 0 { return copy(&text); }
+    if !ends_with(&text,b"rfl") { return None; }
+    match trial {
+        1 => replace_unique(&text,b"pc == 284",b"pc == 285"),
+        2 => replace_unique(&text,b"pc == 290",b"pc == 289"),
+        3 => replace_unique(&text,b"pc == 290",b"pc == 291"),
+        4 => replace_unique(&text,b"fast then 66 else 120",b"fast then 67 else 120"),
+        5 => replace_unique(&text,b"x \xe2\x89\xa4 y \xe2\x88\xa7 z = w",b"y \xe2\x89\xa4 x \xe2\x88\xa7 z = w"),
+        _ => None,
+    }
+}
+
+fn projection(src: &[u8], trial: u8) -> Option<Vec<u8>> uses alloc {
+    let entry = find(&src,b"\ntheorem rowProjection ",0);
+    let row = find(&src,b"\nvariable {m : Memory}",entry);
+    if row >= src.len() { return None; }
+    let mut end = if trial > 0 && trial <= 3 { entry } else { row };
+    while end > 0 && end <= src.len()
+        decreases end
+    {
+        let c = src[end-1];
+        if c != 32 && (c < 9 || c > 13) { break; }
+        end -= 1;
+    }
+    if end == 0 || end > src.len() { return None; }
+    change(&src[0..end],trial)
+}
+
+fn rejected(trial: u8, body: &[u8], json: &[u8]) -> Option<bool> uses alloc {
+    if body.len() < 3 { return None; }
+    let at = position(&body,body.len()-3)?;
+    let doc = compact(&json)?;
+    let error = index(&doc,0)?;
+    let file = string(&doc,get(&error,b"fileName")?)?;
+    let level = string(&doc,get(&error,b"severity")?)?;
+    if !equal(&file,b"TraceTest.lean") || !equal(&level,b"error") { return None; }
+    let pos = index(&doc,get(&error,b"pos")?)?;
+    if pos.keys.len() != 2 { return None; }
+    let row = unsigned(&doc,get(&pos,b"line")?)?;
+    let col = unsigned(&doc,get(&pos,b"column")?)?;
+    if row != at[0] as u64 || col != at[1] as u64 { return None; }
+    let data = string(&doc,get(&error,b"data")?)?;
+    if !starts_with(&data,b"Tactic `rfl` failed:") ||
+       find(&data,b"is not definitionally equal",0) >= data.len() { return None; }
+    if trial <= 3 { return Some(find(&data,b"\xe2\x8a\xa2 entryPath ",0) < data.len()); }
+    Some(find(&data,b"\xe2\x8a\xa2 rowPath ",0) < data.len())
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, alloc, fs, io {
+    let mut out = writer();
+    if equal(&mode,b"transcript") {
+        for i in 1..6 { rejection(&mut out,i as u8); }
+        return finish(out);
+    }
+    let mut number = [0u8;4];
+    let size = os_arg(2,&mut number);
+    if size != 1 || number[0] < 48 || number[0] > 53 { return None; }
+    let trial = number[0]-48;
+    let local = read_argument(3,1048576)?;
+    let snapshot = read_argument(4,1048576)?;
+    let src = normalize_newlines(&local)?;
+    let frozen = normalize_newlines(&snapshot)?;
+    if !valid(&src) || !equal(&src,&frozen) {
+        eprint_bytes(b"rebuild --proof with the current CountTrace.lean\n");
+        return None;
+    }
+    let body = projection(&src,trial)?;
+    let snippet = concat(&body,b"\nend NiuePay.A64.Count.Trace\n")?;
+    if equal(&mode,b"source") { return Some(snippet); }
+    if !equal(&mode,b"check") { return None; }
+    let actual = read_argument(5,1048576)?;
+    if !equal(&actual,&snippet) { return None; }
+    let mut rc = [0u8;8];
+    let length = os_arg(6,&mut rc);
+    if length != 1 { return None; }
+    let stdout = read_argument(7,4194304)?;
+    let stderr = read_argument(8,4194304)?;
+    if stderr.len() != 0 { return None; }
+    if trial == 0 {
+        if rc[0] != 48 || stdout.len() != 0 { return None; }
+    } else {
+        if rc[0] != 49 || !rejected(trial,&body,&stdout)? { return None; }
+        rejection(&mut out,trial);
+    }
+    finish(out)
+}
+
+fn main() -> u8 uses env, alloc, fs, io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid count projection source or Lean result\n"); 1 },
+    }
+}

@@ -1,0 +1,101 @@
+use obligations::Goal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::template::render_one;
+use std::template::render_two;
+
+fn section(template: &[u8], d: &Declaration, tag: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut binders = writer();
+    let mut fields = writer();
+    let mut arguments = writer();
+    for i in 0usize..d.params.len() {
+        if i >= d.params.len() { return None; }
+        if i > 0 {
+            put(&mut binders,b" ");
+            put(&mut fields,b"\n");
+            put(&mut arguments,b",");
+        }
+        put(&mut binders,&d.params[i].name);
+        put(&mut arguments,&d.params[i].name);
+        let member = render_two(b"  @0@ : @1@",&d.params[i].name,&d.params[i].kind)?;
+        put(&mut fields,&member);
+    }
+    let keys = [copy(b"TAG")?,copy(b"FIELDS")?,copy(b"ARGUMENTS")?,copy(b"DOMAIN")?,copy(b"RANK")?,
+        copy(b"RESULT")?,copy(b"GUARDED")?,copy(b"NAME")?,copy(b"BINDERS")?,copy(b"DEFAULT")?];
+    let values = [copy(&tag)?,finish(fields)?,finish(arguments)?,copy(&d.domain)?,copy(&d.rank)?,
+        copy(&d.result_kind)?,guarded::body(&d)?,copy(&d.name)?,finish(binders)?,copy(&d.default_value)?];
+    std::template::render_named(&template,&keys,&values)
+}
+
+fn check(out: &mut Writer, d: &Declaration, tag: &[u8], goals: &[Goal]) -> Option<()> uses alloc {
+    if goals.len() != d.calls.len() { return None; }
+    let mut names = writer();
+    let initial = render_one(b"\x60@0@.equations,\x60@0@.outside,\x60@0@.unique_result",&tag)?;
+    put(&mut names,&initial);
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let ordinal = std::decimal::digits((i+1) as u64)?;
+        let theorem = render_two(b"@0@.termination@1@",&tag,&ordinal)?;
+        put(&mut names,b",\x60");
+        put(&mut names,&theorem);
+        put(&mut out,b"\ntheorem ");
+        put(&mut out,&theorem);
+        put(&mut out,b" : ");
+        put(&mut out,&goals[i].statement);
+        put(&mut out,b" := by\n  ");
+        if equal(&d.name,b"m_literal.sf_crc") {
+            put(&mut out,b"intro x0_data _ positive\n  have nonnegative := Makoto.Seq.len_nonneg x0_data\n");
+            put(&mut out,b"  change 0 \xe2\x89\xa4 Makoto.Seq.len x0_data \xe2\x88\xa7 Makoto.Seq.len (Source.init x0_data) < Makoto.Seq.len x0_data\n");
+            put(&mut out,b"  rw [Source.prefix_length]\n  omega\n");
+        } else {
+            put(&mut out,b"intros\n  omega\n");
+        }
+    }
+    let list = finish(names)?;
+    put(&mut out,b"\nopen Lean in\nrun_cmd\n  for name in [");
+    put(&mut out,&list);
+    put(&mut out,b"] do\n    for a in \xe2\x86\x90 collectAxioms name do\n");
+    put(&mut out,b"      unless #[\x60propext, \x60Classical.choice, \x60Quot.sound].contains a do\n");
+    put(&mut out,b"        throwError \"Unexpected assumption {a} in {name}\"\n");
+    Some(())
+}
+
+pub fn render(template: &[u8], declarations: &[Declaration], goals: &Ordered, selector: &[u8], signed: bool)
+    -> Option<Vec<u8>> {
+    if template.len() == 0 || declarations.len() == 0 || declarations.len() != goals.rows.len() { return None; }
+    let mut out = writer();
+    if signed {
+        put(&mut out,b"import SignedDefs\n");
+        put(&mut out,b"import audit.NativeProof.RecursiveDomains\n");
+        put(&mut out,b"import Makoto.Proof.Word\n");
+        put(&mut out,b"import Lean\n");
+        put(&mut out,b"open NativeProof NativeProof.RecursiveDomains\n");
+        put(&mut out,b"attribute [local instance 5] Classical.propDecidable\n");
+        put(&mut out,b"set_option maxHeartbeats 2000000\n");
+        put(&mut out,b"set_option linter.unusedVariables false\n");
+        put(&mut out,b"set_option linter.unusedSimpArgs false\n");
+        put(&mut out,b"\n");
+    } else {
+        put(&mut out,b"import MakotoPkg.Defs\nimport audit.NativeProof.RecursiveDomains\nimport Makoto.Proof.Word\nimport Lean\n");
+        put(&mut out,b"open NativeProof NativeProof.RecursiveDomains\nset_option linter.unusedVariables false\nset_option maxHeartbeats 2000000\n");
+    }
+    let mut seen = false;
+    for i in 0usize..declarations.len() {
+        if i >= declarations.len() || i >= goals.rows.len() { return None; }
+        if selector.len() == 0 || equal(&selector,&declarations[i].name) {
+            if selector.len() > 0 && seen { return None; }
+            seen = true;
+            let tag = std::source_text::replace_unique(&declarations[i].name,b".",b"_")?;
+            let text = section(&template,&declarations[i],&tag)?;
+            put(&mut out,b"\n");
+            put(&mut out,&text);
+            check(&mut out,&declarations[i],&tag,&goals.rows[i])?;
+        }
+    }
+    if !seen { return None; }
+    finish(out)
+}

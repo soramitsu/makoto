@@ -1,0 +1,285 @@
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::template::render_one;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(file) => Some(file), Err(_) => None, }
+}
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::fs::read(&file,1073741824) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::fs::write_new(&file,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+// The first changed source must affect the complete ordered base.
+// The remaining changed goals can be hashed in isolation.
+fn changes(archive: &[u8], root: &[u8], cases: &[corpus::Case]) -> Option<Vec<Vec<u8>>> uses alloc,fs {
+    let full = read(&root,b"first-edit.derived")?;
+    let edits = read(&root,b"selected-edits.derived")?;
+    let first = std::json_text::compact(&full)?;
+    let d = std::json_text::compact(&edits)?;
+    let base = string(&archive,field(&archive,0,b"base"))?;
+    let altered = string(&first,field(&first,0,b"base"))?;
+    if altered.len() != 71 || (cases.len() > 0 && equal(&base,&altered)) { return None; }
+    let positions = array_offsets(&d,field(&d,0,b"goals"))?;
+    let ordered = array_offsets(&first,field(&first,0,b"goals"))?;
+    let obs = array_offsets(&archive,field(&archive,0,b"obligations"))?;
+    if positions.len() != cases.len() || ordered.len() != obs.len() { return None; }
+    let mut out: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..cases.len() {
+        if i >= cases.len() || i >= positions.len() { return None; }
+        let name = string(&archive,field(&archive,cases[i].ob,b"id"))?;
+        let id = string(&d,item(&d,positions[i],0))?;
+        let digest = string(&d,item(&d,positions[i],1))?;
+        if !equal(&id,&name) { return None; }
+        let ok = vec_try_reserve(&mut out,1);
+        if !ok { return None; }
+        vec_push(&mut out,digest);
+    }
+    for i in 0usize..ordered.len() {
+        if i >= ordered.len() || i >= obs.len() { return None; }
+        let name = string(&archive,field(&archive,obs[i],b"id"))?;
+        let id = string(&first,item(&first,ordered[i],0))?;
+        let hash = string(&first,item(&first,ordered[i],1))?;
+        if !equal(&id,&name) { return None; }
+        if cases.len() > 0 && cases[0].index == i {
+            if out.len() == 0 || !equal(&out[0],&hash) { return None; }
+        } else {
+            let original = string(&archive,field(&archive,obs[i],b"goal"))?;
+            if !equal(&original,&hash) { return None; }
+        }
+    }
+    Some(out)
+}
+
+fn widths(cases: &[corpus::Case], max: usize) -> Option<Vec<u8>> uses alloc {
+    if max == usize::MAX { return None; }
+    let mut included = std::bytes::repeat(0,max+1)?;
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let width = cases[i].width;
+        if width >= included.len() { return None; }
+        included[width] = 1;
+    }
+    Some(included)
+}
+
+fn kernel(selected: &corpus::Corpus, templates: &[u8], root: &[u8], verified: bool) -> Option<()> uses alloc,fs {
+    let term = read(&root,b"kernel")?;
+    let unit = read(&templates,b"ClosureKernel.lean.in")?;
+    let proof_text = read(&templates,b"ClosureWidth.lean.in")?;
+    let included = widths(&selected.cases,selected.max_width)?;
+    let mut list = writer();
+    let mut jobs = writer();
+    let mut comma = false;
+    put(&mut list,b"[");
+    for i in 0usize..included.len() {
+        if i >= included.len() { return None; }
+        if included[i] != 0 {
+            if comma { put(&mut list,b", "); }
+            comma = true;
+            number(&mut list,i as u64);
+        }
+        let j = included.len()-1-i;
+        if j >= included.len() { return None; }
+        if verified && included[j] != 0 {
+            let n = digits(j as u64)?;
+            let file = render_one(b"ClosureWidth@0@.lean",&n)?;
+            let source = render_one(&proof_text,&n)?;
+            save(&root,&file,&source)?;
+            put(&mut jobs,&n);
+            put(&mut jobs,b"\n");
+        }
+    }
+    put(&mut list,b"]");
+    let sizes = finish(list)?;
+    let queue = finish(jobs)?;
+    let source = std::template::render_two(&unit,&term,&sizes)?;
+    save(&root,b"widths.list",&queue)?;
+    save(&root,b"ClosureKernel.lean",&source)
+}
+
+fn refusal(out: &mut Writer, i: usize, inconsistent: bool, verified: bool) -> Option<()> uses alloc {
+    let n = digits(i as u64)?;
+    if inconsistent {
+        let text = render_one(b"theorem impossible@0@ : impossible Closure@0@.accepted := impossible_of_closes _ (by decide)\nrun_cmd checkNativeProofAxioms \x60ClosureControls.impossible@0@\n",&n)?;
+        put(&mut out,&text);
+    }
+    if verified {
+        let text = render_one(b"theorem negatives@0@ : refusedByCore Closure@0@.coreAccepted Closure@0@.wrongSourceClaim := coreRefuses _ _ (by decide)\nrun_cmd checkNativeProofAxioms \x60ClosureControls.negatives@0@\n",&n)?;
+        put(&mut out,&text);
+    }
+    Some(())
+}
+
+fn header(out: &mut Writer, cases: &[corpus::Case], verified: bool, max: usize, text: &[u8]) -> Option<()> uses alloc {
+    if verified {
+        let included = widths(&cases,max)?;
+        for i in 0usize..included.len() {
+            if i >= included.len() { return None; }
+            if included[i] != 0 {
+                put(&mut out,b"import ClosureWidth");
+                number(&mut out,i as u64);
+                put(&mut out,b"\n");
+            }
+        }
+    }
+    put(&mut out,&text);
+    Some(())
+}
+
+pub fn emit(archive: &[u8], s: &[u8], d: &[u8], selected: &corpus::Corpus, verified: bool,
+    templates: &[u8], root: &[u8]) -> Option<Vec<u8>>
+{
+    if archive.len() == 0 { return None; }
+    let inventory = read(&root,b"inventory.json")?;
+    if !equal(&selected.inventory,&inventory) { return None; }
+    let edits = changes(&archive,&root,&selected.cases)?;
+    let defs = string(&s,field(&s,0,b"definitions"))?;
+    save(&root,b"SignedDefs.lean",&defs)?;
+    kernel(&selected,&templates,&root,verified)?;
+    let template = read(&templates,b"Closure.lean.in")?;
+    let imports = read(&templates,b"ClosureBatch.lean.in")?;
+    let common = read(&templates,b"ClosureRefusals.lean.in")?;
+    let mut queue = writer();
+    let mut controls = writer();
+    let mut negatives = writer();
+    let mut contradictions = 0usize;
+    let mut j = 0usize;
+    let total = selected.cases.len();
+    while j < total
+        invariant j <= total
+        decreases total-j
+    {
+        let stop = if total-j > 24 { j+24 } else { total };
+        if stop <= j || stop > total || stop > selected.cases.len() { return None; }
+        let mut source = writer();
+        header(&mut source,&selected.cases[j..stop],verified,selected.max_width,&imports)?;
+        for i in j..stop {
+            if i >= selected.cases.len() || i >= edits.len() { return None; }
+            if i > j { put(&mut source,b"\n"); }
+            let unit = closure_proof::render(&archive,&s,&d,&selected.cases[i],i,&edits[i],verified,&template)?;
+            put(&mut source,&unit);
+            if selected.cases[i].inconsistent {
+                if contradictions == usize::MAX { return None; }
+                contradictions += 1;
+            }
+            refusal(&mut negatives,i,selected.cases[i].inconsistent,verified)?;
+        }
+        let n = digits(j as u64)?;
+        let file = render_one(b"ClosureBatch@0@.lean",&n)?;
+        let module = finish(source)?;
+        save(&root,&file,&module)?;
+        put(&mut controls,b"import ClosureBatch");
+        put(&mut controls,&n);
+        put(&mut controls,b"\n");
+        put(&mut queue,&n);
+        put(&mut queue,b" ");
+        number(&mut queue,stop as u64);
+        put(&mut queue,b" ");
+        number(&mut queue,total as u64);
+        put(&mut queue,b"\n");
+        j = stop;
+    }
+    let jobs = finish(queue)?;
+    save(&root,b"batches.list",&jobs)?;
+    if total > 0 {
+        let lines = finish(negatives)?;
+        put(&mut controls,&common);
+        put(&mut controls,b"\n");
+        put(&mut controls,&lines);
+        put(&mut controls,b"end ClosureControls\n");
+        let refs = finish(controls)?;
+        save(&root,b"ClosureRefusals.lean",&refs)?;
+    }
+    let mut out = writer();
+    number(&mut out,selected.count as u64);
+    put(&mut out,b" native direct receipts replayed, ");
+    number(&mut out,total as u64);
+    put(&mut out,b" fallback matrices, ");
+    number(&mut out,total as u64);
+    put(&mut out,b" checked source-to-receipt implications. Every changed source claim and appended byte was refused. The false graph claim required removing contradictory premises in ");
+    number(&mut out,contradictions as u64);
+    put(&mut out,b" cases.\n");
+    let report = finish(out)?;
+    if report.len() == 0 { return None; }
+    Some(report)
+}
+
+fn row_batch(root: &[u8], pair: bool, start: usize, source: &mut Writer, jobs: &mut Writer) -> Option<()> uses alloc,fs {
+    let body = std::byte_writer::take(&mut source)?;
+    let n = digits(start as u64)?;
+    let file = if pair { render_one(b"PairBatch@0@.lean",&n)? } else { render_one(b"WeightedBatch@0@.lean",&n)? };
+    save(&root,&file,&body)?;
+    put(&mut jobs,&n);
+    put(&mut jobs,b"\n");
+    Some(())
+}
+
+pub fn rows(archive: &[u8], directory: &[u8], s: &[u8], graphs: &released::Graphs, pair: bool,
+    templates: &[u8], root: &[u8]) -> Option<Vec<u8>>
+{
+    if archive.len() == 0 { return None; }
+    let all = corpus::direct(&archive,&directory,&s,&graphs)?;
+    let imports = read(&templates,b"RowBatch.lean.in")?;
+    let template = read(&templates,b"Row.lean.in")?;
+    let port = read(&templates,b"RowPort.lean.in")?;
+    let mut jobs = writer();
+    let mut source = writer();
+    let mut names = writer();
+    let mut total = 0usize;
+    let mut start = 0usize;
+    put(&mut names,b"[");
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        let choice = row_source::select(&graphs.data,all[i].graph,&all[i].data,pair)?;
+        if choice.entries.len() > 0 {
+            let unit = row_proof::render(&archive,&s,&graphs.data,&all[i],&choice,pair,total,&template,&port)?;
+            if total > 0 { put(&mut names,b","); }
+            let id = string(&archive,field(&archive,all[i].ob,b"id"))?;
+            let quoted = std::json_string::encode_ascii(&id)?;
+            put(&mut names,&quoted);
+            if start == total {
+                if !pair { put(&mut source,b"import audit.NativeProof.DirectWeightedReceipt\n"); }
+                put(&mut source,&imports);
+            } else { put(&mut source,b"\n"); }
+            put(&mut source,&unit);
+            if total == usize::MAX || start > total { return None; }
+            total += 1;
+            if total-start == 8 {
+                row_batch(&root,pair,start,&mut source,&mut jobs)?;
+                start = total;
+            }
+        }
+    }
+    if total == 0 { return None; }
+    if start < total { row_batch(&root,pair,start,&mut source,&mut jobs)?; }
+    let defs = string(&s,field(&s,0,b"definitions"))?;
+    save(&root,b"SignedDefs.lean",&defs)?;
+    let queue = finish(jobs)?;
+    save(&root,b"batches.list",&queue)?;
+    put(&mut names,b"]");
+    let compact = finish(names)?;
+    let pretty = std::json_text::indented(&compact,2)?;
+    let inventory = std::bytes::concat(&pretty,b"\n")?;
+    save(&root,b"inventory.json",&inventory)?;
+    let mode = if pair { std::bytes::copy(b"pair")? } else { std::bytes::copy(b"sum")? };
+    let n = digits(total as u64)?;
+    let report = std::template::render_two(b"Checked the original statement and exact @0@ receipt for @1@ direct obligations.\n",&mode,&n)?;
+    if report.len() == 0 { return None; }
+    Some(report)
+}

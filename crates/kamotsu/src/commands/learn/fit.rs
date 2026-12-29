@@ -112,6 +112,28 @@ pub(super) fn clean_run(run: &Run) -> bool {
         && run.dropped_records == 0
 }
 
+fn read_probe_values(path: &Path) -> Result<Vec<u64>, String> {
+    const LIMIT: u64 = 4096;
+    let mut bytes = vec![];
+    std::fs::File::open(path)
+        .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("cannot read --probe-values {}: {e}", path.display()))?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("--probe-values exceeds 4 KiB".into());
+    }
+    let values: Vec<u64> = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("--probe-values requires a JSON array of u64 values: {e}"))?;
+    if !(1..=64).contains(&values.len())
+        || values
+            .iter()
+            .enumerate()
+            .any(|(i, x)| values[..i].contains(x))
+    {
+        return Err("--probe-values requires 1 to 64 distinct u64 values".into());
+    }
+    Ok(values)
+}
+
 fn lookup(path: &Path) -> Result<Fit, String> {
     const LIMIT: u64 = 1024 * 1024;
     let mut bytes = vec![];
@@ -171,7 +193,18 @@ impl Fit {
             let model = if options.learn_memory {
                 Wide::memory(p, teacher, target, *n)?
             } else if options.induce {
-                Wide::induce(p, teacher, target, *n, options.learned_ranking)?
+                Wide::induce(
+                    p,
+                    teacher,
+                    target,
+                    *n,
+                    options,
+                    options
+                        .probe_values
+                        .as_deref()
+                        .map(read_probe_values)
+                        .transpose()?,
+                )?
             } else if options.learn_representation {
                 Wide::representation(p, teacher, target, *n)?
             } else {

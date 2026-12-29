@@ -1,0 +1,202 @@
+use std::byte_pool::Pool;
+use std::byte_pool::empty_pool;
+
+/// A typed expression and the value used to choose this execution path.
+/// Width 0 denotes Bool. Kinds 0, 1 and 2 denote a literal, variable and
+/// let-binding. Higher kinds are opaque to the expression evaluator.
+#[derive(Copy)]
+pub struct Word {
+    pub kind: u8,
+    pub id: usize,
+    pub width: u32,
+    pub literal: u64,
+    pub high: u64,
+    pub sample: u64,
+}
+
+#[derive(Copy)]
+pub struct Equation {
+    width: u32,
+    sum: bool,
+    subtract: bool,
+    left: Word,
+    right: Word,
+}
+
+pub struct Terms {
+    variables: Pool,
+    widths: Vec<u32>,
+    expressions: Pool,
+    equations: Vec<Equation>,
+    pub memory: bool,
+    pub extra_memories: Pool,
+}
+
+pub fn terms() -> Terms uses alloc
+    ensures result.widths.len() == 0 && result.equations.len() == 0;
+
+pub fn lit(n: u64) -> Word
+    ensures result.width == 64 && result.kind == 0 && result.sample == n;
+
+pub fn boolean(b: bool) -> Word
+    ensures result.width == 0 && result.kind == 0 && (result.sample == 1) == b;
+
+pub fn num(n: u128, width: u32) -> Word
+    ensures result.width == width && result.kind == 0;
+
+pub fn same(a: Word, b: Word) -> bool
+    ensures result ==> a.width == b.width && a.kind == b.kind;
+
+pub fn var(t: &mut Terms, key: &[u8], width: u32, sample: u64) -> Option<Word> uses alloc
+    ensures match result { Some(v) => v.kind == 1 && v.width == width, None => true, };
+
+pub fn name(t: &Terms, a: Word) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => a.kind <= 2, None => true, };
+
+pub fn bind(t: &mut Terms, expr: &[u8], width: u32, sample: u64) -> Option<Word> uses alloc
+    ensures match result { Some(v) => v.kind == 2 && v.width == width, None => true, };
+
+pub fn resize(t: &mut Terms, a: Word, width: u32) -> Option<Word> uses alloc
+    ensures match result { Some(v) => v.width == width, None => true, };
+
+pub fn extend(t: &mut Terms, a: Word, width: u32, signed: bool) -> Option<Word> uses alloc
+    ensures match result { Some(v) => v.width == width, None => true, };
+
+example lit(2) admits Word {kind:0,id:0,width:64,literal:2,high:0,sample:2};
+example lit(0) forbids Word {kind:0,id:0,width:64,literal:1,high:0,sample:1};
+example boolean(true) admits Word {kind:0,id:0,width:0,literal:1,high:0,sample:1};
+example boolean(false) forbids Word {kind:0,id:0,width:0,literal:1,high:0,sample:1};
+example num(257,8) admits Word {kind:0,id:0,width:8,literal:1,high:0,sample:1};
+example num(u128::MAX,128) admits Word {kind:0,id:0,width:128,literal:u64::MAX,high:u64::MAX,sample:u64::MAX};
+example num(2,1) forbids Word {kind:0,id:0,width:2,literal:2,high:0,sample:2};
+
+/// Construct one of the checked arithmetic, bitwise, logical or relation
+/// expressions. Operands of different types and opaque pointers fail.
+pub fn op(t: &mut Terms, a: Word, operator: &[u8], b: Word) -> Option<Word> uses alloc
+    ensures match result { Some(_) => a.kind <= 2 && b.kind <= 2 && a.width == b.width, None => true, };
+
+pub fn inv(t: &mut Terms, a: Word) -> Option<Word> uses alloc
+    ensures match result { Some(v) => a.width == 0 && v.width == 0, None => true, };
+
+pub fn choose(t: &mut Terms, guard: Word, yes: Word, no: Word) -> Option<Word> uses alloc
+    ensures match result { Some(v) => guard.width == 0 && yes.width == no.width && v.width == yes.width, None => true, };
+
+pub fn binders(t: &Terms) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(bytes) => bytes.len() > 0 || t.widths.len() == 0, None => true, };
+
+/// Emit [name, Lean type, expression] triples in dependency order.
+pub fn lines(t: &Terms) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(bytes) => bytes.len() >= 2, None => true, };
+
+pub fn proposition(t: &Terms, claim: Word) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => claim.width == 0, None => true, };
+
+pub fn theorem(t: &Terms, key: &[u8], claim: Word, tactic: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(_) => claim.width == 0 && key.len() > 0 && tactic.len() > 0, None => true, };
+
+/// Canonical affine byte address modulo 2^64, with atom names sorted
+/// lexicographically. This only expands additions and subtractions.
+pub fn address(t: &mut Terms, index: Word) -> Option<Word> uses alloc
+    ensures match result { Some(v) => index.width == 64 && v.width == 64 && v.sample == index.sample, None => true, };
+
+/// Empty arena for specification examples of downstream observers.
+pub spec fn blank() -> Terms {
+    Terms { variables:empty_pool(), widths:[], expressions:empty_pool(), equations:[],
+            memory:false, extra_memories:empty_pool() }
+}
+spec fn malformed() -> Terms {
+    Terms { variables:empty_pool(), widths:[8], expressions:empty_pool(), equations:[],
+            memory:false, extra_memories:empty_pool() }
+}
+example terms() admits blank();
+example terms() forbids malformed();
+example same(Word {kind:0,id:0,width:8,literal:0,high:0,sample:0},
+        Word {kind:0,id:0,width:8,literal:0,high:0,sample:0}) admits true;
+example same(Word {kind:0,id:0,width:8,literal:0,high:0,sample:0},
+        Word {kind:0,id:0,width:64,literal:0,high:0,sample:0}) forbids true;
+example var(blank() => blank(),b"",64,0) admits None;
+example var(blank() => blank(),b"",64,0)
+    forbids Some(Word {kind:0,id:0,width:64,literal:0,high:0,sample:0});
+example name(blank(),
+        Word {kind:0,id:0,width:0,literal:0,high:0,sample:0}) admits Some([102,97,108,115,101]);
+example name(blank(),
+        Word {kind:3,id:0,width:64,literal:0,high:0,sample:0}) forbids Some([]);
+example bind(blank() => blank(),b"",8,0) admits None;
+example bind(blank() => blank(),b"",8,0)
+    forbids Some(Word {kind:0,id:0,width:8,literal:0,high:0,sample:0});
+example resize(blank() => blank(),
+        Word {kind:0,id:0,width:8,literal:0,high:0,sample:0},64)
+    admits Some(Word {kind:0,id:0,width:64,literal:0,high:0,sample:0});
+example resize(blank() => blank(),
+        Word {kind:0,id:0,width:8,literal:0,high:0,sample:0},64)
+    forbids Some(Word {kind:0,id:0,width:8,literal:0,high:0,sample:0});
+example extend(blank() => blank(),
+        Word {kind:0,id:0,width:8,literal:0,high:0,sample:0},64,true)
+    admits Some(Word {kind:0,id:0,width:64,literal:0,high:0,sample:0});
+example extend(blank() => blank(),
+        Word {kind:0,id:0,width:8,literal:0,high:0,sample:0},64,true)
+    forbids Some(Word {kind:0,id:0,width:8,literal:0,high:0,sample:0});
+example op(blank() => blank(),
+        Word {kind:0,id:0,width:8,literal:0,high:0,sample:0},b"+",
+        Word {kind:0,id:0,width:8,literal:0,high:0,sample:0})
+    admits Some(Word {kind:0,id:0,width:8,literal:0,high:0,sample:0});
+example op(blank() => blank(),
+        Word {kind:0,id:0,width:8,literal:0,high:0,sample:0},b"+",
+        Word {kind:0,id:0,width:64,literal:0,high:0,sample:0})
+    forbids Some(Word {kind:0,id:0,width:8,literal:0,high:0,sample:0});
+example inv(blank() => blank(),
+        Word {kind:0,id:0,width:0,literal:0,high:0,sample:0})
+    admits Some(Word { kind:0,id:0,width:0,literal:1,high:0,sample:1 });
+example inv(blank() => blank(),
+        Word {kind:0,id:0,width:8,literal:0,high:0,sample:0})
+    forbids Some(Word {kind:0,id:0,width:0,literal:0,high:0,sample:0});
+example choose(blank() => blank(),
+        Word {kind:0,id:0,width:0,literal:0,high:0,sample:0},
+        Word {kind:0,id:0,width:8,literal:0,high:0,sample:0},
+        Word {kind:0,id:0,width:8,literal:0,high:0,sample:0})
+    admits Some(Word {kind:0,id:0,width:8,literal:0,high:0,sample:0});
+example choose(blank() => blank(),
+        Word {kind:0,id:0,width:0,literal:0,high:0,sample:0},
+        Word {kind:0,id:0,width:8,literal:0,high:0,sample:0},
+        Word {kind:0,id:0,width:64,literal:0,high:0,sample:0})
+    forbids Some(Word {kind:0,id:0,width:8,literal:0,high:0,sample:0});
+example binders(blank()) admits Some([]);
+example binders(malformed()) forbids Some([]);
+example lines(blank()) admits Some([91,93]);
+example lines(blank()) forbids Some([]);
+example proposition(blank(),
+        Word {kind:0,id:0,width:0,literal:0,high:0,sample:0}) admits Some([102,97,108,115,101,32,61,32,116,114,117,101]);
+example proposition(blank(),
+        Word {kind:0,id:0,width:8,literal:0,high:0,sample:0}) forbids Some([]);
+example theorem(blank(),b"",
+        Word {kind:0,id:0,width:0,literal:0,high:0,sample:0},b"rfl") admits None;
+example theorem(blank(),b"",
+        Word {kind:0,id:0,width:0,literal:0,high:0,sample:0},b"rfl") forbids Some([]);
+example address(blank() => blank(),
+        Word {kind:0,id:0,width:64,literal:0,high:0,sample:0})
+    admits Some(Word {kind:0,id:0,width:64,literal:0,high:0,sample:0});
+example address(blank() => blank(),
+        Word {kind:0,id:0,width:32,literal:0,high:0,sample:0})
+    forbids Some(Word {kind:0,id:0,width:32,literal:0,high:0,sample:0});
+
+/// Emit [name,width] pairs in binder order.
+pub fn variables(t: &Terms) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(bytes) => bytes.len() >= 2, None => true, };
+
+/// Like lines, but with bit widths in place of type names.
+pub fn widths(t: &Terms) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(bytes) => bytes.len() >= 2, None => true, };
+
+/// Conjoin a sequence of propositions in order or sorted by SSA name.
+/// Repeated entries survive sorting unless unique is set.
+pub fn conjoin(t: &mut Terms, items: &[Word], sort: bool, unique: bool) -> Option<Word> uses alloc
+    ensures match result { Some(v) => v.width == 0, None => true, };
+
+example variables(blank()) admits Some([91,93]);
+example variables(blank()) forbids Some([]);
+example widths(blank()) admits Some([91,93]);
+example widths(blank()) forbids Some([]);
+example conjoin(blank() => blank(),[Word {kind:0,id:0,width:0,literal:0,high:0,sample:0}],true,false)
+    admits Some(Word {kind:0,id:0,width:0,literal:0,high:0,sample:0});
+example conjoin(blank() => blank(),[Word {kind:0,id:0,width:64,literal:0,high:0,sample:0}],false,false)
+    forbids Some(Word {kind:0,id:0,width:64,literal:0,high:0,sample:0});

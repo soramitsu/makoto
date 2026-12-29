@@ -1,0 +1,257 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::decimal::parse_u64;
+use std::json::field;
+use std::json::end;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::unsigned;
+
+pub fn qual(d: &[u8], p: usize) -> usize {
+    if p >= d.len() { return d.len(); }
+    field(&d,field(&d,p,b"type"),b"qualType")
+}
+
+pub fn child(d: &[u8], p: usize, i: usize) -> usize {
+    if p >= d.len() { return d.len(); }
+    item(&d,field(&d,p,b"inner"),i)
+}
+
+pub fn children(d: &[u8], p: usize) -> Option<Vec<usize>> {
+    let a = field(&d,p,b"inner");
+    if a >= d.len() {
+        let empty: Vec<usize> = vec_new();
+        return Some(empty);
+    }
+    array_offsets(&d,a)
+}
+
+fn part(w: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    if p >= d.len() { return None; }
+    put(&mut w,b",");
+    put_json(&mut w,&d,p)
+}
+
+fn elements(w: &mut Writer, args: &[u8], first: usize, stop: usize) -> Option<()> uses alloc {
+    if first > stop { return None; }
+    for i in first..stop {
+        part(&mut w,&args,item(&args,0,i))?;
+    }
+    Some(())
+}
+
+fn load(w: &mut Writer, d: &[u8], p: usize, source: usize, err: &mut Writer) -> Option<()> uses alloc {
+    let ty = string(&d,qual(&d,source))?;
+    if find(&ty,b"volatile",0) < ty.len() || find(&ty,b"_Atomic",0) < ty.len() {
+        put(&mut err,b"observable read in projection");
+        return None;
+    }
+    put(&mut w,b"[\"load\"");
+    part(&mut w,&d,qual(&d,source))?;
+    part(&mut w,&d,qual(&d,p))?;
+    put(&mut w,b",");
+    Some(())
+}
+
+// The three caller wrappers replace an lvalue read by a pointer argument.
+fn address(d: &[u8], p: usize) -> Option<usize> {
+    let mut q = p;
+    while q < d.len()
+        decreases d.len()-q
+    {
+        let kind = field(&d,q,b"kind");
+        if !is_value(&d,kind,b"\"ImplicitCastExpr\"") && !is_value(&d,kind,b"\"ParenExpr\"") {
+            if !is_value(&d,field(&d,q,b"opcode"),b"\"&\"") { return None; }
+            return Some(child(&d,q,0));
+        }
+        let next = child(&d,q,0);
+        if next <= q || next >= d.len() { return None; }
+        q = next;
+    }
+    None
+}
+
+fn call(w: &mut Writer, d: &[u8], p: usize, typed: bool, args: &[u8], n: usize, err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let fnref = item(&args,0,0);
+    if !is_value(&args,item(&args,fnref,0),b"\"fn\"") || n == 0 {
+        put(&mut err,b"indirect call in table fixture");
+        return None;
+    }
+    let name = item(&args,fnref,1);
+    let lookup = typed && (is_value(&args,name,b"\"lookup_read\"") ||
+        is_value(&args,name,b"\"lookup_bucket\"") || is_value(&args,name,b"\"lookup_candidate\""));
+    if lookup {
+        match address(&d,child(&d,p,n-1)) {
+            Some(source) => {
+                put(&mut w,b"[\"load\"");
+                part(&mut w,&d,qual(&d,source))?;
+                part(&mut w,&d,qual(&d,p))?;
+                put(&mut w,b",");
+            },
+            None => { put(&mut err,b"unexpected lookup operand"); return None; },
+        }
+    }
+    put(&mut w,b"[\"call\"");
+    let copy = is_value(&args,name,b"\"__builtin___memcpy_chk\"");
+    if copy || is_value(&args,name,b"\"__builtin___memmove_chk\"") {
+        // Fortified Darwin headers pass the destination to object_size.
+        let bound = item(&args,0,4);
+        let width = match count(&args,bound) { Some(v) => v, None => 0usize, };
+        if n != 5 || width != 4 ||
+           !is_value(&args,item(&args,bound,0),b"\"call\"") ||
+           !is_value(&args,item(&args,bound,1),b"\"__builtin_object_size\"") ||
+           !same(&args,item(&args,bound,2),item(&args,0,1)) ||
+           !is_value(&args,item(&args,bound,3),b"0") {
+            put(&mut err,b"unexpected checked copy bound");
+            return None;
+        }
+        if copy { put(&mut w,b",\"memcpy\""); } else { put(&mut w,b",\"memmove\""); }
+        elements(&mut w,&args,1,4)?;
+    } else {
+        part(&mut w,&args,name)?;
+        elements(&mut w,&args,1,n)?;
+    }
+    put(&mut w,b"]");
+    if lookup { put(&mut w,b"]"); }
+    Some(())
+}
+
+fn plain(kind: &[u8]) -> bool {
+    equal(&kind,b"BreakStmt") || equal(&kind,b"CompoundLiteralExpr") || equal(&kind,b"CompoundStmt") ||
+    equal(&kind,b"ConditionalOperator") || equal(&kind,b"ContinueStmt") || equal(&kind,b"DeclStmt") ||
+    equal(&kind,b"DoStmt") || equal(&kind,b"ForStmt") || equal(&kind,b"IfStmt") ||
+    equal(&kind,b"ImplicitValueInitExpr") || equal(&kind,b"InitListExpr") || equal(&kind,b"ReturnStmt") ||
+    equal(&kind,b"UnusedAttr") || equal(&kind,b"VarDecl") || equal(&kind,b"WhileStmt")
+}
+
+// Project syntax recursively. The typed projection retains source and result
+// types of lvalue conversions before erasing any other implicit casts.
+fn tree(d: &[u8], p: usize, typed: bool, fuel: usize, err: &mut Writer)
+    -> Option<Vec<u8>> uses alloc decreases fuel
+{
+    if fuel == 0 || p >= d.len() { return None; }
+    if field(&d,p,b"array_filler") < d.len() {
+        put(&mut err,b"unsupported aggregate initializer");
+        return None;
+    }
+    let nodes = children(&d,p)?;
+    let mut a = writer();
+    put(&mut a,b"[");
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        let child_tree = tree(&d,nodes[i],typed,fuel-1,&mut err)?;
+        if i > 0 { put(&mut a,b","); }
+        put(&mut a,&child_tree);
+    }
+    put(&mut a,b"]");
+    let args = finish(a)?;
+    let mut w = writer();
+    let kind = field(&d,p,b"kind");
+    let name = field(&d,p,b"name");
+    let first = item(&args,0,0);
+    if typed && is_value(&d,field(&d,p,b"castKind"),b"\"LValueToRValue\"") {
+        load(&mut w,&d,p,child(&d,p,0),&mut err)?;
+        put_json(&mut w,&args,first)?;
+        put(&mut w,b"]");
+    } else if is_value(&d,kind,b"\"ImplicitCastExpr\"") || is_value(&d,kind,b"\"ParenExpr\"") ||
+             (is_value(&d,kind,b"\"DeclStmt\"") && nodes.len() == 1) {
+        put_json(&mut w,&args,first)?;
+    } else if is_value(&d,kind,b"\"DeclRefExpr\"") {
+        let decl = field(&d,p,b"referencedDecl");
+        let k = field(&d,decl,b"kind");
+        let func = is_value(&d,k,b"\"FunctionDecl\"");
+        let constant = is_value(&d,k,b"\"EnumConstantDecl\"");
+        if func { put(&mut w,b"[\"fn\","); }
+        if constant { put(&mut w,b"[\"enum\","); }
+        put_json(&mut w,&d,field(&d,decl,b"name"))?;
+        if func || constant { put(&mut w,b"]"); }
+    } else if is_value(&d,kind,b"\"CallExpr\"") {
+        call(&mut w,&d,p,typed,&args,nodes.len(),&mut err)?;
+    } else if is_value(&d,kind,b"\"IntegerLiteral\"") || is_value(&d,kind,b"\"CharacterLiteral\"") {
+        let value = field(&d,p,b"value");
+        if value < d.len() && d[value] == 34 {
+            let text = string(&d,value)?;
+            number(&mut w,parse_u64(&text)?);
+        } else {
+            number(&mut w,unsigned(&d,value)?);
+        }
+    } else if is_value(&d,kind,b"\"StringLiteral\"") {
+        put_json(&mut w,&d,field(&d,p,b"value"))?;
+    } else if is_value(&d,kind,b"\"UnaryExprOrTypeTraitExpr\"") {
+        put(&mut w,b"[");
+        put_json(&mut w,&d,name)?;
+        let ty = field(&d,p,b"argType");
+        if ty < d.len() { part(&mut w,&d,field(&d,ty,b"qualType"))?; }
+        else { part(&mut w,&args,first)?; }
+        put(&mut w,b"]");
+    } else if is_value(&d,kind,b"\"MemberExpr\"") {
+        let arrow = is_value(&d,field(&d,p,b"isArrow"),b"true");
+        put(&mut w,b"[\".\",");
+        if arrow { put(&mut w,b"[\"*\","); }
+        put_json(&mut w,&args,first)?;
+        if arrow { put(&mut w,b"]"); }
+        part(&mut w,&d,name)?;
+        put(&mut w,b"]");
+    } else {
+        put(&mut w,b"[");
+        let op = field(&d,p,b"opcode");
+        if is_value(&d,kind,b"\"ArraySubscriptExpr\"") {
+            put(&mut w,b"\"[]\"");
+        } else if is_value(&d,kind,b"\"CStyleCastExpr\"") {
+            put(&mut w,b"\"cast\"");
+            part(&mut w,&d,qual(&d,p))?;
+        } else if op < d.len() {
+            if is_value(&d,field(&d,p,b"isPostfix"),b"true") {
+                let stop = end(&d,op);
+                if op >= stop || stop > d.len() || d[op] != 34 { return None; }
+                put(&mut w,b"\"post");
+                put(&mut w,&d[op+1..stop]);
+            } else { put_json(&mut w,&d,op)?; }
+        } else {
+            if kind == d.len() { put(&mut w,b"null"); }
+            else {
+                let k = string(&d,kind)?;
+                if !plain(&k) {
+                    put(&mut err,b"unreviewed C syntax ");
+                    put(&mut err,&k);
+                    return None;
+                }
+                put_json(&mut w,&d,kind)?;
+            }
+            if name < d.len() { part(&mut w,&d,name)?; }
+            if field(&d,p,b"type") < d.len() { part(&mut w,&d,qual(&d,p))?; }
+            let member = field(&d,p,b"field");
+            if member < d.len() { part(&mut w,&d,field(&d,member,b"name"))?; }
+        }
+        elements(&mut w,&args,0,nodes.len())?;
+        put(&mut w,b"]");
+    }
+    finish(w)
+}
+
+pub fn project(d: &[u8], p: usize, typed: bool) -> Result<Vec<u8>,Vec<u8>> {
+    let mut err = writer();
+    if p < d.len() {
+        let parsed = tree(&d,p,typed,256,&mut err);
+        match parsed {
+            Some(v) => { return Ok(v); },
+            None => {},
+        }
+    }
+    match finish(err) {
+        Some(msg) => Err(msg),
+        None => { let empty: Vec<u8> = vec_new(); Err(empty) },
+    }
+}

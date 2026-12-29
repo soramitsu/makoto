@@ -1,0 +1,269 @@
+use operands::Operand;
+use operands::operand;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::digits;
+use std::hex::parse_u64;
+use std::json_string::encode;
+use std::little_endian::load32;
+use std::template::render;
+
+struct Entry { bits: u64, op: Operand }
+struct Table {
+    seen: Vec<bool>,
+    pool: Pool,
+    entries: Vec<Entry>,
+    counts: [u64; 8],
+}
+
+// Use fixed-width big-endian keys so byte ordering gives the Lean table's
+// unsigned numeric ordering. Duplicate words must agree on the entire claim.
+fn record(tab: &mut Table, bits: u64, op: &[u8], args: &[u8]) -> Option<()> uses alloc {
+    let claim = operand(&op,&args)?;
+    if claim.kind >= 8 { return None; }
+    let count = tab.counts[claim.kind];
+    if count == u64::MAX { return None; }
+    tab.counts[claim.kind] = count + 1;
+    let key = [((bits >> 24) & 255) as u8, ((bits >> 16) & 255) as u8,
+               ((bits >> 8) & 255) as u8, (bits & 255) as u8];
+    let id = intern(&mut tab.pool,&key)?;
+    if id < tab.entries.len() {
+        if !equal(&tab.entries[id].op.claim,&claim.claim) { return None; }
+    } else {
+        if id != tab.entries.len() { return None; }
+        let room = vec_try_reserve(&mut tab.entries,1);
+        if !room { return None; }
+        vec_push(&mut tab.entries,Entry {bits: bits, op: claim});
+    }
+    Some(())
+}
+
+// Ignore labels and objdump output outside the text covered by the linked
+// function table. Every instruction in that table must occur exactly once.
+fn observe(tab: &mut Table, base: u64, code: &[u8], row: &[u8]) -> Option<()> uses alloc {
+    let addr = match word(&row,0) {
+        Some(a) => a,
+        None => { return Some(()); },
+    };
+    if addr.end <= addr.start + 1 || row[addr.end-1] != 58 { return Some(()); }
+    let pc = match parse_u64(&row[addr.start..addr.end-1]) {
+        Some(n) => n,
+        None => { return Some(()); },
+    };
+    if pc < base || pc-base >= code.len() as u64 || (pc-base)%4 != 0 { return Some(()); }
+    let offset = (pc - base) as usize;
+    if offset/4 >= tab.seen.len() || tab.seen[offset/4] { return None; }
+    tab.seen[offset/4] = true;
+    let op = word(&row,addr.next)?;
+    let start = match word(&row,op.next) {
+        Some(t) => t.start,
+        None => row.len(),
+    };
+    let mut stop = find(&row,b" ;",start);
+    if stop < start || stop > row.len() { return None; }
+    while stop > start && (row[stop-1] == 32 || row[stop-1] == 9)
+        invariant start <= stop && stop <= row.len()
+        decreases stop
+    {
+        stop -= 1;
+    }
+    let bits = load32(&code,offset) as u64;
+    record(&mut tab,bits,&row[op.start..op.end],&row[start..stop])
+}
+
+fn inventory(base: u64, code: &[u8], listing: &[u8]) -> Option<Table> uses alloc {
+    let mut tab = Table {seen: vec_new(), entries: vec_new(), pool: pool(), counts: [0u64;8]};
+    for i in 0usize..(code.len()/4) {
+        let room = vec_try_reserve(&mut tab.seen,1);
+        if !room { return None; }
+        vec_push(&mut tab.seen,false);
+    }
+    let mut pos = 0usize;
+    while pos < listing.len()
+        decreases listing.len() - pos
+    {
+        let row = line(&listing,pos)?;
+        observe(&mut tab,base,&code,&listing[row.start..row.end])?;
+        pos = row.next;
+    }
+    for i in 0usize..tab.seen.len() {
+        if i >= tab.seen.len() || !tab.seen[i] { return None; }
+    }
+    Some(tab)
+}
+
+fn source(tab: &Table) -> Option<Vec<u8>> uses alloc {
+    let ids = ordered(&tab.pool)?;
+    if ids.len() != tab.entries.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"import StoreEffects\nopen Norito.Release.StoreEffects\nnamespace StoreImage\n");
+    put(&mut out,b"set_option maxRecDepth 65536\nset_option maxHeartbeats 6000000\n");
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let id = ids[i];
+        if id >= tab.entries.len() { return None; }
+        if i % 128 == 0 {
+            put(&mut out,b"def batch");
+            number(&mut out,i as u64);
+            put(&mut out,b" : List (Nat \xC3\x97 Option Store) := [");
+        } else {
+            put(&mut out,b",");
+        }
+        put(&mut out,b"(0x");
+        hexadecimal(&mut out,tab.entries[id].bits,8);
+        put(&mut out,b",");
+        put(&mut out,&tab.entries[id].op.claim);
+        put(&mut out,b")");
+        if i % 128 == 127 || i+1 == ids.len() {
+            let start = (i - i%128) as u64;
+            put(&mut out,b"]\ntheorem decoded");
+            number(&mut out,start);
+            put(&mut out,b" : batch");
+            number(&mut out,start);
+            put(&mut out,b".all (fun (w, want) => decide (decode w = some want)) = true := by decide +kernel\n");
+        }
+    }
+    put(&mut out,b"end StoreImage\n");
+    finish(out)
+}
+
+// Pick the earliest linked example of each addressing mode. The generated
+// theorems compare the two observed effects under the same register values.
+struct Site { pc: u64, bits: u64 }
+
+fn first(base: u64, code: &[u8], mask: u64, value: u64, post: bool) -> Option<Site> {
+    for i in 0usize..(code.len()/4) {
+        let bits = load32(&code,4*i) as u64;
+        if (bits & mask) == value && (!post || ((bits >> 5) & 31) < 31) {
+            let delta = (4*i) as u64;
+            if delta > u64::MAX - base { return None; }
+            return Some(Site {pc: base+delta, bits: bits});
+        }
+    }
+    None
+}
+
+fn witness(out: &mut Writer, name: &[u8], site: &Site, changed: u64) uses alloc {
+    put(&mut out,b"{\"name\":\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",\"pc\":");
+    number(&mut out,site.pc);
+    put(&mut out,b",\"word\":");
+    number(&mut out,site.bits);
+    put(&mut out,b",\"changed_word\":");
+    number(&mut out,changed);
+    put(&mut out,b"}");
+}
+
+fn parameter(args: &mut Vec<Vec<u8>>, n: u64) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut args,1);
+    if !room { return None; }
+    vec_push(&mut args,digits(n)?);
+    Some(())
+}
+
+fn registers(args: &mut Vec<Vec<u8>>, bits: u64, changed: u64) -> Option<()> uses alloc {
+    let base = (bits >> 5) & 31;
+    let index = (bits >> 16) & 31;
+    if base == index || index == 31 || base == 31 { return None; }
+    parameter(&mut args,bits)?;
+    parameter(&mut args,changed)?;
+    parameter(&mut args,base)?;
+    parameter(&mut args,index)
+}
+
+fn mutations(out: &mut Writer, base: u64, code: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let scale = first(base,&code,0xffe0fc00,0xfc207800,false)?;
+    let ext = first(base,&code,0xffe0fc00,0x38204800,false)?;
+    let pair = first(base,&code,0xffc07fff,0xa9807bfd,false)?;
+    let post = first(base,&code,0xfffffc00,0x38001400,true)?;
+    let unscaled = scale.bits ^ 0x1000;
+    let signed = ext.bits ^ 0x8000;
+    let mode = pair.bits ^ 0x1000000;
+    let second = pair.bits | 0x400;
+    let step = post.bits ^ 0x3000;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    registers(&mut args,scale.bits,unscaled)?;
+    registers(&mut args,ext.bits,signed)?;
+    // The signed pre-index offset in units of eight must leave the
+    // address nonnegative relative to the witness's SP of 0x200.
+    let imm = (pair.bits >> 15) & 127;
+    if imm < 64 { return None; }
+    parameter(&mut args,pair.bits)?;
+    parameter(&mut args,mode)?;
+    parameter(&mut args,(imm-64)*8)?;
+    parameter(&mut args,second)?;
+    parameter(&mut args,post.bits)?;
+    parameter(&mut args,step)?;
+    put(&mut out,b",\"controls\":[");
+    witness(&mut out,b"indexScale",&scale,unscaled);
+    put(&mut out,b",");
+    witness(&mut out,b"indexSign",&ext,signed);
+    put(&mut out,b",");
+    witness(&mut out,b"pairMode",&pair,mode);
+    put(&mut out,b",");
+    witness(&mut out,b"pairSecond",&pair,second);
+    put(&mut out,b",");
+    witness(&mut out,b"postIncrement",&post,step);
+    put(&mut out,b"]");
+    render(&template,&args)
+}
+
+fn opcode(out: &mut Writer, i: usize) uses alloc {
+    if i == 1 { put(&mut out,b"stp"); }
+    if i == 2 { put(&mut out,b"str"); }
+    if i == 3 { put(&mut out,b"strb"); }
+    if i == 4 { put(&mut out,b"strh"); }
+    if i == 5 { put(&mut out,b"stur"); }
+    if i == 6 { put(&mut out,b"sturb"); }
+    if i == 7 { put(&mut out,b"sturh"); }
+}
+
+pub fn project(base: u64, code: &[u8], template: &[u8], listing: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || listing.len() == 0 || code.len()%4 != 0 || template.len() == 0
+        || code.len() as u64 > u64::MAX-base { return None; }
+    let tab = inventory(base,&code,&listing)?;
+    let mut out = writer();
+    put(&mut out,b"{\"instructions\":");
+    number(&mut out,tab.seen.len() as u64);
+    put(&mut out,b",\"distinct_encodings\":");
+    number(&mut out,tab.entries.len() as u64);
+    put(&mut out,b",\"by_opcode\":{");
+    let mut total = 0u64;
+    for k in 1usize..8usize {
+        if tab.counts[k] > 0 {
+            if total > 0 { put(&mut out,b","); }
+            put(&mut out,b"\"");
+            opcode(&mut out,k);
+            put(&mut out,b"\":");
+            number(&mut out,tab.counts[k]);
+            let n = tab.counts[k];
+            if n > u64::MAX-total { return None; }
+            total += n;
+        }
+    }
+    put(&mut out,b"},\"stores\":");
+    number(&mut out,total);
+    let changed = mutations(&mut out,base,&code,&template)?;
+    let proof_text = source(&tab)?;
+    let src = encode(&proof_text)?;
+    let controls = encode(&changed)?;
+    put(&mut out,b"}\n[");
+    put(&mut out,&src);
+    put(&mut out,b",");
+    put(&mut out,&controls);
+    put(&mut out,b"]\n");
+    finish(out)
+}

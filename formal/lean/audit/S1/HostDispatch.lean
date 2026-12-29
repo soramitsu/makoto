@@ -59,6 +59,7 @@ def record : Schema.HostOp → Host.Record
   | .UnixConnect => .unixConnect
   | .PathStat => .pathStat
   | .SignalWait => .signalWait
+  | .SteadyNs => .steadyNs
 
 def schema : Host.Record → Schema.HostOp
   | .arg => .Arg
@@ -112,6 +113,7 @@ def schema : Host.Record → Schema.HostOp
   | .unixConnect => .UnixConnect
   | .pathStat => .PathStat
   | .signalWait => .SignalWait
+  | .steadyNs => .SteadyNs
 
 @[simp] theorem schemaRecord (op : Schema.HostOp) : schema (record op) = op := by
   cases op <;> rfl
@@ -133,7 +135,7 @@ def effect : Schema.HostOp → Option Schema.Effect
   | .Arg | .EnvGet | .HardenProcess | .SignalWait => some .Env
   | .Open | .ReadAt | .Read | .Write | .Sync | .Close | .Mkdir | .Unlink | .Link | .FileSnapshot
   | .DirNext | .Temporary | .FileStat | .PathStat => some .Fs
-  | .SteadyMs | .UnixSeconds | .UnixMs | .Sleep | .SleepUntil => some .Time
+  | .SteadyMs | .SteadyNs | .UnixSeconds | .UnixMs | .Sleep | .SleepUntil => some .Time
   | .Random => some .Rand
   | .Connect | .TlsConnect | .TlsVerified | .TlsPeerDer | .Listen | .LocalPort | .Accept | .Recv
   | .Send | .Shutdown | .NetClose | .TlsClient | .TlsAlpn | .TlsServer | .TlsServerNoClientAuth
@@ -167,7 +169,7 @@ def response : Schema.HostOp → Host.Range × Host.Window
   | .Write | .Send => (.count,.absent)
   | .FileSnapshot => (.fixed 64,.all)
   | .FileStat | .PathStat => (.fixed 64,.stat)
-  | .SteadyMs => (.nonnegative,.absent)
+  | .SteadyMs | .SteadyNs => (.nonnegative,.absent)
   | .UnixMs | .UnixSeconds => (.any,.absent)
   | .Random => (.zero,.count)
   | .LocalPort => (.port,.absent)

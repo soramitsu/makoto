@@ -1,0 +1,582 @@
+use std::byte_fields::contains_word;
+use std::byte_fields::word;
+use std::json::is_value;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::byte_fields::column;
+use std::byte_index::Key;
+use std::byte_index::lookup;
+use std::byte_index::sort_unique;
+use std::byte_writer::finish;
+use std::byte_writer::hex_integer;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::little_endian::load16;
+use std::little_endian::load64;
+use std::little_endian::store16;
+use std::little_endian::store64;
+use std::permutation::inverse;
+use std::permutation::order_u64;
+use std::sha256::hex;
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+// The 72-byte observation stays in original order. Append the two
+// rank/order pairs and the prior row selected by the allocation serial.
+// Lean checks each direction of both permutations and all predecessor uses.
+fn witnesses(rows: &[u8], previous: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if rows.len()%72 != 0 || rows.len()/72 > 32768 || previous.len()%16 != 0 { return None; }
+    let mut index: Vec<Key> = vec_new();
+    for i in 0usize..previous.len()/16 {
+        let start = 16*i;
+        if start > previous.len() || previous.len()-start < 16 { return None; }
+        let rank = load64(&previous,start+8) as usize;
+        if rank >= 32768 { return None; }
+        let ready = vec_try_reserve(&mut index,1);
+        if !ready { return None; }
+        vec_push(&mut index,Key { start: start, end: start+8, value: rank });
+    }
+    let unique = sort_unique(&previous,&mut index);
+    if !unique { return None; }
+
+    let mut addresses: Vec<u64> = vec_new();
+    let mut serials: Vec<u64> = vec_new();
+    for i in 0usize..rows.len()/72 {
+        let start = 72*i;
+        if start > rows.len() || rows.len()-start < 72 { return None; }
+        let a = vec_try_reserve(&mut addresses,1);
+        let b = vec_try_reserve(&mut serials,1);
+        if !a || !b { return None; }
+        vec_push(&mut addresses,load64(&rows,start+32));
+        vec_push(&mut serials,load64(&rows,start+24));
+    }
+    let by_address = order_u64(&addresses)?;
+    let by_serial = order_u64(&serials)?;
+    let address_rank = inverse(&by_address)?;
+    let serial_rank = inverse(&by_serial)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..rows.len()/72 {
+        let start = 72*i;
+        if start > rows.len() || rows.len()-start < 72 || i >= address_rank.len() ||
+           i >= serial_rank.len() || i >= by_address.len() || i >= by_serial.len() { return None; }
+        let prior = match lookup(&previous,&index,&rows[start+24..start+32]) {
+            Some(j) => j, None => 0usize,
+        };
+        let fields = [address_rank[i],by_address[i],serial_rank[i],by_serial[i],prior];
+        let mut extra = [0u8;10];
+        for j in 0usize..5 {
+            if fields[j] >= 32768 { return None; }
+            let stored = store16(&mut extra,j*2,fields[j] as u16);
+            if !stored { return None; }
+        }
+        let stored = append(&mut out,&rows[start..start+72]);
+        let added = append(&mut out,&extra);
+        if !stored || !added { return None; }
+    }
+    Some(out)
+}
+
+// Construct the independent examples from wire words. Every returned
+// object is prefixed by its byte length, including the empty input.
+fn wire_word(out: &mut Writer, value: u64) -> () uses alloc {
+    let mut bytes = [0u8;8];
+    let ok = store64(&mut bytes,0,value);
+    assert ok;
+    put(&mut out,&bytes);
+}
+
+fn framed(out: &mut Writer, data: &[u8]) -> () uses alloc {
+    wire_word(&mut out,data.len() as u64);
+    put(&mut out,&data);
+}
+
+fn frame(out: &mut Writer, tick: u64, rows: &[u8]) -> () uses alloc {
+    wire_word(&mut out,tick);
+    wire_word(&mut out,(rows.len()/72) as u64);
+    put(&mut out,&rows);
+}
+
+fn row(out: &mut Writer, words: [u64;9]) -> () uses alloc {
+    for i in 0usize..9 { wire_word(&mut out,words[i]); }
+}
+
+fn roots(out: &mut Writer) -> () uses alloc {
+    for i in 0u64..1391 {
+        let base = (i+1)*16;
+        row(&mut out,[i,0,0,i+1,base,16,8,base,16]);
+    }
+}
+
+fn small(limb: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    roots(&mut out);
+    row(&mut out,[3,1,4,4101,32768,64,8,32768,64]);
+    row(&mut out,[3,2,1392,4100,32752,16,8,32752,16]);
+    if limb == 1 { row(&mut out,[3,3,1393,4102,32832,8,8,32832,8]); }
+    if limb == 2 { row(&mut out,[3,3,1393,4402,32832,16,8,32832,16]); }
+    finish(out)
+}
+
+fn opening_snapshot(after: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    roots(&mut out);
+    for i in 1391u64..1887 {
+        let addr = 65536+32*i;
+        if i == 1431 {
+            row(&mut out,[853,2,854,61910,addr,16,8,addr,16]);
+            if after {
+                let physical = 65536u64+32*2000;
+                row(&mut out,[853,3,1432,76246,physical,8,8,physical,8]);
+            }
+        } else if i == 1877 {
+            if after { row(&mut out,[1319,3,1320,76253,addr,16,8,addr,16]); }
+            else { row(&mut out,[1319,3,1320,61940,addr,8,8,addr,8]); }
+        } else {
+            row(&mut out,[0,1,1,i+1,addr,16,8,addr,16]);
+        }
+    }
+    finish(out)
+}
+
+fn examples() -> Option<Vec<u8>> uses alloc {
+    let before = small(1)?;
+    let after = small(2)?;
+    let base = small(0)?;
+    let mut output = writer();
+    let mut history = writer();
+    frame(&mut history,0,&before);
+    frame(&mut history,1,&after);
+    frame(&mut history,2,&base);
+    frame(&mut history,33,b"");
+    let timeline = finish(history)?;
+    framed(&mut output,&timeline);
+    let mut one = writer();
+    frame(&mut one,0,&base);
+    frame(&mut one,33,b"");
+    let single = finish(one)?;
+    framed(&mut output,&single);
+    let entry = opening_snapshot(false)?;
+    let exit = opening_snapshot(true)?;
+    let mut initial = writer();
+    frame(&mut initial,0,&entry);
+    frame(&mut initial,1,&exit);
+    frame(&mut initial,2,b"");
+    let first = finish(initial)?;
+    framed(&mut output,&first);
+
+    let mut boot = writer();
+    wire_word(&mut boot,0x5341494c);
+    wire_word(&mut boot,0);
+    wire_word(&mut boot,0x100177628);
+    let zero = [0u8;248];
+    put(&mut boot,&zero);
+    wire_word(&mut boot,0x30ffff5b0);
+    let opening = finish(boot)?;
+    framed(&mut output,&opening);
+    let packet = [44u8,118,23,0,1,0,0,0,255,131,0,209,12,0,0,1,39,38,37,36,35,34,
+                  33,32,3,2,1,0,31,144,245,255,15,3,0,0,0];
+    framed(&mut output,&packet);
+    let offsets = [0usize,8,13,16,28,29];
+    for i in 0usize..6 {
+        let mut changed = packet;
+        let offset = offsets[i];
+        if offset >= 37 { return None; }
+        changed[offset] = changed[offset]^1;
+        framed(&mut output,&changed);
+    }
+    if opening.len() != 280 { return None; }
+    framed(&mut output,&opening[0..279]);
+    let mut bad = copy(&opening)?;
+    if bad.len() != 280 { return None; }
+    bad[279] = 33;
+    framed(&mut output,&bad);
+    finish(output)
+}
+
+// Preserve each original malformed recording, including its footer.
+// Construct mutations separately so no run inherits an earlier edit.
+fn finish_case(out: &mut Writer, trial: Writer) -> Option<()> uses alloc {
+    let data = finish(trial)?;
+    framed(&mut out,&data);
+    Some(())
+}
+
+fn bad_clocks(out: &mut Writer, base: &[u8]) -> Option<()> uses alloc {
+    let mut one = writer();
+    frame(&mut one,0,&base);
+    let first = finish(one)?;
+    let mut last = writer();
+    frame(&mut last,33,b"");
+    let end = finish(last)?;
+    if end.len() != 16 || base.len() != 1393*72 { return None; }
+    framed(&mut out,b"");
+    framed(&mut out,&first);
+    framed(&mut out,&end);
+    for i in 0usize..8 {
+        let mut trial = writer();
+        if i < 3 || i == 4 || i == 5 { put(&mut trial,&first); }
+        if i == 0 {
+            if end.len() != 16 { return None; }
+            put(&mut trial,&end[0..15]);
+        } else if i == 1 {
+            put(&mut trial,&end);
+            put(&mut trial,b"!");
+        } else if i == 2 {
+            put(&mut trial,&first);
+            put(&mut trial,&end);
+        } else if i == 3 || i == 4 {
+            frame(&mut trial,if i == 3 { 1u64 } else { 33u64 },&base);
+            put(&mut trial,&end);
+        } else if i == 5 {
+            frame(&mut trial,34,b"");
+        } else if i == 6 {
+            wire_word(&mut trial,0);
+            wire_word(&mut trial,u64::MAX);
+        } else {
+            frame(&mut trial,0,&base[0..1390*72]);
+            put(&mut trial,&end);
+        }
+        finish_case(&mut out,trial)?;
+    }
+    Some(())
+}
+
+fn trial_rows(out: &mut Writer, before: &[u8], rows: &[u8]) -> Option<()> uses alloc {
+    let mut trial = writer();
+    if before.len() > 0 {
+        frame(&mut trial,0,&before);
+        frame(&mut trial,1,&rows);
+    } else {
+        frame(&mut trial,0,&rows);
+    }
+    frame(&mut trial,33,b"");
+    finish_case(&mut out,trial)?;
+    Some(())
+}
+
+fn change(rows: &mut [u8], field: usize, value: u64) -> Option<()> {
+    if rows.len() < 72 || field >= 9 { return None; }
+    let start = rows.len()-72+8*field;
+    let ok = store64(&mut rows,start,value);
+    if !ok { return None; }
+    Some(())
+}
+
+fn malformed() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let base = small(0)?;
+    let before = small(1)?;
+    if base.len() != 1393*72 { return None; }
+    bad_clocks(&mut out,&base)?;
+
+    // Owner, kind, parent, serial, alignment and access length.
+    let fields = [0usize,1,2,2,3,3,6,8];
+    let values = [4u64,2,0,1394,1,4101,4,9];
+    for i in 0usize..8 {
+        let mut bad = copy(&before)?;
+        change(&mut bad,fields[i],values[i])?;
+        trial_rows(&mut out,b"",&bad)?;
+    }
+    let starts = [0u64,u64::MAX-7,32831,32824,32832];
+    for i in 0usize..5 {
+        let mut bad = copy(&before)?;
+        change(&mut bad,4,starts[i])?;
+        change(&mut bad,7,starts[i])?;
+        if i == 4 {
+            change(&mut bad,5,9)?;
+            change(&mut bad,8,9)?;
+        }
+        trial_rows(&mut out,b"",&bad)?;
+    }
+    if base.len() != 1393*72 { return None; }
+    let mut moved = writer();
+    put(&mut moved,&base[72..base.len()]);
+    put(&mut moved,&base[0..72]);
+    let rotated = finish(moved)?;
+    trial_rows(&mut out,b"",&rotated)?;
+    let mut swapped = writer();
+    put(&mut swapped,&base[0..1391*72]);
+    put(&mut swapped,&base[1392*72..1393*72]);
+    put(&mut swapped,&base[1391*72..1392*72]);
+    let backwards = finish(swapped)?;
+    trial_rows(&mut out,b"",&backwards)?;
+    let mut wrong_parent = copy(&base[0..1392*72])?;
+    change(&mut wrong_parent,2,6)?;
+    trial_rows(&mut out,b"",&wrong_parent)?;
+
+    // Resize without a new identity, reuse below the high-water mark,
+    // relocation, a changed owner and reappearance after retirement.
+    for i in 0usize..2 {
+        let mut bad = small(2)?;
+        change(&mut bad,3,if i == 0 { 4102u64 } else { 4000u64 })?;
+        trial_rows(&mut out,&before,&bad)?;
+    }
+    let mut changed = copy(&before)?;
+    change(&mut changed,4,65536)?;
+    change(&mut changed,7,65536)?;
+    trial_rows(&mut out,&before,&changed)?;
+    if base.len() != 1393*72 { return None; }
+    let mut alien = copy(&base[0..1392*72])?;
+    change(&mut alien,0,2)?;
+    change(&mut alien,2,3)?;
+    trial_rows(&mut out,&before,&alien)?;
+    let mut retired = writer();
+    frame(&mut retired,0,&before);
+    frame(&mut retired,1,&base);
+    frame(&mut retired,2,&before);
+    frame(&mut retired,33,b"");
+    finish_case(&mut out,retired)?;
+    finish(out)
+}
+
+// Check each original word, both inverse permutations and the predecessor
+// independently from the rank construction before mutating any evidence.
+fn table_ok(words: &[u8], rows: &[u8], later: bool) -> bool {
+    if words.len() != 1394*82 || rows.len() != 1394*72 { return false; }
+    for i in 0usize..1394 {
+        let at = 82*i;
+        if !equal(&words[at..at+72],&rows[72*i..72*i+72]) { return false; }
+        for j in 0usize..2 {
+            let rank = load16(&words,at+72+4*j) as usize;
+            if rank >= 1394 || load16(&words,82*rank+74+4*j) as usize != i { return false; }
+        }
+        let pred = if later && i != 1393 { i } else { 0usize };
+        if load16(&words,at+80) as usize != pred { return false; }
+    }
+    true
+}
+
+// Only rows 1391, 1392 and 1393 are relevant to these kernel examples.
+// Make unrelated positions invalid instead of relying on their contents.
+fn definition(out: &mut Writer, name: &[u8], last: &[u8], earlier: &[u8]) -> Option<()> uses alloc {
+    if last.len() != 82 || earlier.len() != 1394*82 { return None; }
+    put(&mut out,b"def ");
+    put(&mut out,&name);
+    put(&mut out,b" : Table := ⟨1394, 4402, fun i => if i = 1393 then 0x");
+    hex_integer(&mut out,&last,true);
+    put(&mut out,b" else if i = 1392 then 0x");
+    hex_integer(&mut out,&earlier[1392*82..1393*82],true);
+    put(&mut out,b" else if i = 1391 then 0x");
+    hex_integer(&mut out,&earlier[1391*82..1392*82],true);
+    put(&mut out,b" else 0⟩\n");
+    Some(())
+}
+
+fn mutate(base: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut changed = copy(&base)?;
+    if changed.len() != 82 { return None; }
+    if i == 0 || i == 1 {
+        let address = if i == 0 { u64::MAX-7 } else { 32824u64 };
+        let a = store64(&mut changed,32,address);
+        let b = store64(&mut changed,56,address);
+        if !a || !b { return None; }
+    } else if i == 2 {
+        let a = store64(&mut changed,0,4);
+        if !a { return None; }
+    } else if i == 3 {
+        changed[72] = changed[72]^1;
+    } else if i == 4 {
+        let a = store64(&mut changed,16,1394);
+        if !a { return None; }
+    } else if i == 5 {
+        let a = store64(&mut changed,24,4102);
+        let b = store16(&mut changed,80,1393);
+        if !a || !b { return None; }
+    } else {
+        let a = store16(&mut changed,80,1392);
+        if !a { return None; }
+    }
+    Some(changed)
+}
+
+fn kernel(earlier: &[u8], later: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let first = small(1)?;
+    let second = small(2)?;
+    if !table_ok(&earlier,&first,false) || !table_ok(&later,&second,true) {
+        return fail(b"different packed heap witnesses");
+    }
+    if earlier.len() != 1394*82 || later.len() != 1394*82 { return None; }
+    let mut out = writer();
+    put(&mut out,b"import HeapEpoch\nopen NiuePay.HeapLayout NiuePay.HeapEpoch\n");
+    definition(&mut out,b"old",&earlier[1393*82..1394*82],&earlier)?;
+    definition(&mut out,b"fresh",&later[1393*82..1394*82],&earlier)?;
+    let names = b"wrap overlap root rank parent resize wrongPrior";
+    for i in 0usize..7 {
+        let label = column(&names,i,32)?;
+        let data = if i == 0 || i == 5 {
+            mutate(&later[1393*82..1394*82],i)?
+        } else {
+            mutate(&earlier[1393*82..1394*82],i)?
+        };
+        definition(&mut out,&names[label.start..label.end],&data,&earlier)?;
+    }
+    put(&mut out,b"example : checked old 1393 = true := by decide +kernel\n");
+    put(&mut out,b"example : checked fresh 1393 = true := by decide +kernel\n");
+    put(&mut out,b"example : existing {old with high := 4102} fresh 1393 = true := by decide +kernel\n");
+    put(&mut out,b"example : existing old resize 1393 = false := by decide +kernel\n");
+    put(&mut out,b"example : existing old wrongPrior 1393 = false := by decide +kernel\n");
+    put(&mut out,b"example : existing old {old with raw := fun i => old.raw i + (1393 <<< 640)} 1393 = true := by decide +kernel\n");
+    put(&mut out,b"example : sorted old false 1392 = true := by decide +kernel\n");
+    put(&mut out,b"example : sorted overlap false 1392 = false := by decide +kernel\n");
+    let edits = b"wrap root rank parent";
+    for i in 0usize..4 {
+        let label = column(&edits,i,32)?;
+        put(&mut out,b"example : checked ");
+        put(&mut out,&edits[label.start..label.end]);
+        put(&mut out,b" 1393 = false := by decide +kernel\n");
+    }
+    finish(out)
+}
+
+fn word_count(text: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    for i in 0usize..text.len() {
+        match word(&text,pos) {
+            Some(span) => {
+                if count == usize::MAX { return None; }
+                count += 1;
+                pos = span.next;
+            },
+            None => { return Some(count); },
+        };
+    }
+    Some(count)
+}
+
+fn epoch_names(doc: &[u8], pos: usize) -> Option<usize> uses alloc {
+    let table = index(&doc,pos)?;
+    let mut count = 0usize;
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let row = array_offsets(&doc,table.keys[i].value)?;
+        if row.len() != 2 { return None; }
+        let names = string(&doc,row[1])?;
+        let n = word_count(&names)?;
+        if n > usize::MAX-count { return None; }
+        count += n;
+    }
+    Some(count)
+}
+
+fn observed(mode: &[u8], doc: &[u8], raw: &[u8], lean: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let pieces = array_offsets(&doc,0)?;
+    if pieces.len() != 4 || !same(&doc,pieces[0],pieces[1]) { return fail(b"different proof module order"); }
+    let report = index(&doc,pieces[3])?;
+    let identity = hex(&raw);
+    if equal(&mode,b"first") {
+        let first = index(&doc,get(&report,b"first")?)?;
+        let digest = string(&doc,get(&first,b"packet_sha256")?)?;
+        if unsigned(&doc,get(&first,b"address")?) != Some(65536+1877*32) ||
+           !equal(&digest,&identity) || find(&lean,b"0x1eaa0",0) == lean.len() {
+            return fail(b"different opening observation");
+        }
+        return copy(b"Checked first packet and cycle-counter address.\n");
+    }
+    if equal(&mode,b"epoch") {
+        let digest = string(&doc,get(&report,b"epoch_sha256")?)?;
+        if !equal(&digest,&identity) || epoch_names(&doc,pieces[2]) != Some(93) {
+            return fail(b"different allocator epoch");
+        }
+        return copy(b"Checked epoch digest and 93 theorem reports.\n");
+    }
+    let table = index(&doc,pieces[2])?;
+    let printed = array_offsets(&doc,get(&table,b"HeapObserved")?)?;
+    if printed.len() != 2 { return None; }
+    let names = string(&doc,printed[1])?;
+    let witness = contains_word(&names,b"inPlace");
+    let count = occurrences(&lean,b"theorem inPlace");
+    let resize = get(&report,b"in_place_resize")?;
+    if equal(&mode,b"single") {
+        if witness || count != 0 || !is_value(&doc,resize,b"null") { return fail(b"unexpected resize witness"); }
+        return copy(b"Checked the single-snapshot case.\n");
+    }
+    let heap = string(&doc,get(&report,b"heap_sha256")?)?;
+    let data = string(&doc,get(&report,b"data_sha256")?)?;
+    let digest = hex(&lean);
+    if !equal(&heap,&identity) || !equal(&data,&digest) { return fail(b"different snapshot or source digest"); }
+    let snapshots = array_offsets(&doc,get(&report,b"snapshots")?)?;
+    let rows = [1394u64,1394,1393];
+    let high = [4102u64,4402,4402];
+    if snapshots.len() != 3 { return fail(b"different timeline length"); }
+    for i in 0usize..3 {
+        if i >= snapshots.len() { return None; }
+        let state = index(&doc,snapshots[i])?;
+        if unsigned(&doc,get(&state,b"rows")?) != Some(rows[i]) ||
+           unsigned(&doc,get(&state,b"high")?) != Some(high[i]) { return fail(b"different snapshot sizes"); }
+    }
+    if unsigned(&doc,get(&report,b"new_ids")?) != Some(1) ||
+       unsigned(&doc,get(&report,b"retired_ids")?) != Some(2) ||
+       occurrences(&lean,b"by decide +kernel") != 5 { return fail(b"different timeline coverage"); }
+    let expected = b"{\"after\":1,\"before\":0,\"index\":1393,\"new_id\":4402,\"old_id\":4102,\"old_index\":1393,\"old_size\":8,\"owner\":3,\"size\":16}";
+    if !witness || count != 1 || !same_encoded(&doc,resize,&expected,0) { return fail(b"different resize witness"); }
+    copy(b"Checked three snapshots, two transitions and the in-place resize.\n")
+}
+
+fn refusals(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let outcomes = array_offsets(&doc,0)?;
+    if outcomes.len() != 49 { return fail(b"missing snapshot control"); }
+    for i in 0usize..49 {
+        if i >= outcomes.len() { return None; }
+        let message = match string(&doc,outcomes[i]) {
+            Some(text) => text, None => { return fail(b"accepted snapshot mutation"); },
+        };
+        let reason = if i == 31 { copy(b"retired")? } else if i == 38 { copy(b"footer")? }
+            else if i == 40 { copy(b"allocator observations")? } else if i >= 41 && i <= 46 { copy(b"unexpected first step")? }
+            else if i == 47 { copy(b"observation")? } else if i == 48 { copy(b"unexpected first boot")? } else { copy(b"")? };
+        if message.len() == 0 || (reason.len() > 0 && find(&message,&reason,0) == message.len()) {
+            return fail(b"wrong snapshot refusal");
+        }
+    }
+    copy(b"Rejected 49 changed or malformed snapshot inputs.\n")
+}
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"pack") {
+        let rows = read_argument(2,32768*72)?;
+        let prior = read_argument(3,32768*16)?;
+        return witnesses(&rows,&prior);
+    }
+    if equal(&mode,b"examples") { return examples(); }
+    if equal(&mode,b"malformed") { return malformed(); }
+    if equal(&mode,b"counts") { return copy(b"[null,false,1,20069981,\"33\",33.0]"); }
+    if equal(&mode,b"kernel") {
+        let earlier = read_argument(2,114308)?;
+        let later = read_argument(3,114308)?;
+        return kernel(&earlier,&later);
+    }
+    if equal(&mode,b"refusals") {
+        let replies = read_argument(2,65536)?;
+        return refusals(&replies);
+    }
+    if equal(&mode,b"timeline") || equal(&mode,b"single") || equal(&mode,b"first") || equal(&mode,b"epoch") {
+        let doc = read_argument(2,65536)?;
+        let raw = read_argument(3,1048576)?;
+        let lean = read_argument(4,2097152)?;
+        return observed(&mode,&doc,&raw,&lean);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(out) => { print_bytes(&out); 0 }, None => 1, }
+}

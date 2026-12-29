@@ -1,0 +1,49 @@
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::file_tree::files_rejecting;
+use std::path::join;
+
+fn record(out: &mut Writer, root: &[u8], name: &[u8]) -> Option<()> uses fs, alloc {
+    let path = match join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    let mut stat = [0u8;64];
+    let status = os_path_stat(&path,path.len(),&mut stat);
+    if status != 64 || (stat[1] & 240) != 128 { return None; }
+    let data = match std::file_snapshot::digest(&path,0x1fffffffffffffff) {
+        Ok(d) => d, Err(_) => { return None; },
+    };
+    let bytes = std::hex::decode(&data.hash)?;
+    if bytes.len() != 32 { return None; }
+    if (stat[0] & 64) != 0 { put(&mut out,b"100755 "); }
+    else { put(&mut out,b"100644 "); }
+    put(&mut out,&name);
+    put(&mut out,b"\0");
+    put(&mut out,&bytes);
+    Some(())
+}
+
+pub fn digest(root: &[u8], limit: usize, depth: usize) -> Option<[u8;64]> {
+    if root.len() == 0 || root[0] != 47 || depth > 128 { return None; }
+    let paths = files_rejecting(&root,limit,depth,b".git")?;
+    let mut names = pool();
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        let added = intern(&mut names,&paths[i]);
+        if added? != i { return None; }
+    }
+    let order = ordered(&names)?;
+    let mut out = writer();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let name = entry(&names,order[i])?;
+        record(&mut out,&root,&name)?;
+    }
+    let text = finish(out)?;
+    if text.len() as u64 > 0x1fffffffffffffff { return None; }
+    Some(std::sha256::hex(&text))
+}

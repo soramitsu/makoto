@@ -51,8 +51,9 @@ choice for `Unpredictable_SVEZEROUPPER`.
 
 ## Binding and assumptions
 
-The [two readers](effect_vector_reader.py) extract operands and
-branches independently. The Sail pass reads expressions, assignments,
+The [Sail reader](vector_reader/src/projection.mkt) and
+[C transfer machine](vector_reader/src/machine.mkt) extract operands and
+branches independently in Makoto. The Sail pass reads expressions, assignments,
 slice bounds, the single increasing loop and conditional register
 reads. The repaired C pass checks the ABI, access call and exception
 edge. It follows forward branches and proves the shape of the one
@@ -61,13 +62,13 @@ all other loop-written scratch values. Both readers split on every
 distinct symbolic test. They must agree on the test tree, register
 reads, initialization, bound, update and final write. The 51,819
 flattened C statements produced 590 normal symbolic paths. The
-[lowering](effect_vector_terms.py) accepts same-lane dependencies
+[lowering](vector_projection/src/main.mkt) accepts same-lane dependencies
 and groups half-width stores into a single output cell. The
-[Lean emitter](effect_vector_lean.py) checks equality of both terms
+[Lean emitter](vector_tables/src/main.mkt) checks equality of both terms
 and binds them by ordered decoder label, program, arity and return
 mode. The 281 targets use 207 distinct plans.
 
-The [range pass](effect_vector_bounds.py) checks 4,480 occurrences of
+The [range pass](vector_projection/src/main.mkt) checks 4,480 occurrences of
 machine-integer arithmetic and narrowing by signed interval bounds,
 including conversions of doubled and multiplied values. The pass
 checks 320,199 placements of lane index expressions over the admissible
@@ -75,8 +76,9 @@ sizes, selections, parities and lengths. These counts include repeated
 work on distinct paths. The tests reject 1,052 changed projections
 and six false Lean propositions.
 
-The Python readers, range analysis, expression translation and binding
-to the raw model are trusted. The comparison concerns well-typed
+The common [C syntax reader](helper_syntax/src/main.mkt), Makoto transfer
+readers, range checks, expression translation and binding to the raw
+model are trusted. The comparison concerns well-typed
 calls in the source domains, a stable CurrentVL equal to argument
 zero, and matching architectural observations. It assumes the
 register, predicate, conversion, shift, reversal, polynomial and
@@ -96,11 +98,29 @@ division through real arithmetic, some assertions, different loop
 bounds and forms of copying and moving between register classes.
 This filter covers a subset of the execution inventory.
 
+## Local reader checks
+
+Run `sh formal/native/reconciliation/helper_syntax/test.sh` and
+`sh formal/native/reconciliation/vector_reader/test.sh` with a
+Kamotsu built from this checkout. The first command checks 22
+generated C fragments and 49 refusals. The C grammar resolves labels
+and lowers each conditional to a forward test and jump. It admits
+backward jumps only to loop-start labels. The second command checks
+both transfer readers. The synthetic single-loop examples
+compare both independently computed decision trees and check digests
+of the original readers' complete outputs, including C costs and
+narrowing sites. Controls cover loop structure, register access,
+argument order, expressions, branches and invalid stores. The readers
+refuse an eighth distinct guard along a path. The Sail grammar accepts
+ASCII identifiers and at most 128 levels of nested statements and
+expressions. The local examples do not require the pinned model packet
+and cannot reproduce its population counts.
+
 ## Whole-object checks
 
-The [native trials](effect_vector_trials.py) execute a separate
-Python interpretation of the projected source terms against the
-pinned generated object. They compare 27,540 complete 2,048-bit
+The [native trials](predicate_trials/src/projected.mkt) interpret the
+projected source terms in Makoto. The [observation checker](vector_tables/src/main.mkt)
+compares the results with the pinned generated object across 27,540 complete 2,048-bit
 destinations, including untouched high bits, with six samples per
 admitted size and length. The driver checks the other Z registers,
 all P registers, the general-purpose registers, PSTATE, SP_EL0, PC,
@@ -133,7 +153,7 @@ inner="$q/qualification-inner-20261221"
 python3.12 -OBS "$d/effect_vector.py" --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --inner "$inner" \
   --lean-bin "$leanbin" --jobs 2 --out "$proofdir"
-python3.12 -OBS "$d/effect_vector_trials.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/effect_vector.py" --run-trials --packet "$packet" --arm "$arm" \
   --vector "$proofdir" --object "$object" --gmp "$gmp" --out "$trialsdir"
 ```
 

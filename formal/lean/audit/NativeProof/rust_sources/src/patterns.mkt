@@ -1,0 +1,101 @@
+use lexical::at;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+pub fn selector(name: &[u8]) -> bool {
+    if name.len() == 0 || name[0] < 65 || name[0] > 90 { return false; }
+    match std::rust_tokens::identifier(&name) { Some(_) => true, None => false, }
+}
+
+pub fn procedure(name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    for i in 0usize..name.len() {
+        if i >= name.len() { return false; }
+        let c = name[i];
+        if !(c == 95 || (c >= 97 && c <= 122) || (i > 0 && c >= 48 && c <= 57)) { return false; }
+    }
+    true
+}
+
+fn digits(name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    for i in 0usize..name.len() {
+        if i >= name.len() || name[i] < 48 || name[i] > 57 { return false; }
+    }
+    true
+}
+
+fn argument_end(t: &[Vec<u8>], start: usize) -> usize {
+    let mut j = start;
+    while j < t.len() && !at(&t,j,b"(") && !at(&t,j,b")")
+        decreases t.len()-j
+    { j += 1; }
+    j
+}
+
+fn path_end(t: &[Vec<u8>], start: usize) -> Option<usize> {
+    if start >= t.len() || !procedure(&t[start]) { return None; }
+    let mut j = start+1;
+    while j < t.len() && t.len()-j >= 2 && at(&t,j,b"::") && procedure(&t[j+1])
+        decreases t.len()-j
+    { j += 2; }
+    Some(j)
+}
+
+fn part(t: &[Vec<u8>], start: usize, stop: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if start > stop || stop > t.len() { return None; }
+    if equal(&name,b"ARGS") || equal(&name,b"PATH") {
+        let mut out = writer();
+        for k in start..stop {
+            if k >= t.len() { return None; }
+            if k > start && k > 0 && !at(&t,k,b",") && !at(&t,k,b"::") && !at(&t,k-1,b"::") {
+                put(&mut out,b" ");
+            }
+            put(&mut out,&t[k]);
+        }
+        return finish(out);
+    }
+    if start >= t.len() { return None; }
+    if equal(&name,b"STR") {
+        if t[start].len() == 0 || t[start][0] != 34 { return None; }
+        let literal = std::json_text::compact(&t[start])?;
+        return std::json_value::string(&literal,0);
+    }
+    if (equal(&name,b"N") && digits(&t[start])) || (equal(&name,b"SEL") && selector(&t[start])) {
+        return copy(&t[start]);
+    }
+    None
+}
+
+pub fn captures(pattern: &[u8], t: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+    let tokens = lexical::tokens(&pattern,false)?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < tokens.len()
+        decreases tokens.len()-i
+    {
+        if at(&tokens,i,b"$") {
+            if tokens.len()-i < 2 { return None; }
+            let end = if at(&tokens,i+1,b"PATH") { path_end(&t,j)? }
+                else if at(&tokens,i+1,b"ARGS") { argument_end(&t,j) }
+                else { if j >= t.len() { return None; } j+1 };
+            if i >= tokens.len() || tokens.len()-i < 2 { return None; }
+            let text = part(&t,j,end,&tokens[i+1])?;
+            let room = vec_try_reserve(&mut out,1);
+            if !room { return None; }
+            vec_push(&mut out,text);
+            j = end;
+            i += 2;
+        } else {
+            if j >= t.len() || !at(&t,j,&tokens[i]) { return None; }
+            i += 1;
+            j += 1;
+        }
+    }
+    if j != t.len() || out.len() > pattern.len() { return None; }
+    Some(out)
+}

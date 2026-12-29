@@ -8,7 +8,6 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 import compiler_execution as compiler
-import dispatch_audit as audit
 import regenerate_sail as gen
 import nofold_helpers
 import top_correction
@@ -41,10 +40,20 @@ def unpack(path, sha, folder):
 
 
 def run(tool, *args):
-    cmd=[sys.executable,"-OBS",tool,*args]
+    if tool.suffix == ".sh":
+        shell = "bash" if tool.parent == S1.parent / "NativeProof" or tool in (
+            S1 / "frame_replay.sh", S1 / "loan_counter.sh", S1 / "open_core.sh",
+            S1 / "loan_machine.sh", S1 / "loan_counter_final.sh", S1 / "loan_counter_rebase.sh",
+            S1 / "loan_nested_sparse.sh", S1 / "loan_trace.sh", S1 / "loan_lengths.sh",
+            S1 / "loan_recognize.sh", S1 / "loan_loops_receipt.sh",
+            S1 / "counter_matrices.sh", S1 / "counter.sh", S1 / "counter_goals.sh",
+            S1 / "unified.sh", S1 / "aggregate.sh", S1 / "combined.sh") else "sh"
+        cmd = [shell, tool, *args]
+    else:
+        cmd = [sys.executable, "-OBS", tool, *args]
     proc=subprocess.run(cmd,capture_output=True,text=True)
     check(proc.returncode==0,tool.name+"\n"+proc.stdout[-900:]+proc.stderr[-1800:])
-    if tool.name == "loan_counter.py":
+    if tool.name == "loan_counter.sh":
         print(tool.name,json.loads(proc.stdout)["interpreter"],flush=True)
     else:
         print(tool.name,proc.stdout.strip().splitlines()[-1],flush=True)
@@ -63,18 +72,23 @@ def wrappers(root, work):
     artifact(a,RAW)
     artifact(b,WRAPPER)
     output=work/"comparison.json"
-    subprocess.run([sys.executable,"-OBS",HERE/"top_compare.py","--raw",a,"--corrected",b,
+    subprocess.run(["sh",HERE/"top_compare.sh","--raw",a,"--corrected",b,
                     "--output",output],check=True)
     check(output.read_bytes()==(root/"comparison.json").read_bytes(),"changed wrapper comparison")
 
 
 def resets(packet, root):
+    from thumb_condition_archive import depth_readers, reset_readers
     collection=root/"collection"
     audit=root/"audit"
     artifact(collection,COLLECTION,"collection.json")
     report=artifact(audit,OBSERVED)
     check(report["collection"]==COLLECTION and report["trace"]==thumb.TRACE_PINS,"reset inputs")
+    depth_readers(audit, HERE, "control-archive")
+    historical = reset_readers(audit, report["files"], full=True)
     for name in report["files"]:
+        if name == "top_control.py" or name in historical:
+            continue
         if name.endswith((".py",".c")) or name=="ThumbWidth.lean":
             check((HERE/name).read_bytes()==(audit/name).read_bytes(),"changed reader "+name)
     raw=thumb.checked(packet/"toolchain/arm-v9.4-a/armv9.c",thumb.MODEL)
@@ -93,20 +107,16 @@ CORRECTED = "339eb3f8ad2642b86ad97de1a2c0cf11e6ed4f4f295b17d0bd137fb2a898be68"
 
 
 def observations(packet, root, profile, identity):
-    original=json.loads((packet/"native/continuous/build.json").read_bytes())["inputs"]
-    build=json.loads((root/"build.json").read_bytes())
-    check(build["inputs"]=={**original,"armv9.c":identity},"different native build inputs")
-    report=json.loads((packet/"native/continuous/report.json").read_bytes())
+    original = (packet/"native/continuous/build.json").read_bytes()
+    build = json.loads((root/"build.json").read_bytes())
+    variant = profile,identity
+    compiler.view("prepare",original,build["inputs"],variant=variant)
     if profile=="corrected":
-        report["parent_sha256"]=report["model_sha256"]
         read(root/"build.json",1<<20,CORRECTED)
         check(build["patch"]==gen.file_sha(root.parent/"thumb/collection/wrapper.patch"),
               "different correction")
-    else:
-        for key in ("runtime_sources","observation_sources"):
-            del report[key]
-    report.update(profile=profile,model_sha256=identity)
-    check(json.loads((root/"report.json").read_bytes())==report,"different "+profile+" execution")
+    expected = (packet/"native/continuous/report.json").read_bytes()
+    report = compiler.view("saved",expected,(root/"report.json").read_bytes(),variant=variant)
     print("Matched",report["steps"],"retirements on",profile,flush=True)
     return build
 
@@ -125,22 +135,8 @@ def compiler_digest(folder):
 
 def select(packet, root, code, profile):
     """Reconstruct every generated proof input and exact native request list."""
-    orig=json.loads(read(root/"dispatch/report.json",2<<20,audit.REPORT))
-    src=audit.dispatch_source.read(packet/"inputs/new/arm-v9.4-a")
-    emitted=audit.dispatch_c.read(code)
-    stats=audit.dispatch_checks.compare(src,emitted)
-    check(stats==orig["dispatch"],"changed calls")
-    files=audit.dispatch_proof.modules(src,emitted)
-    files["DispatchClassification"]=audit.dispatch_proof.classification(src[0])
-    modules={k:gen.digest(v.encode()) for k,v in files.items()}
-    check(len(files)==67 and all(orig["modules"][k]==v for k,v in modules.items()),"dispatch inputs")
-    harness=gen.digest(audit.dispatch_probe.harness(code,emitted[4],src[0]))
-    request,response,report=audit.dispatch_probe.expected(src,emitted[3])
-    probe=dict(report,harness=harness,requests=gen.digest(request),responses=gen.digest(response))
-    check(probe=={**orig["probe"],"harness":harness},"different native cases")
-    saved=json.loads((root/"compiler"/profile/"dispatch.json").read_bytes())
-    check(saved==dict(model=gen.digest(code),modules=modules,dispatch=stats,probe=probe),
-          "wrong dispatch report")
+    compiler.selection(packet,code,root/"dispatch",
+                       archive=root/"compiler"/profile/"dispatch.json")
 
 
 def qualify(packet, root, profile):
@@ -177,46 +173,46 @@ def s1(bundle, root):
     combined=root/"combined"
     both=["--bundle",bundle,"--combined",combined]
     release=json.loads(read(root/"repeated.json",1<<20,COUNTER))
-    check(json.loads(run(S1/"loan_counter.py",combined,"--trace",root/"rust.json")) ==
+    check(json.loads(run(S1/"loan_counter.sh",combined,"--trace",root/"rust.json")) ==
           {k:v for k,v in release.items() if k!="refused"},"wrong observed executions")
-    run(S1/"loan_machine.py",*both,"--check-report",root/"machine/loan-machine.json","--mutations")
+    run(S1/"loan_machine.sh",*both,"--check-report",root/"machine/loan-machine.json","--mutations")
     prior=json.loads(read(root/"claims/report.json",1<<20,CLAIMS))
     check(gen.file_sha(root/"claims/LoanCounterClaims.lean")==prior["modules"]["LoanCounterClaims"],
           "statement transport mismatch")
-    run(S1/"loan_counter_loop.py",*both,"--trace",root/"rust.json","--archive",root/"loop")
-    run(S1/"loan_control.py",*both,"--trace",root/"rust.json","--archive",root/"control")
-    run(S1/"loan_nested.py",*both,"--nested",root/"nested","--trace",root/"nested-rust.json",
+    run(S1/"loan_counter_final.sh","--stage","direct",*both,"--trace",root/"rust.json","--archive",root/"loop")
+    run(S1/"loan_counter_final.sh","--stage","control",*both,"--trace",root/"rust.json","--archive",root/"control")
+    run(S1/"loan_counter_final.sh","--stage","nested",*both,"--nested",root/"nested","--trace",root/"nested-rust.json",
         "--archive",root/"nested-proof")
     prefix=root/"rebase/observed.json.gz"
     suffix=root/"weights/observed.json.gz"
-    run(S1/"loan_counter_rebase.py",*both,"--observed",prefix,"--check-report",root/"rebase/report.json")
-    run(S1/"loan_weights.py",*both,"--rebase-observed",prefix,"--observed",suffix,
+    run(S1/"loan_counter_rebase.sh",*both,"--observed",prefix,"--check-report",root/"rebase/report.json")
+    run(S1/"loan_counter_rebase.sh","--stage=weights",*both,"--rebase-observed",prefix,"--observed",suffix,
         "--check-report",root/"weights/report.json")
-    run(S1/"loan_vacancy.py",*both,"--observed",suffix,"--rebase-observed",prefix,
+    run(S1/"loan_counter_rebase.sh","--stage=vacancy",*both,"--observed",suffix,"--rebase-observed",prefix,
         "--check-report",root/"vacancy/report.json")
-    run(S1/"loan_inner.py",*both,"--observed",suffix,"--rebase-observed",prefix,
+    run(S1/"loan_counter_rebase.sh","--stage=inner",*both,"--observed",suffix,"--rebase-observed",prefix,
         "--check-report",root/"inner/report.json")
-    run(S1/"loan_counter_final.py",*both,"--rebase",prefix,"--weights",suffix,"--archive",root/"final")
-    run(S1/"loan_nested_claims.py","--bundle",bundle,"--nested",root/"nested",
+    run(S1/"loan_counter_final.sh",*both,"--rebase",prefix,"--weights",suffix,"--archive",root/"final")
+    run(S1/"loan_nested_sparse.sh","--stage","claims","--bundle",bundle,"--nested",root/"nested",
         "--observed",root/"nested-observed.json.gz","--archive",root/"nested-claims")
-    run(S1/"loan_nested_binding.py",*both,"--nested",root/"nested",
+    run(S1/"loan_nested_sparse.sh","--stage","binding",*both,"--nested",root/"nested",
         "--observed",root/"nested-observed.json.gz","--archive",root/"binding")
-    run(S1/"loan_trace.py",*both,"--trace",root/"rust.json","--rebase",prefix,"--weights",suffix,
+    run(S1/"loan_trace.sh",*both,"--trace",root/"rust.json","--rebase",prefix,"--weights",suffix,
         "--nested",root/"nested","--nested-trace",root/"nested-rust.json","--archive",root/"traced")
-    for name,target in (("loan_order.py","ordered"),("loan_frame.py","frame")):
-        run(S1/name,*both,"--rebase",prefix,"--weights",suffix,
+    for stage,target in (("order","ordered"),("frame","frame")):
+        run(S1/"loan_trace.sh","--stage="+stage,*both,"--rebase",prefix,"--weights",suffix,
             "--nested",root/"nested","--archive",root/target)
 
-    run(S1/"loan_lengths.py","--bundle",bundle,"--artifacts",root,"--check-report",root/"lengths/report.json")
-    run(S1/"loan_summaries.py","--bundle",bundle,"--artifacts",root,"--check-report",root/"summaries/report.json")
-    run(S1/"loan_nested_flow.py","--bundle",bundle,"--dispatch",root,"--archive",root/"flow")
-    run(S1/"loan_nested_sparse.py","--bundle",bundle,"--dispatch",root,"--archive",root/"sparse")
-    run(S1/"loan_forward.py","--bundle",bundle,"--artifacts",root,"--check-report",root/"forward/report.json")
-    run(S1/"loan_canonical.py","--bundle",bundle,"--dispatch",root,"--archive",root/"canonical")
-    run(S1/"loan_canonical_frames.py","--bundle",bundle,"--dispatch",root,"--archive",root/"canonical-frames")
-    run(S1/"loan_canonical_rules.py","--bundle",bundle,"--dispatch",root,"--archive",root/"canonical-rules")
-    run(S1/"loan_recognize.py","--bundle",bundle,"--dispatch",root,"--archive",root/"recognize")
-    run(S1/"loan_cold.py","--bundle",bundle,"--dispatch",root,"--archive",root/"cold","--controls")
+    run(S1/"loan_lengths.sh","--bundle",bundle,"--artifacts",root,"--check-report",root/"lengths/report.json")
+    run(S1/"loan_lengths.sh","--summaries","--bundle",bundle,"--artifacts",root,"--check-report",root/"summaries/report.json")
+    run(S1/"loan_nested_sparse.sh","--stage","flow","--bundle",bundle,"--dispatch",root,"--archive",root/"flow")
+    run(S1/"loan_nested_sparse.sh","--bundle",bundle,"--dispatch",root,"--archive",root/"sparse")
+    run(S1/"loan_lengths.sh","--forward","--bundle",bundle,"--artifacts",root,"--check-report",root/"forward/report.json")
+    run(S1/"loan_recognize.sh","--canonical","--bundle",bundle,"--dispatch",root,"--archive",root/"canonical")
+    run(S1/"loan_recognize.sh","--frames","--bundle",bundle,"--dispatch",root,"--archive",root/"canonical-frames")
+    run(S1/"loan_recognize.sh","--rules","--bundle",bundle,"--dispatch",root,"--archive",root/"canonical-rules")
+    run(S1/"loan_recognize.sh","--bundle",bundle,"--dispatch",root,"--archive",root/"recognize")
+    run(S1/"loan_trace.sh","--stage=cold","--bundle",bundle,"--dispatch",root,"--archive",root/"cold","--controls")
 
 
 def main():
@@ -236,15 +232,15 @@ def main():
         resets(old,a/"thumb")
         run(HERE/"thumb_condition_archive.py","--packet",old,"--archive",a/"thumb/condition")
         security_replay.verify(security_replay.load(a/"security/arm-security"))
-        run(HERE/"runtime_reads.py","--packet",old,"--archive",a/"compiler/reads")
+        run(HERE/"runtime_reads.sh","--packet",old,"--archive",a/"compiler/reads")
         run(HERE/"dispatch_audit.py",old,"--archive",a/"dispatch")
         read(a/"retail/report.json",1<<20,RETAIL)
-        run(HERE/"dispatch_retail.py","--bundle",earlier,"--packet",old,
+        run(HERE/"dispatch_audit.py","--retail","--bundle",earlier,"--packet",old,
             "--dispatch",a/"dispatch","--archive",a/"retail")
         observations(old,a/"corrected","corrected",top_correction.DERIVED)
         read(a/"continuous.json",1<<20,CONTINUOUS)
         if args.recordings:
-            run(HERE/"recording_identity.py","--recordings",args.recordings,"--verify",a/"continuous.json")
+            run(HERE/"recording_identity.sh","--recordings",args.recordings,"--verify",a/"continuous.json")
         for profile in COMPILERS:
             qualify(old,a,profile)
         run(HERE/"top_variant_archive.py","--packet",old,"--archive",a/"compiler/variant",
@@ -253,19 +249,19 @@ def main():
         run(HERE/"dispatch_pending.py","--packet",old,"--reference",a/"thumb/collection",
             "--model",c/"fixed/arm-v9.4-a/c/armv9.c","--build",c/"fixed/build.json",
             "--archive",c/"pending")
-        run(HERE/"dispatch_linked.py","--dispatch",a/"dispatch","--wrappers",c/"variant",
+        run(HERE/"dispatch_audit.py","--linked","--dispatch",a/"dispatch","--wrappers",c/"variant",
             "--selection",c/"fixed/dispatch.json","--pending",c/"pending","--archive",c/"linked")
-        run(HERE/"dispatch_formals.py","--packet",old,"--model",c/"fixed/arm-v9.4-a/c/armv9.c",
+        run(HERE/"dispatch_audit.py","--signatures","--packet",old,"--model",c/"fixed/arm-v9.4-a/c/armv9.c",
             "--archive",c/"formals")
-        run(HERE/"dispatch_bindings.py","--packet",old,"--arm",a,"--selection",c/"fixed/dispatch.json",
+        run(HERE/"dispatch_audit.py","--bindings","--packet",old,"--arm",a,"--selection",c/"fixed/dispatch.json",
             "--formals",c/"formals/formals.json","--archive",c/"bindings")
-        run(HERE/"execution_edges.py","--packet",old,"--model",c/"fixed/arm-v9.4-a/c/armv9.c",
+        run(HERE/"terminal_boot.py","--edges","--packet",old,"--model",c/"fixed/arm-v9.4-a/c/armv9.c",
             "--formals",c/"formals/formals.json","--archive",c/"edges")
         run(HERE/"execution_formals.py","--packet",old,"--model",c/"fixed/arm-v9.4-a/c/armv9.c",
             "--archive",c/"execution-formals")
-        run(HERE/"terminal_calls.py","--packet",old,"--arm",a,"--archive",c/"terminal")
+        run(HERE/"terminal_boot.py","--calls","--packet",old,"--arm",a,"--archive",c/"terminal")
         run(HERE/"terminal_boot.py","--packet",old,"--arm",a,"--archive",c/"terminal-boot")
-        run(HERE/"terminal_retry.py","--packet",old,"--arm",a,"--archive",c/"retry")
+        run(HERE/"terminal_boot.py","--retry","--packet",old,"--arm",a,"--archive",c/"retry")
         s1(old/"s1",root/"s1")
     print("Validated recorded data and regenerated inputs. No native executable or kernel run.")
 

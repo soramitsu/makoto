@@ -1,0 +1,241 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+fn n(out: &mut Writer, prefix: &[u8], k: u64) uses alloc {
+    put(&mut out, &prefix);
+    number(&mut out, k);
+}
+
+fn function_name(out: &mut Writer, i: usize, split: bool) uses alloc {
+    if i < 3 { put(&mut out, b"payload"); }
+    else { put(&mut out, b"encoder"); }
+    if split { put(&mut out, b"\",\""); }
+    else { put(&mut out, b"::"); }
+    if i == 0 { put(&mut out, b"put_tagged"); }
+    else if i == 1 || i == 3 { put(&mut out, b"write_option"); }
+    else { put(&mut out, b"write_result"); }
+}
+
+fn axes(i: usize) -> [usize;8] {
+    let empty = if i == 1 || i == 3 { 2usize } else { 1usize };
+    let writer = if i >= 3 { 2usize } else { 1usize };
+    [3,2,3,empty,2,1,writer,writer]
+}
+
+fn length(widths: &[usize;8]) -> Option<usize> {
+    let mut count = 1usize;
+    for i in 0usize..8 {
+        if widths[i] == 0 || widths[i] > 3 || count > 288 { return None; }
+        if widths[i] == 2 { count *= 2; }
+        else if widths[i] == 3 { count *= 3; }
+    }
+    Some(count)
+}
+
+pub fn cases() -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..5 {
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"[\"");
+        function_name(&mut out, i, true);
+        put(&mut out, b"\",[");
+        let widths = axes(i);
+        let count = length(&widths)?;
+        for j in 0usize..count {
+            let mut digits = [0usize;8];
+            let mut left = j;
+            for k in 0usize..8 {
+                let index = 7-k;
+                let width = widths[index];
+                if width == 0 { return None; }
+                digits[index] = left % width;
+                left = left / width;
+            }
+            if j > 0 { put(&mut out, b","); }
+            put(&mut out, b"[");
+            for k in 0usize..8 {
+                if k > 0 { put(&mut out, b","); }
+                let digit = digits[k];
+                if k == 2 {
+                    if digit == 0 { put(&mut out, b"-1"); }
+                    else { number(&mut out, (digit-1) as u64); }
+                } else { number(&mut out, digit as u64); }
+            }
+            put(&mut out, b"]");
+        }
+        put(&mut out, b"]]");
+    }
+    put(&mut out, b"]");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn label(out: &mut Writer, k: usize) uses alloc {
+    if k == 0 { put(&mut out, b"layout"); }
+    else if k == 1 { put(&mut out, b"tag"); }
+    else if k == 2 { put(&mut out, b"ordering"); }
+    else if k == 3 { put(&mut out, b"empty"); }
+    else if k == 4 { put(&mut out, b"success"); }
+    else if k == 5 { put(&mut out, b"utf"); }
+    else if k == 6 { put(&mut out, b"failed"); }
+    else { put(&mut out, b"compact"); }
+}
+
+fn declarations(out: &mut Writer, widths: &[usize;8], theorem: &[u8], base: u64) -> Option<()> uses alloc {
+    let mut b = writer();
+    for i in 0usize..8 {
+        if i > 0 { put(&mut b, b" "); }
+        put(&mut b, b"(");
+        label(&mut b, i);
+        n(&mut b, b" : Fin ", widths[i] as u64);
+        put(&mut b, b")");
+    }
+    let binders = finish(b)?;
+    put(&mut out, b"def event ");
+    put(&mut out, &binders);
+    put(&mut out, b" := events[(((((((layout.val");
+    for i in 1usize..8 {
+        n(&mut out, b"*", widths[i] as u64);
+        put(&mut out, b"+");
+        label(&mut out, i);
+        put(&mut out, b".val)");
+    }
+    put(&mut out, b"]!\ntheorem words : sites.all (storeOK code) = true := by decide +kernel\n");
+    put(&mut out, b"theorem below : ∀ ");
+    put(&mut out, &binders);
+    put(&mut out, b", event layout tag ordering empty success utf failed compact ≠ 0 → ordering.val = 0 := by decide +kernel\n");
+    let saved = replace_unique(&theorem, b"@0@", &binders)?;
+    put(&mut out, &saved);
+    n(&mut out, b"#print axioms savedBytes\nend TagWrite", base);
+    put(&mut out, b"\n");
+    Some(())
+}
+
+// Derive each site from the raw body. Require both the instruction and
+// an observed store event before accepting a site in the final table.
+fn entry(out: &mut Writer, report: &mut Writer, d: &[u8], row: usize, i: usize,
+         theorem: &[u8]) -> Option<()> uses alloc {
+    if count(&d, row)? != 4 { return None; }
+    let base = unsigned(&d, item(&d, row, 0))?;
+    if base % 4 != 0 || base > u64::MAX-1024 { return None; }
+    let words = array_offsets(&d, item(&d, row, 1))?;
+    let seen = array_offsets(&d, item(&d, row, 2))?;
+    let observations = array_offsets(&d, item(&d, row, 3))?;
+    let widths = axes(i);
+    if words.len() == 0 || words.len() > 256 || seen.len() != words.len()
+        || observations.len() != length(&widths)? { return None; }
+    n(&mut report, b"{\"start\":", base);
+    put(&mut report, b",\"name\":\"");
+    function_name(&mut report, i, false);
+    n(&mut report, b"\",\"cases\":", observations.len() as u64);
+    put(&mut report, b",\"store_pcs\":[");
+    n(&mut out, b"namespace TagWrite", base);
+    put(&mut out, b"\ndef code : List (Nat × Nat) := [");
+    let mut sites = writer();
+    let mut index = [0usize;256];
+    let mut total = 0usize;
+    for j in 0usize..words.len() {
+        if j >= 256 || j >= seen.len() || j >= words.len() || total >= 256 { return None; }
+        let offset = 4*(j as u64);
+        if unsigned(&d, seen[j])? != offset { return None; }
+        let pc = base + offset;
+        let w = unsigned(&d, words[j])?;
+        if w > 4294967295 { return None; }
+        if j > 0 { put(&mut out, b","); }
+        n(&mut out, b"(", pc);
+        n(&mut out, b",", w);
+        put(&mut out, b")");
+        if (w & 0xffe0fc00) == 0x38206800 {
+            if total > 0 {
+                put(&mut sites, b",");
+                put(&mut report, b",");
+            }
+            number(&mut report, pc);
+            n(&mut sites, b"⟨", pc);
+            n(&mut sites, b",", w);
+            n(&mut sites, b",", (w >> 5) & 31);
+            n(&mut sites, b",", (w >> 16) & 31);
+            put(&mut sites, b"⟩");
+            total += 1;
+            index[j] = total;
+        }
+    }
+    if total == 0 { return None; }
+    put(&mut report, b"]}");
+    let records = finish(sites)?;
+    put(&mut out, b"]\ndef sites : List Indexed := [");
+    put(&mut out, &records);
+    put(&mut out, b"]\ndef events : Array Nat := #[");
+    let mut visited = [false;256];
+    for j in 0usize..observations.len() {
+        if j >= observations.len() { return None; }
+        let trace = observations[j];
+        let hits = count(&d, trace)?;
+        if hits > 1 { return None; }
+        if j > 0 { put(&mut out, b", "); }
+        if hits == 0 { put(&mut out, b"0"); }
+        else {
+            let pc = unsigned(&d, item(&d, trace, 0))?;
+            if pc < base || pc % 4 != 0 { return None; }
+            let slot = ((pc-base)/4) as usize;
+            if slot >= 256 || index[slot] == 0 { return None; }
+            visited[slot] = true;
+            number(&mut out, index[slot] as u64);
+        }
+    }
+    for j in 0usize..256 {
+        if index[j] != 0 && !visited[j] { return None; }
+    }
+    put(&mut out, b"]\n");
+    declarations(&mut out, &widths, &theorem, base)
+}
+
+pub fn render(d: &[u8], model: &[u8], theorem: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let rows = array_offsets(&d, field(&d, 0, b"rows"))?;
+    if rows.len() != 5 { return None; }
+    let mut out = writer();
+    let mut report = writer();
+    put(&mut out, b"import LinkSlotMemory\nnamespace Norito.Release.TagWrites\nset_option maxRecDepth 65536\n");
+    put(&mut out, b"set_option maxHeartbeats 4000000\nset_option linter.unusedVariables false\n");
+    put(&mut out, &model);
+    put(&mut out, b"\n");
+    put(&mut report, b"{\"image_sha256\":");
+    put_json(&mut report, &d, field(&d, 0, b"image_sha256"))?;
+    put(&mut report, b",\"core_sha256\":");
+    put_json(&mut report, &d, field(&d, 0, b"core_sha256"))?;
+    put(&mut report, b",\"entries\":[");
+    for i in 0usize..5 {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut report, b","); }
+        entry(&mut out, &mut report, &d, rows[i], i, &theorem)?;
+    }
+    put(&mut out, b"end Norito.Release.TagWrites\n");
+    let source = finish(out)?;
+    let hash = hex(&source);
+    let quoted = encode(&source)?;
+    put(&mut report, b"],\"proof_sha256\":\"");
+    put(&mut report, &hash);
+    put(&mut report, b"\"}]");
+    let receipt = finish(report)?;
+    let mut packet = writer();
+    put(&mut packet, b"[");
+    put(&mut packet, &quoted);
+    put(&mut packet, b",");
+    put(&mut packet, &receipt);
+    finish(packet)
+}

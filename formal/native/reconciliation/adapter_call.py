@@ -22,41 +22,24 @@ IMAGES = {
     "run": "13412e5b3f790c796509370ad9cc78cc1c6f2d7f11674b9872dbbb746056bd9e",
     "grouped-run": "5bbf6144efd3c23176b6bbf9282b2935a19ec0daaa391e50cc8c909912cda07a",
 }
-IMPORTS = (*audit.grouped_arm.DEPS, "Totals", "Chunks", "ColumnMemory", "RecordMemory",
+IMPORTS = ("Batch", "Spec", "Decode", "Machine", "Instructions", "Headroom",
+           "Totals", "Chunks", "ColumnMemory", "RecordMemory",
            "ByteBatch", "DescriptorMemory", "AdapterExit", "AdapterGuard", "FrameBytes")
 TARGETS = ("signedExact", "relocate", "endian", "binding", "linkedCall", "inputs",
            "callee", "returnLink", "linkedReturn", "singleBit")
 
 
-def matches(start, dest, words):
-    if len(words) != 77 * 4 or start % 4 or dest % 4:
-        return False
-    word = int.from_bytes(words[284:288], "little")
-    # The sign bit contributes a negative weight of 2^25 instructions.
-    delta = (word & 0x1ffffff) - (word & 0x2000000)
-    return word >> 26 == 0b100101 and start + 4 * (71 + delta) == dest
-
-
 def generate(image, out, entry):
-    """Export octets directly. The Lean proof splits and interprets the adapter."""
-    start, dest, raw = verify.wrapper.linked(image)
+    """Bind the entry report to the same bytes supplied to the native reader."""
+    data = image.read_bytes()
+    start, dest, raw = verify.arm.adapter_bytes(data)
     require(entry["address"] == hex(dest) and
-            entry["image_sha256"] == verify.digest(image.read_bytes()), "disconnected batch entry")
-    require(matches(start, dest, raw), "unexpected adapter extent or call")
-    for i in range(32):
-        changed = bytearray(raw)
-        changed[284 + i // 8] ^= 1 << (i % 8)
-        require(not matches(start, dest, changed), f"accepted changed BL bit {i}")
-    for args in ((start + 4, dest, raw), (start, dest + 4, raw), (start, dest, raw[:-4])):
-        require(not matches(*args), "accepted changed call binding")
-    word = int.from_bytes(raw[284:288], "little")
-    template = (HERE / "AdapterCall.lean.in").read_text()
-    source = (template.replace("@START@", hex(start)).replace("@BATCH@", hex(dest))
-              .replace("@WORD@", hex(word)).replace("@BYTES@", ", ".join(map(str, raw))))
-    (out / "AdapterCall.lean").write_text(source)
-    return dict(start=hex(start), pc=hex(start + 284), instruction=hex(word), batch=hex(dest),
-                lr=hex(start + 288), adapter_sha256=verify.digest(raw), words=len(raw) // 4,
-                changed_bits=32, changed_bindings=3)
+            entry["image_sha256"] == verify.digest(data), "disconnected batch entry")
+    payload = verify.run_checker(verify.arm.ADAPTER, ["call", str(start), str(dest)], [raw],
+                                 trailing=[HERE / "AdapterCall.lean.in"])
+    header, module = payload.split(b"\n", 1)
+    (out / "AdapterCall.lean").write_bytes(module)
+    return json.loads(header)
 
 
 def prove(names, report, out, lean_bin):
@@ -86,13 +69,13 @@ def check(archive, out, lean_bin, objdump=None):
         base, image = Path(tmp) / "run", Path(tmp) / "grouped-run"
         linked, _ = verify.arm.module(verify.arm.linked(base))
         (out / "Linked.lean").write_text(linked)
-        guard = verify.wrapper.lift(base)["expression"]
+        guard = verify.arm.adapter(base)["expression"]
         (out / "Wrapper.lean").write_text((HERE / "Wrapper.lean.in").read_text()
                                           .replace("@GUARD@", guard))
-        entry = audit.grouped_arm.generate(image, out, objdump)
+        entry = verify.arm.entry("grouped", image, out, objdump)
         call = generate(image, out, entry)
     sources = verify.inventory(out)
-    modules = audit.compare_batches.build([*IMPORTS, "Linked", "Wrapper", "GroupedEntry",
+    modules = verify.prove_modules([*IMPORTS, "Linked", "Wrapper", "GroupedEntry",
                                            "AdapterCall"], out, lean_bin, prove=prove)
     for name, digest in sources.items():
         require(verify.digest((out / name).read_bytes()) == digest, "changed source " + name)

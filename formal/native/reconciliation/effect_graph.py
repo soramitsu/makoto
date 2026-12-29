@@ -1,16 +1,17 @@
 """Project the execution effects of every target reached from the inner decoders."""
 from collections import Counter
+from typing import NamedTuple
 import json
 import re
+import sys
 
-import effect_flow as flow
-import effect_syntax as syntax
-import inner_invocation as iv
-import inner_join as join
+from dispatch_audit import DecoderSignatures
 import operand_proofs as proof
 from open_operands import abi, check, dims, read
 
+encode = DecoderSignatures.encode
 REPORT = "40cd78e10f0ab03c3768a409df5501ba06f633701a408e3940c8f0fba0800316"
+ROWS = proof.HERE/"effect_flow/Rows.lean.in"
 IMPORTS = "import EffectRows\nopen NiuePay.EffectGraph"
 FALSE = [
     "lower (.fork 0 1) = .branch 0 1",
@@ -23,10 +24,17 @@ FALSE = [
 ]
 
 
+UNOBSERVED = set("""
+ABS ASR Abs Align BigEndianReverse DIV EOR LSL LSR MOD Max Min Real Replicate
+SInt SignExtend UInt ZeroExtend bits constraint div negate not not_bool not_vec pow2
+range vector Elem_set Elem_read Bit Zeros FPZero __UNKNOWN_bits
+""".split())
+
+
 def inputs(a):
     _, doc = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
     sigs = json.loads(doc["signatures.json"])
-    prior, labels = dims.pinned(a.inner/"join",join.REPORT)
+    prior, labels = dims.pinned(a.inner/"join",proof.JOIN_REPORT)
     check(prior["signatures"]==abi.REPORT,"unrelated sites")
     sites = json.loads(labels["labels.json"])
     check(len(sites)==11235 and len(sigs)==2573 and
@@ -38,6 +46,13 @@ def inputs(a):
     model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
     spans = abi.census.index(model)
     return sigs, sites, {k:decls[k].body for k in sigs}, {k:model[spans[k]].decode() for k in sigs}
+
+
+def body(text,c):
+    """Read a structured execution body, preserving the language-specific tree."""
+    mode = b":effect-c" if c else b":effect-s"
+    data = proof.run_checker("reconciliation/helper_syntax",[],[mode,text.encode()])
+    return proof.freeze(json.loads(data))
 
 
 def walk(e):
@@ -53,7 +68,7 @@ def parse(sigs, texts, bodies):
     s, c = {}, {}
     sn, cn, writes = Counter(), Counter(), set()
     for k,sig in sigs.items():
-        s[k],c[k] = syntax.body(texts[k],False), syntax.body(bodies[k],True)
+        s[k],c[k] = body(texts[k],False), body(bodies[k],True)
         sn.update(e[1] for e in walk(s[k]) if e[0]=="call")
         ins = list(walk(c[k]))
         cn.update(e[1] for e in ins if e[0]=="call")
@@ -61,110 +76,85 @@ def parse(sigs, texts, bodies):
         writes.update(x[1] for x in ins if x[0] in ("ref","assign") and
                       x[1].split(".")[0] not in local and not re.fullmatch("zghz3[0-9]+",x[1])
                       and x[1]!="have_exception")
-    names = {flow.encode(x) for x in sn if flow.encode(x) in cn and x not in flow.UNOBSERVED}
-    omitted = dict(sail={k:n for k,n in sn.items() if flow.encode(k) not in names
+    names = {encode(x) for x in sn if encode(x) in cn and x not in UNOBSERVED}
+    omitted = dict(sail={k:n for k,n in sn.items() if encode(k) not in names
                          and k not in ("assert","throw","return")},
                    c={k:n for k,n in cn.items() if k not in names and k!="sail_assert"})
     check(len(names)==459 and len(writes)==48,"unexpected operation vocabulary")
     return s,c,names | {"assert"},writes,omitted
 
 
+def flow(mode, data):
+    return proof.run_checker("reconciliation/effect_flow",[mode],[data])
+
+
+class Projection(NamedTuple):
+    trace: tuple
+    normalized: tuple
+    casts: tuple
+    wraps: tuple
+    narrow: tuple
+    assumptions: dict
+    coverage: tuple
+
+
+def projections(names,writes,rows,c):
+    packet = proof.serialized([sorted(names),sorted(writes),rows])
+    results = json.loads(flow("terms-c" if c else "terms-s",packet))
+    check(len(results)==len(rows),"missing value projection")
+    for row in results:
+        trace,normalized,casts,wraps,narrow,guards,coverage = proof.freeze(row)
+        yield Projection(trace,normalized,casts,wraps,narrow,dict(guards),coverage)
+
+
+def project(sig,names,writes,block,c):
+    value, = projections(names,writes,[(sig,block)],c)
+    return value
+
+
 def evidence(sigs,s,c,names,writes):
-    src, dst, reductions, partial = {}, {}, [], {}
+    order = sorted(sigs)
+    rows = [(k,sigs[k]["finite"],s[k],c[k]) for k in order]
+    graphs,ids,folds,checked = json.loads(flow("project",proof.serialized(
+        [sorted(names),sorted(writes),rows])))
+    index = dict(zip(order,ids,strict=True))
+    by_target = dict(zip(order,folds,strict=True))
+    reductions = []
+    # Recheck folded names against the original syntax, including dead
+    # arms and shadowing. The packet preserves signature order here.
     for k,sig in sigs.items():
-        a = flow.Source(names,writes)
-        a.finite = sig["finite"]
-        src[k] = flow.events(a.run(s[k]))
-        if a.folds:
-            used = {x[1] for q,_ in a.folds for x in walk(q) if x[0]=="var"}
-            check(used <= a.finite.keys(),"guard without parameter bounds")
-            for x in walk(s[k]):
-                if x[0] in ("assign","each","let") and x[1] in used:
-                    check(x==("assign",x[1],("var",x[1]),True),"mutable parameter")
-                if x[0]=="tuple" and isinstance(x[1],tuple):
-                    check(not used.intersection(x[1]),"tuple shadow")
-            reductions.append((k,{x:a.finite[x] for x in used},a.folds))
-        dst[k] = flow.events(flow.Target(names,writes).run(c[k]))
-        for (op,pending),_ in dst[k][1].values():
-            check(partial.setdefault(op,pending)==pending,"inconsistent exception tests")
-    checked = {op for op,pending in partial.items() if pending}
-    graphs = {}
-    index = {}
-    for k in sorted(sigs):
-        sail = flow.normalize(src[k],checked)
-        emitted = flow.normalize(dst[k],None)
-        check(sail==emitted,"execution projection mismatch "+k)
-        index[k] = graphs.setdefault((sail,emitted),len(graphs))
-    return list(graphs),index,reductions,sorted(checked)
-
-
-def lean(graphs,index,keys):
-    def row(node,c):
-        k,b,*ns = node
-        if k=="return":
-            return ".ret false" if c else ".done"
-        if k=="fault":
-            return ".ret true" if c else ".raise"
-        if k=="?":
-            y,n = ns
-            return f".branch {n} {y}" if c else f".fork {y} {n}"
-        name,test = keys[k],str(b).lower()
-        n, = ns
-        return f".invoke {n} {name} {test}" if c else f".call {name} {test} {n}"
-
-    def body(nodes,c):
-        return "["+", ".join(row(x,c) for x in nodes)+"]"
-
-    lines = ["""import EffectGraph
-namespace NiuePay.EffectGraph
-set_option maxRecDepth 65536
-set_option maxHeartbeats 64000000
-def validRow (p : String × Pair) := decide (Valid p.2)
-"""]
-    for i,(s,c) in enumerate(graphs):
-        lines.append(f"def p{i} : Pair := ⟨{body(s,False)},\n  {body(c,True)}⟩")
-    entries = [f'("{k}",p{i})' for k,i in index.items()]
-    groups = []
-    for i in range(0,len(entries),48):
-        v = "batch"+str(i)
-        groups.append(v)
-        lines.append(f'def {v} : List (String × Pair) := ['+",\n  ".join(entries[i:i+48])+"]")
-        lines.append(f"theorem {v}_ok : {v}.all validRow = true := by decide +kernel")
-    lines.append("def batches := ["+",".join(groups)+"]")
-    lines.append("theorem certified : batches.all (·.all validRow) = true := by")
-    lines.append("  simp only [batches,List.all_cons,List.all_nil,Bool.and_true,\n    "+
-                 ",".join(v+"_ok" for v in groups)+"]")
-    lines.append("""theorem all_targets {σ : Type} (k : String) (p : Pair) (mem : (k,p) ∈ batches.flatten)
-    (r : Effects σ) (safe : Safe p r) (s : σ) (xs : List Input) (z : PC) (u : σ) :
-    Run (step generated p.c) r (.live 0) s xs z u ↔
-    Run (step source p.sail) r (.live 0) s xs z u := by
-  obtain ⟨batch,member,h⟩ := List.mem_flatten.mp mem
-  have sat := List.all_eq_true.mp (List.all_eq_true.mp certified batch member) _ h
-  exact traces p (of_decide_eq_true sat) r safe _ _ _ _ _
-
-#print axioms certified
-#print axioms all_targets
-end NiuePay.EffectGraph
-""")
-    return "\n".join(lines)
+        if not by_target[k]:
+            continue
+        tests = [proof.freeze(f) for f in by_target[k]]
+        used = {x[1] for q,_ in tests for x in walk(q) if x[0]=="var"}
+        check(used <= sig["finite"].keys(),"guard without parameter bounds")
+        for x in walk(s[k]):
+            if x[0] in ("assign","each","let") and x[1] in used:
+                check(x==("assign",x[1],("var",x[1]),True),"mutable parameter")
+            if x[0]=="tuple" and isinstance(x[1],tuple):
+                check(not used.intersection(x[1]),"tuple shadow")
+        reductions.append((k,{x:sig["finite"][x] for x in used},tests))
+    return [proof.freeze(pair) for pair in graphs],index,reductions,sorted(checked)
 
 
 def generate(graphs,index):
-    ops = Counter(x[0] for j in index.values() for x in graphs[j][0])
-    keys = sorted(set(ops)-{"?","return","fault"})
-    rows = lean(graphs,index,{k:i for i,k in enumerate(keys)})
-    return keys,ops,dict(EffectGraph=(proof.HERE/"EffectGraph.lean").read_text(), EffectRows=rows)
+    packet = proof.serialized([graphs,list(index.items())])
+    raw = proof.run_checker("reconciliation/effect_flow",["rows"],[packet,ROWS.read_bytes()])
+    header,source = raw.decode().split("\n",1)
+    keys,counts = json.loads(header)
+    return keys,Counter(counts),dict(
+        EffectGraph=(proof.HERE/"EffectGraph.lean").read_text(),EffectRows=source)
 
 
 def main():
-    a = iv.options(__doc__,["packet","arm","inner"])
+    a = proof.options(__doc__,["packet","arm","inner"])
     sigs,sites,texts,bodies = inputs(a)
     s,c,names,writes,omitted = parse(sigs,texts,bodies)
     graphs,index,folds,checked = evidence(sigs,s,c,names,writes)
     keys,ops,files = generate(graphs,index)
     count = sum(len(f) for _,_,f in folds)
     check((len(graphs),sum(ops.values()),count,len(checked))==(933,33743,68,179),"coverage")
-    report = dict(model=abi.dec.MODEL,signatures=abi.REPORT,join=join.REPORT,
+    report = dict(model=abi.dec.MODEL,signatures=abi.REPORT,join=proof.JOIN_REPORT,
                   targets=len(index),calls=len(sites),graphs=len(graphs),folds=count,
                   nodes=sum(ops.values()),pending=len(checked),keys=len(keys),
                   branches=ops["?"],actions=sum(ops[k] for k in keys))
@@ -175,5 +165,106 @@ def main():
     proof.seal(a,REPORT,files,tables,report,IMPORTS,FALSE)
 
 
+VALUE_REPORT = "1ac9e413ffc039913458baadd3319d9886c0747b24c121551b65aef4227a65ac"
+VALUE_IMPORTS = "import EffectValueRows\nopen NiuePay.EffectProgram"
+VALUE_FALSE = [
+    "indices true 0 2 = [0,1]",
+    "indices false 2 0 = [2,1]",
+    "indices false (-1) 0 = [-1]",
+    "resume ((.raised, 3) : Result Nat) (fun _ => (.normal,4)) = (.normal,4)",
+    "resume ((.abort, 3) : Result Nat) (fun _ => (.normal,4)) = (.raised,3)",
+    "resume ((.normal, 3) : Result Nat) (fun _ => (.raised,4)) = (.normal,3)",
+]
+
+
+def value_check(mode,rows):
+    packet = proof.serialized(rows)
+    return json.loads(proof.run_checker("reconciliation/effect_scope",[mode],[packet]))
+
+
+def scope(arity,trace):
+    result, = value_check("scope",[(arity,trace)])
+    return result
+
+
+def compare_values(sigs,keys,names,writes,sail,c,graphs,index,sites):
+    source = projections(names,writes,[(sigs[k],sail[k]) for k in keys],False)
+    generated = projections(names,writes,[(sigs[k],c[k]) for k in keys],True)
+    pairs = {}
+    rows = []
+    for k,left,right in zip(keys,source,generated,strict=True):
+        pairs[k] = left.normalized,right.normalized
+        rows.append((k,len(sigs[k]["parameters"]),sigs[k]["file"],*pairs[k],
+                     right.casts,right.wraps,graphs[index[k]][0]))
+    stats,family,casts,widths,matched = value_check("compare",[rows,sites])
+    return pairs,stats,family,casts,widths,matched
+
+
+def value_controls(pairs,sigs,names,writes,ss,cs):
+    fixtures = proof.HERE/"effect_scope"
+    edits = json.loads((fixtures/"edits.json").read_bytes())
+    rejects = json.loads((fixtures/"rejects.json").read_bytes())
+    check((len(edits),len(rejects))==(9,4),"value controls")
+    changed = value_check("edits",[((cs if c else ss)[k],old,new) for k,c,old,new in edits])
+    results = []
+    for (k,c,old,new),raw in zip(edits,changed,strict=True):
+        tree = body(raw,c)
+        try:
+            value = project(sigs[k],names,writes,tree,c)
+            ok = value.normalized==pairs[k][int(c)]
+        except ValueError:
+            ok = False
+        check(not ok,"undetected "+old)
+        results.append((k,old,new))
+    for kind,malformed in rejects:
+        try:
+            scope(1,malformed)
+        except ValueError:
+            results.append((kind,malformed))
+        else:
+            raise ValueError("accepted "+kind)
+    return results
+
+
+def programs(pairs):
+    raw = proof.run_checker("reconciliation/effect_programs",["programs"],
+        [proof.serialized(sorted(pairs.items())),(proof.HERE/"effect_programs/Programs.lean.in").read_bytes()])
+    header,source = raw.decode().split("\n",1)
+    symbols,actions,n,terms = json.loads(header)
+    return source,symbols,actions,n,terms
+
+
+def run_values():
+    import inner_effects
+    a = proof.options("Compare the normalized execution computations.",
+                      ["packet","arm","inner","graph"])
+    sigs,sites,texts,bodies = inputs(a)
+    _,g = dims.pinned(a.graph,REPORT)
+    _,old = dims.pinned(a.inner/"effects",inner_effects.REPORT)
+    prior = set(json.loads(old["targets.json"]))
+    graphs,index = (json.loads(g[f+".json"]) for f in ("graphs","targets"))
+    check(set(index)==set(sigs) and prior<=sigs.keys() and len(prior)==64,"prior coverage")
+    sail,c,names,writes,_ = parse(sigs,texts,bodies)
+    keys = sorted(sigs.keys()-prior)
+    pairs,stats,family,casts,widths,matched = compare_values(
+        sigs,keys,names,writes,sail,c,graphs,index,sites)
+    check((len(pairs),len(matched))==(2509,11059),"different coverage")
+    negative = value_controls(pairs,sigs,names,writes,texts,bodies)
+    source,symbols,actions,n,terms = programs(pairs)
+    files = dict(EffectProgram=(proof.HERE/"EffectProgram.lean").read_text(),EffectValueRows=source)
+    report = dict(model=abi.dec.MODEL,signatures=abi.REPORT,join=proof.JOIN_REPORT,
+                  graph=REPORT,prior=inner_effects.REPORT,calls=len(matched),programs=n,
+                  terms=terms,counts=stats,targets=len(pairs),sources=family,casts=sum(casts.values()),
+                  masked=len(widths),changes=len(negative))
+    tables = dict(targets={k:x for k,(x,_) in pairs.items()},indices=matched,symbols=symbols,
+                  actions=actions,widths=widths,casts=casts,controls=negative)
+    print(report,flush=True)
+    proof.seal(a,VALUE_REPORT,files,tables,report,VALUE_IMPORTS,VALUE_FALSE)
+
+
 if __name__=="__main__":
-    main()
+    if sys.argv[1:2]==["--run-values"]:
+        del sys.argv[1]
+        run_values()
+    else:
+        main()

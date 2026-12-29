@@ -1,0 +1,34 @@
+@@limits
+self.explicit_call_depth = true;
+        if self.limits != limits { self.constants.take(); self.limits = limits; }
+        self
+@@reduce
+let mut machine = Self::with_options(p, limits, false, None, &RunOptions::default());
+machine.reduction = Some((test, BTreeMap::new()));
+let (Value::Unit, _) = machine.run_main(test, vec![]).ok()? else { return None };
+if !machine.rec.conformance.is_empty() || machine.rec.dropped != 0 || machine.allocations != 0 || machine.sched.spawned != 0 {
+    return None;
+}
+let (_, visits) = machine.reduction?;
+Some(crate::TestReduction { steps: machine.steps, visits })
+@@fields
+program: &'p Program, limits: Limits, explicit_call_depth: bool, check_contracts: bool, constants: OnceLock<ConstantsReport>, coverage: Option<ExecutionCoverage>, options: RunOptions,
+@@stack
+std::thread::scope(|s| {
+        let handle = std::thread::Builder::new().name("makoto-interp".into()).stack_size(STACK_BYTES)
+            .spawn_scoped(s, f)
+            .map_err(|e| Error::Internal(format!("cannot start the interpreter thread: {e}")))?;
+        handle.join().map_err(|panic| {
+            let msg = panic.downcast_ref::<String>().cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "unknown panic".into());
+            Error::Internal(format!("the interpreter panicked: {msg}"))
+        })
+        })
+@@outcome
+Returned(Value), Fault(Fault), ResourceLimit(ResourceLimit), Inconclusive(String),
+@@invoke
+let kernel = kernel()?; #[cfg(test)] super::audit::call(&args);
+        let run = kernel.interpreter.run_function(kernel.contradiction, &args, &[], &mut std::io::sink())
+            .map_err(|e| e.to_string())?;
+        match run.outcome {

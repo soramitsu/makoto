@@ -16,7 +16,7 @@ and allocation failures return an empty vector.
 
 ## Fit the signal and check its proof
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and jq.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -67,20 +67,20 @@ training. This proof applies only to the listed domain.
 ## Native benchmarks
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph.json"
-python3 -B "$pkg/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph-all.json"
 ```
 
-The [driver](benchmark.py) checks five steps for all 65,536 pairs of
+The [driver](benchmark.sh) checks five steps for all 65,536 pairs of
 byte-valued senders. Eight additional cases test malformed or oversized
 graphs, including a bad destination after saturation. The eight timed
 workloads include 128 graphs with up to 4,096 vertices, 4,096 edges and
 131,073 steps. A separate calculation uses a full-precision sum and
 the parity of the row number to check each output.
 
-The [shared checks](stream.py) verify native selection and replay the
+The [shared checks](../learn-sequence-graph/bench/run.sh) verify native selection and replay the
 proof. Each report includes the proof replay duration and 16 randomized
 timing pairs per workload. Timings include allocation, length checks,
 copying and freeing the vectors. Ratios above one favor the fitted

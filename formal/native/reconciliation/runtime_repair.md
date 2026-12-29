@@ -45,6 +45,11 @@ seven listings. No runtime function refers to `update_fbits`. 987 generated
 functions call it and 9,537 of 41,861 can reach it, including `zstep_model`
 and `z__InitSystem`.
 
+The report keeps its issued driver names. The local source check now
+looks for the retail entry points in [the shared host](integrated_runner.py),
+storage and atomic entries in [closure execution](closure_execution.py),
+and RAM entries in [concrete replay](concrete_replay.py) and their imports.
+
 * In the generated listing `update_fbits` is only an external declaration, so
   its body cannot affect tables built from that listing. The flow and pointer
   tables are recomputed here with the candidate runtime listing and have the

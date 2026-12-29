@@ -1,0 +1,93 @@
+mod claims;
+mod emission;
+mod project;
+mod reset;
+mod cases;
+mod parts;
+mod layout;
+mod source;
+
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+fn doc(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,16777216)?;
+    std::json_object::checked(&raw)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"source") {
+        let text = read_argument(2,33554432)?;
+        return source::source(&text);
+    }
+    if equal(&mode,b"runtime") {
+        let failure = read_argument(2,1048576)?;
+        let sail = read_argument(3,1048576)?;
+        let barrier = read_argument(4,1048576)?;
+        return parts::runtime(&failure,&sail,&barrier);
+    }
+    if equal(&mode,b"fixed") || equal(&mode,b"control") {
+        let model = read_argument(2,536870912)?;
+        return parts::extract(&model,equal(&mode,b"control"));
+    }
+    if equal(&mode,b"paired") {
+        let fixed = doc(2)?;
+        let control = doc(3)?;
+        return parts::paired(&fixed,&control);
+    }
+    if equal(&mode,b"examples") { return cases::examples(100); }
+    if equal(&mode,b"cases") {
+        let paths = doc(2)?;
+        return cases::cases(&paths);
+    }
+    if equal(&mode,b"inspect") {
+        let rows = doc(2)?;
+        let parent = doc(3)?;
+        let results = doc(4)?;
+        return reset::inspect(&rows,&parent,&results);
+    }
+    if equal(&mode,b"project") {
+        let id = read_argument(2,16)?;
+        let i = std::decimal::canonical_u64(&id)?;
+        let body = doc(3)?;
+        return project::project(i as usize,&body);
+    }
+    if equal(&mode,b"requests") {
+        let parts = doc(2)?;
+        return emission::requests(&parts);
+    }
+    if equal(&mode,b"emit") {
+        let parsed = doc(2)?;
+        return emission::emit(&parsed);
+    }
+    if equal(&mode,b"claims") {
+        let modules = doc(2)?;
+        let logs = doc(3)?;
+        if !claims::claims(&modules,&logs) { return None; }
+        return std::bytes::copy(b"ok");
+    }
+    if equal(&mode,b"rejected") {
+        let rows = doc(2)?;
+        let text = read_argument(3,1048576)?;
+        if !claims::rejected(&rows,&text) { return None; }
+        return std::bytes::copy(b"ok");
+    }
+    if equal(&mode,b"report") {
+        let bundle = doc(2)?;
+        let text = read_argument(3,1048576)?;
+        let rows = doc(4)?;
+        let parent = doc(5)?;
+        let first = read_argument(6,2097152)?;
+        let second = read_argument(7,2097152)?;
+        return claims::report(&bundle,&text,&rows,&parent,&first,&second);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid barrier proof\n"); 1 },
+    }
+}

@@ -1,0 +1,55 @@
+use edits::record;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json_edit::replace_value;
+use std::json_edit::remove_member;
+use std::json_edit::overlay;
+use std::json_order::sorted_ascii;
+use std::json_text::compact;
+use std::json_text::indented;
+use std::bytes::concat;
+use std::source_text::replace_span;
+
+fn pretty(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let canonical = sorted_ascii(&data)?;
+    let text = indented(&canonical,2)?;
+    concat(&text,b"\n")
+}
+
+pub fn reindex(raw: &[u8], files: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || files.len() == 0 { return None; }
+    let doc = compact(&raw)?;
+    let table = compact(&files)?;
+    if table.len() < 2 || table[0] != 123 { return None; }
+    let changed = replace_value(&doc,field(&doc,0,b"files"),&table)?;
+    pretty(&changed)
+}
+
+fn edit(out: &mut Vec<u8>, label: &[u8], reason: &[u8], doc: &[u8]) -> Option<()> uses alloc {
+    let data = pretty(&doc)?;
+    record(&mut out,b"manifest.json",&label,&reason,&data)
+}
+
+pub fn manifests(out: &mut Vec<u8>, raw: &[u8]) -> Option<()> {
+    if raw.len() <= 2 { return None; }
+    let doc = compact(&raw)?;
+    let extra = concat(&raw,b"\n")?;
+    record(&mut out,b"manifest.json",b"truncated",b"Expecting",&raw[0..raw.len()-2])?;
+    record(&mut out,b"manifest.json",b"extra newline",b"noncanonical",&extra)?;
+    let extended = overlay(&doc,b"{\"additional\":true}")?;
+    edit(&mut out,b"extra field",b"manifest",&extended)?;
+    let missing = remove_member(&doc,0,b"platform")?;
+    edit(&mut out,b"missing field",b"manifest",&missing)?;
+    let tool = field(&doc,field(&doc,0,b"tools"),b"kamotsu");
+    let pin = b"\"0000000000000000000000000000000000000000000000000000000000000000\"";
+    let tools = replace_value(&doc,tool,&pin)?;
+    edit(&mut out,b"tool digest",b"tool pair",&tools)?;
+    let command = item(&doc,field(&doc,0,b"commands"),0);
+    let after = end(&doc,command);
+    if command >= after || after > doc.len() || doc[command] != 91 || after-command <= 2 { return None; }
+    let flags = replace_span(&doc,after-1,after-1,b",\"-O0\"")?;
+    edit(&mut out,b"optimisation",b"compiler flags",&flags)?;
+    let files = remove_member(&doc,field(&doc,0,b"files"),b"kernel.o")?;
+    edit(&mut out,b"omitted object",b"archive",&files)
+}

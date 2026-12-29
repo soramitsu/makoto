@@ -1,4 +1,6 @@
 use lex::at;
+use lex::end;
+use lex::skip;
 use lex::next;
 
 // Source positions are offsets into the original byte slice. An expression
@@ -34,13 +36,89 @@ pub fn closing(s: &[u8], start: usize) -> usize {
     return balanced(&s, start, 128);
 }
 
+// A destructuring pattern or projection is outside a direct assignment.
+// Reject an exclusive argument even when it occurs in a nested call.
+pub fn shared_call(s: &[u8], open: usize, stop: usize) -> bool {
+    if stop >= s.len() || open >= stop || !at(&s, open, b"(") || !at(&s, stop, b")") { return false; }
+    let mut p = next(&s, open);
+    while p < stop
+        decreases stop - p
+    {
+        if at(&s, p, b"mut") { return false; }
+        let step = next(&s, p);
+        if step <= p { return false; }
+        p = step;
+    }
+    return p == stop;
+}
+
+// Only a top-level separator terminates an assertion. In particular,
+// a repeat count in a nested literal can follow an inner semicolon.
+pub fn assertion_end(s: &[u8], first: usize, limit: usize) -> usize {
+    let mut p = first;
+    while p < limit && p < s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, b";") || at(&s, p, b"by") { return p; }
+        let mut last = p;
+        if opener(&s, p) { last = closing(&s, p); }
+        if last >= limit || last >= s.len() { return s.len(); }
+        let step = next(&s, last);
+        if step <= p { return s.len(); }
+        p = step;
+    }
+    return s.len();
+}
+
+// These scans run after valid_source on a complete input. An identifier,
+// number or operator cannot contain a delimiter, quote or comment opener.
+// Only comments and literals can hide a delimiter. Consume them with
+// the lexer and keep the ordinary matching and nesting checks.
+fn scan_group(s: &[u8], start: usize, fuel: usize) -> usize {
+    if start >= s.len() || !opener(&s, start) || fuel == 0 { return s.len(); }
+    let mut p: usize = start + 1;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if p <= start { return s.len(); }
+        let c: u8 = s[p];
+        if c == 41 || c == 93 || c == 125 {
+            if s[start] == 40 && c == 41 { return p; }
+            if s[start] == 91 && c == 93 { return p; }
+            if s[start] == 123 && c == 125 { return p; }
+            return s.len();
+        }
+        if c == 40 || c == 91 || c == 123 {
+            let stop: usize = scan_group(&s, p, fuel - 1);
+            if stop <= p || stop >= s.len() { return s.len(); }
+            p = stop + 1;
+        } else if c == 34 {
+            let stop: usize = end(&s, p);
+            if stop <= p || stop > s.len() { return s.len(); }
+            p = stop;
+        } else if c == 47 {
+            let stop: usize = skip(&s, p);
+            if stop > s.len() { return s.len(); }
+            if stop > p { p = stop; }
+            else if p + 1 < s.len() && s[p + 1] == 42 { return s.len(); }
+            else { p += 1; }
+        } else { p += 1; }
+    }
+    return s.len();
+}
+
+pub fn body_close(s: &[u8], start: usize) -> usize {
+    if start >= s.len() || s[start] != 123 { return s.len(); }
+    return scan_group(&s, start, 128);
+}
+
 // A block arm ends at its own closing brace. A single expression arm
 // ends at the first comma or closing match brace outside nested groups.
 pub fn arm_end(s: &[u8], first: usize, limit: usize) -> usize {
     if first >= s.len() { return s.len(); }
     if at(&s, first, b"{") { return closing(&s, first); }
     let mut p: usize = first;
-    if at(&s, first, b"forall") && at(&s, next(&s, first), b"|") {
+    if (at(&s, first, b"forall") || at(&s, first, b"exists")) && at(&s, next(&s, first), b"|") {
         p = next(&s, next(&s, first));
         while p < limit && p < s.len() && !at(&s, p, b"|")
             invariant p <= s.len()
@@ -71,13 +149,18 @@ pub fn arm_end(s: &[u8], first: usize, limit: usize) -> usize {
 pub fn snapshot_end(s: &[u8], start: usize) -> usize {
     if at(&s, start, b"{") { return closing(&s, start); }
     let mut p: usize = start;
+    let mut branch: bool = false;
     while p < s.len()
         decreases s.len() - p
     {
-        if at(&s, p, b";") || at(&s, p, b"{") { return p; }
+        if at(&s, p, b";") || (!branch && at(&s, p, b"{")) { return p; }
         let prior: usize = p;
-        if at(&s, p, b"match") { p = closing(&s, next(&s, next(&s, p))); }
-        else if at(&s, p, b"(") { p = closing(&s, p); }
+        if at(&s, p, b"if") || at(&s, p, b"else") { branch = true; }
+        if branch && at(&s, p, b"{") {
+            branch = false;
+            p = closing(&s, p);
+        } else if at(&s, p, b"match") { p = closing(&s, next(&s, next(&s, p))); }
+        else if at(&s, p, b"(") || at(&s, p, b"[") { p = closing(&s, p); }
         p = next(&s, p);
         if p <= prior { return s.len(); }
     }
@@ -86,6 +169,30 @@ pub fn snapshot_end(s: &[u8], start: usize) -> usize {
 
 // Stop at a delimiter outside nested parentheses and indexes. A brace or
 // loop clause also terminates a condition. The caller checks the delimiter.
+// Mathematical byte sequences retain their length and may contain
+// embedded zero bytes. Parse every delimiter, including a joint >>.
+pub fn map_end(s: &[u8], p: usize) -> usize {
+    let open = next(&s, p);
+    if !at(&s, open, b"<") { return 0; }
+    let mut seq = next(&s, open);
+    if at(&s, p, b"Map") || at(&s, p, b"::") {
+        let left = next(&s, seq);
+        let byte = next(&s, left);
+        let right = next(&s, byte);
+        let comma = next(&s, right);
+        if !at(&s, seq, b"Seq") || !at(&s, left, b"<") || !at(&s, byte, b"u8") || !at(&s, right, b">") || !at(&s, comma, b",") { return 0; }
+        seq = next(&s, comma);
+    } else if !at(&s, p, b"Option") { return 0; }
+    let begin = next(&s, seq);
+    let elem = next(&s, begin);
+    let close = next(&s, elem);
+    if !at(&s, seq, b"Seq") || !at(&s, begin, b"<") || !at(&s, elem, b"u8") { return 0; }
+    if at(&s, close, b">>") { return next(&s, close); }
+    let end = next(&s, close);
+    if !at(&s, close, b">") || !at(&s, end, b">") { return 0; }
+    return next(&s, end);
+}
+
 pub fn boundary(s: &[u8], first: usize, limit: usize) -> usize {
     if first >= limit || first >= s.len() { return first; }
     let mut p: usize = first;
@@ -93,14 +200,45 @@ pub fn boundary(s: &[u8], first: usize, limit: usize) -> usize {
         invariant first <= p && p <= s.len()
         decreases s.len() - p
     {
-        if at(&s, p, b";") || ((at(&s, p, b",") || at(&s, p, b"..")) && !at(&s, first, b"forall"))
+        if at(&s, p, b";") || ((at(&s, p, b",") || at(&s, p, b"..")) && !at(&s, first, b"forall") && !at(&s, first, b"exists"))
             || at(&s, p, b"{") || at(&s, p, b"invariant") || at(&s, p, b"decreases") {
             return p;
         }
         let mut last: usize = p;
         if opener(&s, p) { last = closing(&s, p); }
+        if at(&s, p, b"::") {
+            let explicit = map_end(&s, p);
+            if explicit > p && at(&s, explicit, b"(") { last = closing(&s, explicit); }
+        }
         let after: usize = next(&s, last);
         if after <= p || after > s.len() { return s.len(); }
+        p = after;
+    }
+    return p;
+}
+
+// A loop annotation may contain expression blocks. Skip the complete
+// branches, leaving the first unclaimed brace for the body. For exits
+// from the loop, scan past every annotation to that same body.
+pub fn loop_boundary(s: &[u8], first: usize, limit: usize, whole: bool) -> usize {
+    if first >= limit || first >= s.len() { return first; }
+    let mut p: usize = first;
+    let mut branch: bool = false;
+    while p < limit && p < s.len()
+        invariant first <= p && p <= s.len()
+        decreases s.len() - p
+    {
+        if at(&s, p, b";") || (!whole && (at(&s, p, b"invariant") || at(&s, p, b"decreases"))) { return p; }
+        let mut last: usize = p;
+        if at(&s, p, b"if") || at(&s, p, b"else") || at(&s, p, b"match") {
+            branch = true;
+        } else if at(&s, p, b"{") {
+            if !branch { return p; }
+            branch = false;
+            last = closing(&s, p);
+        } else if at(&s, p, b"(") || at(&s, p, b"[") { last = closing(&s, p); }
+        let after: usize = next(&s, last);
+        if after <= p || after > limit || after > s.len() { return s.len(); }
         p = after;
     }
     return p;

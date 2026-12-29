@@ -1,0 +1,216 @@
+// The released bytes are fixed even when producing fresh replay logs.
+// Check every witness against its Ofuda declaration before generating
+// any Lean input. No archive may supply the trusted proof templates.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::hex_bytes;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_members::add_value;
+use std::json_array::join_strings;
+use std::sha256::hex;
+
+use storage::read;
+use storage::path;
+use storage::save;
+
+fn text(doc: &[u8], pos: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,pos,&key))
+}
+
+fn pinned(plan: &[u8], key: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let expected = text(&plan,0,&key)?;
+    let hash = hex(&data);
+    if !equal(&expected,&hash) { return None; }
+    Some(())
+}
+
+fn evidence(folder: &[u8], ledger: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let dir = path(&folder,b"arith.evidence")?;
+    let entries = array_offsets(&ledger,field(&ledger,0,b"obligations"))?;
+    if entries.len() != 24 { return None; }
+    let mut files: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let key = text(&ledger,entries[i],b"evidence")?;
+        let name = std::makoto_digest::key(&key)?;
+        let data = std::makoto_digest::load_v1(b"evidence",&dir,&key,67108864)?;
+        let hash = hex(&data);
+        add(&mut files,&name,&hash,true)?;
+    }
+    let verified = object(&files)?;
+    let actual = std::file_manifest::tree(&dir,24,0,67108864)?;
+    if !equal(&actual,&verified) { return None; }
+    Some(verified)
+}
+
+pub fn release(folder: &[u8], plan: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 || plan.len() == 0 { return None; }
+    let raw = read(&folder,b"core.json")?;
+    let archive = read(&folder,b"arith.ofuda")?;
+    pinned(&plan,b"core",&raw)?;
+    pinned(&plan,b"ofuda",&archive)?;
+    let ledger = std::json_file::ordered(&archive,true)?;
+    let actual = std::makoto_digest::v1(b"core",&raw)?;
+    let core = text(&ledger,0,b"core")?;
+    if !equal(&core,&actual) { return None; }
+    let files = evidence(&folder,&ledger)?;
+    let names = array_offsets(&plan,field(&plan,0,b"origins"))?;
+    if names.len() != 7 { return None; }
+    let mut origins: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&plan,names[i])?;
+        let raw = read(&folder,&name)?;
+        let hash = hex(&raw);
+        add(&mut origins,&name,&hash,true)?;
+    }
+    let measured = object(&origins)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"core",&plan,field(&plan,0,b"core"))?;
+    add_value(&mut fields,b"ofuda",&plan,field(&plan,0,b"ofuda"))?;
+    add(&mut fields,b"files",&files,false)?;
+    add(&mut fields,b"origins",&measured,false)?;
+    object(&fields)
+}
+
+fn merged(job: &[u8], plan: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&job,b"core")?;
+    pinned(&plan,b"core",&raw)?;
+    let tree = read(&job,b"tree")?;
+    let n = std::decimal::digits(raw.len() as u64)?;
+    let mut out = writer();
+    hex_bytes(&mut out,&raw,true);
+    let packed = finish(out)?;
+    std::template::render_three(&template,&n,&packed,&tree)
+}
+
+fn words(job: &[u8], plan: &[u8], name: &[u8]) -> Option<()> uses alloc,fs {
+    let row = join_strings(&plan,field(&plan,0,&name),b" ")?;
+    save(&job,&name,&row)
+}
+
+pub fn sources(job: &[u8], plan: &[u8], s1: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || s1.len() == 0 { return None; }
+    let modules = array_offsets(&plan,field(&plan,0,b"modules"))?;
+    if modules.len() != 21 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let name = string(&plan,modules[i])?;
+        let file = std::lean_tokens::module_path(&name)?;
+        let source = if equal(&name,b"LoanMachineSource") {
+            merged(&job,&plan,&template)?
+        } else { read(&s1,&file)? };
+        add(&mut fields,&name,&source,true)?;
+    }
+    words(&job,&plan,b"imports")?;
+    words(&job,&plan,b"modules")?;
+    words(&job,&plan,b"targets")?;
+    let practice = read(&s1,b"LoanMachineExercise.lean")?;
+    let mut exercise: Vec<u8> = vec_new();
+    add(&mut exercise,b"LoanMachineExercise",&practice,true)?;
+    let single = object(&exercise)?;
+    save(&job,b"exercise-map",&single)?;
+    save(&job,b"exercise",&practice)?;
+    object(&fields)
+}
+
+pub fn inputs(job: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let exercise = read(&job,b"exercise")?;
+    let script = read(&job,b"audit")?;
+    let a = hex(&exercise);
+    let b = hex(&script);
+    let mut extra: Vec<u8> = vec_new();
+    add(&mut extra,b"exercise",&a,true)?;
+    add(&mut extra,b"audit",&b,true)?;
+    let other = object(&extra)?;
+    let prior = read(&job,b"prior-digests")?;
+    let source = read(&job,b"source-digests")?;
+    let release = read(&job,b"release")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"prior",&prior,false)?;
+    add(&mut fields,b"extension",&source,false)?;
+    add(&mut fields,b"extra",&other,false)?;
+    add(&mut fields,b"release",&release,false)?;
+    object(&fields)
+}
+
+fn clean(lines: &[u8], start: usize) -> Option<()> uses alloc {
+    let list = array_offsets(&lines,start)?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let line = string(&lines,list[i])?;
+        if std::bytes::find(&line,b"sorryAx",0) < line.len() ||
+           std::bytes::find(&line,b"error:",0) < line.len() { return None; }
+    }
+    Some(())
+}
+
+fn summarized(plan: &[u8], outputs: &[u8]) -> Option<()> uses alloc {
+    let records = field(&outputs,0,b"replay");
+    let modules = array_offsets(&plan,field(&plan,0,b"modules"))?;
+    let rows = member_offsets(&outputs,records)?;
+    if modules.len() != 21 || rows.len() != modules.len() { return None; }
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let name = string(&plan,modules[i])?;
+        clean(&outputs,field(&outputs,records,&name))?;
+    }
+    let assumptions = field(&outputs,0,b"assumptions");
+    if count(&outputs,assumptions)? != 1 { return None; }
+    let audit = string(&outputs,item(&outputs,assumptions,0))?;
+    if !std::bytes::starts_with(&audit,b"Audited ") ||
+       !std::bytes::ends_with(&audit,b" theorem declarations.") { return None; }
+    let vm = encoded(&outputs,field(&outputs,0,b"vm"))?;
+    let expected = encoded(&plan,field(&plan,0,b"vm"))?;
+    if !equal(&expected,&vm) { return None; }
+    Some(())
+}
+
+fn fresh(job: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let version = read(&job,b"version")?;
+    let lines = std::json_lines::strings(&version)?;
+    let first = string(&lines,item(&lines,0,0))?;
+    if count(&lines,0)? != 1 || !std::bytes::starts_with(&first,b"Lean (version 4.30.0,") { return None; }
+    let logs = read(&job,b"proof-replay")?;
+    let driver = read(&job,b"vm")?;
+    let audit = read(&job,b"assumptions")?;
+    let expected = std::json_lines::strings(&driver)?;
+    let names = std::json_lines::strings(&audit)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"version",&first,true)?;
+    add(&mut fields,b"replay",&logs,false)?;
+    add(&mut fields,b"assumptions",&names,false)?;
+    add(&mut fields,b"vm",&expected,false)?;
+    object(&fields)
+}
+
+pub fn report(job: &[u8], plan: &[u8], archive: &[u8], check: bool) -> Option<Vec<u8>> {
+    if job.len() == 0 || plan.len() == 0 { return None; }
+    let outputs = if check {
+        pinned(&plan,b"report",&archive)?;
+        let old_report = std::json_file::ordered(&archive,false)?;
+        encoded(&old_report,field(&old_report,0,b"outputs"))?
+    } else { fresh(&job)? };
+    summarized(&plan,&outputs)?;
+    let inputs = read(&job,b"inputs")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"inputs",&inputs,false)?;
+    add(&mut fields,b"outputs",&outputs,false)?;
+    let record = object(&fields)?;
+    let body = std::json_text::indented(&record,2)?;
+    let data = concat(&body,b"\n")?;
+    if check && !equal(&data,&archive) { return None; }
+    Some(data)
+}

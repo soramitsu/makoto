@@ -58,6 +58,9 @@ recomputes each summary, checks the build inputs and instruction sections,
 and rejects duplicated timing blocks. An intact archive can include
 performance losses.
 
+Repeat replay uses the [Makoto clock checks](../../../../formal/native/reconciliation/payment_links/src/timing.mkt).
+Use a `kamotsu` built from this checkout on `PATH` or set `KAMOTSU` to its path.
+
 ```sh
 b=crates/makoto-cgen/benchmarks/reconciliation
 e=target/services-02

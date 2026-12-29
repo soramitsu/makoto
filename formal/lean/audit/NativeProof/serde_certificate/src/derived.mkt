@@ -1,0 +1,119 @@
+use schema::Variant;
+use schema::Field;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::source_text::replace_span;
+use std::source_text::unique;
+use std::source_tokens::find_sequence;
+use std::source_tokens::block;
+use std::source_tokens::same;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn implementation(program: &[u8], name: &[u8], body: &[u8]) -> Option<bool> uses alloc {
+    let signature = render_one(b"impl _serde::Serialize for @0@ {",&name)?;
+    if !unique(&program,&signature) { return None; }
+    let start = find(&program,&signature,0);
+    if start >= program.len() || signature.len() == 0 || signature.len() > program.len()-start { return None; }
+    let span = block(&program,start+signature.len()-1,123,125)?;
+    let prefix = b"_serde::__private";
+    let p = find(&program,&prefix,span.start);
+    if p >= span.end || prefix.len() > span.end-p { return None; }
+    let q = find(&program,b"::Result",p+prefix.len());
+    if q >= span.end || p+prefix.len() >= q { return None; }
+    let n = parse_u64(&program[p+prefix.len()..q])?;
+    let expected = render_two(b"fn serialize<__S>(&self,__serializer:__S)->_serde::__private@0@::Result<__S::Ok,__S::Error> where __S:_serde::Serializer {@1@}",
+                              &program[p+prefix.len()..q],&body)?;
+    Some(same(&program[span.start..span.end],&expected))
+}
+
+fn enumeration(name: &[u8], variants: &[Variant]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"match *self {");
+    for i in 0usize..variants.len() {
+        if i >= variants.len() { return None; }
+        let index = digits(i as u64)?;
+        let args = render_three(b"__serializer,\"@0@\",@1@u32,\"@2@\"",&name,&index,&variants[i].tag)?;
+        put(&mut out,&name);
+        put(&mut out,b"::");
+        put(&mut out,&variants[i].name);
+        if variants[i].payload.len() == 0 {
+            put(&mut out,b"=>_serde::Serializer::serialize_unit_variant(");
+            put(&mut out,&args);
+            put(&mut out,b"),");
+        } else if equal(&variants[i].payload,b"(u16,u16)") {
+            put(&mut out,b"(ref __field0,ref __field1)=>{let mut __serde_state=_serde::Serializer::serialize_tuple_variant(");
+            put(&mut out,&args);
+            put(&mut out,b",0+1+1)?;");
+            put(&mut out,b"_serde::ser::SerializeTupleVariant::serialize_field(&mut __serde_state,__field0)?;");
+            put(&mut out,b"_serde::ser::SerializeTupleVariant::serialize_field(&mut __serde_state,__field1)?;");
+            put(&mut out,b"_serde::ser::SerializeTupleVariant::end(__serde_state)}");
+        } else {
+            put(&mut out,b"(ref __field0)=>_serde::Serializer::serialize_newtype_variant(");
+            put(&mut out,&args);
+            put(&mut out,b",__field0),");
+        }
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn structure(fields: &[Field]) -> Option<Vec<u8>> uses alloc {
+    let mut size = writer();
+    let mut writes = writer();
+    put(&mut size,b"false as usize");
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let name = copy(&fields[i].name)?;
+        let call = render_one(b"_serde::ser::SerializeStruct::serialize_field(&mut __serde_state,\"@0@\",&self.@0@)?;",&name)?;
+        if fields[i].optional {
+            let empty = if equal(&name,b"prepared") { render_one(b"std::ops::Not::not(&self.@0@)",&name)? }
+                        else { render_one(b"Vec::is_empty(&self.@0@)",&name)? };
+            let count = render_one(b"+if @0@ {0}else{1}",&empty)?;
+            put(&mut size,&count);
+            let write = render_three(b"if !@0@ {@1@}else{_serde::ser::SerializeStruct::skip_field(&mut __serde_state,\"@2@\")?;}",&empty,&call,&name)?;
+            put(&mut writes,&write);
+        } else {
+            put(&mut size,b"+1");
+            put(&mut writes,&call);
+        }
+    }
+    let length = finish(size)?;
+    let members = finish(writes)?;
+    render_two(b"let mut __serde_state=_serde::Serializer::serialize_struct(__serializer,\"Certificate\",@0@)?;@1@_serde::ser::SerializeStruct::end(__serde_state)",&length,&members)
+}
+
+pub fn checked(schema: &Schema, program: &[u8]) -> Option<bool> {
+    if program.len() == 0 { return None; }
+    let selectors = enumeration(b"Translation",&schema.selectors)?;
+    if !implementation(&program,b"Translation",&selectors)? { return Some(false); }
+    let steps = enumeration(b"Step",&schema.steps)?;
+    if !implementation(&program,b"Step",&steps)? { return Some(false); }
+    let certificate = structure(&schema.fields)?;
+    implementation(&program,b"Certificate",&certificate)
+}
+
+pub fn controls(schema: &Schema, program: &[u8], changes: &[u8]) -> Option<()> {
+    if program.len() == 0 || changes.len() == 0 { return None; }
+    let rows = array_offsets(&changes,0)?;
+    if rows.len() != 7 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let before = string(&changes,item(&changes,rows[i],0))?;
+        let after = string(&changes,item(&changes,rows[i],1))?;
+        let span = find_sequence(&program,&before,0)?;
+        let changed = replace_span(&program,span.start,span.end,&after)?;
+        if checked(&schema,&changed)? { return None; }
+    }
+    Some(())
+}

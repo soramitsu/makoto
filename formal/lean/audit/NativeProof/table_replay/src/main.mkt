@@ -1,0 +1,638 @@
+// Read the independent Core and C observations. A missing vector is
+// distinct from a present empty vector throughout the generated proofs.
+mod qualification;
+use qualification::qualify;
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::append;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::fs::write_new;
+use std::sha256::hex;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::end;
+use std::json::is_value;
+use std::json_text::compact;
+use std::source_text::replace_unique;
+use std::utf8::valid;
+
+fn input(i: usize) -> Option<Vec<u8>> uses fs, env, alloc {
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    let data = match read(&path[0..n as usize], 16777216) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    if !valid(&data) { return None; }
+    Some(data)
+}
+
+fn array(d: &[u8], pos: usize) -> Option<usize> {
+    if pos >= d.len() || d[pos] != 91 { return None; }
+    count(&d, pos)
+}
+
+fn natural(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    parse_u64(&d[p..q])
+}
+
+fn numeric(out: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let n = natural(&d, p)?;
+    number(&mut out, n);
+    Some(())
+}
+
+fn list(out: &mut Writer, d: &[u8], p: usize, bytes: bool) -> Option<()> uses alloc {
+    let n = array(&d, p)?;
+    put(&mut out, b"[");
+    for i in 0usize..n {
+        let value = natural(&d, item(&d, p, i))?;
+        if bytes && value > 255 { return None; }
+        if i != 0 { put(&mut out, b", "); }
+        number(&mut out, value);
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn optional(out: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    if is_value(&d, p, b"null") {
+        put(&mut out, b"none");
+        return Some(());
+    }
+    put(&mut out, b"some ");
+    list(&mut out, &d, p, true)
+}
+
+fn command_bytes(out: &mut Writer, d: &[u8], p: usize, key: bool) -> Option<()> uses alloc {
+    let n = array(&d, p)?;
+    if n > 8 { return None; }
+    let mut data = [0u8; 8];
+    put(&mut out, b" ");
+    number(&mut out, n as u64);
+    for i in 0usize..n {
+        let value = natural(&d, item(&d, p, i))?;
+        if value > 255 { return None; }
+        data[i] = value as u8;
+        put(&mut out, b" ");
+        number(&mut out, value);
+    }
+    if key && !valid(&data[0..n]) { return None; }
+    Some(())
+}
+
+fn commands(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if array(&d, 0) != Some(35) { return None; }
+    let mut out = writer();
+    put(&mut out, b"35\n");
+    for i in 0usize..35 {
+        let p = item(&d, 0, i);
+        if count(&d, p) != Some(9) || field(&d, p, b"attempts") == d.len()
+            || field(&d, p, b"reply") == d.len() || field(&d, p, b"previous") == d.len()
+            || field(&d, p, b"buckets") == d.len() || field(&d, p, b"capacity") == d.len() { return None; }
+        let op = field(&d, p, b"op");
+        let value = field(&d, p, b"value");
+        let fail = natural(&d, field(&d, p, b"fail_at"))?;
+        if fail > 2 { return None; }
+        let insert = is_value(&d, op, b"\"insert\"");
+        if insert { put(&mut out, b"1 "); }
+        else {
+            if !is_value(&d, op, b"\"remove\"") || !is_value(&d, value, b"null") { return None; }
+            put(&mut out, b"0 ");
+        }
+        number(&mut out, fail);
+        command_bytes(&mut out, &d, field(&d, p, b"key"), true)?;
+        if insert { command_bytes(&mut out, &d, value, false)?; }
+        put(&mut out, b"\n");
+    }
+    finish(out)
+}
+
+fn chain(out: &mut Writer, d: &[u8], p: usize, swap_pair: bool) -> Option<()> uses alloc {
+    let n = array(&d, p)?;
+    if swap_pair && n < 2 { return None; }
+    put(&mut out, b"[");
+    for i in 0usize..n {
+        let mut j = i;
+        if swap_pair && i < 2 { j = 1 - i; }
+        let pair = item(&d, p, j);
+        if array(&d, pair) != Some(2) { return None; }
+        if i != 0 { put(&mut out, b", "); }
+        put(&mut out, b"(");
+        list(&mut out, &d, item(&d, pair, 0), true)?;
+        put(&mut out, b", ");
+        list(&mut out, &d, item(&d, pair, 1), true)?;
+        put(&mut out, b")");
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+// Each edit changes one observation. All other fields are kept from
+// the original record, including the final result of the operation.
+fn report(d: &[u8], p: usize, requests: &[u8], q: usize, edit: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let reply = field(&d, p, b"reply");
+    if is_value(&d, reply, b"\"ok\"") { put(&mut out, b"⟨false, "); }
+    else {
+        if !is_value(&d, reply, b"\"error\"") { return None; }
+        put(&mut out, b"⟨true, ");
+    }
+    if edit == 4 { put(&mut out, b"none"); }
+    else { optional(&mut out, &d, field(&d, p, b"previous"))?; }
+    put(&mut out, b", ");
+    let attempts = natural(&d, field(&d, p, b"attempts"))?;
+    if edit == 15 {
+        if attempts != 1 { return None; }
+        put(&mut out, b"[192]");
+    } else {
+        let n = array(&requests, q)?;
+        if attempts != n as u64 { return None; }
+        list(&mut out, &requests, q, false)?;
+    }
+    let buckets = field(&d, p, b"buckets");
+    let capacity = field(&d, p, b"capacity");
+    if array(&d, buckets) != Some(4) || array(&d, capacity) != Some(4) { return None; }
+    put(&mut out, b", ⟨");
+    for j in 0usize..4 {
+        if j != 0 { put(&mut out, b", "); }
+        chain(&mut out, &d, item(&d, buckets, j), edit == 22 && j == 1)?;
+    }
+    put(&mut out, b"⟩, ⟨");
+    for j in 0usize..4 {
+        if j != 0 { put(&mut out, b", "); }
+        if edit == 14 && j == 1 { put(&mut out, b"8"); }
+        else { numeric(&mut out, &d, item(&d, capacity, j))?; }
+    }
+    put(&mut out, b"⟩⟩");
+    finish(out)
+}
+
+fn step(out: &mut Writer, i: usize) uses alloc {
+    put(&mut out, b" : observe ");
+    if i <= 1 { put(&mut out, b"initial"); }
+    else {
+        put(&mut out, b"(decode r");
+        number(&mut out, (i - 1) as u64);
+        put(&mut out, b")");
+    }
+    put(&mut out, b" x");
+    number(&mut out, i as u64);
+}
+
+fn control(out: &mut Writer, d: &[u8], requests: &[u8], i: usize, label: &[u8]) -> Option<()> uses alloc {
+    if i == 0 { return None; }
+    let p = item(&d, 0, i - 1);
+    let q = item(&requests, 0, i - 1);
+    let before = report(&d, p, &requests, q, 0)?;
+    let wrong = report(&d, p, &requests, q, i)?;
+    if equal(&before, &wrong) { return None; }
+    put(&mut out, b"theorem ");
+    put(&mut out, &label);
+    step(&mut out, i);
+    put(&mut out, b" ≠\n    some ");
+    put(&mut out, &wrong);
+    put(&mut out, b" := by decide +kernel\nrun_cmd checkNativeProofAxioms ``");
+    put(&mut out, &label);
+    put(&mut out, b"\n");
+    Some(())
+}
+
+fn sequence(out: &mut Writer, name: &[u8], prefix: &[u8]) uses alloc {
+    put(&mut out, &name);
+    for i in 1usize..36 {
+        if i != 1 { put(&mut out, b", "); }
+        put(&mut out, &prefix);
+        number(&mut out, i as u64);
+    }
+    put(&mut out, b"]\n");
+}
+
+fn replay(d: &[u8], requests: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let checked = commands(&d)?;
+    if checked.len() == 0 || array(&requests, 0) != Some(35) { return None; }
+    let mut out = writer();
+    for i in 1usize..36 {
+        let p = item(&d, 0, i - 1);
+        let q = item(&requests, 0, i - 1);
+        let body = report(&d, p, &requests, q, 0)?;
+        put(&mut out, b"def x");
+        number(&mut out, i as u64);
+        put(&mut out, b" : Input := ⟨");
+        list(&mut out, &d, field(&d, p, b"key"), true)?;
+        put(&mut out, b", ");
+        optional(&mut out, &d, field(&d, p, b"value"))?;
+        put(&mut out, b", ");
+        numeric(&mut out, &d, field(&d, p, b"fail_at"))?;
+        put(&mut out, b"⟩\ndef r");
+        number(&mut out, i as u64);
+        put(&mut out, b" : Report := ");
+        put(&mut out, &body);
+        put(&mut out, b"\ntheorem call");
+        number(&mut out, i as u64);
+        step(&mut out, i);
+        put(&mut out, b" = some r");
+        number(&mut out, i as u64);
+        put(&mut out, b" := by decide +kernel\nrun_cmd checkNativeProofAxioms ``call");
+        number(&mut out, i as u64);
+        put(&mut out, b"\n");
+    }
+    control(&mut out, &d, &requests, 4, b"missingEmpty")?;
+    control(&mut out, &d, &requests, 14, b"prematureGrowth")?;
+    control(&mut out, &d, &requests, 22, b"reordered")?;
+    control(&mut out, &d, &requests, 15, b"shortRequest")?;
+    sequence(&mut out, b"def inputs : List Input := [", b"x");
+    sequence(&mut out, b"def reports : List Report := [", b"r");
+    put(&mut out, b"theorem confirmed : replay initial inputs = some reports := by\n");
+    for i in 1usize..36 {
+        put(&mut out, b"  refine follow call");
+        number(&mut out, i as u64);
+        put(&mut out, b" ?_\n");
+    }
+    put(&mut out, b"  rfl");
+    let body = finish(out)?;
+    replace_unique(&template, b"@steps@", &body)
+}
+
+fn demo(d: &[u8], display: &[u8], entry: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let runs = field(&d, 0, b"runs");
+    if array(&d, runs) != Some(29) { return None; }
+    let mut out = writer();
+    for i in 0usize..29 {
+        let p = item(&d, runs, i);
+        let at = field(&d, p, b"fail_at");
+        if i == 0 {
+            if !is_value(&d, at, b"null") { return None; }
+        } else {
+            if natural(&d, at) != Some(i as u64) { return None; }
+            put(&mut out, b"\n");
+        }
+        if !is_value(&d, field(&d, p, b"stderr"), b"[]") { return None; }
+        put(&mut out, b"theorem observed");
+        number(&mut out, i as u64);
+        put(&mut out, b" : run ");
+        number(&mut out, i as u64);
+        put(&mut out, b" = some (");
+        numeric(&mut out, &d, field(&d, p, b"status"))?;
+        put(&mut out, b", sizes.take ");
+        numeric(&mut out, &d, field(&d, p, b"allocations"))?;
+        put(&mut out, b", ");
+        list(&mut out, &d, field(&d, p, b"stdout"), false)?;
+        put(&mut out, b") := by decide +kernel\nrun_cmd checkNativeProofAxioms ``observed");
+        number(&mut out, i as u64);
+    }
+    let results = finish(out)?;
+    let a = replace_unique(&template, b"@display@", &display)?;
+    let b = replace_unique(&a, b"@entry@", &entry)?;
+    replace_unique(&b, b"@runs@", &results)
+}
+
+// Descriptor addresses only identify buffers in this one observation.
+// Check both the exact record spelling and ownership before emitting
+// Lean declarations. Discard the live map at every operation boundary.
+fn nibble(c: u8) -> Option<u8>
+    ensures match result { Some(n) => n < 16, None => true, }
+{
+    if c >= 48 && c <= 57 { return Some(c - 48); }
+    if c >= 97 && c <= 102 { return Some(c - 87); }
+    None
+}
+
+fn descriptor(raw: &mut Vec<u8>, record: &[u8], call: usize) -> Option<u64> uses alloc {
+    let q = find(&record, b" ", 0);
+    if q >= record.len() || parse_u64(&record[0..q]) != Some(call as u64) { return None; }
+    let r = find(&record, b" ", q + 1);
+    if r <= q + 1 || r >= record.len() || record.len() - r != 49 { return None; }
+    let owner = parse_u64(&record[q + 1..r])?;
+    let mut octets = [0u8; 24];
+    for i in 0usize..24 {
+        let hi = nibble(record[r + 1 + 2 * i])?;
+        let lo = nibble(record[r + 2 + 2 * i])?;
+        octets[i] = 16 * hi + lo;
+    }
+    let ok = append(&mut raw, &octets);
+    if !ok { return None; }
+    Some(owner)
+}
+
+fn remember(pool: &mut Writer, names: &mut Vec<u64>, owner: u64, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let size = array(&d, p)?;
+    if (owner == 0) != (size == 0) { return None; }
+    if owner == 0 { return Some(()); }
+    for j in 0usize..names.len() {
+        if names[j] == owner { return None; }
+    }
+    let room = vec_try_reserve(&mut names, 1);
+    if !room { return None; }
+    vec_push(&mut names, owner);
+    put(&mut pool, b"  if p = ");
+    number(&mut pool, owner);
+    put(&mut pool, b" then some ");
+    list(&mut pool, &d, p, true)?;
+    put(&mut pool, b" else\n");
+    Some(())
+}
+
+fn condition(out: &mut Writer, raw: &[u8], call: usize, bucket: usize, n: usize, edit: usize) uses alloc {
+    put(&mut out, b"TableBytes.decode (TableABI.read pool");
+    number(&mut out, call as u64);
+    put(&mut out, b") [");
+    for k in 0usize..raw.len() {
+        let mut value = raw[k];
+        // Call five has two nonempty vectors of equal length. Null the
+        // first owner, shorten its length, grow its capacity or swap.
+        if edit == 0 && k < 8 { value = 0; }
+        if edit == 1 && k >= 8 && k < 16 {
+            value = 0;
+            if k == 8 { value = 1; }
+        }
+        if edit == 2 && k >= 16 && k < 24 {
+            value = 0;
+            if k == 16 { value = 3; }
+        }
+        if edit == 3 && raw.len() == 48 {
+            if k >= 24 { value = raw[k - 24]; }
+            else { value = raw[k + 24]; }
+        }
+        if k != 0 { put(&mut out, b", "); }
+        number(&mut out, value as u64);
+    }
+    put(&mut out, b"] ");
+    number(&mut out, n as u64);
+    if edit < 4 { put(&mut out, b" ≠ "); }
+    else { put(&mut out, b" = "); }
+    put(&mut out, b"some ((decode r");
+    number(&mut out, call as u64);
+    put(&mut out, b").buckets ");
+    number(&mut out, bucket as u64);
+    put(&mut out, b")");
+}
+
+fn controls(out: &mut Writer, raw: &[u8]) uses alloc {
+    for edit in 0usize..4 {
+        put(&mut out, b"theorem edit");
+        number(&mut out, edit as u64);
+        put(&mut out, b" : ");
+        condition(&mut out, &raw, 5, 2, 1, edit);
+        put(&mut out, b" := by decide +kernel\nrun_cmd checkNativeProofAxioms ``edit");
+        number(&mut out, edit as u64);
+        put(&mut out, b"\n");
+    }
+}
+
+fn capture(d: &[u8], records: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if array(&d, 0) != Some(35) { return None; }
+    let mut out = writer();
+    put(&mut out, b"import TableABI\nnamespace NativeProof.TableCapture\nopen TableReplay\n");
+    let mut cursor = 0usize;
+    let mut read_count = 0usize;
+    for i in 1usize..36 {
+        let buckets = field(&d, item(&d, 0, i - 1), b"buckets");
+        if array(&d, buckets) != Some(4) { return None; }
+        let mut names: Vec<u64> = vec_new();
+        let mut conditions = writer();
+        let mut changes = writer();
+        put(&mut out, b"private def pool");
+        number(&mut out, i as u64);
+        put(&mut out, b" : GrowHeap.Heap := fun p =>\n");
+        for bucket in 0usize..4 {
+            let entries = item(&d, buckets, bucket);
+            let n = array(&d, entries)?;
+            let mut raw: Vec<u8> = vec_new();
+            for j in 0usize..n {
+                let pair = item(&d, entries, j);
+                if array(&d, pair) != Some(2) { return None; }
+                for part in 0usize..2 {
+                    if read_count >= 306 { return None; }
+                    let s = line(&records, cursor)?;
+                    let owner = descriptor(&mut raw, &records[s.start..s.end], i)?;
+                    remember(&mut out, &mut names, owner, &d, item(&d, pair, part))?;
+                    cursor = s.next;
+                    read_count += 1;
+                }
+            }
+            if bucket != 0 { put(&mut conditions, b" ∧\n    "); }
+            condition(&mut conditions, &raw, i, bucket, n, 4);
+            if i == 5 && bucket == 2 {
+                if raw.len() != 48 || !is_value(&d, entries, b"[[[195,169],[0,255]]]") { return None; }
+                controls(&mut changes, &raw);
+            }
+        }
+        let body = finish(conditions)?;
+        let edits = finish(changes)?;
+        put(&mut out, b"  none\ntheorem call");
+        number(&mut out, i as u64);
+        put(&mut out, b" :\n    ");
+        put(&mut out, &body);
+        put(&mut out, b" := by decide +kernel\nrun_cmd checkNativeProofAxioms ``call");
+        number(&mut out, i as u64);
+        put(&mut out, b"\n");
+        put(&mut out, &edits);
+    }
+    if cursor != records.len() || read_count != 306 { return None; }
+    put(&mut out, b"end NativeProof.TableCapture\n");
+    finish(out)
+}
+
+// Keep a field-specific mismatch code, so a negative control may only
+// pass by changing the exact observation it claims to test.
+fn same(a: &[u8], p: usize, b: &[u8], q: usize, key: &[u8]) -> bool {
+    let x = field(&a, p, &key);
+    let y = field(&b, q, &key);
+    let stop = end(&a, x);
+    if x >= stop || stop > a.len() { return false; }
+    is_value(&b, y, &a[x..stop])
+}
+
+fn request_size(i: usize) -> u64 {
+    if i == 2 || i == 3 || (i >= 5 && i <= 8) { return 48; }
+    if i == 9 || i == 10 { return 96; }
+    if i == 11 || i == 12 { return 192; }
+    if i == 14 || i == 15 { return 384; }
+    0
+}
+
+fn mismatch(d: &[u8], p: usize, a: &[u8], q: usize, i: usize) -> usize {
+    if count(&a, q) != Some(6) { return 7; }
+    if !same(&d, p, &a, q, b"attempts") { return 1; }
+    if !same(&d, p, &a, q, b"reply") { return 2; }
+    if !same(&d, p, &a, q, b"previous") { return 3; }
+    if !same(&d, p, &a, q, b"capacity") { return 4; }
+    if !same(&d, p, &a, q, b"buckets") { return 5; }
+    let sizes = field(&a, q, b"requests");
+    let size = request_size(i);
+    if size == 0 {
+        if !is_value(&a, sizes, b"[]") { return 6; }
+    } else {
+        if array(&a, sizes) != Some(1) || natural(&a, item(&a, sizes, 0)) != Some(size) { return 6; }
+    }
+    0
+}
+
+fn change(d: &[u8], a: &[u8], i: usize, key: &[u8], replacement: &[u8], code: usize) -> Option<()> uses alloc {
+    if i == 0 { return None; }
+    let p = item(&d, 0, i - 1);
+    let q = item(&a, 0, i - 1);
+    let start = field(&a, q, &key);
+    let stop = end(&a, start);
+    let limit = end(&a, q);
+    if q >= start || start >= stop || stop >= limit || limit > a.len() { return None; }
+    let mut out = writer();
+    put(&mut out, &a[q..start]);
+    put(&mut out, &replacement);
+    put(&mut out, &a[stop..limit]);
+    let wrong = finish(out)?;
+    if mismatch(&d, p, &wrong, 0, i) != code { return None; }
+    Some(())
+}
+
+fn compare(d: &[u8], a: &[u8], test: bool) -> Option<Vec<u8>> uses alloc {
+    let n = array(&d, 0)?;
+    if n > 35 || array(&a, 0) != Some(n) { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    for j in 0usize..n {
+        let p = item(&d, 0, j);
+        let q = item(&a, 0, j);
+        if mismatch(&d, p, &a, q, j + 1) != 0 { return None; }
+        if j != 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        let size = request_size(j + 1);
+        if size != 0 { number(&mut out, size); }
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]\n");
+    if test {
+        if n != 35 { return None; }
+        change(&d, &a, 1, b"previous", b"[]", 3)?;
+        change(&d, &a, 2, b"attempts", b"true", 1)?;
+        change(&d, &a, 2, b"reply", b"\"ok\"", 2)?;
+        change(&d, &a, 3, b"capacity", b"[true,0,0,0]", 4)?;
+        change(&d, &a, 4, b"previous", b"null", 3)?;
+        change(&d, &a, 8, b"requests", b"[96]", 6)?;
+        change(&d, &a, 13, b"requests", b"[48]", 6)?;
+        change(&d, &a, 18, b"previous", b"[120,121]", 3)?;
+        let p = field(&d, item(&d, 0, 20), b"buckets");
+        let q = end(&d, p);
+        if p >= q || q > d.len() { return None; }
+        change(&d, &a, 22, b"buckets", &d[p..q], 5)?;
+    }
+    finish(out)
+}
+
+fn save(name: &[u8], data: &[u8]) -> Option<()> uses fs {
+    match write_new(&name, &data) {
+        Ok(_) => Some(()),
+        Err(_) => None,
+    }
+}
+
+fn mutation(text: &[u8], harness: &[u8], name: &[u8], before: &[u8], after: &[u8], i: u64,
+            check: &[u8]) -> Option<()> uses fs, alloc {
+    let changed = replace_unique(&text, &before, &after)?;
+    let mut anchor = writer();
+    put(&mut anchor, b"CHECK(");
+    put(&mut anchor, &check);
+    put(&mut anchor, b");");
+    let target = finish(anchor)?;
+    let mut p = 0usize;
+    let mut site = 0u64;
+    let mut row = 0u64;
+    while p < harness.len()
+        decreases harness.len() - p
+    {
+        let s = line(&harness, p)?;
+        if row == u64::MAX { return None; }
+        row += 1;
+        let mut start = p;
+        while start < s.end
+            invariant start <= s.end
+            decreases s.end - start
+        {
+            if harness[start] != 32 && harness[start] != 9 { break; }
+            start += 1;
+        }
+        if equal(&harness[start..s.end], &target) {
+            if site != 0 { return None; }
+            site = row;
+        }
+        p = s.next;
+    }
+    if site == 0 { return None; }
+    let mut message = writer();
+    put(&mut message, b"table call ");
+    number(&mut message, i);
+    put(&mut message, b" line ");
+    number(&mut message, site);
+    put(&mut message, b": ");
+    put(&mut message, &check);
+    put(&mut message, b"\n");
+    let expected = finish(message)?;
+    let mut file = writer();
+    put(&mut file, &name);
+    put(&mut file, b".err");
+    let err = finish(file)?;
+    save(&name, &changed)?;
+    save(&err, &expected)
+}
+
+fn mutants(text: &[u8], harness: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let pin = hex(&text);
+    if !equal(&pin, b"0b1d661903f9b920cd7ada510ecce5d59b502ffa397a91c71dd834b232a49dbc") { return None; }
+    mutation(&text, &harness, b"edit7.c", b"mk_drop_mk_s6(&(v1));", b"(void)v1;", 7, b"blocks[i].claimed")?;
+    mutation(&text, &harness, b"edit16.c", b"mk_drop_mk_s5(&(v1));", b"(void)v1;", 16, b"blocks[i].claimed")?;
+    mutation(&text, &harness, b"edit22.c", b"mk_drop_mk_s6(&(v10));", b"(void)v10;", 22, b"blocks[i].claimed")?;
+    mutation(&text, &harness, b"edit2.c", b"UINT64_C(1), sizeof(mk_s6),", b"UINT64_C(2), sizeof(mk_s6),",
+             2, b"request == (grows ? next_cap * sizeof(mk_s6) : 0)")?;
+    mutation(&text, &harness, b"edit4.c", b"(*v0).f1 = v1;\n        v4 = previous;",
+             b"(*v0).f1 = v1;\n        (void)previous; v4 = v1;", 4, b"!v.len && !v.ptr")?;
+    Some(vec_new())
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses fs, env, alloc {
+    if starts_with(&mode,b"proof-") { return qualify(&mode); }
+    let data = input(2)?;
+    if equal(&mode, b"mutants") {
+        let harness = input(3)?;
+        return mutants(&data, &harness);
+    }
+    let d = compact(&data)?;
+    if equal(&mode, b"inputs") { return commands(&d); }
+    let second = input(3)?;
+    if equal(&mode, b"capture") { return capture(&d, &second); }
+    let verify = equal(&mode, b"verify");
+    if verify || equal(&mode, b"compare") {
+        let actual = compact(&second)?;
+        return compare(&d, &actual, verify);
+    }
+    let third = input(4)?;
+    if equal(&mode, b"replay") {
+        let requests = compact(&second)?;
+        return replay(&d, &requests, &third);
+    }
+    if !equal(&mode, b"demo") { return None; }
+    let template = input(5)?;
+    demo(&d, &second, &third, &template)
+}
+
+fn main() -> u8 uses fs, env, alloc, io {
+    let mut mode = [0u8; 32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(output) => { print_bytes(&output); 0 },
+        None => { eprint_bytes(b"invalid table replay or descriptor observation\n"); 1 },
+    }
+}

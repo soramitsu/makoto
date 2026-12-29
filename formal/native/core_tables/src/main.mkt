@@ -1,0 +1,925 @@
+// Verify compact, key-sorted Core fragments produced by the audit adapters.
+mod source;
+use source::receipt;
+use std::bytes::equal;
+use std::bytes::append;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json_text::compact;
+use std::sha256::hex;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_members::add;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+
+fn input(index: usize) -> Vec<u8>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(index, &mut path);
+    if n <= 0 {
+        return vec_new();
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => vec_new(),
+    }
+}
+
+fn document(index: usize) -> Vec<u8>
+    uses env, fs, alloc
+{
+    let data = input(index);
+    match compact(&data) {
+        Some(json) => json,
+        None => vec_new(),
+    }
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() > 0 && equal(&a, &b)
+}
+
+fn kind(data: &[u8], pos: usize, expected: u8) -> bool {
+    pos < data.len() && data[pos] == expected
+}
+
+fn equivalent(a: &[u8], p: usize, b: &[u8], q: usize) -> bool {
+    let stop = end(&a, p);
+    if p >= stop || stop > a.len() {
+        return false;
+    }
+    is_value(&b, q, &a[p..stop])
+}
+
+fn fields(data: &[u8], object: usize) -> usize {
+    if object >= data.len() || data[object] != 123 {
+        return 0;
+    }
+    let mut pos = object + 1;
+    let mut count = 0usize;
+    while pos < data.len() && data[pos] != 125
+        invariant count < pos
+        decreases data.len() - pos
+    {
+        let colon = end(&data, pos);
+        if colon <= pos || colon >= data.len() {
+            return 0;
+        }
+        let comma = end(&data, colon + 1);
+        if comma <= colon || comma >= data.len() {
+            return 0;
+        }
+        count += 1;
+        if data[comma] == 125 {
+            return count;
+        }
+        pos = comma + 1;
+    }
+    count
+}
+
+fn push(v: &mut Vec<usize>, value: usize) -> bool
+    uses alloc
+{
+    let ready = vec_try_reserve(&mut v, 1);
+    if !ready {
+        return false;
+    }
+    vec_push(&mut v, value);
+    true
+}
+
+// Walk each table only once. Save either complete record offsets (for
+// comparison) or offsets of the names used to resolve numeric call IDs.
+fn index(data: &[u8], array: usize, names: bool, offsets: &mut Vec<usize>) -> bool
+    uses alloc
+{
+    if array >= data.len() || data[array] != 91 {
+        return false;
+    }
+    let mut pos = array + 1;
+    while pos < data.len() && data[pos] != 93
+        decreases data.len() - pos
+    {
+        let stop = end(&data, pos);
+        if stop <= pos || stop >= data.len() {
+            return false;
+        }
+        let offset = if names { field(&data, pos, b"name") } else { pos };
+        let ok = push(&mut offsets, offset);
+        if !ok {
+            return false;
+        }
+        if data[stop] == 93 {
+            return true;
+        }
+        pos = stop + 1;
+    }
+    true
+}
+
+fn valid_name(data: &[u8], p: usize) -> bool {
+    fields(&data, p) == 2
+        && kind(&data, field(&data, p, b"module"), 34)
+        && kind(&data, field(&data, p, b"name"), 34)
+}
+
+fn name_at(data: &[u8], p: usize, record: bool) -> usize {
+    if record { field(&data, p, b"name") } else { p }
+}
+
+fn unique(data: &[u8], offsets: &[usize], records: bool) -> bool {
+    for i in 0usize..offsets.len() {
+        let name = name_at(&data, offsets[i], records);
+        if !valid_name(&data, name) {
+            return false;
+        }
+        for j in 0usize..i {
+            if equivalent(&data, name, &data, name_at(&data, offsets[j], records)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn unsigned(data: &[u8], pos: usize) -> Option<u64> {
+    let stop = end(&data, pos);
+    if pos >= stop || stop > data.len() {
+        return None;
+    }
+    parse_u64(&data[pos..stop])
+}
+
+fn location(data: &[u8], pos: usize, example_mode: bool) -> bool {
+    if fields(&data, pos) != 3 {
+        return false;
+    }
+    let file = field(&data, pos, b"file");
+    let lo = field(&data, pos, b"lo");
+    let hi = field(&data, pos, b"hi");
+    let low = match unsigned(&data, lo) {
+        Some(n) => n,
+        None => {
+            return false;
+        },
+    };
+    let high = match unsigned(&data, hi) {
+        Some(n) => n,
+        None => {
+            return false;
+        },
+    };
+    match unsigned(&data, file) {
+        Some(_) => !example_mode || low <= high,
+        None => false,
+    }
+}
+
+fn numbered(data: &[u8], name: usize) -> bool {
+    if !valid_name(&data, name) {
+        return false;
+    }
+    let p = field(&data, name, b"name");
+    let stop = end(&data, p);
+    if stop <= p || stop > data.len() || stop - p < 11 {
+        return false;
+    }
+    if !same(&data[p..p + 9], b"\"@example") {
+        return false;
+    }
+    for i in p + 9..stop - 1 {
+        if data[i] < 48 || data[i] > 57 {
+            return false;
+        }
+    }
+    true
+}
+
+fn copy_token(out: &mut Vec<u8>, data: &[u8], pos: usize) -> bool
+    uses alloc
+{
+    let stop = end(&data, pos);
+    if stop <= pos || stop > data.len() {
+        return false;
+    }
+    append(&mut out, &data[pos..stop])
+}
+
+fn resolve(out: &mut Vec<u8>, core: &[u8], names: &[usize], data: &[u8], pos: usize) -> bool
+    uses alloc
+{
+    let id = match unsigned(&data, pos) {
+        Some(n) => n,
+        None => {
+            return false;
+        },
+    };
+    if id >= names.len() as u64 {
+        return false;
+    }
+    copy_token(&mut out, &core, names[id as usize])
+}
+
+// The fragment is validated compact JSON. Scope 1 is a Call object,
+// 2 is its callee. Nested arguments can themselves contain calls.
+// Splice only the changed tokens so every unmodified byte stays bound.
+fn qualify(
+    data: &[u8],
+    core: &[u8],
+    fns: &[usize],
+    specs: &[usize],
+    locations: bool,
+    out: &mut Vec<u8>,
+) -> bool
+    uses alloc, io
+{
+    let mut scope = [0u8; 513];
+    let mut depth = 0usize;
+    let mut from = 0usize;
+    let mut i = 0usize;
+    while i < data.len()
+        invariant depth <= 512
+        invariant from <= i
+        decreases data.len() - i
+    {
+        let c = data[i];
+        if c == 123 || c == 91 {
+            if depth >= 512 {
+                return false;
+            }
+            depth += 1;
+            scope[depth] = 0;
+        } else if c == 125 || c == 93 {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+        } else if c == 34 {
+            let colon = end(&data, i);
+            if colon <= i || colon > data.len() {
+                return false;
+            }
+            if colon == data.len() || data[colon] != 58 {
+                i = colon;
+                continue;
+            }
+            let value = colon + 1;
+            let call = same(&data[i..colon], b"\"Call\"");
+            let callee = scope[depth] == 1 && same(&data[i..colon], b"\"callee\"");
+            let function = scope[depth] == 2 && same(&data[i..colon], b"\"Fn\"");
+            let spec_call = call && kind(&data, value, 91);
+            let span = !locations && same(&data[i..colon], b"\"span\"") && kind(&data, value, 123);
+            i = value;
+            if (call || callee) && i < data.len() && data[i] == 123 {
+                if depth >= 512 {
+                    return false;
+                }
+                depth += 1;
+                scope[depth] = if call { 1u8 } else { 2u8 };
+                i += 1;
+            } else if function || spec_call || span {
+                if spec_call {
+                    if depth >= 512 || i >= data.len() {
+                        return false;
+                    }
+                    depth += 1;
+                    scope[depth] = 0;
+                    i += 1;
+                }
+                if from > i || i >= data.len() {
+                    return false;
+                }
+                let copied = append(&mut out, &data[from..i]);
+                if !copied {
+                    return false;
+                }
+                if span {
+                    if !location(&data, i, false) {
+                        eprint_bytes(b"unrecognized Core source location\n");
+                        return false;
+                    }
+                    let ok = append(&mut out, b"\"source location\"");
+                    if !ok {
+                        return false;
+                    }
+                } else if spec_call {
+                    let ok = resolve(&mut out, &core, &specs, &data, i);
+                    if !ok {
+                        eprint_bytes(b"invalid Core specification call\n");
+                        return false;
+                    }
+                } else {
+                    let ok = resolve(&mut out, &core, &fns, &data, i);
+                    if !ok {
+                        eprint_bytes(b"invalid Core function call\n");
+                        return false;
+                    }
+                }
+                let stop = end(&data, i);
+                if stop <= i || stop > data.len() {
+                    return false;
+                }
+                i = stop;
+                from = i;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if depth != 0 || from > data.len() {
+        return false;
+    }
+    append(&mut out, &data[from..data.len()])
+}
+
+fn resolve_calls(core: &[u8], fragment: &[u8], locations: bool, out: &mut Vec<u8>) -> bool
+    uses alloc, io
+{
+    let mut fns: Vec<usize> = vec_new();
+    let mut specs: Vec<usize> = vec_new();
+    let functions = index(&core, field(&core, 0, b"fns"), true, &mut fns);
+    let specifications = index(&core, field(&core, 0, b"spec_fns"), true, &mut specs);
+    if !functions
+        || !specifications
+        || !unique(&core, &fns, false)
+        || !unique(&core, &specs, false) {
+        eprint_bytes(b"ambiguous qualified names in Core tables\n");
+        return false;
+    }
+    qualify(&fragment, &core, &fns, &specs, locations, &mut out)
+}
+
+fn bind(core: &[u8], fragment: &[u8], locations: bool, digest: bool) -> bool
+    uses alloc, io
+{
+    let mut out: Vec<u8> = vec_new();
+    let ok = resolve_calls(&core, &fragment, locations, &mut out);
+    if !ok {
+        return false;
+    }
+    if digest {
+        let hash = hex(&out);
+        print_bytes(&hash);
+    } else {
+        print_bytes(&out);
+    }
+    true
+}
+
+// Example-only changes may move source locations and renumber the generated
+// @exampleN label. The module, typed operands and all other fields stay bound.
+fn example_record(data: &[u8], out: &mut Vec<u8>) -> bool
+    uses alloc, io
+{
+    let name = field(&data, 0, b"name");
+    if !numbered(&data, name) {
+        eprint_bytes(b"expected compiler-numbered example\n");
+        return false;
+    }
+    let mut from = 0usize;
+    let mut i = 0usize;
+    while i < data.len()
+        invariant from <= i
+        decreases data.len() - i
+    {
+        if data[i] != 34 {
+            i += 1;
+            continue;
+        }
+        let colon = end(&data, i);
+        if colon <= i || colon > data.len() {
+            return false;
+        }
+        if colon == data.len() || data[colon] != 58 {
+            i = colon;
+            continue;
+        }
+        let value = colon + 1;
+        if value == name {
+            let prefix = append(&mut out, &data[from..value]);
+            let module_name = copy_token(&mut out, &data, field(&data, name, b"module"));
+            if !prefix || !module_name {
+                return false;
+            }
+            let stop = end(&data, value);
+            if stop <= value || stop > data.len() {
+                return false;
+            }
+            i = stop;
+            from = i;
+        } else if same(&data[i..colon], b"\"span\"") {
+            if !location(&data, value, true) {
+                eprint_bytes(b"invalid example location\n");
+                return false;
+            }
+            let stop = end(&data, value);
+            if stop <= value || stop >= data.len() {
+                return false;
+            }
+            // Remove exactly one adjacent comma, or none for a singleton.
+            if i > from && data[i - 1] == 44 {
+                let ok = append(&mut out, &data[from..i - 1]);
+                if !ok {
+                    return false;
+                }
+                i = stop;
+            } else {
+                let ok = append(&mut out, &data[from..i]);
+                if !ok {
+                    return false;
+                }
+                i = if data[stop] == 44 { stop + 1 } else { stop };
+            }
+            from = i;
+        } else {
+            i = value;
+        }
+    }
+    if from > data.len() {
+        return false;
+    }
+    append(&mut out, &data[from..data.len()])
+}
+
+fn normalize(data: &[u8], offsets: &mut Vec<usize>, out: &mut Vec<u8>) -> bool
+    uses alloc, io
+{
+    let array = field(&data, 0, b"examples");
+    if array >= data.len() || data[array] != 91 {
+        return false;
+    }
+    let mut pos = array + 1;
+    while pos < data.len() && data[pos] != 93
+        decreases data.len() - pos
+    {
+        let stop = end(&data, pos);
+        if stop <= pos || stop >= data.len() {
+            return false;
+        }
+        let saved = push(&mut offsets, out.len());
+        let ok = example_record(&data[pos..stop], &mut out);
+        if !saved || !ok {
+            return false;
+        }
+        if data[stop] == 93 {
+            return true;
+        }
+        pos = stop + 1;
+    }
+    true
+}
+
+// Multiset inclusion, not set inclusion. Consume one occurrence per match.
+fn includes(before: &[u8], prior: &[usize], after: &[u8], candidate: &mut [usize]) -> bool {
+    for i in 0usize..prior.len() {
+        let mut found = false;
+        for j in 0usize..candidate.len() {
+            if candidate[j] < after.len() && equivalent(&before, prior[i], &after, candidate[j]) {
+                candidate[j] = after.len();
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_table(a: &[u8], b: &[u8], key: &[u8]) -> bool {
+    equivalent(&a, field(&a, 0, &key), &b, field(&b, 0, &key))
+}
+
+fn checked_table(a: &[u8], b: &[u8], key: &[u8]) -> bool uses io {
+    if same_table(&a, &b, &key) { return true; }
+    eprint_bytes(b"changed executable Core or contract: ");
+    eprint_bytes(&key);
+    eprint_bytes(b"\n");
+    false
+}
+
+fn fixed(a: &[u8], b: &[u8]) -> bool uses io {
+    if fields(&a, 0) != 9 || fields(&b, 0) != 9 {
+        eprint_bytes(b"unreviewed Core table\n");
+        return false;
+    }
+    checked_table(&a, &b, b"entry")
+        && checked_table(&a, &b, b"files")
+        && checked_table(&a, &b, b"fns")
+        && checked_table(&a, &b, b"lemmas")
+        && checked_table(&a, &b, b"package")
+        && checked_table(&a, &b, b"spec_fns")
+        && checked_table(&a, &b, b"types")
+}
+
+fn earlier(data: &[u8], a: usize, b: usize) -> bool {
+    let left = end(&data, a);
+    let right = end(&data, b);
+    if left <= a || left > data.len() || right <= b || right > data.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < left - a && i < right - b
+        decreases left - a - i
+    {
+        if data[a + i] != data[b + i] {
+            return data[a + i] < data[b + i];
+        }
+        i += 1;
+    }
+    left - a < right - b
+}
+
+fn sort_names(data: &[u8], names: &mut [usize]) {
+    for i in 0usize..names.len() {
+        let name = names[i];
+        let mut k = i;
+        while k > 0
+            invariant k <= i
+            decreases k
+        {
+            if !earlier(&data, name, names[k - 1]) {
+                break;
+            }
+            names[k] = names[k - 1];
+            k -= 1;
+        }
+        names[k] = name;
+    }
+}
+
+// Existing constants must retain the entire record. The compiler has
+// already inlined their values into the fixed executable tables.
+fn constants(a: &[u8], b: &[u8], added: &mut Vec<usize>) -> bool
+    uses alloc, io
+{
+    let mut prior: Vec<usize> = vec_new();
+    let mut candidate: Vec<usize> = vec_new();
+    let first = index(&a, field(&a, 0, b"consts"), false, &mut prior);
+    let second = index(&b, field(&b, 0, b"consts"), false, &mut candidate);
+    if !first || !second || !unique(&a, &prior, true) || !unique(&b, &candidate, true) {
+        eprint_bytes(b"duplicate constant or invalid constant table\n");
+        return false;
+    }
+    let retained = includes(&a, &prior, &b, &mut candidate);
+    if !retained {
+        eprint_bytes(b"changed existing constant\n");
+        return false;
+    }
+    for j in 0usize..candidate.len() {
+        if j >= candidate.len() {
+            return false;
+        }
+        if candidate[j] < b.len() {
+            if !is_value(&b, field(&b, candidate[j], b"public"), b"false") {
+                eprint_bytes(b"changed public constants\n");
+                return false;
+            }
+            let ok = push(&mut added, field(&b, candidate[j], b"name"));
+            if !ok {
+                return false;
+            }
+        }
+    }
+    sort_names(&b, &mut added);
+    true
+}
+
+fn emit_name(data: &[u8], pos: usize) -> bool
+    uses io
+{
+    let m = field(&data, pos, b"module");
+    let n = field(&data, pos, b"name");
+    let stop = end(&data, m);
+    let last = end(&data, n);
+    if stop <= m || stop > data.len() || last <= n || last > data.len() {
+        return false;
+    }
+    print_bytes(&data[m..stop - 1]);
+    print_str("::");
+    print_bytes(&data[n + 1..last]);
+    true
+}
+
+fn compare(a: &[u8], b: &[u8]) -> bool
+    uses alloc, io
+{
+    if !fixed(&a, &b) {
+        return false;
+    }
+    let mut fns: Vec<usize> = vec_new();
+    let mut specs: Vec<usize> = vec_new();
+    let functions = index(&a, field(&a, 0, b"fns"), false, &mut fns);
+    let specifications = index(&a, field(&a, 0, b"spec_fns"), false, &mut specs);
+    let mut added: Vec<usize> = vec_new();
+    let ok = constants(&a, &b, &mut added);
+    if !functions || !specifications || !ok {
+        return false;
+    }
+    let mut before: Vec<u8> = vec_new();
+    let mut after: Vec<u8> = vec_new();
+    let mut prior: Vec<usize> = vec_new();
+    let mut candidate: Vec<usize> = vec_new();
+    let first = normalize(&a, &mut prior, &mut before);
+    let second = normalize(&b, &mut candidate, &mut after);
+    if !first || !second || prior.len() > candidate.len() {
+        eprint_bytes(b"removed or changed source example\n");
+        return false;
+    }
+    let matches = includes(&before, &prior, &after, &mut candidate);
+    if !matches {
+        eprint_bytes(b"removed or changed source example\n");
+        return false;
+    }
+    print_str(
+        "{\"identical_tables\":[\"entry\",\"files\",\"fns\",\"lemmas\",\"package\",\"spec_fns\",\"types\"],",
+    );
+    print_str("\"identical_function_records\":");
+    print_uint(fns.len() as u64);
+    print_str(",\"identical_specification_functions\":");
+    print_uint(specs.len() as u64);
+    print_str(",\"existing_examples\":");
+    print_uint(prior.len() as u64);
+    print_str(",\"added_examples\":");
+    print_uint((candidate.len() - prior.len()) as u64);
+    print_str(",\"added_private_constants\":[");
+    for i in 0usize..added.len() {
+        if i >= added.len() {
+            return false;
+        }
+        if i > 0 {
+            print_str(",");
+        }
+        let named = emit_name(&b, added[i]);
+        if !named {
+            return false;
+        }
+    }
+    print_str("]}");
+    true
+}
+
+// Select functions by qualified name and data types by declaration name.
+// Keep the original Core order and use the same call resolver as digest.
+// Targets identify additional link addresses outside the selected contract.
+fn labels(plan: &[u8], key: &[u8]) -> Option<Pool> uses alloc {
+    let offsets = array_offsets(&plan,field(&plan,0,&key))?;
+    let mut items = std::byte_pool::pool();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let key_text = string(&plan,offsets[i])?;
+        if key_text.len() == 0 { return None; }
+        let n = intern(&mut items,&key_text)?;
+        if n != i { return None; }
+    }
+    Some(items)
+}
+
+fn type_in(core: &[u8], row: usize, kind_name: &[u8], types: &Pool) -> Option<bool> uses alloc {
+    let tag = field(&core,row,&kind_name);
+    if tag >= core.len() { return Some(false); }
+    let info = field(&core,tag,b"name");
+    let name = string(&core,field(&core,info,b"name"))?;
+    Some(locate(&types,&name) != None)
+}
+
+// A second, unwrapped function list can have an independent pin.
+// index requests all Core IDs when no machine-code range table is supplied.
+fn selection(core: &[u8], plan: &[u8], members: &mut Vec<u8>, second: &mut std::byte_writer::Writer, linked: bool) -> Option<Vec<u8>> uses alloc {
+    let names = labels(&plan,b"functions")?;
+    let targets = labels(&plan,b"targets")?;
+    let types = labels(&plan,b"types")?;
+    let resolve_all = !linked && std::json::is_value(&plan,field(&plan,0,b"index"),b"true");
+    let other = if field(&plan,0,b"secondary") < plan.len() {
+        labels(&plan,b"secondary")?
+    } else { std::byte_pool::pool() };
+    let mut bound = 0usize;
+    let mut found = 0usize;
+    let mut extra = 0usize;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let decls = array_offsets(&core,field(&core,0,b"types"))?;
+    // Some Core pins cover a named structure and its methods in the
+    // canonical {"fns":[...],"type":...} shape. Require a unique match.
+    let record = field(&plan,0,b"structure");
+    let scoped = record < plan.len();
+    if scoped && (size(&types) != 0 || !valid_name(&plan,record)) { return None; }
+    let mut part = writer();
+    if scoped { put(&mut part,b"{\"fns\":["); }
+    else { put(&mut part,b"[["); }
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let name = field(&core,fns[i],b"name");
+        let ns = string(&core,field(&core,name,b"module"))?;
+        let item_name = string(&core,field(&core,name,b"name"))?;
+        let full = std::template::render_two(b"@0@::@1@",&ns,&item_name)?;
+        let selected = locate(&names,&full) != None;
+        let target = locate(&targets,&full) != None;
+        let secondary = locate(&other,&full) != None;
+        if !selected && !target && !secondary && !resolve_all { continue; }
+        let id = std::decimal::digits(i as u64)?;
+        add(&mut members,&full,&id,false)?;
+        if secondary {
+            if bound >= fns.len() || selected || target { return None; }
+            if bound > 0 { put(&mut second,b","); }
+            put_json(&mut second,&core,fns[i])?;
+            bound += 1;
+        } else if target {
+            if extra >= fns.len() || selected { return None; }
+            extra += 1;
+        } else if selected {
+            if found >= fns.len() { return None; }
+            if found > 0 { put(&mut part,b","); }
+            put_json(&mut part,&core,fns[i])?;
+            found += 1;
+        }
+    }
+    if found == 0 || found != size(&names) || extra != size(&targets) || bound != size(&other) { return None; }
+    if scoped {
+        let mut declaration = core.len();
+        for i in 0usize..decls.len() {
+            if i >= decls.len() { return None; }
+            let node = field(&core,decls[i],b"Struct");
+            if node >= core.len() { continue; }
+            let name = field(&core,node,b"name");
+            if !valid_name(&core,name) { continue; }
+            if !equivalent(&plan,field(&plan,record,b"module"),&core,field(&core,name,b"module"))
+                || !equivalent(&plan,field(&plan,record,b"name"),&core,field(&core,name,b"name")) { continue; }
+            if declaration != core.len() { return None; }
+            declaration = decls[i];
+        }
+        if declaration >= core.len() { return None; }
+        put(&mut part,b"],\"type\":");
+        put_json(&mut part,&core,declaration)?;
+        put(&mut part,b"}");
+        return finish(part);
+    }
+    put(&mut part,b"],[");
+    let mut first = true;
+    for i in 0usize..decls.len() {
+        if i >= decls.len() { return None; }
+        let is_enum = type_in(&core,decls[i],b"Enum",&types)?;
+        let is_struct = type_in(&core,decls[i],b"Struct",&types)?;
+        if !is_enum && !is_struct { continue; }
+        if !first { put(&mut part,b","); }
+        put_json(&mut part,&core,decls[i])?;
+        first = false;
+    }
+    put(&mut part,b"]]");
+    finish(part)
+}
+
+// ranges comes from the local image checker, against this same image.
+// Never accept code bytes, addresses or range records from the proof.
+fn selected_bodies(names: &[u8], ranges: &[u8], image: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&ranges,0)?;
+    let ids = std::json_value::member_offsets(&names,0)?;
+    let mut entries: Vec<u8> = vec_new();
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let name = string(&names,ids[i].key)?;
+        let fid = unsigned(&names,ids[i].value)?;
+        let mut found = false;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let row = rows[j];
+            let n = unsigned(&ranges,std::json::item(&ranges,row,0))?;
+            if n != fid { continue; }
+            if found { return None; }
+            let parts = array_offsets(&ranges,row)?;
+            if parts.len() != 4 { return None; }
+            let pc = unsigned(&ranges,parts[1])?;
+            let start = unsigned(&ranges,parts[2])?;
+            let size_bytes = unsigned(&ranges,parts[3])?;
+            if pc%4 != 0 || start%4 != 0 || size_bytes == 0 || size_bytes%4 != 0 ||
+                start > image.len() as u64 || size_bytes > image.len() as u64 - start { return None; }
+            let a = start as usize;
+            let b = (start + size_bytes) as usize;
+            if a > b || b > image.len() { return None; }
+            let mut body = writer();
+            put(&mut body,b"{\"base\":");
+            std::byte_writer::number(&mut body,pc);
+            put(&mut body,b",\"code\":");
+            std::byte_writer::decimal_words_le(&mut body,&image[a..b],false);
+            put(&mut body,b"}");
+            let text = finish(body)?;
+            add(&mut entries,&name,&text,false)?;
+            found = true;
+        }
+        if !found { return None; }
+    }
+    std::json_members::object(&entries)
+}
+
+fn select_core(raw: &[u8], plan: &[u8], linked: bool) -> Option<Vec<u8>> uses alloc,io,env,fs {
+    if !std::json_object::unique_names(&plan) { return None; }
+    // Match the sorted, compact ASCII wire form of the in-memory adapter,
+    // including qualified names substituted for numeric call references.
+    let core = std::json_order::sorted_ascii(&raw)?;
+    let mut ids: Vec<u8> = vec_new();
+    let mut second = writer();
+    put(&mut second,b"[");
+    let fragment = selection(&core,&plan,&mut ids,&mut second,linked)?;
+    put(&mut second,b"]");
+    let secondary = finish(second)?;
+    let names = std::json_members::object(&ids)?;
+    let mut out: Vec<u8> = vec_new();
+    // Reader and writer identities omit source locations, as in the
+    // digest-no-spans comparison. Retain spans for all other selections.
+    let omit = field(&plan,0,b"omit_spans");
+    let locations = omit >= plan.len() || std::json::is_value(&plan,omit,b"false");
+    if !locations && !std::json::is_value(&plan,omit,b"true") { return None; }
+    let ok = resolve_calls(&core,&fragment,locations,&mut out);
+    if !ok { return None; }
+    let hash = hex(&out);
+    let mut members: Vec<u8> = vec_new();
+    add(&mut members,b"digest",&hash,true)?;
+    if secondary.len() > 2 {
+        let mut more: Vec<u8> = vec_new();
+        let resolved = resolve_calls(&core,&secondary,locations,&mut more);
+        if !resolved { return None; }
+        let second_hash = hex(&more);
+        add(&mut members,b"secondary",&second_hash,true)?;
+    }
+    add(&mut members,b"ids",&names,false)?;
+    if linked {
+        let ranges = document(4);
+        let image = input(5);
+        let bodies = selected_bodies(&names,&ranges,&image)?;
+        add(&mut members,b"entries",&bodies,false)?;
+    }
+    std::json_members::ordered_object(&members)
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    let mut command = [0u8; 20];
+    let n = os_arg(1, &mut command);
+    if n <= 0 {
+        return 2;
+    }
+    if same(&command[0..n as usize], b"source") {
+        let checked = input(2);
+        let artifact = input(3);
+        let cert = input(4);
+        let log = input(5);
+        let accepted = receipt(&checked, &artifact, &cert, &log);
+        return if accepted { 0 } else { 1 };
+    }
+    let a = document(2);
+    if a.len() == 0 {
+        return 1;
+    }
+    if same(&command[0..n as usize], b"example") {
+        let mut out: Vec<u8> = vec_new();
+        let ok = example_record(&a, &mut out);
+        if !ok {
+            return 1;
+        }
+        print_bytes(&out);
+        return 0;
+    }
+    let b = document(3);
+    if b.len() == 0 {
+        return 1;
+    }
+    if same(&command[0..n as usize], b"select") {
+        let mut extra = [0u8;1];
+        let fourth = os_arg(4,&mut extra);
+        let fifth = os_arg(5,&mut extra);
+        let last = os_arg(6,&mut extra);
+        if last != -2 || (fourth == -2) != (fifth == -2) { return 2; }
+        let selected = select_core(&a,&b,fourth != -2);
+        return match selected {
+            Some(text) => { print_bytes(&text); 0 },
+            None => { eprint_bytes(b"invalid Core selection\n"); 1 },
+        };
+    }
+    let ok = if same(&command[0..n as usize], b"compare") {
+        compare(&a, &b)
+    } else if same(&command[0..n as usize], b"digest") {
+        bind(&a, &b, true, true)
+    } else if same(&command[0..n as usize], b"digest-no-spans") {
+        bind(&a, &b, false, true)
+    } else if same(&command[0..n as usize], b"qualify") {
+        bind(&a, &b, true, false)
+    } else if same(&command[0..n as usize], b"qualify-no-spans") {
+        bind(&a, &b, false, false)
+    } else {
+        return 2;
+    };
+    if ok { 0 } else { 1 }
+}

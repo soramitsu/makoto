@@ -183,7 +183,7 @@ affect it. The [send loop](../formal/lean/audit/NativeProof/EchoDelivery.lean)
 checks each write window against the acknowledged offset. The
 [connection model](../formal/lean/audit/NativeProof/EchoRound.lean) proves
 the prefix and draining properties across finite receive rounds, including
-interrupted writes. The [Core audit](../formal/lean/audit/NativeProof/echo_delivery.py)
+interrupted writes. The [Core audit](../formal/lean/audit/NativeProof/echo_delivery.sh)
 matches the released send loop and exercises concrete receive schedules.
 Row 7 still needs a general proof relating every execution of the compiled
 handler and its host calls to the model.

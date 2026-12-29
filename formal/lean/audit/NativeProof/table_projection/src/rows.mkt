@@ -1,0 +1,294 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::member;
+use std::json::count;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_edit::replace_value;
+use std::json_edit::remove_item;
+use std::json_edit::swap_values;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::at_path;
+
+fn object(d: &[u8], p: usize, n: usize) -> bool {
+    if p >= d.len() || d[p] != 123 { return false; }
+    let mut i = p+1;
+    for j in 0usize..n {
+        let m = match member(&d,i) { Some(v) => v, None => { return false; } };
+        i = m.next;
+    }
+    i < d.len() && d[i] == 125
+}
+
+fn erased_call(d: &[u8], p: usize, append: bool) -> Option<()> {
+    let call = field(&d,p,b"LemmaCall");
+    let label = field(&d,call,b"lemma");
+    let args = field(&d,call,b"args");
+    if !object(&d,p,1) || !object(&d,call,2) || label >= d.len() || args >= d.len() { return None; }
+    if append {
+        if unsigned(&d,label)? > 4294967295 { return None; }
+        if args >= d.len() || d[args] != 91 { return None; }
+    }
+    Some(())
+}
+
+fn block(out: &mut Writer, d: &[u8], p: usize, method: usize, fuel: usize) -> Option<()>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let rows = array_offsets(&d,p)?;
+    let mut comma = false;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if method < 4 && (!object(&d,row,3) || field(&d,row,b"site") >= d.len() || field(&d,row,b"span") >= d.len()) {
+            return None;
+        }
+        let kind = field(&d,row,b"kind");
+        if !object(&d,kind,1) { return None; }
+        let erased = field(&d,kind,b"Ghost");
+        let append = method == 2 || method == 3;
+        if erased < d.len() {
+            if method < 7 { erased_call(&d,erased,append)?; }
+            if method == 9 {
+                let assertion = field(&d,erased,b"Assert");
+                if assertion < d.len() {
+                    if !object(&d,erased,1) || !object(&d,assertion,2)
+                        || field(&d,assertion,b"hint") >= d.len() || field(&d,assertion,b"prop") >= d.len() { return None; }
+                } else { erased_call(&d,erased,false)?; }
+            }
+            continue;
+        }
+        if comma { put(&mut out,b","); }
+        comma = true;
+        let call = field(&d,kind,b"Call");
+        let cond = field(&d,kind,b"If");
+        let choice = field(&d,kind,b"Switch");
+        let loop_body = field(&d,kind,b"While");
+        if call < d.len() {
+            let args = field(&d,call,b"ghost_args");
+            if args >= d.len() || d[args] != 91 { return None; }
+            let arity = count(&d,args)?;
+            if !object(&d,call,4) || (append && arity != 0) { return None; }
+            put(&mut out,b"{\"Call\":{\"args\":");
+            put_json(&mut out,&d,field(&d,call,b"args"))?;
+            put(&mut out,b",\"callee\":");
+            put_json(&mut out,&d,field(&d,call,b"callee"))?;
+            put(&mut out,b",\"dst\":");
+            put_json(&mut out,&d,field(&d,call,b"dst"))?;
+            put(&mut out,b",\"ghost_args\":");
+            number(&mut out,arity as u64);
+            put(&mut out,b"}}");
+        } else if cond < d.len() {
+            if !object(&d,cond,3) { return None; }
+            put(&mut out,b"{\"If\":{\"cond\":");
+            put_json(&mut out,&d,field(&d,cond,b"cond"))?;
+            put(&mut out,b",\"else_block\":");
+            block(&mut out,&d,field(&d,cond,b"else_block"),method,fuel-1)?;
+            put(&mut out,b",\"then_block\":");
+            block(&mut out,&d,field(&d,cond,b"then_block"),method,fuel-1)?;
+            put(&mut out,b"}}");
+        } else if choice < d.len() {
+            if !object(&d,choice,2) { return None; }
+            let arms = array_offsets(&d,field(&d,choice,b"arms"))?;
+            put(&mut out,b"{\"Switch\":{\"arms\":[");
+            for j in 0usize..arms.len() {
+                if j >= arms.len() || !object(&d,arms[j],2) { return None; }
+                let arm = arms[j];
+                if j > 0 { put(&mut out,b","); }
+                put(&mut out,b"{\"body\":");
+                block(&mut out,&d,field(&d,arm,b"body"),method,fuel-1)?;
+                put(&mut out,b",\"pattern\":");
+                put_json(&mut out,&d,field(&d,arm,b"pattern"))?;
+                put(&mut out,b"}");
+            }
+            put(&mut out,b"],\"scrutinee\":");
+            put_json(&mut out,&d,field(&d,choice,b"scrutinee"))?;
+            put(&mut out,b"}}");
+        } else if method == 8 && loop_body < d.len() {
+            if !object(&d,loop_body,5) || field(&d,loop_body,b"invariants") >= d.len()
+                || field(&d,loop_body,b"decreases") >= d.len() { return None; }
+            put(&mut out,b"{\"While\":{\"body\":");
+            block(&mut out,&d,field(&d,loop_body,b"body"),method,fuel-1)?;
+            put(&mut out,b",\"cond\":");
+            put_json(&mut out,&d,field(&d,loop_body,b"cond"))?;
+            put(&mut out,b",\"head\":");
+            block(&mut out,&d,field(&d,loop_body,b"head"),method,fuel-1)?;
+            put(&mut out,b"}}");
+        } else { put_json(&mut out,&d,kind)?; }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn executable(body: &[u8], method: usize) -> Option<Vec<u8>> {
+    if body.len() == 0 || method >= 8 { return None; }
+    let mut w = writer();
+    block(&mut w,&body,0,method,4)?;
+    finish(w)
+}
+
+pub fn model_body(body: &[u8], constructor: bool) -> Option<Vec<u8>> {
+    if body.len() == 0 { return None; }
+    let mut w = writer();
+    let method = if constructor { 9usize } else { 8usize };
+    block(&mut w,&body,0,method,6)?;
+    finish(w)
+}
+
+// Numeric selectors count only executable instructions inside statement
+// blocks. Ordinary arrays (arguments, fields, arms) use the raw index.
+fn select(d: &[u8], p: usize, n: usize) -> Option<usize> uses alloc {
+    let first = item(&d,p,0);
+    if field(&d,first,b"kind") >= d.len() {
+        let address = item(&d,p,n);
+        if address >= d.len() { return None; }
+        return Some(address);
+    }
+    let rows = array_offsets(&d,p)?;
+    let mut left = n;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let kind = field(&d,rows[i],b"kind");
+        if kind >= d.len() { return None; }
+        if field(&d,kind,b"Ghost") < d.len() { continue; }
+        if left == 0 { return Some(kind); }
+        left -= 1;
+    }
+    None
+}
+
+pub fn control(body: &[u8], edits: &[u8], change: usize) -> Option<Vec<u8>> {
+    if change >= edits.len() || body.len() == 0 { return None; }
+    let width = count(&edits,change)?;
+    if width != 3 && width != 5 { return None; }
+    let steps = array_offsets(&edits,item(&edits,change,width-2))?;
+    let mut pos = 0usize;
+    for i in 0usize..steps.len() {
+        if i >= steps.len() { return None; }
+        let step = steps[i];
+        if step >= edits.len() { return None; }
+        if edits[step] == 34 {
+            let key = string(&edits,step)?;
+            pos = field(&body,pos,&key);
+        } else {
+            let index = unsigned(&edits,step)?;
+            pos = select(&body,pos,index as usize)?;
+        }
+        if pos >= body.len() { return None; }
+    }
+    let p = item(&edits,change,width-1);
+    if width == 5 {
+        let op = item(&edits,change,2);
+        if is_value(&edits,op,b"\"reverse\"") {
+            if count(&body,pos)? != 2 { return None; }
+            return swap_values(&body,item(&body,pos,0),item(&body,pos,1));
+        }
+        if is_value(&edits,op,b"\"copy\"") {
+            let source = at_path(&body,0,&edits,p)?;
+            let stop = end(&body,source);
+            if source >= stop || stop > body.len() { return None; }
+            return replace_value(&body,pos,&body[source..stop]);
+        }
+        if is_value(&edits,op,b"\"invert\"") {
+            let unary = field(&body,pos,b"Unary");
+            if !is_value(&body,field(&body,unary,b"op"),b"\"Not\"") { return None; }
+            let mut out = writer();
+            put(&mut out,b"{\"Use\":");
+            put_json(&mut out,&body,field(&body,unary,b"arg"))?;
+            put(&mut out,b"}");
+            let direct = finish(out)?;
+            return replace_value(&body,pos,&direct);
+        }
+        if is_value(&edits,op,b"\"swap\"") {
+            let left = string(&edits,item(&edits,p,0))?;
+            let right = string(&edits,item(&edits,p,1))?;
+            return swap_values(&body,field(&body,pos,&left),field(&body,pos,&right));
+        }
+        if is_value(&edits,op,b"\"remove\"") {
+            let n = unsigned(&edits,p)? as usize;
+            let chosen = select(&body,pos,n)?;
+            let rows = array_offsets(&body,pos)?;
+            for i in 0usize..rows.len() {
+                if i >= rows.len() { return None; }
+                let row = rows[i];
+                if row == chosen || field(&body,row,b"kind") == chosen { return remove_item(&body,pos,i); }
+            }
+            return None;
+        }
+        if is_value(&edits,op,b"\"append\"") {
+            // Retain site and span from a real row and change only its
+            // constructor before adding it to the selected switch arm.
+            let source = item(&body,field(&body,0,b"body"),0);
+            let rows = array_offsets(&body,pos)?;
+            let mut out = writer();
+            put(&mut out,b"[");
+            for i in 0usize..rows.len() {
+                if i >= rows.len() { return None; }
+                put_json(&mut out,&body,rows[i])?;
+                put(&mut out,b",");
+            }
+            put(&mut out,b"{\"kind\":");
+            put_json(&mut out,&edits,p)?;
+            put(&mut out,b",\"site\":");
+            put_json(&mut out,&body,field(&body,source,b"site"))?;
+            put(&mut out,b",\"span\":");
+            put_json(&mut out,&body,field(&body,source,b"span"))?;
+            put(&mut out,b"}]");
+            let longer = finish(out)?;
+            return replace_value(&body,pos,&longer);
+        }
+        if !is_value(&edits,op,b"\"set\"") { return None; }
+    }
+    let q = end(&edits,p);
+    if p >= q || q > edits.len() || same_encoded(&body,pos,&edits,p) { return None; }
+    replace_value(&body,pos,&edits[p..q])
+}
+
+fn walk(out: &mut Vec<[usize;3]>, d: &[u8], p: usize, raw: bool, fuel: usize) -> Option<()>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let rows = array_offsets(&d,p)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let kind = if raw { field(&d,rows[i],b"kind") } else { rows[i] };
+        if !object(&d,kind,1) { return None; }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,[p,i,kind]);
+        let choice = field(&d,kind,b"Switch");
+        let cond = field(&d,kind,b"If");
+        if choice < d.len() {
+            let arms = array_offsets(&d,field(&d,choice,b"arms"))?;
+            for j in 0usize..arms.len() {
+                if j >= arms.len() { return None; }
+                walk(&mut out,&d,field(&d,arms[j],b"body"),raw,fuel-1)?;
+            }
+        } else if cond < d.len() {
+            walk(&mut out,&d,field(&d,cond,b"then_block"),raw,fuel-1)?;
+            walk(&mut out,&d,field(&d,cond,b"else_block"),raw,fuel-1)?;
+        }
+    }
+    Some(())
+}
+
+pub fn sites(body: &[u8], raw: bool) -> Option<Vec<[usize;3]>> {
+    if body.len() == 0 { return None; }
+    let mut out: Vec<[usize;3]> = vec_new();
+    let start = if raw && body[0] == 123 { field(&body,0,b"body") } else { 0usize };
+    walk(&mut out,&body,start,raw,5)?;
+    Some(out)
+}

@@ -13,7 +13,7 @@ are four, the result is empty even though their sum exceeds five.
 
 ## Fit and check
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and `jq`.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -56,13 +56,13 @@ check even when it matches every input in the finite domain.
 ## Native benchmark
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree.json"
-python3 -B "$pkg/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree-all.json"
 ```
 
-The [driver](benchmark.py) checks native selection, replays the proof
+The [driver](benchmark.sh) checks native selection, replays the proof
 and independently calculates all rows for 92 trees across five workloads.
 Each workload runs both implementations on a 64 KiB worker stack before
 timing. The deepest alternating chain has 262,144 nodes and can return

@@ -1,0 +1,252 @@
+// Independent arithmetic model. Use ordinary remainders.
+// The Rust interpreter executes multiply-high and rotate sequences.
+use changes::edits;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json_order::sorted_ascii;
+use std::json_text::indented;
+use std::little_endian::load64;
+use std::little_endian::store64;
+use std::sha256::begin;
+use std::sha256::extend;
+use std::sha256::finish;
+use std::sha256::hex;
+
+const MONTH: u64 = 1793530800000;
+const SEED: u64 = 0x0123456789abcdef;
+const ROWS: u64 = 1000000;
+
+struct State {
+    x: u64, time: u64, assessed: u64, fee: u64,
+    payment: u64, waived: u64, zero: u64,
+    debit: u64, credit: u64, count: u64, fees: u64,
+}
+
+fn draw(s: &mut State) -> u64 {
+    let a = s.x^(s.x >> 12);
+    let b = a^(a <<% 25);
+    let c = b^(b >> 27);
+    s.x = c;
+    c*%0x2545f4914f6cdd1d
+}
+
+fn row(s: &mut State, i: usize, out: &mut [u8]) -> Option<()> {
+    if out.len() != 160 { return None; }
+    let rates = [100u64,200,300,500,1000];
+    let mut kind = 0u64;
+    let mut units = 0u64;
+    let mut scheduled = 0u64;
+    let mut collected = 0u64;
+    let first = draw(&mut s);
+    let second = draw(&mut s);
+    let third = draw(&mut s);
+    if first%5 != 0 {
+        kind = 1;
+        units = 1+second%3;
+        s.assessed = units;
+        if third%3 != 0 { scheduled = units*10; }
+        collected = scheduled;
+        s.fee = scheduled;
+        if s.payment >= ROWS || s.zero >= ROWS || s.count > 3000000 || s.fees > 30000000 { return None; }
+        s.payment += 1;
+        if scheduled == 0 { s.zero += 1; }
+        s.count += units;
+        s.fees += collected;
+        for j in 122usize..154usize { out[j] = 9; }
+    } else {
+        s.time = MONTH+1;
+        let index = (second%5) as usize;
+        if index >= 5 { return None; }
+        scheduled = rates[index];
+        if scheduled == 0 || scheduled > 1000 { return None; }
+        collected = scheduled;
+        if third%10 == 0 {
+            let fourth = draw(&mut s);
+            collected = fourth%scheduled;
+            if s.waived >= ROWS { return None; }
+            s.waived += 1;
+        }
+        if collected > scheduled { return None; }
+        if s.debit > 1000000000 || s.credit > 1000000000 { return None; }
+        s.debit += scheduled;
+        s.credit += collected;
+        for j in 0usize..4usize {
+            let ok = store64(&mut out,122+8*j,rates[j]);
+            if !ok { return None; }
+        }
+    }
+    // The other arm leaves its last spill contents untouched. Keep those
+    // bytes even when the corresponding option has the absent tag.
+    if collected > scheduled || kind > 1 { return None; }
+    let fields = [1-kind,s.time,kind,7,MONTH,1,s.assessed,s.fee,7,MONTH,1,
+                  scheduled,collected,scheduled-collected,units];
+    for j in 0usize..15usize {
+        let ok = store64(&mut out,j*8,fields[j]);
+        if !ok { return None; }
+    }
+    out[120] = kind as u8;
+    out[121] = kind as u8;
+    if out.len() != 160 { return None; }
+    let pad = ((i%256) as u8)^0xd3;
+    for j in 154usize..160usize { out[j] = pad; }
+    Some(())
+}
+
+fn check(stream: &[u8], start: usize, wanted: &[u8]) -> bool {
+    if start > stream.len() || wanted.len() > stream.len()-start { return false; }
+    equal(&stream[start..start+wanted.len()],&wanted)
+}
+
+fn fail(label: &[u8], row: usize) uses alloc,io {
+    eprint_bytes(&label);
+    match digits(row as u64) { Some(n) => eprint_bytes(&n), None => {}, }
+    eprint_bytes(b"\n");
+}
+
+fn visits(pc: usize, payments: u64, maintenance: u64, waivers: u64) -> u64 {
+    if pc < 37 { return 1; }
+    if pc < 65 { return payments; }
+    if pc < 97 { return ROWS; }
+    if pc < 117 { return maintenance; }
+    if pc < 124 { return waivers; }
+    maintenance
+}
+
+fn report(s: &State, stack: &[u8], receipts: &[u8], states: &[u8], stream: &[u8], verify: bool)
+    -> Option<Vec<u8>> uses alloc,io
+{
+    if s.payment > ROWS || s.waived > ROWS || s.credit > s.debit { return None; }
+    let maintenance = ROWS-s.payment;
+    let mut counts = [0u8;1064];
+    let mut total = 0u64;
+    let mut out = writer();
+    put(&mut out,b"{\"visits\":[");
+    for pc in 0usize..133usize {
+        let n = visits(pc,s.payment,maintenance,s.waived);
+        if n > u64::MAX-total { return None; }
+        total += n;
+        let ok = store64(&mut counts,pc*8,n);
+        if !ok { return None; }
+        if pc > 0 { put(&mut out,b","); }
+        number(&mut out,n);
+    }
+    if verify {
+        if !check(&stream,168000000,&counts) { eprint_bytes(b"instruction counts\n"); return None; }
+        if !check(&stream,168001064,&stack) { eprint_bytes(b"final stack bytes\n"); return None; }
+        if stream.len() != 168002112 { eprint_bytes(b"unexpected generator bytes\n"); return None; }
+    }
+    put(&mut out,b"],\"instructions\":");
+    number(&mut out,total);
+    put(&mut out,b",\"seed\":");
+    number(&mut out,SEED);
+    put(&mut out,b",\"rows\":");
+    number(&mut out,ROWS);
+    put(&mut out,b",\"words\":133,\"cursor\":");
+    number(&mut out,0x200000+160*ROWS+122);
+    put(&mut out,b",\"remaining\":0,\"exit\":");
+    number(&mut out,0x1000039b4);
+    put(&mut out,b",\"image_sha256\":\"cea9b2c584fb741a0e71c08842b9c76380147afa6ac92c78cbd01bd8e2e50561\"");
+    put(&mut out,b",\"code_sha256\":\"03fd273a68ceb8f55df839a23fbb7cea2c958537d94222c6106a8ad505f75d72\"");
+    put(&mut out,b",\"interpreter_sha256\":\"0e2483350ba033c5651563c2900ce9aa8276f2f07e96c3cba189510b2e1f2885\"");
+    let stack_digest = hex(&stack);
+    put(&mut out,b",\"receipts_sha256\":\"");
+    put(&mut out,&receipts);
+    put(&mut out,b"\",\"states_sha256\":\"");
+    put(&mut out,&states);
+    put(&mut out,b"\",\"stack_sha256\":\"");
+    put(&mut out,&stack_digest);
+    put(&mut out,b"\",\"draws\":");
+    number(&mut out,ROWS*3+s.waived);
+    put(&mut out,b",\"final_state\":");
+    number(&mut out,s.x);
+    put(&mut out,b",\"decisions\":{\"payment\":");
+    number(&mut out,s.payment);
+    put(&mut out,b",\"maintenance\":");
+    number(&mut out,maintenance);
+    put(&mut out,b",\"waiver\":");
+    number(&mut out,s.waived);
+    put(&mut out,b",\"zero_fee\":");
+    number(&mut out,s.zero);
+    let sums = [maintenance,s.debit,s.credit,s.debit-s.credit,s.payment,s.count,s.fees];
+    put(&mut out,b"},\"sums\":[");
+    for i in 0usize..7usize {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,sums[i]);
+    }
+    let expected = edits(b"")?;
+    put(&mut out,b"],\"execution_edits\":");
+    put(&mut out,&expected);
+    put(&mut out,b"}");
+    let output = take(&mut out);
+    let doc = output?;
+    let sorted = sorted_ascii(&doc)?;
+    let text = indented(&sorted,2)?;
+    concat(&text,b"\n")
+}
+
+fn generate(mode: u8, stream: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut stack = [0u8;1048];
+    for i in 0usize..1048usize { stack[i] = ((13*i%256) as u8)^0xa5; }
+    let stored = store64(&mut stack,80,0x1122334455667788);
+    if !stored { return None; }
+    let mut state = State {
+        x:SEED, time:load64(&stack,176), assessed:load64(&stack,880), fee:load64(&stack,368),
+        payment:0, waived:0, zero:0, debit:0, credit:0, count:0, fees:0,
+    };
+    let mut receipts = begin();
+    let mut states = begin();
+    // Eight rows give 20 complete receipt blocks and one state block.
+    let batches = if mode == 2 { 8usize } else { 125000usize };
+    let mut rows = [0u8;1280];
+    let mut after = [0u8;64];
+    for batch in 0usize..batches {
+        if batch >= 125000 { return None; }
+        for j in 0usize..8usize {
+            let i = batch*8+j;
+            let pos = j*160;
+            row(&mut state,i,&mut rows[pos..pos+160])?;
+            let ok = store64(&mut after,j*8,state.x);
+            if !ok { return None; }
+            if mode != 0 {
+                if !check(&stream,168*i,&rows[pos..pos+160]) {
+                    fail(b"receipt bytes at row ",i);
+                    return None;
+                }
+                if !check(&stream,168*i+160,&after[j*8..j*8+8]) {
+                    fail(b"generator state at row ",i);
+                    return None;
+                }
+            }
+        }
+        let a = extend(&mut receipts,&rows);
+        let b = extend(&mut states,&after);
+        if !a || !b { return None; }
+    }
+    if mode == 2 {
+        if stream.len() != 10752 { eprint_bytes(b"unexpected generator bytes\n"); return None; }
+        return copy(b"true\n");
+    }
+    let positions = [176usize,368,688,880,1040];
+    let values = [state.time,state.fee,rows[7*160+120] as u64,state.assessed,1000];
+    for i in 0usize..5usize {
+        let ok = store64(&mut stack,positions[i],values[i]);
+        if !ok { return None; }
+    }
+    for i in 0usize..32usize { stack[1008+i] = rows[7*160+122+i]; }
+    let receipt_hash = finish(&receipts,b"");
+    let state_hash = finish(&states,b"");
+    report(&state,&stack,&receipt_hash,&state_hash,&stream,mode==1)
+}
+
+pub fn replay(mode: u8, stream: &[u8]) -> Option<Vec<u8>> {
+    if mode > 2 { return None; }
+    let output = generate(mode,&stream)?;
+    if output.len() == 0 { return None; }
+    Some(output)
+}

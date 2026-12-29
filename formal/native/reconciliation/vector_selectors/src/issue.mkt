@@ -1,0 +1,114 @@
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::bytes::equal;
+use std::bytes::starts_with;
+
+pub fn mask(doc: &[u8], fields: usize) -> Option<[u64;2]> {
+    let rows = array_offsets(&doc,fields)?;
+    let mut fixed = 0u64;
+    let mut base = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let part = array_offsets(&doc,rows[i])?;
+        if part.len() != 3 { return None; }
+        let low = unsigned(&doc,part[0])?;
+        let width = unsigned(&doc,part[1])?;
+        let value = unsigned(&doc,part[2])?;
+        let n = if width == 0 { 32u64 } else { width };
+        if low >= 32 || n > 32-low { return None; }
+        let pair = std::bit_fields::match_field(low as u32,n as u32,value)?;
+        if (pair[0] & fixed) != 0 { return None; }
+        fixed = fixed | pair[0];
+        base = base | pair[1];
+    }
+    if fixed > 4294967295 || base > 4294967295 { return None; }
+    Some([fixed,base])
+}
+
+fn transfers(op: &[u8]) -> bool {
+    equal(&op,b"dup") || equal(&op,b"smov") || equal(&op,b"umov") || equal(&op,b"ins")
+}
+
+fn single(n: u64) -> bool {
+    n == 1 || n == 2 || n == 4 || n == 8 || n == 16
+}
+
+// Select V0..V3 for destination, inputs and addend. For transfers Rm
+// instead contains the size and destination index.
+pub fn issue(bits: [u64;2], opcode: &[u8], target: &[u8], doc: &[u8], fields: usize) -> Option<Vec<u64>> {
+    let base = bits[1];
+    if bits[0] > 4294967295 || (bits[0] & base) != base { return None; }
+    let mut out: Vec<u64> = vec_new();
+    if equal(&target,b"zexecute_aarch64_instrs_vector_transfer_vector_insert") {
+        for i in 0u32..4u32 {
+            for hi in 0u64..2u64 {
+                let w = base | 32 | ((3u64 << i) << 16) | (hi << 14);
+                if out.len() >= 256 { return None; }
+                let room = vec_try_reserve(&mut out,1);
+                if !room { return None; }
+                vec_push(&mut out,w);
+            }
+        }
+        if out.len() > 256 { return None; }
+        return Some(out);
+    }
+    let mut addend = false;
+    let mut indexed = false;
+    let mut low_shift = false;
+    let mut high_shift = false;
+    let mut rounding = false;
+    let rows = array_offsets(&doc,fields)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let info = array_offsets(&doc,rows[i])?;
+        if info.len() != 2 { return None; }
+        let lo = unsigned(&doc,info[0])?;
+        let width = unsigned(&doc,info[1])?;
+        if lo == 10 && width == 5 { addend = true; }
+        if (lo == 10 && width == 6) || (lo == 13 && width == 8) { indexed = true; }
+        if lo == 16 && width == 3 { low_shift = true; }
+        if lo == 19 && width == 4 { high_shift = true; }
+        if lo == 12 && width == 4 { rounding = true; }
+    }
+    let free = 0xffffffffu64 ^ bits[0];
+    let transfer = transfers(&opcode);
+    let mut fixed = if transfer { 1023u64 } else { 1023u64 | (31u64 << 16) };
+    let mut preset = 32u64 | (2u64 << 16);
+    if addend || indexed {
+        fixed = fixed | (31u64 << 10);
+        if indexed { preset = preset | (19u64 << 10); }
+        else { preset = preset | (3u64 << 10); }
+    }
+    let shift = low_shift && high_shift;
+    if shift { fixed = fixed & (0xffffffffu64 ^ (3u64 << 19)); }
+    if rounding && starts_with(&target,b"zexecute_aarch64_instrs_float_") {
+        fixed = fixed | (15u64 << 12);
+        preset = preset | (14u64 << 12);
+    }
+    let mut vary = [0u32;8];
+    let mut n = 0usize;
+    for i in 0u32..32u32 {
+        if (((free & (0xffffffffu64 ^ fixed)) >> i) & 1) != 0 {
+            if n >= 8 { return None; }
+            vary[n] = i;
+            n += 1;
+        }
+    }
+    if n > 8 { return None; }
+    let limit = 1u64 <<% (n as u32);
+    for pattern in 0u64..limit {
+        if transfer && !single(pattern % 32) { continue; }
+        if shift && !single(pattern % 16) { continue; }
+        let mut w = base | (preset & fixed & free);
+        for j in 0usize..n {
+            if j >= 8 || vary[j] >= 32 { return None; }
+            if ((pattern >> (j as u32)) & 1) != 0 { w = w | (1u64 <<% vary[j]); }
+        }
+        if out.len() >= 256 { return None; }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,w);
+    }
+    if out.len() > 256 { return None; }
+    Some(out)
+}

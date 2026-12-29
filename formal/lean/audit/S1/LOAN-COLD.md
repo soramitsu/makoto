@@ -1,8 +1,9 @@
 # Rebuild the mixed loan proof from its sources
 
-[The cold checker](loan_cold.py) reconstructs the inputs to the
+[The host](loan_trace.sh) reconstructs the inputs to the
 [mixed machine](LOAN-MACHINE.md) and the [frame proof](LOAN-FRAME.md).
-It compares the exact union of all seven incremental reports against
+The [Makoto checker](loan_cases/src/cold.mkt) compares the exact union
+of all seven incremental reports against
 one set of Lean sources. The reports for [weights](LOAN-WEIGHTS.md),
 [suspended frames](LOAN-VACANCY.md), [inner calls](LOAN-INNER.md),
 [traces](LOAN-TRACE.md) and [writeback orders](LOAN-ORDER.md)
@@ -36,13 +37,14 @@ interpreter. See their individual pages for the exact theorem hypotheses.
 
 Set `packet` to the extracted `qualification-sail-20261221` directory
 and `artifacts` to the dispatch qualification's `s1` directory.
-Use Python 3.12 with Lean and `leanchecker` 4.30.0 on `PATH`.
+Use Kamotsu from this checkout and Bash with Lean and `leanchecker`
+4.30.0 on `PATH`.
 From the repository root, first compare the pinned report offline.
 
 ```sh
 s1=formal/lean/audit/S1
 run_cold_audit() {
-  python3.12 -OBS "$s1/loan_cold.py" --bundle "$packet/s1" \
+  bash "$s1/loan_trace.sh" --stage cold --bundle "$packet/s1" \
     --dispatch "$artifacts" --controls "$@"
 }
 run_cold_audit --archive "$artifacts/cold"
@@ -58,3 +60,9 @@ work=$(mktemp -d)
 run_cold_audit --out "$work/cold"
 cmp "$work/cold/report.json" "$artifacts/cold/report.json"
 ```
+
+The focused suite `sh formal/lean/audit/S1/loan_cases/check.sh`
+includes seven synthetic ledgers with the original module counts. It
+checks the traced audit against the historical renderer, exercises
+source and diagnostic disagreements and rejects a re-sealed overlapping
+extension. The synthetic tests run independently of the external packet.

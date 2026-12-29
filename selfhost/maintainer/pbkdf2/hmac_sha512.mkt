@@ -1,0 +1,89 @@
+use sha512::Algorithm;
+
+// RFC 2104 key normalization, including hashing the whole key when
+// it exceeds one SHA-512 block. The only digest backend is sha512.
+pub fn new(key: &[u8]) -> HmacSha512 {
+    let mut pad = [0u8; 128];
+    let mut i: usize = 0;
+    if key.len() > 128 {
+        let mut state = sha512::new(Algorithm::Sha512);
+        sha512::update(&mut state, &key);
+        let digest = sha512::finalize_full(&state);
+        while i < digest.len()
+            decreases digest.len() - i
+        {
+            pad[i] = digest[i];
+            i += 1;
+        }
+    } else {
+        while i < key.len()
+            invariant key.len() <= 128
+            decreases key.len() - i
+        {
+            pad[i] = key[i];
+            i += 1;
+        }
+    }
+    let mut outer_pad = [0u8; 128];
+    i = 0;
+    while i < 128
+        decreases 128 - i
+    {
+        outer_pad[i] = pad[i] ^ 0x5c;
+        pad[i] ^= 0x36;
+        i += 1;
+    }
+    let mut inner = sha512::new(Algorithm::Sha512);
+    sha512::update(&mut inner, &pad);
+    HmacSha512 { inner: inner, outer_pad: outer_pad }
+}
+
+pub fn update(ctx: &mut HmacSha512, message: &[u8]) {
+    sha512::update(&mut ctx.inner, &message);
+}
+
+pub fn finalize(ctx: &HmacSha512) -> [u8; 64] {
+    let digest = sha512::finalize_full(&ctx.inner);
+    let mut outer = sha512::new(Algorithm::Sha512);
+    sha512::update(&mut outer, &ctx.outer_pad);
+    sha512::update(&mut outer, &digest);
+    sha512::finalize_full(&outer)
+}
+
+pub fn authenticate(key: &[u8], message: &[u8]) -> [u8; 64] {
+    let mut ctx = new(&key);
+    update(&mut ctx, &message);
+    finalize(&ctx)
+}
+
+// RFC 4231 test cases 2 and 6. The latter spans the key block boundary.
+#[test]
+fn known_answers() {
+    let key = b"Jefe";
+    let message = b"what do ya want for nothing?";
+    let answer: [u8; 64] = [
+        0x16, 0x4b, 0x7a, 0x7b, 0xfc, 0xf8, 0x19, 0xe2, 0xe3, 0x95, 0xfb, 0xe7, 0x3b, 0x56, 0xe0, 0xa3,
+        0x87, 0xbd, 0x64, 0x22, 0x2e, 0x83, 0x1f, 0xd6, 0x10, 0x27, 0x0c, 0xd7, 0xea, 0x25, 0x05, 0x54,
+        0x97, 0x58, 0xbf, 0x75, 0xc0, 0x5a, 0x99, 0x4a, 0x6d, 0x03, 0x4f, 0x65, 0xf8, 0xf0, 0xe6, 0xfd,
+        0xca, 0xea, 0xb1, 0xa3, 0x4d, 0x4a, 0x6b, 0x4b, 0x63, 0x6e, 0x07, 0x0a, 0x38, 0xbc, 0xe7, 0x37,
+    ];
+    let one = authenticate(&key, &message);
+    assert one == answer;
+    let mut state = new(&key);
+    let first = b"what do ya want ";
+    let second = b"for nothing?";
+    update(&mut state, &first);
+    update(&mut state, &second);
+    let two = finalize(&state);
+    assert two == answer;
+    let long_key = [0xaau8; 131];
+    let long_message = b"Test Using Larger Than Block-Size Key - Hash Key First";
+    let expected: [u8; 64] = [
+        0x80, 0xb2, 0x42, 0x63, 0xc7, 0xc1, 0xa3, 0xeb, 0xb7, 0x14, 0x93, 0xc1, 0xdd, 0x7b, 0xe8, 0xb4,
+        0x9b, 0x46, 0xd1, 0xf4, 0x1b, 0x4a, 0xee, 0xc1, 0x12, 0x1b, 0x01, 0x37, 0x83, 0xf8, 0xf3, 0x52,
+        0x6b, 0x56, 0xd0, 0x37, 0xe0, 0x5f, 0x25, 0x98, 0xbd, 0x0f, 0xd2, 0x21, 0x5d, 0x6a, 0x1e, 0x52,
+        0x95, 0xe6, 0x4f, 0x73, 0xf6, 0x3f, 0x0a, 0xec, 0x8b, 0x91, 0x5a, 0x98, 0x5d, 0x78, 0x65, 0x98,
+    ];
+    let result_long = authenticate(&long_key, &long_message);
+    assert result_long == expected;
+}

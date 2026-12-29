@@ -1,0 +1,168 @@
+use std::bit_fields::column128;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_value::unsigned128;
+use std::little_endian::load32;
+use std::source_text::replace_unique;
+
+fn literal(out: &mut Writer, n: u128) uses alloc {
+    put(&mut out,b"0x");
+    let high = (n>>64) as u64;
+    if high != 0 { hexadecimal(&mut out,high,1); }
+    hexadecimal(&mut out,n as% u64,if high != 0 { 16 } else { 1 });
+}
+
+// Twenty-five bytes per output bit. Column zero is the constant,
+// columns 1..64 would denote a free seed, and columns 65..192 are
+// physical input bits. Only the consumed prefix may contribute.
+fn form(out: &mut Writer, data: &[u8], length: usize) -> Option<()> uses alloc {
+    if length > 16 || (data.len() != 1600 && data.len() != 3200) { return None; }
+    for row in 0usize..data.len()/25 {
+        for k in 0usize..25 {
+            let pos = row*25+k;
+            if pos >= data.len() { return None; }
+            let b = data[pos];
+            if (k == 0 && b > 1) || (k > 0 && k < 8 && b != 0) ||
+               (k == 8 && b&1 != 0) || (k == 8+length && b > 1) ||
+               (k > 8+length && b != 0) { return None; }
+        }
+    }
+    put(&mut out,b"⟨");
+    literal(&mut out,column128(&data,25,0)?);
+    put(&mut out,b",[");
+    for i in 0usize..length {
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for j in 0usize..8 {
+            if j != 0 { put(&mut out,b","); }
+            let bit = 65+8*(length-1-i)+j;
+            literal(&mut out,column128(&data,25,bit)?);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]⟩");
+    Some(())
+}
+
+fn registers(d: &[u8], forms: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"def stackWords : List Nat := [0x6dbe2beb,0x6d0123e9,0x6d4123e9,0x6cc22beb]\n");
+    for kind in 0usize..2 {
+        if kind == 0 { put(&mut out,b"def shortResult : Nat → CrcAffine.Forms\n"); }
+        else { put(&mut out,b"def initialQ1 : Nat → WideForm\n"); }
+        for residue in 0usize..16 {
+            put(&mut out,b"  | ");
+            number(&mut out,residue as u64);
+            put(&mut out,b" => ");
+            let start = 4800*residue+1600*kind;
+            let end = start+if kind == 0 { 1600usize } else { 3200usize };
+            if end > forms.len() { return None; }
+            let length = if kind != 0 && residue < 8 { 16usize } else { residue };
+            form(&mut out,&forms[start..end],length)?;
+            put(&mut out,b"\n");
+        }
+        put(&mut out,b"  | _ => default\n");
+    }
+    let values = field(&d,0,b"constants");
+    if count(&d,values)? != 5 { return None; }
+    put(&mut out,b"def constants (r : Nat) : Word := match r with\n");
+    for i in 0usize..4 {
+        put(&mut out,b"  | ");
+        number(&mut out,if i < 2 { 8+i as u64 } else { 10+i as u64 });
+        put(&mut out,b" => ");
+        // A changed PC-relative instruction can leave a negative
+        // intermediate. Retain its spelling in the mutation evidence.
+        let at = item(&d,values,i);
+        if at < d.len() && d[at] == 45 {
+            let n = signed(&d,at)?;
+            if n >= 0 { return None; }
+            put(&mut out,b"-");
+            literal(&mut out,(0u64 -% (n as% u64)) as u128);
+        } else {
+            literal(&mut out,unsigned(&d,at)? as u128);
+        }
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"  | _ => 0\ndef q0 : Wide := ");
+    literal(&mut out,unsigned128(&d,item(&d,values,4))?);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn paths(d: &[u8], table: usize, code: &[u8]) -> Option<u64> uses alloc {
+    let saved = [0x6dbe2bebu32,0x6d0123e9,0x6d4123e9,0x6cc22beb];
+    if count(&d,table)? != 32 || code.len() != 3936 { return None; }
+    let mut covered = [false;984];
+    for i in 0usize..32 {
+        let mut label = writer();
+        if i%2 == 0 { put(&mut label,b"short"); }
+        else { put(&mut label,b"long"); }
+        number(&mut label,(i/2) as u64);
+        let key = finish(label)?;
+        let visits = array_offsets(&d,field(&d,table,&key))?;
+        let mut seen = 0usize;
+        let mut next = 0usize;
+        for j in 0usize..visits.len() {
+            if j >= visits.len() { return None; }
+            let pc = unsigned(&d,visits[j])?;
+            if pc >= 675 || pc < next as u64 { return None; }
+            let index = pc as usize;
+            if index >= 675 || (j < 2 && index != j) { return None; }
+            covered[index] = true;
+            next = index+1;
+            let op = load32(&code,4*index);
+            for k in 0usize..4 {
+                if op == saved[k] {
+                    if seen != k { return None; }
+                    seen = k+1;
+                }
+            }
+        }
+        if seen != (if i%2 == 0 { 4usize } else { 2usize }) { return None; }
+    }
+    let mut total = 0u64;
+    for i in 0usize..984 {
+        if covered[i] {
+            if total >= 984 { return None; }
+            total = total+1;
+        }
+    }
+    Some(total)
+}
+
+pub fn initialize(code: &[u8], trace: &[u8], template: &[u8], forms: &[u8]) -> Option<Vec<u8>> {
+    if code.len() != 3936 || forms.len() != 76800 { return None; }
+    let table = field(&trace,0,b"paths");
+    let reached = paths(&trace,table,&code)?;
+    let mut restore = 984usize;
+    for i in 0usize..984 {
+        if load32(&code,4*i) == 0x6cc22beb {
+            restore = i;
+            break;
+        }
+    }
+    if restore == 984 { return None; }
+    let body = registers(&trace,&forms)?;
+    let source = replace_unique(&template,b"GENERATED_REGISTERS",&body)?;
+    let mut out = writer();
+    put(&mut out,b"{\"paths\":");
+    put_json(&mut out,&trace,table)?;
+    put(&mut out,b",\"mutations\":[[0,1],[1,1],[2,1024],[4,32],[27,32],[28,1],[674,1],[");
+    number(&mut out,restore as u64);
+    put(&mut out,b",1]],\"unique_reached_words\":");
+    number(&mut out,reached);
+    put(&mut out,b"}\n");
+    put(&mut out,&source);
+    finish(out)
+}

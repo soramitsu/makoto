@@ -1,0 +1,340 @@
+// Render the typed program in DataCertSteps from serialized Core. Keep
+// this constructor reader independent of the Lean JSON decoder.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_string::encode_ascii;
+use std::bytes::equal;
+
+struct Tag {
+    name: Vec<u8>,
+    value: usize,
+}
+
+fn single(d: &[u8], at: usize) -> Option<Tag> uses alloc {
+    let members = member_offsets(&d,at)?;
+    if members.len() != 1 { return None; }
+    Some(Tag { name:string(&d,members[0].key)?,value:members[0].value })
+}
+
+fn ident(out: &mut Writer, value: &[u8]) -> Option<()> uses alloc {
+    let word = std::byte_fields::identifier(&value,0)?;
+    if word.start != 0 || word.end != value.len() { return None; }
+    put(&mut out,b".");
+    put(&mut out,&value);
+    Some(())
+}
+
+fn tag(out: &mut Writer, d: &[u8], at: usize) -> Option<()> uses alloc {
+    let name = string(&d,at)?;
+    ident(&mut out,&name)
+}
+
+fn quoted(out: &mut Writer, d: &[u8], at: usize) -> Option<()> uses alloc {
+    let text = string(&d,at)?;
+    let encoded = encode_ascii(&text)?;
+    put(&mut out,&encoded);
+    Some(())
+}
+
+fn num(out: &mut Writer, d: &[u8], at: usize, field_name: &[u8]) -> Option<()> uses alloc {
+    number(&mut out,unsigned(&d,field(&d,at,&field_name))?);
+    Some(())
+}
+
+fn flag(out: &mut Writer, d: &[u8], at: usize, field_name: &[u8]) -> Option<()> uses alloc {
+    let present = std::json_value::boolean(&d,field(&d,at,&field_name))?;
+    if present { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    Some(())
+}
+
+fn span(out: &mut Writer, d: &[u8], obj: usize) -> Option<()> uses alloc {
+    let at = field(&d,obj,b"span");
+    put(&mut out,b"⟨");
+    num(&mut out,&d,at,b"file")?;
+    put(&mut out,b",");
+    num(&mut out,&d,at,b"lo")?;
+    put(&mut out,b",");
+    num(&mut out,&d,at,b"hi")?;
+    put(&mut out,b"⟩");
+    Some(())
+}
+
+fn kind(out: &mut Writer, d: &[u8], at: usize) -> Option<()> uses alloc {
+    if at >= d.len() { return None; }
+    if d[at] == 34 { return tag(&mut out,&d,at); }
+    let ty = single(&d,at)?;
+    if !equal(&ty.name,b"Int") { return None; }
+    put(&mut out,b"(.Int ");
+    tag(&mut out,&d,ty.value)?;
+    put(&mut out,b")");
+    Some(())
+}
+
+fn specification(out: &mut Writer, d: &[u8], at: usize, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let pos = field(&d,at,b"kind");
+    put(&mut out,b"⟨");
+    if is_value(&d,pos,b"\"Result\"") { put(&mut out,b".Result"); }
+    else {
+        let k = single(&d,pos)?;
+        put(&mut out,b"(");
+        ident(&mut out,&k.name)?;
+        put(&mut out,b" ");
+        if equal(&k.name,b"Int") { quoted(&mut out,&d,k.value)?; }
+        else if equal(&k.name,b"Local") { number(&mut out,unsigned(&d,k.value)?); }
+        else if equal(&k.name,b"Lift") { specification(&mut out,&d,k.value,fuel-1)?; }
+        else if equal(&k.name,b"Binary") {
+            if std::json::count(&d,k.value)? != 3 { return None; }
+            tag(&mut out,&d,item(&d,k.value,0))?;
+            put(&mut out,b" ");
+            specification(&mut out,&d,item(&d,k.value,1),fuel-1)?;
+            put(&mut out,b" ");
+            specification(&mut out,&d,item(&d,k.value,2),fuel-1)?;
+        } else { return None; }
+        put(&mut out,b")");
+    }
+    put(&mut out,b",");
+    kind(&mut out,&d,field(&d,at,b"ty"))?;
+    put(&mut out,b",");
+    span(&mut out,&d,at)?;
+    put(&mut out,b"⟩");
+    Some(())
+}
+
+fn clause(out: &mut Writer, d: &[u8], at: usize) -> Option<()> uses alloc {
+    put(&mut out,b"⟨");
+    specification(&mut out,&d,field(&d,at,b"prop"),512)?;
+    put(&mut out,b",");
+    tag(&mut out,&d,field(&d,at,b"origin"))?;
+    put(&mut out,b",");
+    span(&mut out,&d,at)?;
+    put(&mut out,b"⟩");
+    Some(())
+}
+
+fn variable(out: &mut Writer, d: &[u8], at: usize) -> Option<()> uses alloc {
+    let src = single(&d,field(&d,at,b"origin"))?;
+    put(&mut out,b"⟨(");
+    ident(&mut out,&src.name)?;
+    put(&mut out,b" ");
+    if equal(&src.name,b"Source") {
+        quoted(&mut out,&d,field(&d,src.value,b"name"))?;
+        put(&mut out,b" ");
+        num(&mut out,&d,src.value,b"shadow")?;
+    } else if equal(&src.name,b"Temp") { number(&mut out,unsigned(&d,src.value)?); }
+    else { return None; }
+    put(&mut out,b"),");
+    kind(&mut out,&d,field(&d,at,b"ty"))?;
+    put(&mut out,b",");
+    flag(&mut out,&d,at,b"ghost")?;
+    put(&mut out,b",");
+    flag(&mut out,&d,at,b"mutable")?;
+    put(&mut out,b",");
+    span(&mut out,&d,at)?;
+    put(&mut out,b"⟩");
+    Some(())
+}
+
+fn group(out: &mut Writer, d: &[u8], obj: usize, key: &[u8], sep: &[u8]) -> Option<()> uses alloc {
+    let parts = array_offsets(&d,field(&d,obj,&key))?;
+    put(&mut out,b"[");
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        if i > 0 { put(&mut out,&sep); }
+        let p = parts[i];
+        if equal(&key,b"locals") { variable(&mut out,&d,p)?; }
+        else if equal(&key,b"params") {
+            put(&mut out,b"⟨");
+            num(&mut out,&d,p,b"local")?;
+            put(&mut out,b",");
+            tag(&mut out,&d,field(&d,p,b"mode"))?;
+            put(&mut out,b"⟩");
+        } else if equal(&key,b"decreases") { specification(&mut out,&d,p,512)?; }
+        else if equal(&key,b"effects") { tag(&mut out,&d,p)?; }
+        else if equal(&key,b"files") { quoted(&mut out,&d,p)?; }
+        else { clause(&mut out,&d,p)?; }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn operand(out: &mut Writer, d: &[u8], at: usize) -> Option<()> uses alloc {
+    let op = single(&d,at)?;
+    if equal(&op.name,b"Copy") {
+        put(&mut out,b"(.Copy ");
+        number(&mut out,unsigned(&d,op.value)?);
+        put(&mut out,b")");
+    } else if equal(&op.name,b"Const") {
+        let k = single(&d,op.value)?;
+        if !equal(&k.name,b"Int") { return None; }
+        put(&mut out,b"(.Const (.Int ");
+        quoted(&mut out,&d,field(&d,k.value,b"value"))?;
+        put(&mut out,b" ");
+        tag(&mut out,&d,field(&d,k.value,b"ty"))?;
+        put(&mut out,b"))");
+    } else { return None; }
+    Some(())
+}
+
+fn binding(out: &mut Writer, d: &[u8], at: usize) -> Option<()> uses alloc {
+    num(&mut out,&d,at,b"dst")?;
+    let rv = single(&d,field(&d,at,b"rv"))?;
+    put(&mut out,b" (");
+    ident(&mut out,&rv.name)?;
+    put(&mut out,b" ");
+    if equal(&rv.name,b"Use") { operand(&mut out,&d,rv.value)?; }
+    else {
+        tag(&mut out,&d,field(&d,rv.value,b"op"))?;
+        put(&mut out,b" ");
+        operand(&mut out,&d,field(&d,rv.value,b"lhs"))?;
+        put(&mut out,b" ");
+        operand(&mut out,&d,field(&d,rv.value,b"rhs"))?;
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn block(out: &mut Writer, d: &[u8], at: usize, pad: &[u8], fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let rows = array_offsets(&d,at)?;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 {
+            put(&mut out,b",\n");
+            put(&mut out,&pad);
+            put(&mut out,b" ");
+        }
+        let row = rows[i];
+        let k = single(&d,field(&d,row,b"kind"))?;
+        let v = k.value;
+        put(&mut out,b"⟨");
+        ident(&mut out,&k.name)?;
+        put(&mut out,b" ");
+        if equal(&k.name,b"Let") { binding(&mut out,&d,v)?; }
+        else if equal(&k.name,b"Assign") {
+            let place = field(&d,v,b"place");
+            if !is_value(&d,field(&d,place,b"proj"),b"[]") { return None; }
+            put(&mut out,b"⟨");
+            num(&mut out,&d,place,b"local")?;
+            put(&mut out,b",[]⟩ ");
+            operand(&mut out,&d,field(&d,v,b"src"))?;
+        } else if equal(&k.name,b"Return") {
+            let val = field(&d,v,b"value");
+            if is_value(&d,val,b"null") { put(&mut out,b"none"); }
+            else {
+                put(&mut out,b"(some ");
+                operand(&mut out,&d,val)?;
+                put(&mut out,b")");
+            }
+        } else if equal(&k.name,b"While") {
+            let tab = std::bytes::concat(&pad,b"  ")?;
+            let sep = std::template::render_one(b",\n@0@ ",&tab)?;
+            block(&mut out,&d,field(&d,v,b"head"),&tab,fuel-1)?;
+            put(&mut out,b" ");
+            operand(&mut out,&d,field(&d,v,b"cond"))?;
+            put(&mut out,b"\n");
+            put(&mut out,&tab);
+            group(&mut out,&d,v,b"invariants",&sep)?;
+            put(&mut out,b"\n");
+            put(&mut out,&tab);
+            group(&mut out,&d,v,b"decreases",b",")?;
+            put(&mut out,b"\n");
+            put(&mut out,&tab);
+            block(&mut out,&d,field(&d,v,b"body"),&tab,fuel-1)?;
+            put(&mut out,b" false");
+        } else { return None; }
+        put(&mut out,b",");
+        num(&mut out,&d,row,b"site")?;
+        put(&mut out,b",");
+        span(&mut out,&d,row)?;
+        put(&mut out,b"⟩");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn function(out: &mut Writer, d: &[u8], at: usize) -> Option<()> uses alloc {
+    if !is_value(&d,field(&d,at,b"decreases"),b"[]") { return None; }
+    let name = field(&d,at,b"name");
+    let body = field(&d,at,b"body");
+    let builtin = field(&d,at,b"intrinsic");
+    put(&mut out,b"  ⟨⟨");
+    quoted(&mut out,&d,field(&d,name,b"module"))?;
+    put(&mut out,b",");
+    quoted(&mut out,&d,field(&d,name,b"name"))?;
+    put(&mut out,b"⟩,");
+    flag(&mut out,&d,at,b"public")?;
+    put(&mut out,b",");
+    flag(&mut out,&d,at,b"test")?;
+    put(&mut out,b",false,false,[],");
+    group(&mut out,&d,at,b"params",b",")?;
+    put(&mut out,b",");
+    kind(&mut out,&d,field(&d,at,b"ret"))?;
+    put(&mut out,b",\n    ");
+    group(&mut out,&d,at,b"locals",b",\n     ")?;
+    put(&mut out,b",\n    ");
+    group(&mut out,&d,at,b"requires",b",\n     ")?;
+    put(&mut out,b",\n    ");
+    group(&mut out,&d,at,b"ensures",b",\n     ")?;
+    put(&mut out,b",\n    none,[],");
+    group(&mut out,&d,at,b"effects",b",")?;
+    put(&mut out,b",\n    ");
+    if is_value(&d,body,b"null") { put(&mut out,b"none"); }
+    else {
+        put(&mut out,b"some ");
+        block(&mut out,&d,body,b"    ",512)?;
+    }
+    put(&mut out,b",");
+    if is_value(&d,builtin,b"null") { put(&mut out,b"none"); }
+    else {
+        put(&mut out,b"some ");
+        tag(&mut out,&d,builtin)?;
+    }
+    put(&mut out,b",false,");
+    span(&mut out,&d,at)?;
+    put(&mut out,b"⟩");
+    Some(())
+}
+
+pub fn render(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let d = std::json_object::checked(&data)?;
+    if !is_value(&d,field(&d,0,b"consts"),b"[]") || !is_value(&d,field(&d,0,b"examples"),b"[]") ||
+        !is_value(&d,field(&d,0,b"lemmas"),b"[]") || !is_value(&d,field(&d,0,b"spec_fns"),b"[]") ||
+        !is_value(&d,field(&d,0,b"types"),b"[]") { return None; }
+    let mut out = writer();
+    put(&mut out,b"⟨");
+    quoted(&mut out,&d,field(&d,0,b"package"))?;
+    put(&mut out,b",");
+    group(&mut out,&d,0,b"files",b",")?;
+    put(&mut out,b",[],[],[],[],[\n");
+    let rows = array_offsets(&d,field(&d,0,b"fns"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b",\n"); }
+        function(&mut out,&d,rows[i])?;
+    }
+    put(&mut out,b"],[],");
+    if is_value(&d,field(&d,0,b"entry"),b"null") { put(&mut out,b"none"); }
+    else {
+        put(&mut out,b"some ");
+        num(&mut out,&d,0,b"entry")?;
+    }
+    put(&mut out,b"⟩");
+    finish(out)
+}

@@ -1,0 +1,149 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::end;
+use std::json_value::member_offsets;
+use std::bytes::append;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::template::render_one;
+use std::template::render_two;
+
+pub fn add(out: &mut Vec<u8>, name: &[u8], value: &[u8], quote: bool) -> Option<()> {
+    let key = encode(&name)?;
+    let data = if quote { encode(&value)? } else { compact(&value)? };
+    let part = if out.len() == 0 { render_two(b"@0@:@1@",&key,&data)? }
+               else { render_two(b",@0@:@1@",&key,&data)? };
+    if part.len() == 0 { return None; }
+    let ok = append(&mut out,&part);
+    if !ok { return None; }
+    Some(())
+}
+
+pub fn object(members: &[u8]) -> Option<Vec<u8>> {
+    let raw = render_one(b"{@0@}",&members)?;
+    let doc = sorted_ascii(&raw)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
+pub fn ordered_object(members: &[u8]) -> Option<Vec<u8>> {
+    let raw = render_one(b"{@0@}",&members)?;
+    let doc = std::json_order::compact_ascii(&raw)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
+pub fn sorted_keys(data: &[u8]) -> Option<Vec<u8>> {
+    let doc = sorted_ascii(&data)?;
+    let members = member_offsets(&doc,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let start = members[i].key;
+        let stop = end(&doc,start);
+        if start >= stop || stop > doc.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&doc[start..stop]);
+    }
+    put(&mut out,b"]");
+    let keys = finish(out)?;
+    if keys.len() < 2 { return None; }
+    Some(keys)
+}
+
+pub fn nul_pairs(data: &[u8]) -> Option<Vec<u8>> {
+    let doc = std::json_object::checked(&data)?;
+    let fields = member_offsets(&doc,0)?;
+    let mut out = writer();
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let key = std::json_value::string(&doc,fields[i].key)?;
+        let value = std::json_value::string(&doc,fields[i].value)?;
+        if std::bytes::find(&key,b"\0",0) < key.len() || std::bytes::find(&value,b"\0",0) < value.len() {
+            return None;
+        }
+        put(&mut out,&key);
+        put(&mut out,b"\0");
+        put(&mut out,&value);
+        put(&mut out,b"\0");
+    }
+    if data.len() < 2 { return None; }
+    finish(out)
+}
+
+pub fn add_value(out: &mut Vec<u8>, name: &[u8], doc: &[u8], pos: usize) -> Option<()> {
+    let stop = end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    let ok = add(&mut out,&name,&doc[pos..stop],false);
+    ok
+}
+
+pub fn select_fields(doc: &[u8], pos: usize, names: &[u8]) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let table = std::json_object::index(&doc,pos)?;
+    let fields = compact(&names)?;
+    let entries = std::json_value::array_offsets(&fields,0)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = std::json_value::string(&fields,entries[i])?;
+        let source = std::json_object::get(&table,&name)?;
+        add_value(&mut out,&name,&doc,source)?;
+    }
+    object(&out)
+}
+
+pub fn omit_fields(doc: &[u8], pos: usize, names: &[u8]) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let table = std::json_object::index(&doc,pos)?;
+    let fields = compact(&names)?;
+    let entries = std::json_value::array_offsets(&fields,0)?;
+    let mut omit = std::byte_pool::pool();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = std::json_value::string(&fields,entries[i])?;
+        let present = std::json_object::get(&table,&name)?;
+        let id = std::byte_pool::intern(&mut omit,&name)?;
+        if id != i { return None; }
+    }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let start = table.keys[i].start;
+        let stop = table.keys[i].end;
+        if start > stop || stop > table.names.len() { return None; }
+        if std::byte_pool::locate(&omit,&table.names[start..stop]) == None {
+            add_value(&mut out,&table.names[start..stop],&doc,table.keys[i].value)?;
+        }
+    }
+    object(&out)
+}
+
+pub fn overlay(base: &[u8], changes: &[u8]) -> Option<Vec<u8>> {
+    if base.len() < 2 || changes.len() < 2 { return None; }
+    let doc = std::json_object::checked(&base)?;
+    let patch = std::json_object::checked(&changes)?;
+    let table = std::json_object::index(&patch,0)?;
+    let members = member_offsets(&doc,0)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let name = std::json_value::string(&doc,members[i].key)?;
+        if std::json_object::get(&table,&name) == None {
+            add_value(&mut out,&name,&doc,members[i].value)?;
+        }
+    }
+    if patch.len() < 2 { return None; }
+    if patch.len() > 2 {
+        if out.len() != 0 {
+            let comma = append(&mut out,b",");
+            if !comma { return None; }
+        }
+        let appended = append(&mut out,&patch[1..patch.len()-1]);
+        if !appended { return None; }
+    }
+    object(&out)
+}

@@ -11,8 +11,102 @@ POSIX file operations. The measurements here are for macOS ARM64.
 
 **This toolchain is experimental.** Use the production Kamotsu toolchain
 for full source proofs, package releases and verification. The bootstrap
-compiler emits runtime checks and accepts a subset of Makoto. It cannot
-yet compile the complete standard library or external library catalog.
+compiler emits runtime checks and accepts a subset of Makoto. Both
+compiler modes pass clients for the 98 standard modules embedded in
+this snapshot. The [expanded client tests](../docs/native-proof-tasks.md#expanded-standard-library-clients-on-2026-12-29)
+track coverage of the larger standard library. See the
+[pinned library kit](../libraries/standalone/README.md) for the source
+revisions and host libraries used by the separate library tests.
+
+## Standard modules and imported types
+
+A 0.2.0 toolchain manifest can import items from `std::bytes`,
+`std::path`, `std::fs`, `std::env`, `std::json_text`, `std::json_value`, `std::bit_text` and
+`std::string`, among other modules. [Numeric clients](numeric-import-test.sh)
+use `std::statistics`, `std::bigint` and `std::uint`. The package driver follows imports in
+the original sources and binds implementations, contracts and proof
+companions to the source lock. The [carried files](tools/standard.mkt)
+are generated from the repository's standard library. No external copy
+is needed by an installed driver. To compare the table with a checkout,
+run the following command from the repository root.
+
+```sh
+sh selfhost/maintainer/standard-source.sh target/selfhost/makoto-seed
+```
+
+The [locked clients](standard-client-test.sh) exercise scalar trait
+imports, an owned byte writer, byte fields, source searches and
+little-endian reads and writes. The [module sweep](maintainer/standard-modules-test.sh)
+checks a separate locked client for each module. It links OpenSSL when
+the generated client includes the TLS binding. Shared dependencies
+contribute their checked examples once per importing client.
+
+```sh
+BIN=$PWD/target/selfhost SANITIZE=1 sh selfhost/maintainer/standard-modules-test.sh
+```
+
+The default sweep compares the installed module names with the pinned
+client list. The [Makoto scanner](maintainer/standard-closure.mkt)
+counts example declarations in each locked input using the compiler
+lexer, including primitive trait calls such as `u64::cmp`. The list
+pins both the declared and emitted counts. The current 98 clients
+exercise all 19,424 linked examples, including all 263 in the
+`byte_writer` client. The counts refer to the embedded source snapshot.
+Later edits to `std/` require a new source table and new package pins.
+
+To test an updated standard source table before refreshing the pinned
+clients, use `--discover`. It selects a public item from every carried
+module and requires a check for every example. A final module name
+limits this run to one import and its
+dependencies. Use the seed, driver and checked compiler built from
+the same source tree as the table.
+
+```sh
+BIN=$PWD/target/selfhost SANITIZE=1 sh selfhost/maintainer/standard-modules-test.sh --discover
+BIN=$PWD/target/selfhost SANITIZE=1 sh selfhost/maintainer/standard-modules-test.sh --discover cmp
+```
+
+The [files client](owned-results-test.sh) joins a relative path, writes
+a file once, checks a read limit and compacts its contents. The client
+uses `?` to take ownership of the byte vector on success and propagate a
+signed host error on failure. A match can inspect the successful value
+as a shared byte slice. [String construction](string-import-test.sh)
+and [snapshot lookup](environment-test.sh) use methods on imported
+records. A host snapshot is taken on each call and can contain sensitive
+data. It requires the environment and allocation effects. Test runs use
+a synthetic environment.
+
+The compiler recognizes `use std::task;` and supports a subset of
+`task::spawn(move || …)`. The [joined task tests](joined-task-test.sh)
+pass scalars and shared mutex handles to named workers and consume
+the resulting tasks with `task_join`. A detached worker can receive
+an owned message and a shared mutex. The launcher drops both captures
+if thread creation fails. Threaded applications link with `-pthread`.
+
+The [record exchange tests](exchange-field-test.sh) show how to move
+a job into a lock helper, take a result out of a record, and exchange
+its buffers with a reply. A transferred local must be at its final
+use. Inside a loop, each iteration must create its own donor.
+Shared access to an optional field only borrows its payload.
+
+A [linear enum](linear-enum-test.sh) can hold distinct inline handles
+in different variants. For example, a transport may own a TCP stream,
+a TLS stream or no handle. A match through an immutable loan lends
+the selected handle until the end of the arm. A function taking such
+an enum by value must match its sole argument exhaustively and consume
+each live payload. A local sum may take the first handle parameter
+at entry. It may be borrowed repeatedly before the final transfer.
+The [WebSocket fixture](maintainer/README.md#websocket-transport)
+uses these rules for reads, writes and closing a stream.
+
+Generic collections and grouped module imports remain open.
+An unresolved standard module stops lock generation.
+
+The [generic record regression](generic-record-test.sh) exercises a single
+specialization with one or two type parameters. In the supported cases
+the compiler applies the same substitution to the implementation and
+its companion before type checking. Multiple specializations of the same
+record remain unsupported.
 
 ## Start without Rust
 
@@ -100,10 +194,21 @@ out=target/selfhost
 | `verify-catalog DIR EXPORTS` | Count of verified trees in a pinned export list |
 | `source DIR` | Resolved input stream for the compiler |
 | `lock DIR` | A `makoto-seed/1` source lock |
+| `source-pins SOURCES` | Ordered name, revision and tree digest for each current Git source |
+| `port-pins SOURCES PATCH_DIR` | Ordered development patch pins after checking the source revision and patch bytes |
 | `freeze DIR NEW_LOCK` | No output. Exclusively creates a new source lock |
 | `locked DIR LOCK` | Resolved input after checking the lock |
 | `build DIR` | Generated C |
 | `build-locked DIR LOCK` | Generated C after checking the lock |
+| `build-checked DIR` | Generated C with runtime contract checks |
+| `build-checked-locked DIR LOCK` | Generated C with runtime checks after validating the source lock |
+
+The checked builds use the same compiler entry point as
+`makoto-checked`. They check contracts when the generated program
+runs. [Driver tests](package-test.sh) compare all emitted bytes,
+change a dependency's postcondition, check that the old lock fails
+without output and run the new build to observe the failed contract.
+Use the separate source verifier to establish proof obligations.
 
 For a directory of immutable exports made from the revisions in
 [`export-sources.toml`](../libraries/export-sources.toml), run
@@ -111,6 +216,11 @@ For a directory of immutable exports made from the revisions in
 ```sh
 target/selfhost/makoto-package verify-catalog "$CATALOG" libraries/export-sources.toml
 ```
+
+For current sources and development patches, use the separate
+[offline staging checks](maintainer/README.md#current-library-sources).
+Both pin commands finish validation before writing any entries. Trust
+the catalogs separately. Release and services patches use older exports.
 
 This offline check reads the repository's ordered catalog format. Each
 entry has a GitHub URL, a 40-digit revision and a SHA-256 tree pin.
@@ -129,15 +239,36 @@ The driver reads `Kamotsu.toml` and `src/main.mkt`, follows leading
 standalone libraries and trees with shared dependencies. Each dependency
 inherits the intersection of its requested capabilities and those granted
 by its ancestors.
+A root may declare a direct dependency module explicitly. The
+[resolution checks](explicit-test.sh) cover declaration order, shared
+dependencies, repeated names and transitive visibility. The
+[codec check](maintainer/codecs.sh) independently reconstructs the
+source stream for a real three-dependency driver.
+
+For a root with `strict_dependencies = true`, the driver requires a
+direct dependency on every package in the resolved graph. A library
+with dependencies must mark all those edges `visibility = "public"`.
+The same rule applies to a binary exposing public items. The
+[strict dependency checks](strict-dependencies-test.sh) also cover
+the single-file private binary case, changed pins, undeclared
+transitive dependencies and malformed visibility settings. Strict
+packages nested below the root remain unsupported in this snapshot.
+
 Manifest support is deliberately narrow. The bounds are 65,535 bytes
 per manifest, 128 modules and 128 dependencies per manifest, 16 dependency
 edges per path and 16 MiB per input buffer. Paths may name subdirectories
-or ancestors with leading `..` components. The driver resolves up to 1,024 packages. It
+or [ancestors](parent-test.sh) with leading `..` components, including `../..`. The driver resolves up to 1,024 packages. It
 rejects cycles and incompatible identities. Shared dependencies receive
 only capabilities granted on every incoming path. A lock can describe
 `io`, `alloc`, `env`, `fs`, `time`, `rand`, `net` and `thread` requirements.
 Resolution alone does not provide these runtime services. Library roots use a
 synthetic empty entry point. Use `-DMAKOTO_TEST` to run library tests.
+
+For a library with a supported `[generator]` recipe, the resolver
+checks the Wasm header, the tool digest and the ordered input digest.
+It requires the listed outputs to be present among the locked sources.
+The [recipe tests](recipe-test.sh) change capabilities, file contents
+and paths. Reproducing generated outputs from the tool is still open.
 
 The lock is a SHA-256 digest of a domain tag and NUL-delimited manifest,
 name, implementation, specification and proof bytes in resolution order. Preserve
@@ -150,6 +281,66 @@ separate. The driver never fetches packages or runs generators. Both the resolve
 trusted containing directories. Only the final path component is opened
 with symlink rejection. Neither command enumerates unrelated directory
 entries. Keep the source tree immutable throughout a build or audit.
+
+## Check a binary package directly from source
+
+A dependency-free 0.2 package can be checked using a trusted
+[inventory pin](source-pinned/BINARY.md). The checker resolves the
+package, regenerates the entire ordered statement archive and proves
+every entry. It does not read a compiled artifact or Ofuda. Only
+the second command below tests the package against the trusted pin.
+
+```sh
+out=target/selfhost
+"$out/makoto-derive" source-binary-candidate-v1 "$pkg" > "$work/candidate"
+"$out/makoto-derive" source-binary-v1 "$pkg" "$trusted_pin"
+```
+
+Review the candidate independently before using it to qualify a new
+revision. An unsigned pin generated from the program being checked
+cannot authenticate its own source. Both commands reject unresolved
+claims. The candidate command writes nothing to stdout on failure.
+
+To build directly from the verified source, use the installed
+`makoto-derive` with a trusted pin. The compiler reads the same in-memory
+module stream used to regenerate the statements. It never reopens the
+package after proving it. Only use the output when the command succeeds.
+
+```sh
+work=$(mktemp -d)
+"$out/makoto-derive" source-binary-build-v1 "$pkg" "$trusted_pin" > "$work/program.c" &&
+    cc -std=c11 -O2 -Werror=return-type "$work/program.c" -o "$work/program"
+```
+
+Use `source-binary-build-checked-v1` for runtime checks. If you need the
+verified source stream for a separate compilation, save it first.
+
+```sh
+work=$(mktemp -d)
+"$out/makoto-derive" source-binary-input-v1 "$pkg" "$trusted_pin" > "$work/input" &&
+    "$out/makoto-seed" < "$work/input" > "$work/program.c"
+```
+
+This binds the compiler input to the proof. The compiler, C toolchain
+and host still have to be trusted for the resulting executable.
+
+The library commands accept the same operation as a final argument
+`--build` or `--build-checked`. Choose the archive or model revision
+named by the authenticated pin. The library entry point runs the
+generated tests and proposals when compiled with `-DMAKOTO_TEST`.
+
+```sh
+pins=selfhost/source-pinned
+"$out/makoto-derive" source-archive-v1 "$pins/aead" "$pins/aead.pin" --build-checked > "$work/library.c" &&
+    cc -std=c11 -Werror=return-type -DMAKOTO_TEST "$work/library.c" -o "$work/test" &&
+    "$work/test"
+sh selfhost/source-build-test.sh "$out/makoto-derive" "$out/makoto-package" "$out/makoto-seed" "$out/makoto-checked" full
+```
+
+If a source pin is wrong or a claim remains open, no translation is
+emitted. In build mode the list of open claims goes to standard error.
+A later translation error may leave partial C. Check the exit status
+before compiling or installing any output.
 
 ## Verify a locked source package
 
@@ -263,6 +454,23 @@ Core or Ukehi statements. The source-to-C translation and host toolchain
 remain trusted. See the [source tests](source-test.sh) for false source,
 proof and artifact mutations.
 
+## Array contracts and examples
+
+The [model tests](array-model-test.sh) cover fixed arrays projected
+from a returned record, a model call or a saved parameter. Assignment
+evaluates the [new array](array-assign-test.sh) before writing any
+element. A sequence update makes a fresh value. A byte slice compared
+with a model array must have matching length and contents.
+[Example inputs and proposed outputs](array-example-test.sh) have
+separate storage even when they use the same named table.
+
+The [contract declaration tests](contract-attribute-test.sh) check the
+syntax and placement of model identifiers. The source lock includes
+the declaration. The bootstrap does not certify a model fingerprint
+or discharge any obligation from the presence of an attribute.
+Checked examples cover selected signatures. A successful compile or
+test run alone does not establish the full package proof.
+
 ## Compile a single file
 
 ```sh
@@ -283,24 +491,89 @@ exit. A failed runtime check exits with 101.
 
 * `input.sh DIR module ...` frames a trusted root and explicitly listed
   modules and companions with `#file`, `#spec` and `#proof` markers.
-  Imports may refer to later modules or an earlier leaf module. Functions
-  with the same private name can coexist in different modules. Qualified
-  calls and `use name::item;` are supported.
-* The seed supports Boolean values, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`, `i32`, `i64`,
+  [Module dependencies](src/modules.mkt) can point in either direction in
+  the file list. The compiler rejects cycles across the implementation,
+  specification and proof sections. The graph holds up to 8,192 modules
+  and 65,535 cross-module references. Private functions with the same
+  name can coexist in different modules. Qualified calls and explicit
+  imports of public functions and constants are supported.
+  The [module tests](module-graph-test.sh) also cover nested `break`
+  statements and evaluation of scalar discards such as `let _ = f();`.
+  A [qualified table](qualified-table-test.sh) may hold bytes, unsigned
+  words or platform-sized indices. Record constants can name earlier
+  records and list fields in a different order. The
+  [field checks](field-totals-test.sh) reject missing or repeated fields
+  and check each intermediate unsigned sum or difference against its
+  declared width. [Companion imports](companion-import-test.sh) resolve
+  names in the calling module. A [qualified record type](qualified-header-test.sh)
+  and an imported name agree only if they name the same declaration.
+* [Local examples](local-example-test.sh) may follow a private function
+  in the same module. [Optional enum proposals](optional-enum-test.sh)
+  exercise payloads and fieldless variants. [Scalar option lemmas](option-lemma-test.sh)
+  require both arms. A [vector result](owned-arms-test.sh) can transfer
+  a fresh allocation through a match or propagate a fieldless enum
+  error with `?`. An early return disposes the preceding local owners.
+  The [byte sequence checks](byte-join-test.sh) compare concatenated
+  entry snapshots, byte views, fixed array model results and empty arrays.
+  They evaluate each argument once in source order, check the total length
+  before copying, and bound each chain to 128 parts including its base.
+  A [slice check](operand-test.sh) can compare a mutable word slice
+  against all of its entry values. A ghost copy of a local byte array
+  retains the earlier contents after assignment.
+  [Fixed parameter copies](loan-copy-test.sh) infer the element type
+  and extent of a borrowed array. The copy owns its storage. A dynamic
+  slice cannot supply an inferred fixed length.
+  [Entry projections](prior-member-test.sh) use the saved fields of a
+  parameter for `old(x.field)`. A nested match may inspect the tag of
+  a [linear result](linear-example-test.sh) without acquiring its value.
+* Examples can supply [optional scalars](optional-argument-test.sh),
+  [empty vectors](empty-proposal-test.sh) and [array model results](model-copy-test.sh).
+  A model call in an array proposal accepts closed literal arguments.
+  Every proposal gets a fresh copy before its updates run. An
+  [indexed model result](model-index-test.sh) is checked against the
+  returned array's extent. [Optional record models](optional-model-test.sh)
+  can return copyable records.
+* The seed supports Boolean values, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`,
+  [`i8` and `i16`](narrow-test.sh), `i32`, `i64`, [`i128`](signed-wide-test.sh),
   checked arithmetic and casts, bitwise operations, private numeric
-  constants, byte arrays, fixed `[u32; N]` and `[u64; N]` parameters and returns,
-  typed conditional initializers,
+  constants, byte arrays, fixed `[u16; N]`, `[u32; N]` and `[u64; N]` parameters and returns,
+  [private array aliases](alias-test.sh) and [named lengths](named-length-test.sh).
+  A length may use one unambiguous literal `usize` constant in the same
+  module. The compiler also supports typed conditional initializers,
   direct calls, loops, assertions, scalar and fixed byte-array options,
   fieldless enums, exhaustive matches, records and shared field borrows.
   The [Result tests](result-test.sh) cover `Ok` and `Err` construction,
   matching both arms in postconditions and propagating an error through
-  `let value = call(...)?;`. Success values can be scalar or unit. Error
-  values can be scalar or a fieldless enum. A change of error type fails.
+  `let value = call(...)?;`. Success values can be scalar, unit or a
+  Copy record. Errors may be scalar, fieldless enums or Copy records.
+  A change
+  of error type fails. The [record Result tests](record-result-test.sh)
+  exercise `is_ok`, `is_err`, contracts over mutated slices and all 40
+  examples in `uuid`. The [observer tests](measure-test.sh) check
+  `unwrap_spec` and `err_spec` on guarded variants and mixed-width loop
+  measures. On a loop back edge or recursive model call the new integer
+  must be strictly below its nonnegative predecessor. A final negative
+  value is legal. A reached observation of the wrong variant traps. The
+  [subslice tests](extent-test.sh) permit a final `a.len()` endpoint
+  on the same borrowed array while rejecting a second use in the call.
   The [numeric tests](number-test.sh) cover octal literals, separators,
-  malformed digits and overflow. Use a `u128` suffix on literals above
-  `u64::MAX`. The [wide tests](wide-test.sh) cover high-bit comparisons,
-  checked and wrapping operators and narrowing. Specification `int` remains
-  signed and bounded to 128 bits. A conversion outside this range fails.
+  malformed digits and overflow. Expressions can infer `u128` for unsuffixed
+  literals above `u64::MAX`. Array lengths still require `usize` values. The [wide tests](wide-test.sh) cover high-bit comparisons,
+  checked and wrapping operators and narrowing. [Specification integers](model-integer-test.sh)
+  grow beyond 128 bits using the [Makoto magnitude library](runtime/magnitude.mkt).
+  The compiler translates this module before user code, with separate
+  symbols. Larger values use immutable arrays of 32-bit words. A predicate
+  releases its temporary arrays after the final Boolean is computed.
+  Allocation failure traps. The [magnitude tests](magnitude-test.sh)
+  reproduce the embedded module using [its source printer](runtime/source.mkt)
+  and check decimal and hexadecimal constants, carries, signed Euclidean
+  division and conversion back to machine integers. Checked narrowing
+  verifies both bounds before conversion. The [scalar match tests](match-test.sh)
+  check literal values across radices, signed minima and exhaustive
+  Boolean, byte and 16-bit cases. Wider integers need a final wildcard.
+  The [ownership tests](owner-test.sh) cover final transfers of an owned
+  field. The [model tests](model-chain-test.sh) check private predicates,
+  imported calls, cycles, nested lemma assertions and byte transitions.
   Selected word operations also
   support explicit wrapping. The [string tests](literal-test.sh) exercise
   hexadecimal and NUL escapes, raw UTF-8, 65,535 decoded bytes and every
@@ -312,11 +585,14 @@ exit. A failed runtime check exits with 101.
   for proof blocks, lemma calls and assertions.
   The [codec](codec-test.sh) and [division](divrem-test.sh) tests exercise
   fixed byte-array returns, model sequences of up to 32 integers, checked
-  128-bit arithmetic for specification integers, Euclidean division in
+  sign and magnitude arithmetic for specification integers, Euclidean division in
   specifications and signed truncation in executable code. Running
   generated C requires compiler support for `__int128`. Direct recursive
   calls with a declared unsigned parameter as the [measure](decreases-test.sh)
-  check strict descent at runtime. Recursion depth is bounded at 1,024.
+  check strict descent at runtime. A [recursive budget](budget-test.sh)
+  may also subtract an unsigned counter from a scalar or an unsigned field
+  of a by-value parameter. Underflow or failure to decrease traps.
+  Recursive models check a depth limit of 1,024.
   Compile generated C with `-DMAKOTO_TEST` to run its `#[test]` functions
   in declaration order when present. Test functions must take no arguments
   and return no value. They cannot have preconditions.
@@ -327,8 +603,23 @@ exit. A failed runtime check exits with 101.
   comparisons, entry snapshots and bounded universal predicates.
 * Buffer support includes byte slices, fixed arrays, selected mutable
   loans, exclusive scalar parameters, word slices and `Vec<u8>` with
-  fallible reservation, capacity queries and owned returns. Effects
-  include `io`, `alloc`, `env` and `fs`. The host provides argument access
+  fallible reservation, capacity queries and owned returns. The
+  [signed vector tests](signed-vector-test.sh) cover `Vec<i64>` fields,
+  indexing, removal and exclusive loans. They check that the compiler
+  keeps signed values separate from `Vec<u64>` and `Vec<usize>` even
+  when the target stores them in the same number of bytes.
+  [Optional vectors](slot-option-test.sh) can return a freshly allocated
+  buffer or signal allocation failure. A local match transfers that
+  buffer once. The [connection pool test](maintainer/README.md#reqwest-pool)
+  uses all three element types in the original Reqwest record.
+  The [collections client](collections-client-test.sh) builds and runs
+  the standard library's owned string table in both modes.
+  The [Tokio module tests](maintainer/README.md#tokio-module-tests)
+  cover selected channels, semaphores and task management. Effects
+  include `io`, `alloc`, `env`, `fs`, `time`, `net`, `thread` and `rand`. The [services
+  tests](services-test.sh) exercise the system entropy source, monotonic
+  and wall clocks, deadline sleeps, anonymous temporary files and unlink.
+  The host provides argument access
   and handles for files and directories. Mode 0 opens for reading, mode 1
   exclusively creates files with permissions limited to 0600, and mode 2
   opens a directory. The [host tests](directory-test.sh) exercise directory
@@ -339,6 +630,12 @@ exit. A failed runtime check exits with 101.
   slices, nested conditional Option values and rejection of missing
   effects in 0.2 and unframed input. `os_wipe` uses volatile stores
   over the supplied mutable byte range. Paths must fit in 4,095 bytes.
+* The [socket bindings](maintainer/README.md#local-transport-tests) cover
+  TCP listeners, accepted streams and verified TLS 1.3 connections.
+  The compiler emits OpenSSL bindings only when the program references
+  TLS primitives. Such a program needs OpenSSL headers at build time
+  and links with `-lssl -lcrypto`. The bootstrap tools themselves do
+  not require OpenSSL.
 * Inputs are bounded at 16 MiB. Delimiter, expression and block depth are
   bounded at 128. Calls have at most 256 arguments. Sufficient stack and
   successful host I/O remain environmental assumptions.
@@ -365,7 +662,11 @@ The [CTR proof check](ctr-test.sh) independently regenerates and establishes
 26 safety statements and rejects a changed shift even with matching pins.
 The [AEAD check](aead-test.sh) derives and establishes 54 statements for
 record lengths, options, buffer operations and examples. The [UTF-8 test](utf8-test.sh)
-runs `simdutf8` on every one- and two-byte input. The [word array test](word-array-test.sh)
+runs `simdutf8` on every one- and two-byte input. The [16-bit array tests](halfword-test.sh)
+run five AES and two module lattice tests and their original drivers,
+including all 16 packing widths, in both modes. They also cover checked
+shift assignments with `u32` counts and indexed match assignment.
+The [word array test](word-array-test.sh)
 runs `chacha20` and checks fixed-width borrows and copies. The
 [record array tests](aggregate-test.sh) run `sha1` and `sm3` and check
 snapshots, assignment, field loans and non-Copy restrictions. The
@@ -376,10 +677,94 @@ The [nested record tests](nested-test.sh) exercise qualified record names,
 field projections, mutable borrows and streaming updates in `blake2`,
 `ghash` and `chacha20poly1305`. The conformance runners for
 `chacha20poly1305` and `argon2` also run in both modes.
+The [nested array tests](deep-test.sh) exercise the original `blst` and
+`iroha_pasta` dependencies, optional fixed arrays and by-value branch
+results. The [transition tests](transition-test.sh) bind each proposed
+output separately. They check preconditions and save the input state
+before evaluating postconditions over all the proposed outputs together.
+Mutable slices retain their original length. A vector literal uses its
+element count as capacity. This includes scalar and Result examples
+using the earlier equality syntax. The [vector suite](maintainer/vectors.sh)
+runs additional Makoto conformance checks against pinned dependencies.
+Run `sh selfhost/maintainer/vectors.sh "$CATALOG"` from the repository.
 The [projection tests](projections-test.sh) cover `blake3`, `sha3`,
-`ed25519`, `bech32` and `percent_encoding`. The `itoa` tests cover ordinary
-execution. Its checked decimal model can still exceed signed 128 bits.
+`ed25519`, `bech32` and `percent_encoding`. The `itoa` tests compare all
+364 formatter rows across both modes, including signed and unsigned extrema.
+The [lock inventory](maintainer/README.md) checks all 113 library roots.
+It keeps the seven compatibility experiments in their own directories.
+The [array model tests](model-array-test.sh) compile the unmodified
+`sha2` package, including array-valued specification functions and
+snapshots of old array contents. Checked builds run the example contracts
+and exercise wraparound, length and postcondition controls.
+The [field array tests](field-array-test.sh) exercise index, Boolean
+and signed arrays in records, loans into disjoint fields and imported
+models and constants. [Ciborium](ciborium-test.sh) checks every proposed
+result in its 41 examples. The [slot tests](slot-test.sh) exercise
+`Vec<usize>`, mutable scalar `u128` loans, type errors and range traps.
+The [removal checks](removal-test.sh) exercise `vec_remove` for byte
+and index vectors, `slice_swap` on mutable slices and checked Result
+projections. They include eleven runtime traps and 26 source refusals.
+The linked [HTTP/2 checks](h2-test.sh) cover 95 examples and executable
+frame and HPACK cases. The [body scanner checks](body-close-test.sh)
+compare balanced body spans with token-by-token scans of the compiler.
+The [additional conformance runners](maintainer/README.md)
+exercise the original packages and a separate PBKDF2 compatibility fixture.
 Full production source releases for the libraries remain open.
+
+The [transition tests](transitions-test.sh) check scalar reference
+updates and scope across example contracts. The [pattern tests](pattern-test.sh)
+cover optional model inputs, enum results, dependent bounded existence
+and byte prefixes. [Operand tests](operand-test.sh) exercise immutable
+ghost snapshots of mutable bytes, scoped match captures, byte field
+subranges and qualified model constructors. Checked and wrapping casts
+through `i8` and `i16` are supported as intermediate conversions. These
+widths are not general-purpose storage types in this compiler.
+
+Use [the linked runner](maintainer/linked.sh) with the pinned exports
+to exercise [Norito](norito-test.sh) and [JSON](serde-json-test.sh).
+The Norito test checks the original source lock, 31 test calls in each
+mode and the presence of all 172 checked example predicates across
+Norito, SHA-2 and SIMD UTF-8. These counts describe executable checks.
+The [pair tests](pair-test.sh) cover two-element tuples of scalar or
+copyable nominal values, projections, optional results, and closed
+examples. Run `BIN=target/selfhost sh selfhost/maintainer/uint.sh` from
+the checkout to compile the locked `std/uint` package in both modes.
+It runs 73 checked examples and changes a proposed sum to test refusal.
+The [record index checks](record-index-test.sh) exercise aliases and
+name resolution across modules with identically named records.
+
+The [big integer tests](bigint-test.sh) check `BigInt` and `BigUint`
+literals, signed division, bitwise operations, arithmetic right shift
+and checked conversions. The [runtime](runtime/magnitude.mkt) performs
+limb arithmetic in Makoto. Generated C allocates buffers and retains
+large immutable values until the enclosing predicate ends or the
+process exits. This can use considerable memory in long computations.
+For the locked `std/bigint` package run
+`BIN=target/selfhost sh selfhost/maintainer/bigint.sh` in the checkout.
+This includes decimal parsing and formatting, all 15 original examples
+and a changed digit that must fail. General big integer constants and
+patterns remain outside this subset.
+
+The [Iroha tests](maintainer/iroha-records-test.sh) use the original
+exported sources, including imported constants, array fields, borrowed
+byte literals, and owner returns. From the checkout run the following
+commands with a pinned catalog.
+
+```sh
+out=target/selfhost
+sh selfhost/maintainer/iroha-records-test.sh "$out/makoto-package" "$out/makoto-checked" "$CATALOG"
+```
+
+The [base32 tests](base32-test.sh) exercise the original data encoding
+package, including all single-byte round trips. [Payload tests](payload-test.sh)
+cover scalar arguments of Copy enum variants. [Tuple variant tests](tuple-enum-test.sh)
+check qualified constructors and matches with multiple scalar fields.
+The packed layout reserves eight bits for the tag and at most 120 bits
+for the payload. [Forward declarations](forward-test.sh)
+support record fields whose type is defined later in the module.
+[Snapshot tests](snapshot-test.sh) exercise file identity and checked
+file access. [Loop controls](loop-clauses-test.sh) check conditional
+invariants and measures through `continue` and `break`.
 
 The tests run the unchanged Kagemusha CRC-64 and refusal modules, the
 CRC-32 module from `flate2`, Unicode tables from `serde_urlencoded`, HTTP
@@ -398,6 +783,63 @@ failed snapshot allocation traps. Runtime checks use machine arithmetic.
 The separate source verifier covers only the subset described above.
 
 ## Audit an existing release
+
+The [HTTP/1 checks](http1-head-test.sh) use
+`makoto-qualified-statements/6` with an explicit module boundary.
+The pin authenticates the entire HTTP/1 source input. Obligations are
+regenerated and checked only through the named module. Run
+`makoto-derive inventory-through INPUT h1_bytes` for the first 46, or
+use `h1_head` for the first 208, including those 46. The other 2,624
+package statements remain outside the latter check. The bootstrap runs
+both scopes, including edited-source and import controls.
+
+Under `makoto-qualified-statements/7`, the [request check](http1-request-test.sh)
+uses `inventory-linked INPUT h1_request` through the request module.
+The [response check](http1-response-test.sh) uses
+`inventory-imports INPUT h1_response` for the response and its imports.
+They authenticate 364 and 355 statements with 208 in common, covering
+511 distinct statements. Revision 8 adds the [chunked](http1-chunked-test.sh)
+and [target](http1-target-test.sh) scopes. Use `inventory-ranges INPUT`
+with `h1_chunked` or `h1_target` for 359 or 308 statements, each
+including 46 shared byte obligations. Together these checks cover 1,086
+distinct statements. Revision 9 adds [fields](http1-fields-test.sh) and
+[framing](http1-framing-test.sh). Use `inventory-models INPUT` with
+`h1_fields` or `h1_framing` for 463 or 638 statements. Across all
+scopes this covers 1,678 distinct statements. Revision 10 checks those
+same statements in [package order](http1-ordered-test.sh). Use
+`inventory-ordered INPUT h1_target` to reproduce the first eight modules
+as one stream. Revision 11 adds [the writer](http1-writer-test.sh).
+Its import closure has 1,299 statements, including 661 new ones. The
+first nine modules contain 2,339 distinct statements. Revision 12
+covers all 2,832 via [the package test](http1-package-test.sh), including
+493 CORS statements. Use `inventory-library INPUT h1_cors` to reproduce
+the complete ordered stream.
+
+The [SM4 safety check](sm4-proof-test.sh) uses
+`makoto-qualified-statements/4` for 88 statements involving word arrays,
+bounds, shifts and termination. The [POLYVAL safety check](polyval-proof-test.sh)
+uses `makoto-qualified-statements/5` for 52 statements including field
+updates and range preservation. Use `inventory-words` and
+`inventory-mutable` respectively to inspect the generated statements.
+Each test checks both pinned digests and rejects edits with independently
+recomputed digests. These checks cover the declared safety contracts.
+They make no claims about cryptographic security.
+
+The [serialization proof check](ed25519-proof-test.sh) uses the
+`makoto-qualified-statements/3` pin with the matching 0.1 package lock.
+It verifies the 81 source statements for `ed25519` byte serialization.
+The [buffer checker](tools/buffers.mkt) handles guarded updates and
+elementwise equalities under the original slice bound. This scope
+excludes signature verification and cryptographic properties.
+
+The [IP address proof check](ipaddr-proof-test.sh) regenerates 673
+statements from the library, its contracts and its proof companion.
+The `makoto-qualified-statements/2` pin enables [aggregate reasoning](tools/algebra.mkt)
+and [integer elimination](tools/integers.mkt). It uses the source statement
+to build inequalities and combines them with nonnegative weights. Overflow
+or an exhausted bound cannot establish the claim. The checker still needs
+a trusted inventory pin and the checked source declarations. Earlier
+`/1` pins do not opt into the additional proof rules.
 
 The [language tag proof check](language-proof-test.sh) regenerates all 399
 statements from the unchanged library and establishes them in Makoto.
@@ -419,6 +861,7 @@ Unsupported shapes and exhausted limits can leave obligations open.
 Run the checks in the kit with
 
     out=target/selfhost
+    sh selfhost/ipaddr-proof-test.sh "$out/makoto-derive" "$out/makoto-package" libraries/ipaddr
     sh selfhost/language-proof-test.sh "$out/makoto-derive" "$out/makoto-package" libraries/language_tags
     sh selfhost/quantified-test.sh "$out/makoto-seed"
 
@@ -479,7 +922,576 @@ definition set. The proof concerns those source statements. The generated
 machine code and the semantics of each production witness selector remain
 separate qualification tasks.
 
-To replay supported witness families as well, use
+The statement generator checks private example targets in the defining
+module. A missing or ambiguous target fails inventory generation. The
+[large input tests](derive-test.sh) enforce 16 MiB for statement scratch
+space, 32 MiB for a function, 64 MiB for complete statement groups in
+one module and 128 MiB for the archive. If a function exhausts its
+buffer, a successful sibling cannot cause a partial archive to be
+published. The unpinned inventory still requires a separate completeness
+check against the release.
+
+To verify a complete flat source package and every supplied native
+witness, run
+
+```sh
+"$out/makoto-derive" replay-complete-v1 "$ofuda" "$ofuda_id_hex" "$artifact" "$evidence_dir" "$package"
+```
+
+Supply the 64 lowercase hexadecimal digits of the expected Ofuda ID
+from a trusted release record. The verifier authenticates the source
+inventory, checks each file again while assembling the compiler input
+and regenerates the ordered statements from those bytes. It requires
+a fresh proof of each statement and replays the stored evidence
+separately. An unsupported body, an unhandled translation or an
+unreplayed envelope makes the command fail. This mode checks the
+artifact digest in the receipt. Rebuilding the executable is a separate
+operation.
+
+The additional [receipt rules](tools/receipts.mkt) cover selected
+tree introductions, mixed components, fixed slice lengths, relational
+and contextual reads, prepared arithmetic classes and computed list
+reads. A read following an update uses the write only when its
+index and bounds permit the hit. For a pruned graph, the supplied
+ordinals select unresolved branches in depth-first order. Each cut
+retains the rows reached so far and requires the kernel to refute
+that prefix. The checker rejects unused ordinals. The earlier
+`replay` modes report how many envelopes they only decoded.
+
+The [complete replay test](complete-replay-test.sh) checks a 14-goal
+release. It also supplies a valid alternative final receipt using a
+sparse witness. Version 1 must refuse that unsupported rule without
+publishing a partial result. Version 2 derives sparse matrices with a
+14-premise limit and a separate work budget. Version 3 adds grounded
+and direct case splits, bounded comparisons, sliced sums, two-part
+control measures and nested splits on disjunctive premises. It
+regenerates each arm from the original statement in traversal order.
+Versions 4 through 6 extend the supported byte observations, implication
+trees, closed scalar expressions, sliced sums and disjunctions. Version 7
+reconstructs all arithmetic class branches for each Boolean case before
+checking its weights. Version 8 evaluates lengths and indexed reads
+of repeated unsigned literals in closed formulas. It checks bounds
+before using the repeated value. All complete modes require zero envelopes left at
+decoding. Use the matching version to reproduce an older check.
+
+```sh
+"$out/makoto-derive" replay-complete-v8 "$ofuda" "$ofuda_id_hex" "$artifact" "$evidence_dir" "$package"
+sh selfhost/sparse-replay-test.sh "$out/makoto-derive" "$out/makoto-seed"
+sh selfhost/control-components-test.sh "$out/makoto-seed"
+sh selfhost/nested-premises-test.sh "$out/makoto-seed"
+```
+
+### Generate fresh native witnesses
+
+The [Makoto witness producer](tools/reissue.mkt) takes a base identity
+and the ordered statement bytes. It derives each goal digest and graph
+itself. For this example the base is the one recorded in the frozen
+fixture's Ofuda.
+
+```sh
+work=$(mktemp -d)
+fixture=selfhost/maintainer/complete-replay
+base=sha256:1504b469996ef17da8b1b4611641ceb529a0da62621d4861e31f39dde8cfd6ee
+"$out/makoto-package" source "$fixture/package" > "$work/input"
+"$out/makoto-derive" inventory-full "$work/input" > "$work/claims"
+"$out/makoto-reissue" coverage "$base" "$work/claims"
+"$out/makoto-reissue" produce "$base" "$work/claims" > "$work/witnesses"
+"$out/makoto-reissue" verify "$base" "$work/claims" "$work/witnesses"
+pin=d61e85f6fc11764942bc83440f9dcbd68194d022900e07de67b14b6e5f91c565
+gzip -dc "$fixture/artifact.gz" > "$work/artifact"
+"$out/makoto-reissue" repack "$fixture/release.ofuda" "$pin" "$work/claims" \
+    "$work/witnesses" "$work/artifact" "$work/evidence" > "$work/new.ofuda"
+fresh=4d5549fc3196ef30629c2ab43f81b41d2564471477ba2953ab3a525631f796f1
+"$out/makoto-derive" replay-complete-v3 "$work/new.ofuda" "$fresh" \
+    "$work/artifact" "$work/evidence" "$fixture/package"
+sh selfhost/complete-replay-test.sh "$out/makoto-derive" "$out/makoto-package" "$out/makoto-reissue"
+```
+
+The producer checks the serialized candidates before writing any
+output. Verification reads one JSON object per line in statement order
+and never searches for replacement weights. It prints the verified
+count on success. The `coverage` command reports every missing ID
+on standard error and exits unsuccessfully if any proof remains open.
+The search can try focused, sparse, sliced, prepared, component, case,
+tree and pruned witnesses. Each proposal must pass the same receipt
+checker as complete replay. A successful search still needs independent
+verification against the release's recorded toolchain.
+
+The statement archive can contain up to 128 MiB with empty package
+definitions. The evidence stream, artifact and Ofuda each have a
+16 MiB limit. The `repack` command checks the input Ofuda pin, binary
+digest, ordered goals, identifiers and evidence. It replaces only the
+evidence digests, creates a new evidence directory and reads the
+written objects back before emitting the new Ofuda. Choose a fresh
+directory for each attempt. A failed write can leave an incomplete
+directory. The command takes the remaining release metadata from the
+authenticated original. Use complete replay with a trusted new pin to
+check the source package.
+
+### Issue proofs from a pinned source package
+
+These commands take a source package and an independently authenticated
+[source pin](maintainer/complete-replay/source.binary). They need no
+previous Ofuda, artifact or evidence. The pin commits to the source log,
+compiler input, ordered statements, rendering profile and count. The
+issuer derives a separate base from that pin. A source change invalidates
+the evidence even when the statements stay the same.
+
+```sh
+work=$(mktemp -d)
+fixture=selfhost/maintainer/complete-replay
+pkg=$fixture/package
+pin=$fixture/source.binary
+"$out/makoto-package" source "$pkg" > "$work/input"
+"$out/makoto-derive" inventory-full "$work/input" > "$work/claims"
+"$out/makoto-reissue" issue-v1 "$pin" "$work/claims" > "$work/evidence"
+"$out/makoto-derive" source-evidence-v1 "$pkg" "$pin" "$work/evidence" --build > "$work/emitted.c"
+"$out/makoto-package" build "$pkg" > "$work/plain.c"
+cmp "$work/emitted.c" "$work/plain.c"
+sh selfhost/source-evidence-test.sh "$out/makoto-derive" "$out/makoto-package" "$out/makoto-reissue"
+```
+
+The verifier resolves the source itself, regenerates the statements
+and independently proves each one. It also checks every serialized
+receipt in order. A missing or invalid receipt fails verification even
+if the verifier found its own proof. Omit `--build` to verify only,
+or use `--build-checked` for the checked translation. Both builds
+use the same compiler input that passed verification. The 128 MiB
+statement limit, 16 MiB evidence limit and empty definitions restriction
+apply here too. The evidence covers the source obligations. Distribution
+of the trusted pin and qualification of the native toolchain remain
+separate steps.
+
+### Build and verify a local executable
+
+[The release wrapper](source-release.sh) packages a native executable
+and its serialized source proofs. The caller supplies the source and
+pin separately. Keep those inputs and the output parent directory
+under your control and stable throughout each command.
+
+```sh
+export BIN="$PWD/target/selfhost"
+work=$(mktemp -d)
+fixture=selfhost/maintainer/complete-replay
+sh selfhost/source-release.sh build "$fixture/package" "$fixture/source.binary" "$work/example"
+sh selfhost/source-release.sh verify "$fixture/package" "$fixture/source.binary" "$work/example"
+sh selfhost/source-release-test.sh "$BIN"
+```
+
+The bundle has two files, `source.proof` and `program`. Verification
+needs only the package driver and verifier. It regenerates the
+statements, checks each proof and compares the verified C with a
+separate locked translation. It then compiles the C and compares the
+executable bytes without running the supplied program. The bundle
+is unsigned. It carries no specification approval or production
+Ofuda. The source translator, verifier, C compiler and host remain
+trusted.
+
+Use `--checked` on both commands to check the companion contracts
+during translation. For reproducible executables, use the same target,
+compiler, linker, options and output basename. On macOS the output
+basename affects the ad hoc signature. Specify it with
+`--link-name NAME` after `--checked` when applicable. The default is
+`program`.
+
+The compiler source is in `selfhost`. Recreate the package driver
+sources with `sh selfhost/tools.sh "$BIN/makoto-seed" "$work" selfhost --prepare-package`.
+This copies the bootstrap sources into `$work/tool-build/package`
+without invoking the seed. Their pins are `source-pinned/compiler.binary`
+and `source-pinned/package.binary`. Local builds and independent
+verification of both bundles have reproduced the bootstrap executables.
+
+### Issue proofs in groups
+
+The [grouped format](source-groups-test.sh) lets the verifier process
+one group of statements at a time. It takes two authenticated inputs.
+The source lock binds resolution and the inventory pin commits to the
+compiler input, the ordered groups and the obligation count. The
+fixture below has an initial definitions group, two function groups
+and an examples group.
+
+```sh
+export BIN="$PWD/target/selfhost"
+work=$(mktemp -d)
+fixture=selfhost/maintainer/complete-replay
+"$BIN/makoto-package" lock "$fixture/package" > "$work/lock"
+for action in build verify; do
+    sh selfhost/source-release.sh "$action" "$fixture/package" \
+        "$fixture/source.stream" "$work/bundle" --groups "$work/lock"
+done
+```
+
+For a release, obtain both pins independently. The fixture makes its
+lock locally to illustrate the interface. To separate issuance from
+verification, run the following commands with a new claims file.
+
+```sh
+"$BIN/makoto-derive" export-groups-v1 "$pkg" "$lock" "$pin" "$work/claims"
+"$BIN/makoto-reissue" issue-groups-v1 "$lock" "$pin" "$work/claims" > "$work/proofs"
+"$BIN/makoto-derive" verify-groups-v1 "$pkg" "$lock" "$pin" "$work/proofs" --build > "$work/verified.c"
+```
+
+To check the claims file against an independent Ukehi identity export,
+run the [group comparison](../docs/native-proof-tasks.md#byte-comparison-of-grouped-statements-on-2026-12-29).
+The Makoto reader reports the first differing procedure, checks the
+entire final example group and rejects trailing bytes.
+
+Each frame starts with its canonical decimal byte length and LF.
+The issuer accepts up to 64 MiB per statement group and produces up
+to 16 MiB of evidence per group and 128 MiB in total. The checker
+regenerates each group, verifies each receipt and requires exact
+end of input before emitting any translation.
+
+The grouped issuer tries a bounded refutation when its usual producers
+leave a goal open. Add `--trace-first` to `issue-groups-v1` to try the
+refutation first. The same option follows `--groups SOURCE_LOCK` when
+building a bundle. The verifier accepts either order without an option.
+Each `makoto-source-refutation/1` receipt records the round count and
+split term at each node. The checker must reconstruct the same split
+and close both children, or establish a contradiction at a leaf.
+It rejects partial trees, extra steps and exhausted bounds.
+
+### Pin a grouped release
+
+Two valid proof streams for the same source can produce the same
+program. To identify the exact release, add `--identity` after the
+group options and before `--checked` or `--link-name`. Building
+prints a single `sha256:` ID after publication. For verification
+pass the expected ID from a trusted record outside the bundle. For
+example, in the fixture above, set `pkg=$fixture/package`,
+`lock=$work/lock` and `pin=$fixture/source.stream`.
+
+```sh
+id=$(sh selfhost/source-release.sh build "$pkg" "$pin" "$work/identified" --groups "$lock" --identity)
+sh selfhost/source-release.sh verify "$pkg" "$pin" "$work/identified" --groups "$lock" --identity "$id"
+sh selfhost/grouped-identity-test.sh "$BIN"
+```
+
+The [Makoto identity helper](tools/release_id.mkt) hashes the
+`makoto-grouped-release/1` record. Its LF-terminated fields in
+order are the header, translation mode, digest of the link basename,
+source lock digest, inventory digest, serialized proof digest,
+verified C digest and executable digest. It reads one file at a time.
+The limits are 128 MiB for proofs and 192 MiB each for C and the
+executable. The [independent reference](grouped-identity-test.sh)
+shows the exact encoding and reproduces the helper itself from
+246 freshly issued, independently checked source proofs.
+
+The ID covers bytes, including the chosen proof stream. It supplies
+no signature, proof of toolchain provenance or production Ofuda.
+Verification always resolves the source, checks the caller's source
+and inventory pins, replays the proofs and compares the rebuilt
+executable before checking the ID.
+
+### Replay library evidence
+
+The [library verifier](source-library-evidence-test.sh) works on
+original 0.1 manifests with an authenticated source archive. For
+example, the pinned Adler-32 package has 69 statements.
+
+```sh
+pkg=selfhost/source-pinned/adler2
+pin=$pkg.pin
+work=$(mktemp -d)
+"$BIN/makoto-derive" library-inventory-v1 "$pkg" "$pin" > "$work/claims"
+"$BIN/makoto-reissue" issue-library-v1 "$pin" "$work/claims" > "$work/proofs"
+"$BIN/makoto-derive" source-library-evidence-v1 "$pkg" "$pin" "$work/proofs"
+sh selfhost/source-adler-evidence-test.sh "$BIN/makoto-derive" "$BIN/makoto-package" "$BIN/makoto-reissue"
+```
+
+The verifier also accepts `--build` and `--build-checked`. Both require
+the archive proof and every serialized receipt. The library-only
+`makoto-linear/4-library-closed/1` profile checks closed arithmetic
+and bounded byte repetitions. Its receipts cannot be used for a
+binary package. Versions 1 and 2 of the archive reader also support
+bitwise bounds, byte arrays and records with two integer fields and
+zero defaults. A record receipt binds the original definition block
+and claim as well as a nested arithmetic proof of the projection.
+
+To create a local unsigned library bundle, supply the authenticated
+source pin separately for both commands. For example, run
+
+```sh
+pkg=selfhost/source-pinned/crc32fast
+work=$(mktemp -d)
+for action in build verify; do
+    sh selfhost/source-release.sh "$action" "$pkg" "$pkg.pin" "$work/lib" --library
+done
+```
+
+The two files are `source.proof` and `library.c`. Verification replays
+the proofs against source, independently rebuilds under the lock and
+compares both translations with the supplied file. It never compiles
+supplied C. Pass `--checked` on both invocations for runtime checks.
+Other archive profiles have separate coverage and may lack issuers.
+
+For ArrayVec the version 11 pin enables record projections, ground
+claims, storage ranges and traces. The [ArrayVec regression](source-arrayvec-evidence-test.sh)
+rebinds the source and evidence after changing the kept length.
+
+### Replay a library by proof procedure
+
+An archive with declarations can also use `--library --selections`.
+The procedure number tells the verifier which rule to try. The
+verifier recreates the original declarations and claim, checks
+their identities and runs that rule. No stored success bit is used.
+
+```sh
+export BIN="$PWD/target/selfhost"
+work=$(mktemp -d)
+pkg=selfhost/source-pinned/aead
+for action in build verify; do
+    sh selfhost/source-release.sh "$action" "$pkg" "$pkg.pin" "$work/aead" --library --selections
+done
+```
+
+The version 1 selection profile requires a nonempty declaration block.
+To exercise the complete pinned Norito library as well, run
+`sh selfhost/source-selection-test.sh "$BIN/makoto-derive" "$BIN/makoto-package" full`.
+
+For archive versions 2 through 71 use the same bundle commands.
+The Makoto verifier selects the route from the source pin. Run
+`makoto-derive selection-plan-v1 PIN` to inspect the route and
+source lock. The [routing test](source-selection-plan-test.sh)
+checks supported versions and malformed pins.
+For either archive or model pins, `selection-lock-v1 PIN` prints
+only the source lock. `issue-selected-v1 PACKAGE PIN` and
+`source-selected-v1 PACKAGE PIN RECEIPTS` choose the version
+from that pin. The latter takes an optional `--build` or
+`--build-checked`. The [dispatch test](source-selected-test.sh)
+compares the automatic and explicit commands.
+The [versioned regression](source-versioned-selections-test.sh)
+includes linked sources, empty declarations and crossed pins.
+`issue-selections-vN PACKAGE PIN` emits the ordered receipts.
+`source-selections-vN PACKAGE PIN RECEIPTS` checks them and accepts
+`--build` or `--build-checked` to translate the verified input.
+Use the exact version from the source pin in place of N.
+The [choice test](source-choice-evidence-test.sh) also exercises
+the separate arithmetic evidence format for Subtle.
+
+A model library uses the same bundle commands with its own model pin.
+The verifier checks the ordinary statement, the permitted change to
+the published statement and both identities. For a linked example
+use `selfhost/source-pinned/model-closure/norito` and
+`selfhost/source-pinned/norito-modern.pin`. Run
+`sh selfhost/source-model-selections-test.sh "$BIN/makoto-derive" "$BIN/makoto-package" full`
+to include this example. The [kit test](source-ports-test.sh) takes
+the independent kit checker and extracted kit directory. It also
+checks the exact open obligation IDs on partially supported packages.
+The [filesystem test](source-model-v3-test.sh) exercises the Tempfile
+library. Pass the derive and package executables followed by `full`
+to also compile and run its tests in both modes. See the
+[filesystem contract assumptions](source-pinned/FILES.md).
+Run the [word result test](source-model-v4-test.sh) with the same
+arguments to check Getrandom. Use `entropy` for its kit test.
+The [word contracts](source-pinned/WORDS.md) describe the boundary
+between verified decoding and the host random source.
+The [record test](source-model-v5-test.sh) covers the
+[independent locale implementation](source-pinned/LOCALE.md).
+The kit test loads this root from `locale/`. Pass `locale` to
+exercise both compilation modes or `partial` to check the open
+IDs for SHA-1, Httparse and Memchr in archive 16 and Bech32 in archive 18.
+Use `digest` for the complete SHA-1 replay in archive 17 and
+`linked` for the incomplete HMAC and Soranet PQ profiles. The
+[graph test](source-graph-test.sh) takes the derive and package
+executables. It uses two clients of a shared library and checks
+the resulting claims, locked translations and altered inputs.
+
+Use `tags` and `sizes` for complete replay of
+[Language Tags](source-pinned/TAGS.md) under model 7 and
+[Soranet PQ](source-pinned/SIZES.md) under model 8.
+The [width test](source-sizes-test.sh) takes the derive executable,
+package driver and extracted kit directory. It checks a three-library
+closure and rebinds the evidence to two false source variants.
+The [array test](source-nullary-test.sh) takes just the first two
+arguments and checks constant byte arrays and updates.
+
+The kit test accepts `segments` to build and verify SM3 under
+archive 19. The [array regression](source-segment-array-test.sh)
+takes the derive executable and checks the supporting statements
+and changed definitions. Pass `arrays` to the kit test to compare
+the open claims for ChaCha20, SM4, PBKDF2, HKDF, POLYVAL and
+GHASH against their archive 19 and 20 pins.
+
+The [field scope](source-archive-v21-test.sh) and
+[block scope](source-archive-v22-test.sh) tests take the derive
+and package executables. The [clause test](source-clauses-test.sh)
+uses the same arguments for model 9. Pass those two executables
+and the extracted kit directory to [the model 9 kit test](source-model-v9-test.sh)
+to check the linked candidate and the 56 open IP address claims.
+
+Use `aggregates` to issue, replay and build the POLYVAL and GHASH
+roots under archive 23. The [aggregate test](source-aggregate-test.sh)
+checks the proof methods and changed declarations. Use `scopes`
+to compare the remaining open claims for Iroha SCCP, AES and
+Percent Encoding. The [model 10 regression](source-observations-test.sh)
+takes the derive and package executables and the extracted kit.
+It checks the [additional observations](source-pinned/OBSERVATIONS.md)
+and refuses incomplete Module Lattice proofs.
+
+Use `paired` to check all HMAC statements under archive 24 and
+`limits` to compare the remaining Itoa, PBKDF2 and HKDF claims.
+The [paired-array regression](source-paired-array-test.sh) takes
+the derive executable. The [shift regression](source-shifts-test.sh)
+takes the derive and package executables and the kit. It checks
+the new width rule and the five open Module Lattice assertions.
+
+Use `kdf` for PBKDF2 and HKDF under archive 25. The
+[linked declaration test](source-linked-wide-test.sh) takes the
+derive executable. It exercises both size limits and the original
+and renamed statements. For bundles with ordinary evidence,
+`makoto-derive evidence-lock-v1 binary PIN` or
+`makoto-derive evidence-lock-v1 library PIN` validates the pin
+and prints its source lock without authorizing a build.
+
+Use `addresses`, `quarter` and `rounds` to verify IP address,
+ChaCha20 and SM4. The [record test](source-fields-test.sh) takes
+the derive executable, package driver and extracted kit. The
+[word updates](source-quarter-test.sh) and [packed round
+checks](source-packed-rounds-test.sh) take the derive executable.
+Use `projections` to compare the open claims on the earlier
+Curve25519 Dalek, Poly1305 and ChaCha20Poly1305 pins.
+
+Use `windows` for AES under archive 28, `cells` for Curve25519 Dalek
+under archive 29 and `digits` for Itoa under archive 30.
+The [window](source-window-contract-test.sh), [literal cell](source-literal-cell-test.sh),
+[digit](source-digit-contract-test.sh) and [rendering](source-render-contract-test.sh)
+tests take the derive executable. Pass the derive and package
+executables and the kit to the [conditional](source-forks-test.sh),
+[enumeration](source-choices-test.sh) and [constructor](source-faults-test.sh)
+tests. They check models 13 through 15 and the exact Hex obligations
+that remain open.
+
+Use `search` for Memchr under archive 31. The [search regression](source-seek-contract-test.sh)
+takes the derive executable. The [size regression](source-lengths-test.sh)
+takes the derive and package executables and the extracted kit.
+Use `makoto-derive export-archive-v1 PACKAGE PIN` to inspect the
+authenticated legacy inventory without issuing proofs. Run
+`sh selfhost/source-archive-export-test.sh "$d" "$verify_libraries" "$kit" 31`
+to compare all 40 legacy roots with the independent exports.
+
+Use `radix` for Bech32 under archive 32. The [encoding contract](source-radix-contract-test.sh)
+and [prefix invariant](source-prefix-frame-test.sh) tests take the
+derive executable. The [option lookup regression](source-refine-test.sh)
+takes the derive and package executables and the kit. It checks model 17
+and the 20 remaining Hex obligations.
+
+Use `limb` for Num Bigint, `octets` for both Dalek roots and `hex` for
+Hex. These suites compare both builds to the locked translations and
+check altered methods. The [legacy comparison](source-legacy-coverage-test.sh)
+takes the derive executable, library verifier, extracted kit and an
+archive version from 31 through 36. It checks every still-open ID in
+order. The [linked checks](source-lanes-test.sh) take the derive and
+package executables and the kit. Model 20 leaves 48 claims open in
+iroha_version. See the [proof task list](../docs/native-proof-tasks.md)
+for the archive and model tests and the remaining self-verification work.
+
+Archive 37 and 38 add nested record checks and byte-level digest
+recomputation for iroha_sccp. With the same frozen tools and library
+kit, run `sh selfhost/source-ports-test.sh "$verify_libraries" "$kit" profiles`
+with `BIN` set to the directory containing the tools. All 791 statements
+passed in both modes and a changed method stopped emission. This brings
+the cumulative total to 43 of 118 roots and 20,809 statements. The
+[proof task list](../docs/native-proof-tasks.md#library-replay-through-archive-38-and-model-20-on-2026-12-29)
+records the scope of the measurements and the current self-verification
+failure.
+
+Archive 39 and 40 extend percent_encoding replay to 674 of 781
+claims. Model 21 checks Result matches and leaves 33 open claims in
+iroha_version. The [reproduction commands](../docs/native-proof-tasks.md#library-replay-through-archive-40-and-model-21-on-2026-12-29)
+include the ordered comparison for all 40 legacy roots and the first
+remaining failure in the verifier's own proofs.
+
+Archives 41 through 43 check another 35 percent_encoding claims.
+Models 22 and 23 leave 16 open iroha_version obligations.
+The [test commands](../docs/native-proof-tasks.md#library-replay-through-archive-43-and-model-23-on-2026-12-29)
+cover range loops, option sizes, copied values and byte projections.
+
+Archives 44 through 46 cover ASCII membership, cursor bounds,
+writing and decoding. The [ordered comparison](../docs/native-proof-tasks.md#library-replay-through-archive-46-and-model-24-on-2026-12-29)
+leaves 30 open percent_encoding statements. Model 24 leaves seven
+iroha_version obligations open.
+
+Archive 48 completes all 781 percent_encoding claims in both
+compiler modes. The [compiler and library checks](../docs/native-proof-tasks.md#compiler-import-lookup-and-archive-48-on-2026-12-29)
+cover the updated compiler and package driver and the cumulative
+44 of 118 library roots with 21,590 statements.
+
+Model 25 completes all 3,170 iroha_version statements in both
+build modes. The [archive 50 checks](../docs/native-proof-tasks.md#linked-version-proofs-and-archive-50-on-2026-12-29)
+bring the cumulative count from individual runs to 45 of 118
+library roots and 24,760 statements. Use `versions` in
+`source-ports-test.sh` for the linked version package.
+
+The verifier accepts up to 4,096 functions including imports in a
+module. [Archive 53](../docs/native-proof-tasks.md#function-catalog-and-archive-53-on-2026-12-29)
+replays 20,601 of 21,246 legacy statements. Use
+`source-legacy-coverage-test.sh` with version 53 for the ordered
+open IDs and `body-walk-test.sh` to check the catalog limit.
+
+[Archive 55](../docs/native-proof-tasks.md#archive-55-and-bounded-observations-on-2026-12-29)
+replays 20,635 of 21,246 legacy statements, with 70 open in
+httparse. Use `source-textscan-test.sh` and `source-reply-test.sh`
+to exercise the new rules and their refusal cases.
+
+[Archive 71 and linked model 40](../docs/native-proof-tasks.md#archive-71-and-linked-model-40-on-2026-12-29)
+cover all five remaining legacy packages in their individual runs.
+Use `source-legacy-coverage-test.sh` with version 71 to check all 40
+roots against the ordered ID lists. The model 40 Torii test checks
+the exact 168 open statements in `source-pinned/torii-v40.open`.
+
+[Linked models through 52](../docs/native-proof-tasks.md#archive-71-and-linked-model-52-on-2026-12-29)
+include all 724 Ciborium statements. The [Ciborium test](source-addends-test.sh)
+compares both verified builds with the locked translations, then
+changes claims and premises and checks that the verifier rejects them.
+The [evaluation order test](body-order-test.sh) checks when to save a
+local before evaluating a call with a slice argument.
+
+[Linked models through 63](../docs/native-proof-tasks.md#archive-71-and-linked-model-63-on-2026-12-29)
+accounted for 98,166 source statements. The current verifier pin covers
+105,685 statements, including the additional model rules through version
+99 and the expanded receipt checker.
+The [Pairs test](source-pairs-test.sh) checks 12 nested return claims
+and a selected Torii contract. For the full Torii comparison, run
+`sh selfhost/source-torii-test.sh DERIVE DRIVER KIT` with the matching
+verifier, package driver and locked library kit. It checks the ordered
+open statements for models 40 and 56.
+
+For independent inspection, `makoto-derive export-model-v1 PACKAGE PIN`
+takes a final argument of `--ordinary` or `--published`. It verifies
+the source and both archive digests before printing the chosen
+statement stream, even when some proofs remain open.
+
+For the HTTP kit root, use `source-pinned/ports/http-v15.pin`.
+The previous `http.pin` retains 23 open claims. To reproduce the
+successful and incomplete cases, run the kit test with the final
+argument `http`, then with `open`. The [decimal example](source-decimal-test.sh)
+also runs without the kit. It takes the derive and package executables.
+
+### Prepare an inventory for review
+
+The Makoto driver locks the source closure. The verifier checks that
+lock, regenerates the declarations and goals, and writes a proposed
+pin only when every goal closes. For example, run
+
+```sh
+pkg=selfhost/source-pinned/aead
+"$BIN/makoto-package" lock "$pkg" > "$work/source.lock"
+"$BIN/makoto-derive" source-archive-candidate-v1 "$pkg" "$work/source.lock" > "$work/candidate"
+cmp "$pkg.pin" "$work/candidate"
+```
+
+Use `source-archive-candidate-vN` or `source-model-candidate-vN` with
+the exact version of the intended proof profile. For grouped sources
+use `source-groups-candidate-v1`. All three take the package and
+source lock. Authenticate the source and check the inventory against
+an independent reference before distributing a new pin. The
+[candidate regression](source-candidate-test.sh) covers stale input,
+malformed locks and a false source with a fresh lock.
+
+### Report partial witness coverage
+
+For the earlier mode that reports partial witness coverage, use
 
 ```sh
 "$out/makoto-derive" replay "$ofuda" "$ofuda_id_hex" "$artifact" "$evidence_dir" "$package"
@@ -505,6 +1517,73 @@ pruned cut lists, are decoded only.
 Their statements still need independent proofs. The release and source
 pins must be trusted, and this command does not rebuild the executable.
 
+On the same inputs, `replay-sliced` also checks [focused slices](sliced-focus-test.sh).
+The `replay-countdown` mode additionally checks [recursive arguments](countdown-test.sh).
+Each mode reconstructs the supported cases from the pinned source and
+reports the number of envelopes it could only decode.
+Use `replay-tree` for the additional tree cases and `replay-abstract`
+to include [observation data](observed-data-test.sh). The
+`replay-focused` mode also checks [multi-row witnesses](focused-data-test.sh)
+against the reconstructed columns and row order. Use `replay-context`
+with the same arguments to additionally replay [unprepared contextual
+and focused singleton witnesses](context-data-test.sh). The checker
+reconstructs the signed cells from the regenerated statement before
+applying the supplied multipliers. A standalone sparse envelope can be
+decoded independently of its enclosing certificate. Its selection is
+still outside this replay mode. An exhausted bound or
+unrecognized case cannot establish a new proof.
+
+The optional `replay-grounded` and `replay-cases` commands accept
+the same arguments as `replay-context`. They add checks for grounded
+arithmetic components and [Boolean case splits](cases-test.sh).
+The [archive tests](archive-test.sh) exercise a 128 MiB aggregate limit.
+The limit for individual source files remains 16 MiB.
+
+The [Norito statement generator](tools/legacy.mkt) reads a locked 0.1
+package and emits a NUL-framed archive of IDs and statements. From the
+checkout run the following commands to reproduce all 2,804 statements
+from the included source closure. The test compares every byte and
+checks modified sources and locks. A matching archive establishes
+statement identity. Proof replay requires a separate check.
+
+```sh
+out=target/selfhost
+sh selfhost/norito-definitions-test.sh "$out/makoto-models" "$out/makoto-package"
+"$out/makoto-models" selfhost/norito-pinned/norito selfhost/norito.sources archive > "$out/norito.statements"
+```
+
+To establish the pinned Norito statements directly from source, run
+
+~~~sh
+out=target/selfhost
+"$out/makoto-derive" source-archive-v1 selfhost/norito-pinned/norito selfhost/norito-pinned/source.archive
+~~~
+
+This command uses the [same generator](tools/renderer.mkt) as
+`makoto-models`. It resolves the 0.1 package and dependencies once,
+checks the source hash and reconstructs the ordered definitions and
+statements in memory. A [trusted pin](norito-pinned/source.archive)
+also fixes the archive hash, the count of 2,804 statements and
+`archive-coverage-v151`. Every statement must pass. Changes to a
+dependency, the pin format, the count or the regenerated bytes stop
+the check before a proof result is printed. Exit 3 reports open
+statements. Exit 1 records a refusal and exit 2 indicates incorrect
+arguments.
+
+The source translation and proof rules remain trusted. The check
+establishes these regenerated statements under those rules. Checking
+a signed release, its serialized certificates or its machine code
+requires separate checks.
+
+The [library pins](source-pinned/README.md) exercise the same check
+on six packages with 1,193 statements. Four packages use the current
+source manifest. The SHA-2 and CTR examples use the separately reviewed
+export revisions. To test these packages and the mutation controls, run
+
+```sh
+sh selfhost/source-library-test.sh target/selfhost/makoto-derive
+```
+
 For an archive with a statement inventory, the following check establishes
 all the supplied statements without requiring a graph export.
 
@@ -520,7 +1599,7 @@ It supports the empty package definition set used by this bootstrap.
 `makoto-claims extract < syntax.json > statements.bin` converts the
 production observer's syntax stream. Each decoded statement is limited
 to 262,143 bytes, each ID to 65,535 bytes and the complete output to
-64 MiB. The reader accepts up to 1,024 outer binders and 1,024 hypotheses
+128 MiB. The reader accepts up to 1,024 outer binders and 1,024 hypotheses
 per statement. Use the observer for a separate export from production
 Core to compare with the Makoto source inventory.
 
@@ -608,12 +1687,122 @@ outside both releases' source proofs. See the repository's
 [qualification measurements](../docs/native-proof-tasks.md#makoto-bootstrap-compiler)
 for the Rust observer command, remaining proof work and library gaps.
 
-The repository also contains maintainer tools. To refresh a qualification,
+## Verify a locked package before building
+
+The compiler and local package driver each ship with an independent
+inventory pin. To check the source lock, regenerate and prove every
+statement, and build from the same in-memory source, run
+
+```sh
+bin=target/selfhost
+"$bin/makoto-derive" verify-locked-v1 selfhost "$bin/compiler.seed.lock" selfhost/source-pinned/compiler.stream --build > compiler.c
+cmp compiler.c "$bin/makoto-seed.c"
+```
+
+Omit `--build` for a verification summary. Use `--build-checked` for
+runtime checks. The lock covers the package manifest and source log,
+including changes that preserve the compiler input. The verifier
+checks the resolved input against the independent inventory and uses
+the same statement rules as `verify-stream-v1`. Both pins need a trusted
+origin. Unsupported bodies and open goals prevent code generation.
+This command does not create a production Ofuda.
+
+## Check and rebuild the witness producer
+
+Use the same three installed tools and an empty destination. The
+[producer check](verify-producer.sh) builds its source package,
+separates mutable calls and checks the independently supplied
+[source lock](source-pinned/producer.sources) and
+[statement inventory](source-pinned/producer.stream). The verifier
+establishes the obligations before translating the producer. The
+driver independently translates the locked input and the two C files
+must match. The script runs the rebuilt producer on original and new
+receipt streams and checks that changed proofs are rejected.
+
+```sh
+sh selfhost/verify-producer.sh target/selfhost target/producer-check
+```
+
+The executable is published as `target/producer-check/makoto-reissue`
+only after those checks pass. The producer's choice of how to search
+for a witness never authorizes the resulting proof.
+
+The [producer inventory](source-pinned/producer.stream) covers 22,984
+statements. Frame and mixed implication proofs run after the earlier
+strategies. The [ordered stream comparison](../docs/native-proof-tasks.md#replaying-the-compiler-and-package-manager-in-makoto-on-2026-12-29)
+checks both the recovered obligations and the bytes of earlier successes.
+
+Add `--evidence` to the producer check to export the statements, issue
+fresh proofs, replay them from source and compare the rebuilt producer's
+proof stream byte for byte. Use a new directory for every run.
+
+The [Makoto selector](tools/share.mkt) copies the reachable rule
+definitions and their companions from the verifier sources. During
+bootstrap and the producer check, the verifier checks the selector
+against [its separate pin](source-pinned/share.binary). Both builds
+of the selector must emit identical C before it runs. The producer
+and verifier keep independent source and statement inventories.
+
+## Check and rebuild the verifier
+
+Use a new directory for this longer check. It needs the installed
+Makoto seed, package driver and verifier, plus a C11 host compiler.
+The source package includes both copies of the arithmetic checker.
+The Makoto loan rewriter separates mutable calls before verification.
+
+```sh
+sh selfhost/verify-verifier.sh target/selfhost target/verifier-check
+```
+
+The first verifier checks the source lock and independent inventory
+before emitting C. The script compares this output with an ordinary
+locked compilation, builds the new verifier, then requires it to
+verify its own source and reproduce the same C byte for byte. It also
+runs receipt and false-measure controls on the rebuilt verifier.
+The command keeps the installed verifier unchanged. The pins in
+`source-pinned/verifier.sources` and `source-pinned/verifier.stream`
+cover the lifted source package. Keep their independent origin when
+changing that package.
+
+The optional `--evidence` argument also works here. It requires
+`makoto-reissue` for the first issuance. Both verifier generations
+then check the same evidence against the resolved source. Allow
+space for the grouped claims file, about one gigabyte on this revision.
+
+## Verify a framed source stream before building
+
+After resolving the package under its source lock, pass the framed
+source to the verifier. Use a pin from a trusted release. The verifier
+reads the input once and checks the complete stream before code generation.
+
+```sh
+bin=target/selfhost
+"$bin/makoto-package" locked selfhost "$bin/compiler.seed.lock" > compiler.input
+"$bin/makoto-derive" verify-stream-v1 compiler.input selfhost/source-pinned/compiler.stream
+"$bin/makoto-derive" verify-stream-v1 compiler.input selfhost/source-pinned/compiler.stream --build > compiler.c
+cmp compiler.c "$bin/makoto-seed.c"
+```
+
+Use `--build-checked` to emit the additional runtime checks. As with
+the other compiler commands, consume the output only on success.
+The verifier independently proves the regenerated statements. A matching
+inventory alone cannot establish a claim. The pin covers the source,
+definitions, ordered groups of statements and total count. It does not
+certify the backend, identify a compiled executable or authenticate itself.
+The [format description](source-pinned/BINARY.md) describes the trust
+assumptions and the separate source log.
+
+## Maintainer checks
+
+To refresh a qualification,
 run `sh selfhost/maintainer/qualification.sh PACKAGE ARTIFACT_NAME OFUDA_ID`
 on an independently verified, immutable release and compare its output
 with the corresponding pin file. `makoto-derive inventory INPUT` emits the
 binary statement list from a framed input after establishing the generated
-claims. This intermediate list alone cannot show that the translation is
+claims. Use `makoto-derive inventory-full INPUT` to require successful
+translation of every declaration and body in the function catalog. This
+mode preserves the same statement format and rejects the entire list
+if any one entry fails. Neither list alone can show that the translation is
 complete. The qualification command binds it to the authenticated release,
 checks strict source derivation, replays the supported witness families and
 verifies the offline framed input. Pass a fourth argument to compare an
@@ -639,5 +1828,7 @@ The other bootstrap tools use the unannotated kernel. The checked compiler enfor
 recursive `expand` measure in the arithmetic companion.
 `sh selfhost/maintainer/lift-loans.sh target/selfhost/makoto-seed NEW_DIRECTORY`
 builds a Makoto transformer that sequences selected mutable calls while
-preserving short-circuit behavior. Set `KAMOTSU` to also test its output
+preserving short-circuit behavior. It accepts up to 4 MiB per module.
+Larger inputs exit with status 2 and produce no output.
+Set `KAMOTSU` to also test its output
 and measure the transformer's obligations with the production compiler.

@@ -1,0 +1,679 @@
+use std::bit_fields::relative;
+use std::bit_fields::sign_extend;
+use std::byte_index::Key;
+use std::byte_index::sort;
+use std::byte_index::compare;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::integer;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::signed;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::little_endian::load32;
+use std::template::render;
+
+struct Frame {
+    name: Vec<u8>, id: u64, start: u64, stop: u64, width: u64,
+    depth: u64, slot: i64, fp: u64, delta: u64
+}
+
+struct Event { pc: u64, kind: Vec<u8>, stack: bool, offset: i64, size: u64 }
+
+fn decimal(n: i64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    integer(&mut out,n);
+    finish(out)
+}
+
+fn truth(v: bool) -> Option<Vec<u8>> uses alloc {
+    if v { return copy(b"true"); }
+    copy(b"false")
+}
+
+fn arg(d: &[u8], pos: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,pos,&key))
+}
+
+fn frame(d: &[u8], code: &[u8], finalizer: bool) -> Option<Frame> uses alloc {
+    let site = field(&d,0,b"site");
+    let name = string(&d,field(&d,0,b"name"))?;
+    let id = arg(&d,0,b"fid")?;
+    let start = arg(&d,site,b"start")?;
+    let depth = arg(&d,0,b"depth")?;
+    let fp = arg(&d,site,b"frameDepth")?;
+    let off = signed(&d,field(&d,site,b"fp_offset"))?;
+    if start%4 != 0 || start > u64::MAX-1048576 || code.len() == 0 || code.len() > 1048576 || code.len()%4 != 0
+        || off < -4095 || off >= 0 || fp > depth || depth > 1048576 { return None; }
+    let slot = off-(fp as i64);
+    if slot < -(depth as i64) || slot > -8 { return None; }
+    let stop = start+(code.len() as u64);
+    let mut width = 64u64;
+    if finalizer {
+        if equal(&name,b"sha512::finalize") { width = 128; }
+        else if !equal(&name,b"sha2::finalize") { return None; }
+        // The union of paths must miss precisely the failure instruction.
+        let seen = array_offsets(&d,field(&d,0,b"seen"))?;
+        let failure = arg(&d,site,b"failure")?;
+        if failure < start || failure >= stop || failure%4 != 0 { return None; }
+        let skipped = ((failure-start)/4) as usize;
+        if seen.len() != code.len()/4-1 { return None; }
+        for i in 0usize..seen.len() {
+            if i >= seen.len() || i >= 262144 { return None; }
+            let expected = if i < skipped { i } else { i+1 };
+            if unsigned(&d,seen[i])? != expected as u64 { return None; }
+        }
+    } else if equal(&name,b"sha512::digest") { width = 128; }
+    else if !equal(&name,b"sha2::digest") && !equal(&name,b"sha2::digest224")
+        && !equal(&name,b"sha256::schema_hash") { return None; }
+    Some(Frame {name:name,id:id,start:start,stop:stop,width:width,depth:depth,slot:slot,fp:fp,delta:(-off) as u64})
+}
+
+fn instruction(code: &[u8], f: &Frame, pc: u64) -> Option<u64> {
+    if pc < f.start || pc%4 != 0 || pc-f.start > 1048576 { return None; }
+    let i = (pc-f.start) as usize;
+    if i > 1048576 || i+4 > code.len() { return None; }
+    Some(load32(&code,i) as u64)
+}
+
+fn event(d: &[u8], row: usize, f: &Frame) -> Option<Event> uses alloc {
+    let pc = unsigned(&d,item(&d,row,0))?;
+    let kind = string(&d,item(&d,row,1))?;
+    let region = string(&d,item(&d,row,2))?;
+    let stack = equal(&region,b"stack");
+    let offset = signed(&d,item(&d,row,3))?;
+    let size = unsigned(&d,item(&d,row,4))?;
+    if !stack && !equal(&region,b"out") { return None; }
+    if pc < f.start || pc >= f.stop || pc%4 != 0 || size > 1048576 || offset < -1048576 || offset > 1048576 { return None; }
+    Some(Event {pc:pc,kind:kind,stack:stack,offset:offset,size:size})
+}
+
+// The observer serializes its set of writes in lexicographic order.
+// Reject repeated rows and noncontiguous groups before computing envelopes.
+fn ordered(a: &Event, b: &Event) -> bool {
+    if a.pc != b.pc { return a.pc < b.pc; }
+    let order = compare(&a.kind,&b.kind);
+    if order != 0 { return order < 0; }
+    if a.stack != b.stack { return !a.stack; }
+    if a.offset != b.offset { return a.offset < b.offset; }
+    a.size < b.size
+}
+
+fn windows(d: &[u8], row: usize, f: &Frame) -> Option<Vec<Event>> uses alloc {
+    let rows = array_offsets(&d,field(&d,row,b"events"))?;
+    if rows.len() == 0 { return None; }
+    let mut events: Vec<Event> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i != events.len() { return None; }
+        let e = event(&d,rows[i],&f)?;
+        if i > 0 && !ordered(&events[i-1],&e) { return None; }
+        let room = vec_try_reserve(&mut events,1);
+        if !room { return None; }
+        vec_push(&mut events,e);
+    }
+    Some(events)
+}
+
+fn fact(out: &mut Writer, e: &Event, size: u64) -> Option<()> uses alloc {
+    let region = if e.stack { copy(b"stack")? } else { copy(b"out")? };
+    let fields = [digits(e.pc)?,encode(&e.kind)?,region,decimal(e.offset)?,digits(size)?];
+    let line = render(b"{\"pc\":@0@,\"kind\":@1@,\"region\":\"@2@\",\"offset\":@3@,\"size\":@4@}",&fields)?;
+    put(&mut out,&line);
+    Some(())
+}
+
+fn window(out: &mut Writer, e: &Event, size: u64) uses alloc {
+    if e.stack { put(&mut out,b"⟨.stack,"); } else { put(&mut out,b"⟨.result,"); }
+    integer(&mut out,e.offset);
+    put(&mut out,b",");
+    number(&mut out,size);
+    put(&mut out,b"⟩");
+}
+
+// Finalization needs a single envelope for each (PC, write kind, region).
+// Preserve the full span between the smallest base and greatest end.
+fn envelopes(events: &[Event], facts: &mut Writer, terms: &mut Writer) -> Option<u64> uses alloc {
+    let mut zero = 0u64;
+    let mut start = 0usize;
+    let mut hi = 0i64;
+    for i in 0usize..events.len() {
+        if i >= events.len() || start > i || start >= events.len() { return None; }
+        let off = events[i].offset;
+        let n = events[i].size;
+        if off < -1048576 || off > 1048576 || n > 1048576 { return None; }
+        let stop = off+(n as i64);
+        if i == start || stop > hi { hi = stop; }
+        if i+1 < events.len() && events[i].pc == events[i+1].pc && events[i].stack == events[i+1].stack
+            && equal(&events[i].kind,&events[i+1].kind) { continue; }
+        if equal(&events[start].kind,b"bzero") {
+            if zero != 0 { return None; }
+            zero = events[start].pc;
+        } else if !equal(&events[start].kind,b"store") && !equal(&events[start].kind,b"compress") { return None; }
+        if start > 0 { put(&mut facts,b","); put(&mut terms,b","); }
+        let lo = events[start].offset;
+        if hi > 2097152 || hi < lo || lo < -1048576 { return None; }
+        let size = (hi-lo) as u64;
+        fact(&mut facts,&events[start],size)?;
+        window(&mut terms,&events[start],size);
+        start = i+1;
+    }
+    if zero == 0 { return None; }
+    Some(zero)
+}
+
+// Digest obligations need each distinct (region, signed offset, size)
+// once. Keep the complete per-instruction list for the report.
+fn distinct(events: &[Event], facts: &mut Writer, terms: &mut Writer) -> Option<u64> uses alloc {
+    let mut callee = 0u64;
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        if equal(&events[i].kind,b"finalizer") || equal(&events[i].kind,b"finalizer private stack only") {
+            if callee != 0 { return None; }
+            callee = events[i].pc;
+        } else if !equal(&events[i].kind,b"store") && !equal(&events[i].kind,b"stream compressor")
+            && !equal(&events[i].kind,b"indexed stream byte") { return None; }
+        if i > 0 { put(&mut facts,b","); }
+        fact(&mut facts,&events[i],events[i].size)?;
+    }
+    if callee == 0 { return None; }
+    sorted_windows(&events,&mut terms)?;
+    Some(callee)
+}
+
+fn sorted_windows(events: &[Event], terms: &mut Writer) -> Option<()> uses alloc {
+    let mut keys: Vec<Key> = vec_new();
+    let mut text: Vec<u8> = vec_new();
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        let mut key = writer();
+        if events[i].stack { put(&mut key,b"s"); } else { put(&mut key,b"r"); }
+        hexadecimal(&mut key,(events[i].offset as% u64)^0x8000000000000000,16);
+        hexadecimal(&mut key,events[i].size,16);
+        let bytes = finish(key)?;
+        let start = text.len();
+        let ok = append(&mut text,&bytes);
+        if !ok { return None; }
+        let room = vec_try_reserve(&mut keys,1);
+        if !room { return None; }
+        vec_push(&mut keys,Key {start:start,end:text.len(),value:i});
+    }
+    let ok = sort(&text,&mut keys);
+    if !ok { return None; }
+    let mut prev = events.len();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let k = keys[i].value;
+        if k >= events.len() { return None; }
+        if prev < events.len() {
+            if events[prev].stack == events[k].stack && events[prev].offset == events[k].offset && events[prev].size == events[k].size { continue; }
+            put(&mut terms,b",");
+        }
+        window(&mut terms,&events[k],events[k].size);
+        prev = k;
+    }
+    Some(())
+}
+
+fn output_size(f: &Frame, tag: u64) -> Option<u64> {
+    if f.width == 128 {
+        let sizes = [48u64,64,28,32];
+        if tag >= 4 { return None; }
+        return Some(sizes[tag as usize]);
+    }
+    if tag != 0 { return None; }
+    if equal(&f.name,b"sha2::digest224") { return Some(28); }
+    if equal(&f.name,b"sha256::schema_hash") { return Some(16); }
+    Some(32)
+}
+
+fn final_case(source: &mut Writer, cases: &mut Writer, d: &[u8], row: usize, f: &Frame, tag: u64, base: &[u8])
+    -> Option<u64> uses alloc,env,fs {
+    let events = windows(&d,row,&f)?;
+    let failed = array_offsets(&d,field(&d,row,b"failed"))?;
+    for i in 0usize..failed.len() {
+        if i >= failed.len() { return None; }
+        let e = event(&d,failed[i],&f)?;
+        // Wrong capacities may only lead to private stores.
+        if f.width != 128 || !e.stack || !equal(&e.kind,b"store") { return None; }
+    }
+    let mut facts = writer();
+    let mut terms = writer();
+    let zero = envelopes(&events,&mut facts,&mut terms)?;
+    let cap = output_size(&f,tag)?;
+    let parts = [copy(&base)?,digits(tag)?];
+    let key = render(b"@0@_@1@",&parts)?;
+    let theorem = read_argument(4,65536)?;
+    let args = [key,finish(terms)?,digits(f.depth)?,digits(cap)?,decimal(f.slot)?];
+    let claim = render(&theorem,&args)?;
+    put(&mut source,&claim);
+    let receipt = read_argument(5,65536)?;
+    let fields = [digits(tag)?,digits(cap)?,digits(f.width)?,truth(f.width == 128)?,finish(facts)?,digits(events.len() as u64)?];
+    let summary = render(&receipt,&fields)?;
+    put(&mut cases,&summary);
+    Some(zero)
+}
+
+fn padding(source: &mut Writer, d: &[u8], code: &[u8], f: &Frame, zero: u64, base: &[u8])
+    -> Option<()> uses env,fs,alloc {
+    let word = instruction(&code,&f,zero)?;
+    if word >> 26 != 37 || zero > u64::MAX-268435456 { return None; }
+    let dest = zero+(word&0x3ffffff)*4;
+    let targets = array_offsets(&d,field(&d,0,b"zeros"))?;
+    let mut found = false;
+    for i in 0usize..targets.len() {
+        if i >= targets.len() { return None; }
+        if unsigned(&d,targets[i])? == dest { found = true; }
+    }
+    if !found || zero < 40 || f.width == 0 { return None; }
+    let n = if f.width == 64 { 9u64 } else { 10u64 };
+    let mut operands = writer();
+    for i in 0u64..n {
+        if i >= n || n > 10 || zero < 40 { return None; }
+        let value = instruction(&code,&f,zero-4*(n-i))?;
+        if i > 0 { put(&mut operands,b","); }
+        number(&mut operands,value);
+    }
+    let theorem = read_argument(6,65536)?;
+    let args = [copy(&base)?,finish(operands)?,digits(f.width-1)?,digits(f.width/2)?,digits(word)?,digits(dest)?,
+                digits(zero)?,digits(f.depth)?,decimal(f.slot)?,digits(f.width)?];
+    let claim = render(&theorem,&args)?;
+    put(&mut source,&claim);
+    Some(())
+}
+
+fn digest_case(source: &mut Writer, cases: &mut Writer, d: &[u8], row: usize, code: &[u8], f: &Frame,
+               tag: u64, good: bool) -> Option<u64> uses alloc,env,fs {
+    if boolean(&d,field(&d,row,b"good"))? != good { return None; }
+    let size = output_size(&f,tag)?;
+    if arg(&d,row,b"capacity")? != size { return None; }
+    let cap = if good && !equal(&f.name,b"sha256::schema_hash") { size } else { 0u64 };
+    let mask = field(&d,row,b"mask");
+    let pc = unsigned(&d,item(&d,mask,0))?;
+    let word = unsigned(&d,item(&d,mask,1))?;
+    let at = unsigned(&d,item(&d,mask,2))?;
+    let store = unsigned(&d,item(&d,mask,3))?;
+    let block = signed(&d,item(&d,mask,4))?;
+    let expected = if f.width == 64 { 0x92401509u64 } else { 0x92401909u64 };
+    if pc > u64::MAX-8 || at != pc+8 || word != expected || (store&0xffe0fc1f) != 0x3820680a
+       || ((store >> 16)&31) != 9 || word != instruction(&code,&f,pc)? || store != instruction(&code,&f,at)? { return None; }
+    let events = windows(&d,row,&f)?;
+    let mut facts = writer();
+    let mut terms = writer();
+    let callee = distinct(&events,&mut facts,&mut terms)?;
+    let parts = [digits(f.id)?,digits(tag)?,digits(if good { 1u64 } else { 0u64 })?];
+    let key = render(b"d@0@_@1@_@2@",&parts)?;
+    let theorem = read_argument(4,65536)?;
+    let args = [copy(&key)?,digits(word)?,digits(store)?,digits(f.width)?,decimal(block)?,digits(f.depth)?,
+                decimal(f.slot)?,finish(terms)?,digits(cap)?];
+    let claim = render(&theorem,&args)?;
+    put(&mut source,&claim);
+    let end = [key,digits(f.depth)?,decimal(f.slot)?,digits(cap)?];
+    let tail = if cap == 0 {
+        let private = read_argument(7,65536)?;
+        render(&private,&end[0..3])?
+    } else {
+        let output = read_argument(6,65536)?;
+        render(&output,&end)?
+    };
+    put(&mut source,&tail);
+    let receipt = read_argument(5,65536)?;
+    let fields = [digits(tag)?,truth(good)?,digits(cap)?,finish(facts)?];
+    let summary = render(&receipt,&fields)?;
+    put(&mut cases,&summary);
+    Some(callee)
+}
+
+fn control(source: &mut Writer, code: &[u8], f: &Frame, site: u64, finalizer: bool)
+    -> Option<Vec<u8>> uses env,fs,alloc {
+    if site < 12 || f.delta > 4095 { return None; }
+    let mut at = site-8;
+    if finalizer {
+        if instruction(&code,&f,at)? != 0x91000500 { return None; }
+    } else {
+        let mut found = false;
+        for i in 1u64..4 {
+            if i >= 4 || site < 12 { return None; }
+            let pc = site-4*i;
+            let candidate = instruction(&code,&f,pc)?;
+            let x8 = candidate&0xffc003ff;
+            if x8 == 0xd10003a8 || x8 == 0x910003e8 || (candidate&0xffe0ffff) == 0xaa0003e8 {
+                if found { return None; }
+                at = pc;
+                found = true;
+            }
+        }
+        if !found { return None; }
+    }
+    let original = instruction(&code,&f,at)?;
+    let base = if finalizer { 0xd10003a0u64 } else { 0xd10003a8u64 };
+    let changed = base | (f.delta << 10);
+    let theorem = read_argument(if finalizer { 7usize } else { 8usize },65536)?;
+    let args = [digits(f.depth)?,decimal(f.slot)?,digits(f.fp)?,digits(changed)?];
+    let claim = render(&theorem,&args)?;
+    put(&mut source,&claim);
+    let fields = [digits(at)?,digits(site)?,digits(original)?,digits(changed)?];
+    render(b"{\"pc\":@0@,\"call\":@1@,\"original\":@2@,\"changed\":@3@}",&fields)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"text") {
+        let packet = read_argument(2,16777216)?;
+        let data = compact(&packet)?;
+        let body = read_argument(3,1048576)?;
+        return text_guard(&data,&body);
+    }
+    let finalizer = equal(&mode,b"final");
+    if !finalizer && !equal(&mode,b"digest") { return None; }
+    let raw = read_argument(2,16777216)?;
+    let d = compact(&raw)?;
+    let code = read_argument(3,1048576)?;
+    let f = frame(&d,&code,finalizer)?;
+    let wide = f.width == 128;
+    let family = if wide { copy(b"sha512")? } else { copy(b"sha2")? };
+    let rows = array_offsets(&d,field(&d,0,b"cases"))?;
+    let count = if !wide { 1usize } else if finalizer { 4usize } else { 8usize };
+    if rows.len() != count { return None; }
+    let mut source = writer();
+    let mut cases = writer();
+    let mut call = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let tag = if finalizer { i as u64 } else { (i/2) as u64 };
+        if arg(&d,row,b"tag")? != tag { return None; }
+        if i > 0 { put(&mut cases,b","); }
+        let pc = if finalizer {
+            final_case(&mut source,&mut cases,&d,row,&f,tag,&family)?
+        } else {
+            digest_case(&mut source,&mut cases,&d,row,&code,&f,tag,i%2 == 0)?
+        };
+        if i > 0 && pc != call { return None; }
+        call = pc;
+    }
+    if finalizer { padding(&mut source,&d,&code,&f,call,&family)?; }
+    let mutation = if equal(&f.name,b"sha2::finalize") || equal(&f.name,b"sha2::digest") {
+        control(&mut source,&code,&f,call,finalizer)?
+    } else { copy(b"null")? };
+    let entry = [encode(&f.name)?,decimal(f.slot)?,digits(f.depth)?,finish(cases)?];
+    let report = render(b"{\"name\":@0@,\"slot\":@1@,\"depth\":@2@,\"cases\":[@3@]}",&entry)?;
+    let text = finish(source)?;
+    let packet = [encode(&text)?,report,mutation];
+    render(b"[@0@,@1@,@2@]",&packet)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid SHA write windows\n"); 1 },
+    }
+}
+
+struct TextFrame {
+    start: u64, depth: u64, fp: u64, slot: i64, delta: i64, first: usize, stop: usize,
+    fixture: bool, call: usize
+}
+
+fn text_word(code: &[u8], offset: usize) -> Option<u64> {
+    if offset > 1048576 || offset+4 > code.len() { return None; }
+    Some(load32(&code,offset) as u64)
+}
+
+fn text_frame(d: &[u8], code: &[u8], fixture: bool) -> Option<TextFrame> uses alloc {
+    let site = field(&d,0,b"site");
+    let start = arg(&d,site,b"start")?;
+    let save = arg(&d,site,b"save")?;
+    let reload = arg(&d,site,b"checkAt")?;
+    let fp = arg(&d,site,b"frameDepth")?;
+    let delta = signed(&d,field(&d,site,b"fp_offset"))?;
+    let depths = array_offsets(&d,field(&d,0,b"depths"))?;
+    if code.len() > 1048576 || code.len()%4 != 0 || start > u64::MAX-1048576 || depths.len() != code.len()/4
+        || start%4 != 0 || save%4 != 0 || reload%4 != 0 || save < start || reload < save || reload >= start+(code.len() as u64)
+        || delta >= 0 || delta < -256 { return None; }
+    let first = ((save-start)/4) as usize;
+    let stop = ((reload-start)/4) as usize;
+    let call = if fixture { 44usize } else { 39usize };
+    if first >= 262144 || first+4 >= call || stop <= call { return None; }
+    let mut max = 0u64;
+    for i in 0usize..depths.len() {
+        if i >= depths.len() { return None; }
+        let depth = unsigned(&d,depths[i])?;
+        if depth > max { max = depth; }
+    }
+    if max > 1048576 || fp > max { return None; }
+    let slot = delta-(fp as i64);
+    if slot > -8 || slot < -(max as i64) { return None; }
+    for k in first+3..stop {
+        if k >= depths.len() || unsigned(&d,depths[k])? != max { return None; }
+    }
+    Some(TextFrame {start:start,depth:max,fp:fp,slot:slot,delta:delta,first:first+4,stop:stop,fixture:fixture,call:call})
+}
+
+fn text_setup(d: &[u8], code: &[u8], f: &TextFrame) -> Option<()> uses alloc {
+    if f.call >= 262144 || f.start > u64::MAX-1048576 { return None; }
+    let pc = f.start+4*(f.call as u64);
+    let w = text_word(&code,4*f.call)?;
+    let targets = array_offsets(&d,field(&d,0,b"memcpy"))?;
+    if w >> 26 != 37 || targets.len() != 1 || relative(pc,w&0x3ffffff,26,2)? != unsigned(&d,targets[0])? { return None; }
+    if f.fixture {
+        let rows = array_offsets(&d,field(&d,0,b"memory_sites"))?;
+        if rows.len() != 1 { return None; }
+        let site = rows[0];
+        if arg(&d,site,b"destination_offset")? != 64 || arg(&d,site,b"source_offset")? != 0x10048 ||
+           arg(&d,site,b"bytes")? != 65535 || arg(&d,site,b"frame")? != f.depth || arg(&d,site,b"pc")? != pc { return None; }
+        if text_word(&code,0x48)? != 0x529fffea || text_word(&code,0x4c)? != 0x910103eb
+           || text_word(&code,0x50)? != 0x8b0a0173 { return None; }
+    } else {
+        if text_word(&code,0x28)? != 0xaa0803e0 || text_word(&code,0x3c)? != 0x529fffe8
+           || text_word(&code,0x40)? != 0x8b080013 || text_word(&code,0x44)? != 0x910023e9
+           || text_word(&code,0x94)? != 0x910023e1 || text_word(&code,0x98)? != 0x529fffe2 { return None; }
+    }
+    Some(())
+}
+
+fn emitted_store(w: u64) -> bool {
+    let op = (w >> 22)&3;
+    let pair = (w&0x3a000000) == 0x28000000 && op%2 == 0;
+    let memory = w&0x3b000000;
+    pair || ((memory == 0x39000000 || memory == 0x38000000) && (op == 0 || (op == 2 && ((w >> 26)&1) == 1)))
+}
+
+fn push_text(events: &mut Vec<Event>, pc: u64, kind: &[u8], stack: bool, off: i64, n: u64)
+    -> Option<()> uses alloc {
+    let name = copy(&kind)?;
+    let room = vec_try_reserve(&mut events,1);
+    if !room { return None; }
+    vec_push(&mut events,Event {pc:pc,kind:name,stack:stack,offset:off,size:n});
+    Some(())
+}
+
+fn text_zeroing(code: &[u8], f: &TextFrame, events: &mut Vec<Event>, source: &mut Writer)
+    -> Option<i64> uses alloc {
+    if f.depth > 1048576 || f.call >= 262144 || f.start > u64::MAX-1048576 { return None; }
+    let depth = f.depth as i64;
+    let offset = if f.fixture { 0x10048i64 } else { 8i64 };
+    let scratch = offset-depth;
+    let destination = if f.fixture { 64i64-depth } else { 0i64 };
+    let schedule = [22usize,23,24,25,29,31,32,33,34,35,36];
+    let bias = if f.fixture { 2usize } else { 0usize };
+    let mut count = 0usize;
+    if f.first >= f.call { return None; }
+    for i in f.first..f.call {
+        if i >= 262144 || f.start > u64::MAX-1048576 { return None; }
+        if !emitted_store(text_word(&code,4*i)?) { continue; }
+        if count >= 11 || bias > 2 || i < bias || schedule[count] != i-bias { return None; }
+        count = count+1;
+        push_text(&mut events,f.start+4*(i as u64),b"zero store",true,scratch,65535)?;
+    }
+    if count != 11 { return None; }
+    if f.fixture {
+        put(&mut source,b"theorem fixtureEveryZero : ∀ p ∈ fixtureStores, 0 ≤ p.1 ∧ p.1+p.2 ≤ 65535 := (contained fixtureCover).2\n");
+    } else {
+        put(&mut source,b"theorem publicTextEveryZero : ∀ p ∈ intervals, 0 ≤ p.1 ∧ p.1+p.2 ≤ 65535 := (contained total).2\n");
+    }
+    push_text(&mut events,f.start+4*(f.call as u64),b"_memcpy",f.fixture,destination,65535)?;
+    Some(destination+65535)
+}
+
+fn text_suffix(w: u64, f: &TextFrame, x19: i64, live: bool, pc: u64) -> Option<Event> uses alloc {
+    let rn = (w >> 5)&31;
+    if f.fp > 1048576 || f.depth > 1048576 || x19 < -1048576 || x19 > 1048576 { return None; }
+    let base = if rn == 19 && live { x19 } else if rn == 29 { -(f.fp as i64) }
+               else if rn == 31 { -(f.depth as i64) } else { return None; };
+    let op = w&0xffc00000;
+    let mut off = 0i64;
+    let mut n = 0u64;
+    if op == 0xa9000000 {
+        let signed_offset = sign_extend((w >> 15)&127,7)?;
+        if signed_offset < -64 || signed_offset > 63 { return None; }
+        off = 8*signed_offset;
+        n = 16;
+    } else if (w&0xffe00c00) == 0xf8000000 {
+        off = sign_extend((w >> 12)&511,9)?;
+        n = 8;
+    } else {
+        n = if op == 0x39000000 { 1u64 } else if op == 0x79000000 { 2u64 }
+            else if op == 0xbd000000 { 4u64 } else { return None; };
+        if n > 4 { return None; }
+        off = (((w >> 10)&4095)*n) as i64;
+    }
+    if off < -16384 || off > 16384 || base < -1048576 || base > 1048576 { return None; }
+    let kind = copy(b"suffix store")?;
+    Some(Event {pc:pc,kind:kind,stack:rn != 19 || f.fixture,offset:base+off,size:n})
+}
+
+fn text_call(d: &[u8], sites: &[usize], name: &[u8], f: &TextFrame, pc: u64, w: u64)
+    -> Option<Event> uses alloc {
+    if f.depth > 1048576 { return None; }
+    let mut found = d.len();
+    for j in 0usize..sites.len() {
+        if j >= sites.len() { return None; }
+        let site = sites[j];
+        let owner = string(&d,field(&d,site,b"caller"))?;
+        if equal(&owner,&name) && arg(&d,site,b"pc")? == pc {
+            if found != d.len() { return None; }
+            found = site;
+        }
+    }
+    if found >= d.len() || arg(&d,found,b"frame")? != f.depth
+        || arg(&d,found,b"target")? != relative(pc,w&0x3ffffff,26,2)? { return None; }
+    let callee = string(&d,field(&d,found,b"callee"))?;
+    let mut size = 0u64;
+    let mut off = 0u64;
+    if equal(&callee,b"text::write") {
+        size = arg(&d,found,b"bytes")?;
+        off = arg(&d,found,b"data")?;
+        if off > f.depth || size > f.depth-off { return None; }
+    } else if !equal(&callee,b"simdutf8::valid_utf8") { return None; }
+    if off > 1048576 { return None; }
+    Some(Event {pc:pc,kind:callee,stack:true,offset:(off as i64)-(f.depth as i64),size:size})
+}
+
+fn literal(e: &Event) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    window(&mut out,&e,e.size);
+    finish(out)
+}
+
+fn text_effects(f: &TextFrame, name: &[u8], d: &[u8], code: &[u8], source: &mut Writer,
+                events: &mut Vec<Event>, x19: i64, base: &[u8]) -> Option<()> uses alloc {
+    let sites = array_offsets(&d,field(&d,0,b"sites"))?;
+    let mut expected = 0usize;
+    for j in 0usize..sites.len() {
+        if j >= sites.len() || expected >= sites.len() { return None; }
+        let owner = string(&d,field(&d,sites[j],b"caller"))?;
+        if equal(&owner,&name) { expected = expected+1; }
+    }
+    let mut live = true;
+    if f.call >= 262144 || f.call >= f.stop { return None; }
+    for i in f.call+1..f.stop {
+        if i >= 262144 || f.start > u64::MAX-1048576 { return None; }
+        let pc = f.start+4*(i as u64);
+        let w = text_word(&code,i*4)?;
+        if w >> 26 == 37 {
+            if expected == 0 { return None; }
+            expected = expected-1;
+            let call = text_call(&d,&sites,&name,&f,pc,w)?;
+            let room = vec_try_reserve(&mut events,1);
+            if !room { return None; }
+            vec_push(&mut events,call);
+        } else if emitted_store(w) {
+            let effect = text_suffix(w,&f,x19,live,pc)?;
+            let fields = [digits(pc)?,digits(w)?,digits(f.depth)?,digits(f.fp)?,copy(&base)?,literal(&effect)?];
+            let claim = render(b"theorem store@0@ : suffixStore @1@ @2@ @3@ @4@ = some @5@ := by decide +kernel\n",&fields)?;
+            put(&mut source,&claim);
+            let room = vec_try_reserve(&mut events,1);
+            if !room { return None; }
+            vec_push(&mut events,effect);
+        } else if w == 0x52800093 { live = false; }
+        else if w%32 == 19 && w >> 26 != 5 { return None; }
+    }
+    if expected != 0 { return None; }
+    Some(())
+}
+
+fn text_facts(events: &[Event]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        let region = if events[i].stack { copy(b"stack")? } else { copy(b"result")? };
+        let fields = [digits(events[i].pc)?,encode(&events[i].kind)?,region,decimal(events[i].offset)?,digits(events[i].size)?];
+        let record = render(b"{\"pc\":@0@,\"kind\":@1@,\"window\":[\"@2@\",@3@,@4@]}",&fields)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&record);
+    }
+    finish(out)
+}
+
+fn text_guard(d: &[u8], code: &[u8]) -> Option<Vec<u8>> uses env,fs,alloc {
+    let name = string(&d,field(&d,0,b"name"))?;
+    let fixture = equal(&name,b"text::owns_validated_bytes_and_preserves_failures");
+    if !fixture && !equal(&name,b"text::empty") { return None; }
+    let f = text_frame(&d,&code,fixture)?;
+    text_setup(&d,&code,&f)?;
+    let mut events: Vec<Event> = vec_new();
+    let mut source = writer();
+    let x19 = text_zeroing(&code,&f,&mut events,&mut source)?;
+    let origin = Event {pc:0,kind:vec_new(),stack:fixture,offset:x19,size:0};
+    let base = literal(&origin)?;
+    text_effects(&f,&name,&d,&code,&mut source,&mut events,x19,&base)?;
+    let mut terms = writer();
+    sorted_windows(&events,&mut terms)?;
+    let model = read_argument(if fixture { 5usize } else { 4usize },65536)?;
+    let mut claim: Vec<u8> = vec_new();
+    let mut mutation: Vec<u8> = vec_new();
+    if fixture {
+        let word = text_word(&code,0x10c)?;
+        if word != 0xf8001268 || f.stop <= 67 || f.call >= 67 || f.start > u64::MAX-0x10c { return None; }
+        let changed = 0xf8000008u64 | (29 << 5) | (((f.delta as% u64)&511) << 12);
+        let args = [finish(terms)?,digits(f.depth)?,decimal(f.slot)?,digits(changed)?,digits(f.fp)?,base];
+        claim = render(&model,&args)?;
+        let fields = [digits(f.start+0x10c)?,digits(word)?,digits(changed)?];
+        mutation = render(b",\"mutation\":{\"pc\":@0@,\"word\":@1@,\"replacement\":@2@,\"outcome\":\"8-byte in-bounds write to the saved canary\"}",&fields)?;
+    } else {
+        let args = [finish(terms)?,digits(f.depth)?,decimal(f.slot)?];
+        claim = render(&model,&args)?;
+    }
+    put(&mut source,&claim);
+    let report = read_argument(6,65536)?;
+    let fields = [encode(&name)?,digits(f.depth)?,decimal(f.slot)?,text_facts(&events)?,mutation];
+    let summary = render(&report,&fields)?;
+    let text = finish(source)?;
+    let packet = [encode(&text)?,summary];
+    render(b"[@0@,@1@]",&packet)
+}

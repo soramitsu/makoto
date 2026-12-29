@@ -15,7 +15,7 @@ contains only the values emitted so far. These examples can emit up to
 
 ## Train and replay
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and jq.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -68,20 +68,20 @@ successful allocation. This proof only covers the enumerated inputs.
 ## Native benchmarks
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph.json"
-python3 -B "$pkg/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph-all.json"
 ```
 
-The [driver](benchmark.py) checks every pair of byte-valued senders at
+The [driver](benchmark.sh) checks every pair of byte-valued senders at
 a limit of 257 and eight malformed or oversized graphs. It times 128
 graphs across eight workloads, with up to 4,096 vertices, 4,096 edges
 and step limits up to 131,073. An independent calculation sums in
 full precision and takes the requested prefix of the descending range
 ending at four.
 
-The [shared checks](stop.py) verify native selection and replay the
+The [shared checks](../learn-sequence-graph/bench/run.sh) verify native selection and replay the
 proof. Each report preserves 16 randomized pairs of timings per workload,
 including allocation, length checks, copying and freeing the vectors.
 Ratios above one favor the fitted code. See the

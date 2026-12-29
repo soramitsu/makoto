@@ -1,0 +1,202 @@
+use payload::Layout;
+
+/// Encoding state for a single root. Supply the same frame buffer to every operation.
+pub struct Writer {
+    layout: Layout,
+    alignment: usize,
+    pos: usize,
+    failed: bool,
+    compact_length: bool,
+    open: usize,
+}
+
+/// A length placeholder. Finish in reverse nesting order before sealing.
+#[derive(Copy)]
+pub struct Mark {
+    at: usize,
+    parent: usize,
+}
+
+// A failed writer makes every subsequent write a no-op.
+spec fn failed_writer() -> Writer {
+    Writer {
+        layout: Layout::Fixed,
+        alignment: 0,
+        pos: 0,
+        failed: true,
+        compact_length: false,
+        open: usize::MAX,
+    }
+}
+
+// A failed write is sticky and leaves the cursor and output intact.
+// Only a successful compact length changes the advertised layout.
+spec fn write_state(
+    before: Writer,
+    after: Writer,
+    original: Seq<u8>,
+    out: Seq<u8>,
+    length: bool,
+) -> bool {
+    after.layout == before.layout
+        && after.alignment == before.alignment
+        && after.open == before.open
+        && (if after.failed {
+            after.pos == before.pos
+                && after.compact_length == before.compact_length
+                && out == original
+        } else {
+            !before.failed
+                && payload::wrote(original, out, before.pos as int, after.pos as int)
+                && after.compact_length
+                    == (before.compact_length || (before.layout == Layout::Compact && length))
+        })
+}
+
+/// Start writing at the payload offset for the root type's archived alignment.
+pub fn start(layout: Layout, alignment: usize) -> Writer
+    ensures result.layout == layout && result.alignment == alignment
+    ensures result.pos == frame::offset(layout, alignment)
+    ensures result.failed == (result.pos == 0)
+    ensures result.pos == 0 || result.pos >= 40
+    ensures !result.compact_length && result.open == usize::MAX;
+
+pub fn write_word(w: &mut Writer, out: &mut [u8], width: usize, value: u64)
+    ensures w.failed
+        == (old(w).failed
+            || !payload::word_width(width as int)
+            || old(w).pos + width > out.len()
+            || value >= payload::capacity(256, width as int))
+    ensures !w.failed ==> w.pos == old(w).pos + width
+    ensures write_state(old(w), w, old(out), out, false);
+
+pub fn write_signed(w: &mut Writer, out: &mut [u8], width: usize, value: i64)
+    ensures write_state(old(w), w, old(out), out, false);
+
+pub fn write_nonzero(w: &mut Writer, out: &mut [u8], width: usize, value: u64)
+    ensures write_state(old(w), w, old(out), out, false);
+
+pub fn write_wide(w: &mut Writer, out: &mut [u8], low: u64, high: u64)
+    ensures write_state(old(w), w, old(out), out, false);
+
+pub fn write_bool(w: &mut Writer, out: &mut [u8], value: bool)
+    ensures w.failed == (old(w).failed || old(w).pos >= out.len())
+    ensures !w.failed ==> w.pos == old(w).pos + 1 && out[old(w).pos] == (if value { 1 } else { 0 })
+    ensures write_state(old(w), w, old(out), out, false);
+
+pub fn write_char(w: &mut Writer, out: &mut [u8], value: u32)
+    ensures write_state(old(w), w, old(out), out, false);
+
+pub fn write_length(w: &mut Writer, out: &mut [u8], value: u64)
+    ensures write_state(old(w), w, old(out), out, true);
+
+pub fn write_count(w: &mut Writer, out: &mut [u8], value: u64)
+    ensures write_state(old(w), w, old(out), out, false);
+
+pub fn write_tag(w: &mut Writer, out: &mut [u8], value: u32)
+    ensures write_state(old(w), w, old(out), out, false);
+
+pub fn write_field(w: &mut Writer, out: &mut [u8], bytes: &[u8])
+    ensures write_state(old(w), w, old(out), out, true);
+
+pub fn write_bytes(w: &mut Writer, out: &mut [u8], bytes: &[u8])
+    ensures write_state(old(w), w, old(out), out, false);
+
+pub fn write_string(w: &mut Writer, out: &mut [u8], bytes: &[u8])
+    ensures write_state(old(w), w, old(out), out, true);
+
+pub fn write_array(w: &mut Writer, out: &mut [u8], bytes: &[u8])
+    ensures write_state(old(w), w, old(out), out, bytes.len() != 0);
+
+pub fn write_option(w: &mut Writer, out: &mut [u8], present: bool, bytes: &[u8])
+    ensures write_state(old(w), w, old(out), out, present);
+
+pub fn write_result(w: &mut Writer, out: &mut [u8], error: bool, bytes: &[u8])
+    ensures write_state(old(w), w, old(out), out, true);
+
+pub fn begin_field(w: &mut Writer, out: &mut [u8]) -> Mark
+    ensures result.at == old(w).pos && result.parent == old(w).open
+    ensures out == old(out)
+    ensures old(w).failed ==> w == old(w)
+    ensures !old(w).failed ==> w.open == result.at
+    ensures !old(w).failed
+        ==> w.failed
+            == (old(w).pos + (if old(w).layout == Layout::Fixed { 8 } else { 1 }) > out.len())
+    ensures !w.failed
+        ==> w.pos == old(w).pos + (if old(w).layout == Layout::Fixed { 8 } else { 1 });
+
+pub fn finish_field(w: &mut Writer, out: &mut [u8], mark: Mark)
+    ensures (old(w).failed || old(w).open != mark.at) ==> w.failed && out == old(out)
+    ensures w.failed ==> out == old(out)
+    ensures !w.failed ==> w.open == mark.parent;
+
+/// Write the frame after a successful encoding with every nested field closed.
+/// A minor-0 header records the lengths actually emitted throughout this root.
+pub fn seal(w: &Writer, out: &mut [u8], schema: &[u8]) -> Option<usize>
+    ensures w.failed || w.open != usize::MAX ==> result == None
+    ensures match result {
+        Some(n) => n == w.pos && 40 <= n <= out.len(),
+        None => out == old(out),
+    };
+
+example start(Layout::Fixed, 0) == failed_writer();
+example start(Layout::Compact, 0) != failed_writer();
+
+example write_word(failed_writer() => failed_writer(), [0] => [0], 1, 7);
+example write_word(failed_writer() => failed_writer(), [0] => [1], 1, 7) != ();
+example write_signed(failed_writer() => failed_writer(), [0] => [0], 1, -1);
+example write_signed(failed_writer() => failed_writer(), [0] => [1], 1, -1) != ();
+example write_nonzero(failed_writer() => failed_writer(), [0] => [0], 2, 1);
+example write_nonzero(failed_writer() => failed_writer(), [0] => [1], 2, 1) != ();
+example write_wide(failed_writer() => failed_writer(), [0] => [0], 1, 2);
+example write_wide(failed_writer() => failed_writer(), [0] => [1], 1, 2) != ();
+example write_bool(failed_writer() => failed_writer(), [0] => [0], true);
+example write_bool(failed_writer() => failed_writer(), [0] => [1], true) != ();
+example write_char(failed_writer() => failed_writer(), [0] => [0], 65);
+example write_char(failed_writer() => failed_writer(), [0] => [1], 65) != ();
+example write_length(failed_writer() => failed_writer(), [0] => [0], 1);
+example write_length(failed_writer() => failed_writer(), [0] => [1], 1) != ();
+example write_count(failed_writer() => failed_writer(), [0] => [0], 1);
+example write_count(failed_writer() => failed_writer(), [0] => [1], 1) != ();
+example write_tag(failed_writer() => failed_writer(), [0] => [0], 1);
+example write_tag(failed_writer() => failed_writer(), [0] => [1], 1) != ();
+example write_field(failed_writer() => failed_writer(), [0] => [0], [7]);
+example write_field(failed_writer() => failed_writer(), [0] => [1], [7]) != ();
+example write_bytes(failed_writer() => failed_writer(), [0] => [0], [7]);
+example write_bytes(failed_writer() => failed_writer(), [0] => [1], [7]) != ();
+example write_string(failed_writer() => failed_writer(), [0] => [0], [65]);
+example write_string(failed_writer() => failed_writer(), [0] => [1], [65]) != ();
+example write_array(failed_writer() => failed_writer(), [0] => [0], [7]);
+example write_array(failed_writer() => failed_writer(), [0] => [1], [7]) != ();
+example write_option(failed_writer() => failed_writer(), [0] => [0], true, [7]);
+example write_option(failed_writer() => failed_writer(), [0] => [1], true, [7]) != ();
+example write_result(failed_writer() => failed_writer(), [0] => [0], false, [7]);
+example write_result(failed_writer() => failed_writer(), [0] => [1], false, [7]) != ();
+
+example begin_field(failed_writer() => failed_writer(), [0] => [0]) == Mark {
+    at: 0,
+    parent: usize::MAX,
+};
+example begin_field(failed_writer() => failed_writer(), [0] => [0]) != Mark {
+    at: 1,
+    parent: usize::MAX,
+};
+example finish_field(
+    failed_writer() => failed_writer(),
+    [0] => [0],
+    Mark { at: 0, parent: usize::MAX },
+);
+example finish_field(
+    failed_writer() => failed_writer(),
+    [0] => [1],
+    Mark { at: 0, parent: usize::MAX },
+) != ();
+example seal(failed_writer(), [0] => [0], [0]) == None;
+example seal(failed_writer(), [0] => [1], [0]) != None;
+
+/// Encode a string whose owned bytes were validated by text::assign.
+pub fn write_text(w: &mut Writer, out: &mut [u8], value: &text::Text)
+    ensures write_state(old(w), w, old(out), out, true);
+
+example write_text(failed_writer() => failed_writer(), [0] => [0], text::empty_value());
+example write_text(failed_writer() => failed_writer(), [0] => [1], text::empty_value()) != ();

@@ -13,13 +13,13 @@ from pathlib import Path
 import re
 
 if __package__:
-    from . import regenerated_projection as projection, regenerated_census, regenerated_binding as rb
+    from . import regenerated_projection as projection, regenerated_tokens, regenerated_binding as rb
     from . import sail_correspondence as sc, execute_bodies, decode_bodies as bodies
     from . import body_scratch, memory_single, memory_alignment, memory_offset
     from . import memory_sources, branch_operands_source as branch
 else:
     import regenerated_projection as projection
-    import regenerated_census
+    import regenerated_tokens
     import regenerated_binding as rb
     import sail_correspondence as sc
     import execute_bodies
@@ -93,7 +93,7 @@ def observe(proofs, obs, data, model, sail):
 def read_handlers(proofs, obs, data, model, sail, *, current):
     """Read an authenticated input using the selected C backend dialect."""
     text = data.decode("ascii")
-    spans = {name.encode(): (sl.start, sl.stop) for name, sl in regenerated_census.index(model).items()}
+    spans = {name.encode(): (sl.start, sl.stop) for name, sl in regenerated_tokens.index(model).items()}
     tables, calls, additional = sc.source_tables(text)
     generated = sc.generated_tables(model, spans, calls, additional, sail019=current)
     slots = dispatch_slots(model, spans, generated, current)
@@ -114,13 +114,13 @@ def read_handlers(proofs, obs, data, model, sail, *, current):
     result = sc.inventory(tables, additional, sites)
     definitions = {tag: bodies.extract(text, model, spans, name)
                    for name, (_, tag) in calls.items() if str(tag) in result["first_tags"]}
-    programs, requests = bodies.decode_export.compare(sites, tables, definitions)
+    programs, requests = bodies.compare_decoders(sites, tables, definitions)
     check(len(programs) == 62 and len(requests) == 971 and
           canonical(requests) == canonical(obs["requests"]), "changed instruction requests")
-    hashes["decode"] = same_files(proofs, bodies.decode_export.render(programs))
+    hashes["decode"] = same_files(proofs, bodies.render_decoders(programs))
     print("Re-executed both decoders at all 971 sites.", flush=True)
     routines = {i: bodies.extract(text, model, spans, execute_bodies.symbol(k))
-                for k,i in bodies.decode_export.TARGETS.items()}
+                for k,i in bodies.TARGETS.items()}
     effects = {}
     result["guards"] = [sum(len(v[j]) for v in programs.values()) for j in (1, 2)]
     result["definitions"] = {

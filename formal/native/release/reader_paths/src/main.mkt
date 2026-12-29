@@ -1,0 +1,132 @@
+mod lengths;
+use lengths::lengths;
+mod mutate;
+use mutate::alternate;
+mod transfer;
+use transfer::observe;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+use std::file_args::read_argument;
+
+fn rerun(d: &[u8], kind: usize, name: &[u8], pc: u64, target: u64, code: &mut [u64], edits: &mut Writer)
+    -> Option<bool> uses alloc
+{
+    let table = field(&d, 0, b"edits");
+    let tests = if kind == 0 { field(&d, table, b"private") } else { field(&d, table, b"public") };
+    let n = count(&d, tests)?;
+    if n != (if kind == 0 { 4usize } else { 6usize }) { return None; }
+    let mut seen = [false;64];
+    for i in 0usize..n {
+        let test = item(&d, tests, i);
+        let off = unsigned(&d, item(&d, test, 0))?;
+        let mask = unsigned(&d, item(&d, test, 1))?;
+        let title = string(&d, item(&d, test, 2))?;
+        let p = (off/4) as usize;
+        if off%4 != 0 || p >= code.len() || p >= 64 || seen[p] || mask > 0xffffffff || mask == 0 {
+            return None;
+        }
+        seen[p] = true;
+        let word = code[p];
+        code[p] = word ^ mask;
+        match observe(pc, &code, target, kind) {
+            None => (),
+            Some(_) => { return None; },
+        }
+        code[p] = word;
+        let mut label = writer();
+        put(&mut label, &name);
+        put(&mut label, b" ");
+        put(&mut label, &title);
+        let text = finish(label)?;
+        let quoted = encode(&text)?;
+        if kind > 0 || i > 0 { put(&mut edits, b","); }
+        put(&mut edits, &quoted);
+    }
+    Some(true)
+}
+
+fn routine(d: &[u8], kind: usize, name: &[u8], out: &mut Writer, edits: &mut Writer) -> Option<bool> uses alloc {
+    let target = unsigned(&d, field(&d, 0, b"target"))?;
+    let entry = field(&d, 0, &name);
+    let pc = unsigned(&d, field(&d, entry, b"pc"))?;
+    let words = field(&d, entry, b"code");
+    let n = count(&d, words)?;
+    if n > 64 { return None; }
+    let mut code = [0u64;64];
+    for i in 0usize..n {
+        if i >= 64 { return None; }
+        code[i] = unsigned(&d, item(&d, words, i))?;
+    }
+    let rows = observe(pc, &code[0..n], target, kind)?;
+    rerun(&d, kind, &name, pc, target, &mut code[0..n], &mut edits)?;
+    for i in 0usize..36 {
+        if kind != 0 || i > 0 { put(&mut out, b", "); }
+        number(&mut out, rows[i]);
+    }
+    Some(true)
+}
+
+fn readers(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut rows = writer();
+    let mut edits = writer();
+    put(&mut rows, b"[");
+    routine(&d, 0, b"get_span", &mut rows, &mut edits)?;
+    routine(&d, 1, b"read_field", &mut rows, &mut edits)?;
+    routine(&d, 2, b"read_bytes", &mut rows, &mut edits)?;
+    put(&mut rows, b"]");
+    let table = finish(rows)?;
+    let controls = finish(edits)?;
+    let raw = string(&d, field(&d, 0, b"template"))?;
+    let src = replace_unique(&raw, b"OBSERVED_ROWS", &table)?;
+    let quoted = encode(&src)?;
+    let alternate = string(&d, field(&d, 0, b"alternate"))?;
+    let control = string(&d, field(&d, 0, b"control"))?;
+    let renamed = replace_all(&alternate, b"SpanReadSigned", b"SpanReadMutant")?;
+    let linked = replace_unique(&renamed, b"import Utf8Pack", b"import SpanRead")?;
+    let checks = replace_unique(&control, b"CHANGED", &linked)?;
+    let changed = encode(&checks)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &quoted);
+    put(&mut out, b",");
+    put(&mut out, &changed);
+    put(&mut out, b",[");
+    put(&mut out, &controls);
+    put(&mut out, b"]]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut mode = [0u8;32];
+    let n = os_arg(1, &mut mode);
+    let mut extra = [0u8;1];
+    let more = os_arg(3, &mut extra);
+    if n <= 0 || more != -2 { return None; }
+    let raw = read_argument(2, 4*1024*1024)?;
+    let d = compact(&raw)?;
+    if equal(&mode[0..n as usize], b"polarity") { return alternate(&d, false); }
+    if equal(&mode[0..n as usize], b"layout") { return alternate(&d, true); }
+    if equal(&mode[0..n as usize], b"lengths") { return lengths(&d); }
+    if equal(&mode[0..n as usize], b"spans") { return readers(&d); }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked reader or signed statement\n"); 1 },
+    }
+}

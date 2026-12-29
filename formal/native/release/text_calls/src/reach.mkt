@@ -1,0 +1,161 @@
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+
+struct Work {
+    active: [bool;1024],
+    order: [usize;1024],
+    total: usize,
+}
+
+fn push(todo: &mut Work, i: usize, length: usize) -> Option<()> {
+    if i >= length || i >= 1024 { return None; }
+    if todo.active[i] { return Some(()); }
+    if todo.total >= 1024 { return None; }
+    todo.active[i] = true;
+    todo.order[todo.total] = i;
+    todo.total += 1;
+    Some(())
+}
+
+// Flow.eval independently checks these conservative intra-procedure edges.
+fn walk(todo: &mut Work, base: u64, code: &[u64]) -> Option<()> {
+    if code.len() > 1024 || base > u64::MAX-4096 { return None; }
+    let end = base + 4*(code.len() as u64);
+    for k in 0usize..code.len() {
+        if k >= todo.total { break; }
+        if k >= 1024 { return None; }
+        let i = todo.order[k];
+        if i >= code.len() || i >= 1024 { return None; }
+        let pc = base+4*(i as u64);
+        let w = code[i];
+        if w == 0xd65f03c0 { continue; }
+        if w >> 26 == 5 {
+            let dst = relative(pc, w & 0x03ffffff, 26, 2)?;
+            if dst >= base && dst < end { push(&mut todo, ((dst-base)/4) as usize, code.len())?; }
+            continue;
+        }
+        push(&mut todo, i+1, code.len())?;
+        let test = (w & 0x7e000000) == 0x36000000;
+        if test || (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 {
+            let dst = if test { relative(pc, (w >> 5) & 0x3fff, 14, 2)? }
+                      else { relative(pc, (w >> 5) & 0x7ffff, 19, 2)? };
+            if dst < base || dst >= end { return None; }
+            push(&mut todo, ((dst-base)/4) as usize, code.len())?;
+        }
+    }
+    Some(())
+}
+
+fn n(out: &mut Writer, prefix: &[u8], v: u64) uses alloc {
+    put(&mut out, &prefix);
+    number(&mut out, v);
+}
+
+fn label(out: &mut Writer, public_entry: bool) uses alloc {
+    if public_entry { put(&mut out, b"valid"); }
+    else { put(&mut out, b"word"); }
+}
+
+fn block(out: &mut Writer, public_entry: bool, base: u64, code: &[u64],
+         depths: &[u64], start: usize, end: usize) -> Option<()> uses alloc {
+    if start >= end || end > code.len() || code.len() > 1024 || base > u64::MAX-4096 { return None; }
+    put(&mut out, b"theorem ");
+    label(&mut out, public_entry);
+    n(&mut out, b"Closure", start as u64);
+    put(&mut out, b" : closedBlock env ");
+    label(&mut out, public_entry);
+    n(&mut out, b"Depth ", base);
+    n(&mut out, b" ", base+4*(code.len() as u64));
+    n(&mut out, b" ", base+4*(start as u64));
+    put(&mut out, b" [");
+    for j in start..end {
+        if j >= code.len() || j >= depths.len() { return None; }
+        if j != start { put(&mut out, b","); }
+        n(&mut out, b"(", code[j]);
+        n(&mut out, b",", depths[j]);
+        put(&mut out, b")");
+    }
+    put(&mut out, b"] = true := by decide +kernel\n");
+    Some(())
+}
+
+pub fn closure(base: u64, code: &[u64], depths: &[u64], public_entry: bool,
+               excluded: &[usize]) -> Option<Closure> {
+    if code.len() == 0 || code.len() > 1024 || code.len() != depths.len() ||
+        base%4 != 0 || base > u64::MAX-4096 { return None; }
+    let a = if public_entry { 261usize } else { 15usize };
+    let b = if public_entry { 118usize } else { 178usize };
+    if a >= depths.len() || b >= depths.len() { return None; }
+    let mut todo = Work { active: [false;1024], order: [0usize;1024], total: 0 };
+    push(&mut todo, a, code.len())?;
+    push(&mut todo, b, code.len())?;
+    walk(&mut todo, base, &code)?;
+    let mut body = writer();
+    let mut checks = writer();
+    put(&mut body, b"def ");
+    label(&mut body, public_entry);
+    put(&mut body, b"Depth (pc : Nat) : Option Nat := ");
+    // Coalesce adjacent retained PCs with the same stack depth. Check
+    // each interval in original instruction order, 20 words at a time.
+    let mut i = 0usize;
+    while i < code.len()
+        decreases code.len()-i
+    {
+        if i >= depths.len() || i >= 1024 { return None; }
+        if !todo.active[i] { i += 1; continue; }
+        let mut end = i+1;
+        while end < code.len()
+            decreases code.len()-end
+        {
+            if end >= depths.len() || end >= 1024 || i >= depths.len() { return None; }
+            if !todo.active[end] || depths[end] != depths[i] { break; }
+            end += 1;
+        }
+        if end <= i || end > 1024 || end > code.len() { return None; }
+        n(&mut body, b"if ", base+4*(i as u64));
+        n(&mut body, b" ≤ pc && pc < ", base+4*(end as u64));
+        n(&mut body, b" then some ", depths[i]);
+        put(&mut body, b" else ");
+        let mut j = i;
+        while j < end
+            decreases end-j
+        {
+            if j >= 1024 { return None; }
+            let k = if j+20 < end { j+20 } else { end };
+            block(&mut checks, public_entry, base, &code, &depths, j, k)?;
+            j = k;
+        }
+        i = end;
+    }
+    put(&mut body, b"none\ntheorem ");
+    label(&mut body, public_entry);
+    put(&mut body, b"RootsRetained : ");
+    label(&mut body, public_entry);
+    n(&mut body, b"Depth ", base+4*(a as u64));
+    n(&mut body, b" = some ", depths[a]);
+    put(&mut body, b" ∧ ");
+    label(&mut body, public_entry);
+    n(&mut body, b"Depth ", base+4*(b as u64));
+    n(&mut body, b" = some ", depths[b]);
+    put(&mut body, b" := by decide +kernel\n");
+    let intervals = finish(checks)?;
+    put(&mut body, &intervals);
+    let prefix = if public_entry { 19usize } else { 15usize };
+    for k in 0usize..excluded.len() {
+        if k >= excluded.len() { return None; }
+        let j = excluded[k];
+        if j < prefix || j >= code.len() || j >= 1024 || todo.active[j] { return None; }
+        put(&mut body, b"theorem ");
+        label(&mut body, public_entry);
+        n(&mut body, b"Excluded", j as u64);
+        put(&mut body, b" : ");
+        label(&mut body, public_entry);
+        n(&mut body, b"Depth ", base+4*(j as u64));
+        put(&mut body, b" = none := by decide +kernel\n");
+    }
+    Some(Closure { body: finish(body)?, retained: todo.total })
+}

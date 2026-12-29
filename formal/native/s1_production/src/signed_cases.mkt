@@ -1,0 +1,161 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::decimal::digits;
+
+fn save_action(folder: &[u8], name: &[u8], fields: &[u8], action: &[u8]) -> Option<()> uses alloc,fs {
+    let mut all = copy(&fields)?;
+    add(&mut all,b"action",&action,true)?;
+    let data = files::packet(&all)?;
+    files::save(&folder,&name,&data)
+}
+
+fn variant(folder: &[u8], common: &[u8], d: &[u8], entry: usize, edit: bool) -> Option<()> uses fs,alloc {
+    if count(&d,entry)? != 4 { return None; }
+    let mut fields = copy(&common)?;
+    add_value(&mut fields,b"args",&d,item(&d,entry,1))?;
+    save_action(&folder,b"source",&fields,b"source")?;
+    if edit {
+        let changes = files::value(&d,item(&d,entry,2))?;
+        let failures = item(&d,entry,3);
+        let probes = files::value(&d,failures)?;
+        files::save(&folder,b"changes",&changes)?;
+        files::save(&folder,b"failures",&probes)?;
+        add_value(&mut fields,b"edit",&d,item(&d,entry,0))?;
+        let mut reject = copy(&fields)?;
+        add_value(&mut reject,b"first",&d,item(&d,item(&d,failures,0),0))?;
+        save_action(&folder,b"reject",&reject,b"reject")?;
+    } else {
+        files::save(&folder,b"failures",b"[]")?;
+    }
+    save_action(&folder,b"observation",&fields,b"observation")
+}
+
+pub fn prepare(family: &[u8], data: &[u8], folder: &[u8], controls: bool)
+    -> Option<Vec<u8>>
+{
+    if folder.len() == 0 || (!equal(&family,b"SignedScale") && !equal(&family,b"SignedSlice") &&
+       !equal(&family,b"DualSlice")) { return None; }
+    let cases = array_offsets(&data,field(&data,0,b"cases"))?;
+    let total = unsigned(&data,field(&data,0,b"goals"))?;
+    let mut w = writer();
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let at = cases[i];
+        let name = string(&data,item(&data,at,0))?;
+        let digest = string(&data,item(&data,at,2))?;
+        let edits = array_offsets(&data,item(&data,at,3))?;
+        let root = batch::create(&folder,&name)?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"family",&family,true)?;
+        add(&mut fields,b"case",&name,true)?;
+        files::save(&root,b"pin",&digest)?;
+        save_action(&root,b"header",&fields,b"header")?;
+        save_action(&root,b"footer",&fields,b"footer")?;
+        let baseline = batch::create(&root,b"0")?;
+        variant(&baseline,&fields,&data,at,false)?;
+        let limit = if controls { edits.len() } else { 0usize };
+        for j in 0usize..limit {
+            if j >= edits.len() { return None; }
+            let n = digits((j+1) as u64)?;
+            let path = batch::create(&root,&n)?;
+            variant(&path,&fields,&data,edits[j],true)?;
+        }
+        put(&mut w,&name);
+        put(&mut w,b" ");
+        number(&mut w,total);
+        put(&mut w,b" ");
+        number(&mut w,limit as u64);
+        if equal(&family,b"SignedScale") { put(&mut w,b" flow"); }
+        else { put(&mut w,b" aggregate"); }
+        if controls && equal(&name,b"Mixed") { put(&mut w,b" 1\n"); }
+        else { put(&mut w,b" 0\n"); }
+    }
+    let jobs = finish(w)?;
+    if jobs.len() == 0 { return None; }
+    Some(jobs)
+}
+
+fn sample(folder: &[u8], req: &[u8], d: &[u8], at: usize, info: &[u8], goal: usize,
+          projection: bool, n: &[u8]) -> Option<()> uses alloc,fs {
+    let mut probe: Vec<u8> = vec_new();
+    add_value(&mut probe,b"family",&req,field(&req,0,b"family"))?;
+    add_value(&mut probe,b"case",&req,field(&req,0,b"case"))?;
+    add_value(&mut probe,b"args",&req,field(&req,0,b"args"))?;
+    add_value(&mut probe,b"row",&d,item(&d,at,0))?;
+    add_value(&mut probe,b"expected",&d,item(&d,at,1))?;
+    add_value(&mut probe,b"values",&d,item(&d,at,2))?;
+    add_value(&mut probe,b"failed",&info,field(&info,goal,b"id"))?;
+    let label = concat(b"probe-",&n)?;
+    save_action(&folder,&label,&probe,b"probe")?;
+    let row = files::value(&info,goal)?;
+    let request = project::terms(b"row",&row,projection,true,b"")?;
+    let path = concat(b"terms-",&n)?;
+    files::save(&folder,&path,&request)
+}
+
+pub fn emit(family: &[u8], folder: &[u8], labels: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let projection = !equal(&family,b"SignedScale");
+    let mode = if equal(&family,b"DualSlice") { copy(b"chain")? } else { copy(b"inventory")? };
+    let request = files::load(&folder,b"observation")?;
+    let input = files::load(&folder,b"inventory.json")?;
+    let info = std::json_object::checked(&input)?;
+    let terms = project::terms(&mode,&info,projection,true,&labels)?;
+    files::save(&folder,b"inventory-terms",&terms)?;
+    let d = files::load(&folder,b"failures")?;
+    let probes = array_offsets(&d,0)?;
+    let goals = array_offsets(&info,field(&info,0,b"goals"))?;
+    let mut ids = writer();
+    let mut w = writer();
+    put(&mut ids,b"[");
+    for i in 0usize..probes.len() {
+        if i >= probes.len() { return None; }
+        let entry = probes[i];
+        if count(&d,entry)? != 3 { return None; }
+        let row = unsigned(&d,item(&d,entry,0))?;
+        if row == 0 || row > 65536 { return None; }
+        let ordinal = (row-1) as usize;
+        if ordinal >= goals.len() { return None; }
+        let goal = goals[ordinal];
+        if i > 0 { put(&mut ids,b","); }
+        put_json(&mut ids,&info,field(&info,goal,b"id"))?;
+        let n = digits(i as u64)?;
+        sample(&folder,&request,&d,entry,&info,goal,projection,&n)?;
+        put(&mut w,&n);
+        put(&mut w,b"\n");
+    }
+    put(&mut ids,b"]");
+    let opens = finish(ids)?;
+    files::save(&folder,b"opens",&opens)?;
+    finish(w)
+}
+
+pub fn share(folder: &[u8], result_data: &[u8], labels: &[u8], declarations: &[u8]) -> Option<()> {
+    if folder.len() == 0 { return None; }
+    let fresh = files::value(&result_data,field(&result_data,0,b"labels"))?;
+    let all = std::json_array::concat(&labels,&fresh)?;
+    let text = string(&result_data,field(&result_data,0,b"declarations"))?;
+    let rows = string(&result_data,field(&result_data,0,b"rows"))?;
+    let mut w = writer();
+    put(&mut w,&declarations);
+    if text.len() > 0 && declarations.len() > 0 { put(&mut w,b"\n"); }
+    put(&mut w,&text);
+    let combined = finish(w)?;
+    files::save(&folder,b"declarations",&combined)?;
+    files::save(&folder,b"labels",&all)?;
+    files::save(&folder,b"terms",&rows)
+}

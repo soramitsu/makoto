@@ -1,0 +1,323 @@
+use std::byte_fields::contains_word;
+use std::byte_fields::digit_run;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::digits;
+use std::lean_tokens::identifier;
+use std::lean_tokens::tokens;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+struct Binding {
+    name: Vec<u8>,
+    id: u64,
+}
+
+struct Parser {
+    words: Vec<Vec<u8>>,
+    pos: usize,
+    scope: Vec<Binding>,
+    serial: u64,
+}
+
+fn at(p: &Parser, expected: &[u8]) -> bool {
+    p.pos < p.words.len() && equal(&p.words[p.pos],&expected)
+}
+
+fn named_condition(p: &Parser) -> bool {
+    p.pos < p.words.len() && p.pos+1 < p.words.len() && equal(&p.words[p.pos+1],b":")
+}
+
+fn step(p: &mut Parser, expected: &[u8]) -> Option<()> {
+    if !at(&p,&expected) || p.pos == usize::MAX { return None; }
+    p.pos += 1;
+    Some(())
+}
+
+fn take(p: &mut Parser) -> Option<Vec<u8>> uses alloc {
+    if p.pos >= p.words.len() { return None; }
+    let value = copy(&p.words[p.pos])?;
+    p.pos += 1;
+    Some(value)
+}
+
+fn bind(p: &mut Parser, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if p.serial == u64::MAX || !identifier(&name,false) { return None; }
+    p.serial += 1;
+    let entry = Binding { name:copy(&name)?, id:p.serial };
+    let ok = vec_try_reserve(&mut p.scope,1);
+    if !ok { return None; }
+    vec_push(&mut p.scope,entry);
+    digits(p.serial)
+}
+
+fn unbind(p: &mut Parser) -> Option<()> uses alloc {
+    if p.scope.len() == 0 { return None; }
+    let i = p.scope.len()-1;
+    let dropped = vec_remove(&mut p.scope,i);
+    Some(())
+}
+
+fn name(p: &Parser, token: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if contains_word(b"True False true false",&token) { return copy(b".leaf"); }
+    let end = find(&token,b".",0);
+    if end > token.len() { return None; }
+    let mut i = p.scope.len();
+    while i > 0 decreases i {
+        i -= 1;
+        if i >= p.scope.len() { return None; }
+        if equal(&p.scope[i].name,&token[0..end]) {
+            return names::local(&token,p.scope[i].id);
+        }
+    }
+    names::global(&token)
+}
+
+fn carrier(p: &mut Parser) -> Option<()> uses alloc {
+    let mut closes = 0usize;
+    let mut budget = p.words.len();
+    while at(&p,b"(") || at(&p,b"List") decreases budget {
+        if budget == 0 { return None; }
+        budget -= 1;
+        if at(&p,b"(") {
+            if closes == usize::MAX { return None; }
+            closes += 1;
+        }
+        take(&mut p)?;
+    }
+    let ty = take(&mut p)?;
+    if !names::carrier(&ty) { return None; }
+    for i in 0usize..closes { step(&mut p,b")")?; }
+    Some(())
+}
+
+fn numeral(p: &Parser) -> bool {
+    if p.pos >= p.words.len() || p.words[p.pos].len() == 0 { return false; }
+    let c = p.words[p.pos][0];
+    c >= 48 && c <= 57
+}
+
+// Keep the full signed decimal spelling. In particular, a literal need
+// not fit in a machine word or in the largest scalar type in the input.
+fn literal(p: &mut Parser) -> Option<Vec<u8>> uses alloc {
+    let negative = at(&p,b"-");
+    if negative { step(&mut p,b"-")?; }
+    let raw = take(&mut p)?;
+    let span = digit_run(&raw,0,10)?;
+    if raw.len() == 0 || span.end != raw.len() { return None; }
+    step(&mut p,b":")?;
+    let ty = take(&mut p)?;
+    step(&mut p,b")")?;
+    if equal(&ty,b"Nat") { return copy(b".leaf"); }
+    if !equal(&ty,b"Int") { return None; }
+    let mut i = 0usize;
+    while i < raw.len() && i+1 < raw.len() && raw[i] == 48
+        decreases raw.len()-i
+    { i += 1; }
+    if i >= raw.len() { return None; }
+    if negative && raw[i] != 48 { return render_one(b"(.int (-@0@))",&raw[i..raw.len()]); }
+    render_one(b"(.int (@0@))",&raw[i..raw.len()])
+}
+
+fn starts_atom(p: &Parser) -> bool {
+    if p.pos >= p.words.len() { return false; }
+    at(&p,b"(") || (identifier(&p.words[p.pos],true)
+        && !contains_word(b"then else fun let if",&p.words[p.pos]))
+}
+
+fn operation(p: &Parser) -> Option<Vec<u8>> uses alloc {
+    if p.pos >= p.words.len() { return copy(b""); }
+    names::operator(&p.words[p.pos])
+}
+
+fn condition(witness: &[u8], guard: &[u8], yes: &[u8], no: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let args = [copy(&witness)?,copy(&guard)?,copy(&yes)?,copy(&no)?];
+    render(b"(.cond @0@ @1@ @2@ @3@)",&args)
+}
+
+const EXPR: u8 = 0;
+const APP: u8 = 1;
+const ATOM: u8 = 2;
+
+// The printer parenthesizes nested operators. Keep these three grammar
+// productions distinct even though they share a depth bound.
+fn parse(p: &mut Parser, role: u8, fuel: usize) -> Option<Vec<u8>> uses alloc decreases fuel {
+    if fuel == 0 || p.pos >= p.words.len() { return None; }
+    let rest = fuel-1;
+    if role == ATOM {
+        let token = take(&mut p)?;
+        if !equal(&token,b"(") { return name(&p,&token); }
+        if at(&p,b")") {
+            step(&mut p,b")")?;
+            return copy(b".leaf");
+        }
+        if at(&p,b"-") || numeral(&p) { return literal(&mut p); }
+        if at(&p,b"[") || at(&p,b"{") {
+            let record = at(&p,b"{");
+            let mut close = copy(b"]")?;
+            if record { close = copy(b"}")?; }
+            take(&mut p)?;
+            let mut out = writer();
+            let mut count = 0usize;
+            let mut budget = p.words.len();
+            put(&mut out,b"(.opaqueN ");
+            while !at(&p,&close) decreases budget {
+                if budget == 0 || count == usize::MAX { return None; }
+                budget -= 1;
+                if record {
+                    let field = take(&mut p)?;
+                    if !identifier(&field,false) { return None; }
+                    step(&mut p,b":=")?;
+                }
+                let item = parse(&mut p,EXPR,rest)?;
+                put(&mut out,b"(.cons ");
+                put(&mut out,&item);
+                put(&mut out,b" ");
+                count += 1;
+                if at(&p,b",") { step(&mut p,b",")?; }
+            }
+            step(&mut p,&close)?;
+            step(&mut p,b":")?;
+            carrier(&mut p)?;
+            step(&mut p,b")")?;
+            put(&mut out,b".nil");
+            for i in 0usize..count { put(&mut out,b")"); }
+            put(&mut out,b")");
+            return finish(out);
+        }
+        let term = parse(&mut p,EXPR,rest)?;
+        step(&mut p,b")")?;
+        return Some(term);
+    }
+    if role == APP {
+        if at(&p,b"\xc2\xac") || at(&p,b"-") {
+            let op = take(&mut p)?;
+            let term = parse(&mut p,ATOM,rest)?;
+            if equal(&op,b"\xc2\xac") { return render_one(b"(.not @0@)",&term); }
+            return render_one(b"(.opaque1 @0@)",&term);
+        }
+        let head = parse(&mut p,ATOM,rest)?;
+        if !starts_atom(&p) { return Some(head); }
+        if !starts_with(&head,b"(.const ") && !starts_with(&head,b"(.specFn ") { return None; }
+        let mut out = writer();
+        put(&mut out,b"(.app ");
+        put(&mut out,&head);
+        let mut count = 0usize;
+        let mut budget = p.words.len();
+        while starts_atom(&p) decreases budget {
+            if budget == 0 || count == usize::MAX { return None; }
+            budget -= 1;
+            let arg = parse(&mut p,ATOM,rest)?;
+            put(&mut out,b" (.cons ");
+            put(&mut out,&arg);
+            count += 1;
+        }
+        put(&mut out,b" .nil");
+        for i in 0usize..count { put(&mut out,b")"); }
+        put(&mut out,b")");
+        return finish(out);
+    }
+    if at(&p,b"let") {
+        step(&mut p,b"let")?;
+        let bound = take(&mut p)?;
+        step(&mut p,b":")?;
+        carrier(&mut p)?;
+        step(&mut p,b":=")?;
+        let rhs = parse(&mut p,EXPR,rest)?;
+        step(&mut p,b";")?;
+        let id = bind(&mut p,&bound)?;
+        let body = parse(&mut p,EXPR,rest)?;
+        unbind(&mut p)?;
+        return render_three(b"(.letE @0@ @1@ @2@)",&id,&rhs,&body);
+    }
+    if at(&p,b"if") {
+        step(&mut p,b"if")?;
+        let named = named_condition(&p);
+        let mut bound = copy(b"")?;
+        if named {
+            bound = take(&mut p)?;
+            step(&mut p,b":")?;
+        }
+        let guard = parse(&mut p,EXPR,rest)?;
+        let mut witness = copy(b"none")?;
+        if named {
+            let id = bind(&mut p,&bound)?;
+            witness = render_one(b"(some @0@)",&id)?;
+        }
+        step(&mut p,b"then")?;
+        let yes = parse(&mut p,EXPR,rest)?;
+        step(&mut p,b"else")?;
+        let no = parse(&mut p,EXPR,rest)?;
+        if named { unbind(&mut p)?; }
+        return condition(&witness,&guard,&yes,&no);
+    }
+    if at(&p,b"\xe2\x88\x80") || at(&p,b"\xe2\x88\x83") {
+        take(&mut p)?;
+        let bound = take(&mut p)?;
+        step(&mut p,b":")?;
+        carrier(&mut p)?;
+        step(&mut p,b",")?;
+        let id = bind(&mut p,&bound)?;
+        let body = parse(&mut p,EXPR,rest)?;
+        unbind(&mut p)?;
+        return render_two(b"(.quant @0@ @1@)",&id,&body);
+    }
+    if at(&p,b"@dite") || at(&p,b"@ite") {
+        let dependent = at(&p,b"@dite");
+        take(&mut p)?;
+        carrier(&mut p)?;
+        let guard = parse(&mut p,ATOM,rest)?;
+        step(&mut p,b"(")?;
+        step(&mut p,b"Classical.propDecidable")?;
+        step(&mut p,b"_")?;
+        step(&mut p,b")")?;
+        if !dependent {
+            let yes = parse(&mut p,ATOM,rest)?;
+            let no = parse(&mut p,ATOM,rest)?;
+            return condition(b"none",&guard,&yes,&no);
+        }
+        step(&mut p,b"(")?;
+        step(&mut p,b"fun")?;
+        let bound = take(&mut p)?;
+        let id = bind(&mut p,&bound)?;
+        step(&mut p,b"=>")?;
+        let yes = parse(&mut p,EXPR,rest)?;
+        step(&mut p,b")")?;
+        step(&mut p,b"(")?;
+        step(&mut p,b"fun")?;
+        step(&mut p,&bound)?;
+        step(&mut p,b"=>")?;
+        let no = parse(&mut p,EXPR,rest)?;
+        step(&mut p,b")")?;
+        unbind(&mut p)?;
+        let witness = render_one(b"(some @0@)",&id)?;
+        return condition(&witness,&guard,&yes,&no);
+    }
+    let left = parse(&mut p,APP,rest)?;
+    let op = operation(&p)?;
+    if op.len() == 0 { return Some(left); }
+    take(&mut p)?;
+    let right = parse(&mut p,APP,rest)?;
+    let extra = operation(&p)?;
+    if extra.len() != 0 { return None; }
+    render_three(b"(.infixE .@0@ @1@ @2@)",&op,&left,&right)
+}
+
+pub fn project(text: &[u8], params: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if text.len() == 0 { return None; }
+    let mut p = Parser { words:tokens(&text)?, pos:0, scope:vec_new(), serial:0 };
+    for i in 0usize..params.len() {
+        if i >= params.len() { return None; }
+        bind(&mut p,&params[i])?;
+    }
+    let term = parse(&mut p,EXPR,1024)?;
+    if p.pos != p.words.len() || term.len() == 0 { return None; }
+    Some(term)
+}

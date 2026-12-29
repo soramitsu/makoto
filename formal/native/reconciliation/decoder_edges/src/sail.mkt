@@ -1,0 +1,115 @@
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_fields::identifier;
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+pub fn encode(name: &[u8]) -> Option<Vec<u8>> {
+    let span = identifier(&name,0)?;
+    if span.start != 0 || span.end != name.len() || (name[0] >= 48 && name[0] <= 57) { return None; }
+    let value = std::source_text::replace_all(&name,b"z",b"zz")?;
+    let encoded = std::bytes::concat(b"z",&value)?;
+    if encoded.len() <= name.len() { return None; }
+    Some(encoded)
+}
+
+struct Catalog {
+    decoders: std::byte_pool::Pool,
+    helpers: std::byte_pool::Pool,
+    handlers: Writer,
+    erased: Writer,
+}
+
+fn next_key(table: &mut std::byte_pool::Pool, out: &mut Writer, key: &[u8]) -> Option<()> uses alloc {
+    let count = std::byte_pool::size(&table);
+    let id = std::byte_pool::intern(&mut table,&key)?;
+    if id != count { return None; }
+    if id != 0 { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    put(&mut out,&key);
+    put(&mut out,b"\":");
+    Some(())
+}
+
+fn decoder(book: &mut Catalog, text: &[u8], a: usize, end: usize, file: &[u8], start: u64)
+        -> Option<()> uses alloc {
+    if end > text.len() || end < a || end-a < 17 { return None; }
+    let name = identifier(&text,a+9)?;
+    if name.start != a+9 || name.end <= a+16 || name.end > end || end-name.end < 6 { return Some(()); }
+    if text[name.end] != 32 || !ends_with(&text[name.end..end],b" = {") ||
+       find(&text[name.end..end],b"=",0) != end-name.end-3 { return Some(()); }
+    let stop = find(&text,b"\n}",end);
+    if stop >= text.len() || text.len()-stop < 2 { return Some(()); }
+    let key = encode(&text[name.start..name.end])?;
+    next_key(&mut book.decoders,&mut book.handlers,&key)?;
+    let body = std::json_string::encode_ascii(&text[a..stop+2])?;
+    put(&mut book.handlers,b"[");
+    put(&mut book.handlers,&body);
+    put(&mut book.handlers,b",");
+    put(&mut book.handlers,&file);
+    put(&mut book.handlers,b",");
+    number(&mut book.handlers,start);
+    put(&mut book.handlers,b"]");
+    Some(())
+}
+
+fn helper(book: &mut Catalog, text: &[u8], a: usize, end: usize, pos: usize) -> Option<()> uses alloc {
+    if end > text.len() || end < a || end-a < 18 { return None; }
+    let name = identifier(&text,a+9)?;
+    if name.start != a+9 || name.end <= a+17 || name.end > end ||
+       !equal(&text[name.end..end],b" () = {") || pos >= text.len() { return Some(()); }
+    let row = line(&text,pos)?;
+    if row.end-row.start <= 4 || !starts_with(&text[row.start..row.end],b"    ") ||
+       row.next >= text.len() || text[row.next] != 125 { return Some(()); }
+    next_key(&mut book.helpers,&mut book.erased,&text[name.start..name.end])?;
+    let expr = std::json_string::encode_ascii(&text[row.start+4..row.end])?;
+    put(&mut book.erased,&expr);
+    Some(())
+}
+
+fn collect(book: &mut Catalog, text: &[u8], file: &[u8]) -> Option<()> uses alloc {
+    let mut p = 0usize;
+    let mut ordinal = 0u64;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let row = line(&text,p)?;
+        if ordinal == u64::MAX { return None; }
+        ordinal += 1;
+        p = row.next;
+        let a = row.start;
+        let b = row.end;
+        if b-a > 16 && starts_with(&text[a..b],b"function decode_") {
+            decoder(&mut book,&text,a,b,&file,ordinal)?;
+        } else if b-a > 17 && starts_with(&text[a..b],b"function execute_") {
+            helper(&mut book,&text,a,b,p)?;
+        }
+    }
+    Some(())
+}
+
+pub fn sources(names: &[u8], texts: &[Vec<u8>], interface: &[u8], library: &[u8]) -> Option<Vec<u8>> {
+    let binding = b"instantiation sail_barrier with\n  'barrier = Barrier\n";
+    let emulator = b"outcome sail_barrier : 'barrier -> unit\nwith\n  'barrier : Type\n= {\n    impl emulator(_) = ()\n}";
+    if find(&interface,&binding,0) == interface.len() || find(&library,&emulator,0) == library.len() { return None; }
+    let files = std::json_value::array_offsets(&names,0)?;
+    if files.len() != texts.len() { return None; }
+    let mut book = Catalog { decoders:std::byte_pool::pool(),helpers:std::byte_pool::pool(),handlers:writer(),erased:writer() };
+    for i in 0usize..files.len() {
+        if i >= files.len() || i >= texts.len() { return None; }
+        let file = std::json_value::string(&names,files[i])?;
+        let key = std::json_string::encode_ascii(&file)?;
+        collect(&mut book,&texts[i],&key)?;
+    }
+    let handlers = std::byte_writer::take(&mut book.handlers)?;
+    let erased = std::byte_writer::take(&mut book.erased)?;
+    let doc = std::template::render_two(b"[{@0@},{@1@}]",&handlers,&erased)?;
+    if doc.len() < 7 { return None; }
+    Some(doc)
+}

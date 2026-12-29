@@ -1,0 +1,108 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::frequency::record;
+use std::json::field;
+use std::json::only_member;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+fn part(core: &[u8], place: usize) -> Option<bool> uses alloc {
+    let path = array_offsets(&core,field(&core,place,b"proj"))?;
+    Some(path.len() != 0)
+}
+
+fn call(core: &[u8], p: usize, fid: u64, forms: &mut Vec<Entry>) -> Option<()> uses alloc {
+    record(&mut forms,b"calls")?;
+    let callee = field(&core,p,b"callee");
+    if unsigned(&core,field(&core,callee,b"Fn"))? == fid { record(&mut forms,b"calls to itself")?; }
+    let args = array_offsets(&core,field(&core,p,b"args"))?;
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        let arg = only_member(&core,args[i])?;
+        let mode = string(&core,arg.key)?;
+        let key = concat(&mode,b" arguments")?;
+        record(&mut forms,&key)?;
+        if !equal(&mode,b"Value") && part(&core,arg.value)? {
+            let place = concat(&mode,b" places")?;
+            record(&mut forms,&place)?;
+        }
+    }
+    Some(())
+}
+
+fn rvalue(core: &[u8], p: usize, forms: &mut Vec<Entry>) -> Option<()> uses alloc {
+    let rv = field(&core,p,b"rv");
+    if rv >= core.len() { return None; }
+    if core[rv] == 34 {
+        let value = string(&core,rv)?;
+        record(&mut forms,&value)?;
+        return Some(());
+    }
+    let tag = only_member(&core,rv)?;
+    let key = string(&core,tag.key)?;
+    if equal(&key,b"Binary") || equal(&key,b"Unary") {
+        let op = string(&core,field(&core,tag.value,b"op"))?;
+        let prefix = concat(&key,b" ")?;
+        let label = concat(&prefix,&op)?;
+        record(&mut forms,&label)?;
+    } else { record(&mut forms,&key)?; }
+    Some(())
+}
+
+fn walk(core: &[u8], body: usize, view: View, forms: &mut Vec<Entry>, depth: usize)
+    -> Option<()> uses alloc decreases depth {
+    if depth == 0 { return None; }
+    let statements = array_offsets(&core,body)?;
+    for i in 0usize..statements.len() {
+        if i >= statements.len() { return None; }
+        let kind = field(&core,statements[i],b"kind");
+        if kind >= core.len() { return None; }
+        let simple = core[kind] == 34;
+        let name = if simple { string(&core,kind)? } else {
+            let entry = only_member(&core,kind)?;
+            string(&core,entry.key)?
+        };
+        let data = if simple { kind } else {
+            let entry = only_member(&core,kind)?;
+            entry.value
+        };
+        match view {
+            View::Static => {
+                record(&mut forms,&name)?;
+                if equal(&name,b"Assign") || equal(&name,b"Drop") {
+                    if part(&core,field(&core,data,b"place"))? {
+                        let key = concat(&name,b" of a part")?;
+                        record(&mut forms,&key)?;
+                    }
+                }
+            },
+            View::Calls(fid) => {
+                if equal(&name,b"Call") { call(&core,data,fid,&mut forms)?; }
+            },
+            View::Goals => {
+                record(&mut forms,&name)?;
+                if equal(&name,b"Let") { rvalue(&core,data,&mut forms)?; }
+            },
+        }
+        if equal(&name,b"If") {
+            walk(&core,field(&core,data,b"then_block"),view,&mut forms,depth-1)?;
+            walk(&core,field(&core,data,b"else_block"),view,&mut forms,depth-1)?;
+        } else if equal(&name,b"While") {
+            walk(&core,field(&core,data,b"head"),view,&mut forms,depth-1)?;
+            walk(&core,field(&core,data,b"body"),view,&mut forms,depth-1)?;
+        } else if equal(&name,b"Switch") {
+            let arms = array_offsets(&core,field(&core,data,b"arms"))?;
+            for j in 0usize..arms.len() {
+                if j >= arms.len() { return None; }
+                walk(&core,field(&core,arms[j],b"body"),view,&mut forms,depth-1)?;
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn classify(core: &[u8], body: usize, view: View, forms: &mut Vec<Entry>) -> Option<()> {
+    if body >= core.len() { return None; }
+    walk(&core,body,view,&mut forms,128)
+}

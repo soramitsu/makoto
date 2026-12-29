@@ -1,0 +1,66 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json::count;
+use std::json::member;
+use std::json::element;
+use std::json::is_value;
+
+// Search only the Some arm. A second matching control would make the
+// intended edit ambiguous, so fail it along with a missing comparison.
+fn search(d: &[u8], p: usize, read: bool, depth: usize, found: &mut Vec<usize>)
+    -> Option<bool> uses alloc decreases depth
+{
+    if depth == 0 || p >= d.len() { return None; }
+    let object = d[p] == 123;
+    if !object && d[p] != 91 { return Some(true); }
+    let n = count(&d, p)?;
+    let mut pos = p+1;
+    for i in 0usize..n {
+        if object {
+            let m = member(&d, pos)?;
+            if (read && is_value(&d, m.key, b"\"Binary\"")) ||
+               (!read && is_value(&d, m.key, b"\"If\"")) {
+                let op = item(&d, m.value, 0);
+                let kind = field(&d, item(&d, m.value, 2), b"kind");
+                let bound = read && is_value(&d, op, b"\"Le\"") &&
+                    is_value(&d, kind, b"{\"Int\":\"1\"}");
+                let absent = !read && is_value(&d, kind, b"{\"Int\":\"0\"}");
+                if bound || absent {
+                    let ok = vec_try_reserve(&mut found, 1);
+                    if found.len() != 0 || !ok { return None; }
+                    vec_push(&mut found, if read { op } else { kind });
+                }
+            }
+            search(&d, m.value, read, depth-1, &mut found)?;
+            pos = m.next;
+        } else {
+            let elem = element(&d, pos)?;
+            search(&d, pos, read, depth-1, &mut found)?;
+            pos = elem.next;
+        }
+    }
+    Some(true)
+}
+
+pub fn alternate(d: &[u8], read: bool) -> Option<Vec<u8>> {
+    let prop = field(&d, item(&d, 0, 0), b"prop");
+    let arms = item(&d, field(&d, field(&d, prop, b"kind"), b"Match"), 1);
+    let body = field(&d, item(&d, arms, 0), b"body");
+    let mut found: Vec<usize> = vec_new();
+    search(&d, body, read, 96, &mut found)?;
+    if found.len() != 1 { return None; }
+    let p = found[0];
+    let stop = end(&d, p);
+    if p >= stop || stop > d.len() { return None; }
+    let mut out = writer();
+    put(&mut out, &d[0..p]);
+    if read { put(&mut out, b"\"Gt\""); } else { put(&mut out, b"{\"Int\":\"1\"}"); }
+    put(&mut out, &d[stop..d.len()]);
+    let bytes = finish(out)?;
+    if bytes.len() != d.len() { return None; }
+    Some(bytes)
+}

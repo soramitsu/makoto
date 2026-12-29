@@ -1,0 +1,258 @@
+use std::byte_fields::column;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::member_offsets;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::json_value::signed;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+// The production seed reader consumes one table, sixteen batches and
+// a certificate. Keep the endpoints in the order of the emitted batches.
+fn names() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..16 {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"RetailChunk");
+        if i < 10 { put(&mut out,b"0"); }
+        number(&mut out,i as u64);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn read_table(table: &[u8], modules: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let states = array_offsets(&table,0)?;
+    if states.len() != 17 || !same_encoded(&table,states[0],b"[81985529216486895,0,0,0,0,0,0,0]",0) {
+        return fail(b"broken cursor chain");
+    }
+    for i in 0usize..17 {
+        if i >= states.len() { return None; }
+        let fields = array_offsets(&table,states[i])?;
+        if fields.len() != 8 { return fail(b"broken cursor chain"); }
+    }
+    let zero = [0u8];
+    let pair = [0u8,0];
+    if modules.len() == 0 || modules[0] == 0 || modules[modules.len()-1] == 0 ||
+       occurrences(&modules,&zero) != 16 || find(&modules,&pair,0) < modules.len() {
+        return fail(b"missing proof inputs");
+    }
+    names()
+}
+
+fn probes() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[[\"--evidence\",\"inputs\",\"--lean-bin\",\"lean\",\"--output\",\"result\",\"--jobs\",\"3\"],");
+    put(&mut out,b"[\"--snapshot\",\"model\",\"--sail-source\",\"decoder\",\"--archive\",\"observations\"],[");
+    let values = [1u8,10,10,0,1,1,10,11];
+    for i in 0usize..9 {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for j in 0usize..8 {
+            let size = if j == 0 || j == 7 { 1usize } else { 8usize };
+            let mut column = [0u8;8];
+            column[0] = values[j];
+            if i == j+1 { column[size-1] = column[size-1] ^ 1u8; }
+            if j > 0 { put(&mut out,b","); }
+            decimal_bytes(&mut out,&column[0..size],false);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn refusals(doc: &[u8], pos: usize, required: &[u8], count: usize) -> Option<bool> uses alloc {
+    let offsets = array_offsets(&doc,pos)?;
+    if offsets.len() != count { return Some(false); }
+    for i in 0usize..count {
+        if i >= offsets.len() { return None; }
+        let reason = column(&required,i,124)?;
+        let value = match string(&doc,offsets[i]) {
+            Some(message) => message, None => { return Some(false); },
+        };
+        if find(&value,&required[reason.start..reason.end],0) == value.len() { return Some(false); }
+    }
+    Some(true)
+}
+
+fn seed(doc: &[u8], code: &[u8], pin: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 5 { return fail(b"bad seed summary"); }
+    let expected = b"[{\"archive\":\"observations\",\"evidence\":\"inputs\",\"jobs\":3,\"lean_bin\":\"lean\",\"output\":\"result\",\"sail_source\":\"decoder\",\"snapshot\":\"model\"}]";
+    if !same_encoded(&doc,fields[0],&expected,0) { return fail(b"wrong archive arguments"); }
+    let first = b"[[81985529216486895,0,0,0,0,0,0,0],[5349038068458057920,0,0,0,0,1,1,10]]";
+    if !same_encoded(&doc,fields[2],&first,0) { return fail(b"different first draw"); }
+    let last = b"[18414425653141948754,199782,83800600,79651843,4148757,800218,1599865,10690050]";
+    let batches = names()?;
+    if !same_encoded(&doc,fields[3],&last,0) || !same_encoded(&doc,fields[4],&batches,0) {
+        return fail(b"different seeded endpoints or module order");
+    }
+    let digest = hex(&code);
+    if !equal(&digest,&pin) {
+        return fail(b"different seeded proof modules");
+    }
+    let mut out = writer();
+    put(&mut out,b"together|together|together|");
+    for i in 0usize..8 { put(&mut out,b"different seeded column bytes|"); }
+    put(&mut out,b"changed retail driver");
+    let reasons = finish(out)?;
+    if !refusals(&doc,fields[1],&reasons,12)? { return fail(b"unexpected seed control verdict"); }
+    copy(b"Checked one million seeded rows, 16 proof batches and 12 changed inputs.\n")
+}
+
+fn waivers() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let separator = [0u8];
+    for i in 0usize..3 {
+        if i > 0 { put(&mut out,&separator); }
+        put(&mut out,b"import RetailDraw\nopen NiuePay.RetailDraw\n");
+        put(&mut out,b"set_option maxRecDepth 100000\nset_option maxHeartbeats 5000000\n");
+        put(&mut out,b"theorem checkpoint : Span 49 initial ⟨");
+        number(&mut out,if i == 1 { 5597491758182410619u64 } else { 5597491758182410618u64 });
+        put(&mut out,b",7,2400,2366,34,42,82,");
+        number(&mut out,if i == 2 { 621u64 } else { 620u64 });
+        put(&mut out,b"⟩ := by\n  apply verify\n  decide +kernel\n#print axioms checkpoint\n");
+    }
+    finish(out)
+}
+
+fn kernel(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let results = array_offsets(&doc,0)?;
+    if results.len() != 3 { return fail(b"wrong number of waiver results"); }
+    for i in 0usize..3 {
+        if i >= results.len() { return None; }
+        let fields = array_offsets(&doc,results[i])?;
+        if fields.len() != 2 { return fail(b"invalid waiver result"); }
+        let code = signed(&doc,fields[0])?;
+        let log = string(&doc,fields[1])?;
+        if i == 0 {
+            if code != 0 || !equal(&log,b"'checkpoint' depends on axioms: [propext, Quot.sound]") {
+                return fail(b"wrong waiver proof or axioms");
+            }
+        } else {
+            if code != 1 || find(&log,b"proved that the proposition",0) == log.len() ||
+               find(&log,b"is false",0) == log.len() {
+                return fail(b"expected false waiver proposition");
+            }
+        }
+    }
+    copy(b"Lean accepted the first partial waiver and refused the changed cursor and credit.\n")
+}
+
+// Exchange one payment and one charge. The independently regenerated
+// trace still has valid packets and the same number of bytes.
+fn swap(kinds: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let payment = [1u8];
+    let charge = [0u8];
+    let i = find(&kinds,&payment,0);
+    let j = find(&kinds,&charge,0);
+    let mut changed = copy(&kinds)?;
+    if changed.len() != 255 || i >= changed.len() || j >= changed.len() {
+        return fail(b"missing scalar row choices");
+    }
+    changed[i] = 0;
+    changed[j] = 1;
+    Some(changed)
+}
+
+fn total(doc: &[u8], pos: usize, maximum: u64, durations: bool) -> Option<bool> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    if durations && rows.len() != 33 { return Some(false); }
+    let mut sum = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let mut index = rows[i];
+        if !durations {
+            let range = array_offsets(&doc,index)?;
+            if range.len() != 2 { return Some(false); }
+            index = range[1];
+        }
+        let n = unsigned(&doc,index)?;
+        if n > u64::MAX-sum { return Some(false); }
+        sum += n;
+    }
+    Some(sum == maximum)
+}
+
+fn trace(doc: &[u8], pin: &[u8], source: &[u8], first: &[u8], original: &[u8], changed: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 6 { return fail(b"bad trace summary"); }
+    let pages = member_offsets(&doc,fields[1])?;
+    if !boolean(&doc,fields[0])? || pages.len() != 5 || !same(&doc,fields[1],fields[2]) {
+        return fail(b"different linked sources or pages");
+    }
+    if !total(&doc,fields[3],971,false)? || !total(&doc,fields[4],20069979,true)? {
+        return fail(b"different linked trace counts");
+    }
+    let digest = hex(&source);
+    if !equal(&digest,&pin) { return fail(b"different trace data module"); }
+    if !equal(&first,&original) || changed.len() != original.len() || equal(&changed,&original) {
+        return fail(b"wrong scalar trace change");
+    }
+    let errors = b"wrong retail image|PC expansion mismatch at segment 0|PC expansion mismatch at segment 0|missing scalar PC|wrong retail trace";
+    if !refusals(&doc,fields[5],&errors,5)? { return fail(b"unexpected trace verdict"); }
+    copy(b"Checked two linked retail images, 33 segments and five changed inputs.\n")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"probes") { return probes(); }
+    if equal(&mode,b"waivers") { return waivers(); }
+    if equal(&mode,b"table") {
+        let table = read_argument(2,65536)?;
+        let modules = read_argument(3,67108864)?;
+        return read_table(&table,&modules);
+    }
+    if equal(&mode,b"seed") {
+        let pin = path_argument(2)?;
+        let doc = read_argument(3,65536)?;
+        let code = read_argument(4,67108864)?;
+        return seed(&doc,&code,&pin);
+    }
+    if equal(&mode,b"swap") {
+        let raw = read_argument(2,65536)?;
+        return swap(&raw);
+    }
+    if equal(&mode,b"trace") {
+        let pin = path_argument(2)?;
+        let doc = read_argument(3,1048576)?;
+        let source = read_argument(4,67108864)?;
+        let first = read_argument(5,8000000)?;
+        let original = read_argument(6,8000000)?;
+        let changed = read_argument(7,8000000)?;
+        return trace(&doc,&pin,&source,&first,&original,&changed);
+    }
+    if equal(&mode,b"kernel") {
+        let doc = read_argument(2,1048576)?;
+        return kernel(&doc);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(out) => { print_bytes(&out); 0 }, None => 1, }
+}

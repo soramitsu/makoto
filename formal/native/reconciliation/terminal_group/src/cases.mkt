@@ -1,0 +1,159 @@
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use decode::Sample;
+use decode::Issue;
+
+fn args(out: &mut Writer, v: &[u64]) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for j in 0usize..v.len() {
+        if j >= v.len() { return None; }
+        if j != 0 { put(&mut out,b", "); }
+        number(&mut out,v[j]);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn retried(first: &Issue) -> bool {
+    if first.tag == 2854 { return first.args.len() >= 2 && first.args[1] == 14; }
+    if first.tag == 2911 { return first.args.len() >= 2 && first.args[1] == 0; }
+    first.tag == 3784 && first.args.len() >= 3 && first.args[0] == 0 &&
+        first.args[1] == 0 && first.args[2] == 0
+}
+
+fn issue_name(out: &mut Writer, request: u64, reached: u64) uses alloc {
+    put(&mut out,b"issue");
+    number(&mut out,request);
+    put(&mut out,b"_");
+    number(&mut out,reached);
+}
+
+fn issuance(out: &mut Writer, s: &Sample, path: &[Issue]) -> Option<()> uses alloc {
+    if path.len() == 0 || path.len() > 2 || s.mode > 3 { return None; }
+    if path.len() == 2 && !retried(&path[0]) { return None; }
+    let names = b"A64A32T16T32";
+    let start = (s.mode as usize)*3;
+    if start > names.len() || names.len()-start < 3 { return None; }
+    for j in 0usize..path.len() {
+        if j >= path.len() { return None; }
+        let tag = path[j].tag;
+        if tag == 2901 || tag == 2902 {
+            let option = if s.tag == 3898 || s.tag == 3899 { 4u64 } else { 0u64 };
+            if path[j].args.len() != 1 || path[j].args[0] != option { return None; }
+        }
+        put(&mut out,b"theorem ");
+        issue_name(&mut out,s.tag,tag);
+        put(&mut out,b" (c : Bool) :\n    decode c \"");
+        put(&mut out,&names[start..start+3]);
+        put(&mut out,b"\" ");
+        number(&mut out,s.word);
+        put(&mut out,b" (");
+        if j == 0 { put(&mut out,b"-1"); } else { number(&mut out,path[j-1].tag); }
+        put(&mut out,b") = (");
+        number(&mut out,tag);
+        if path[j].bad {
+            put(&mut out,b",.constrained \"");
+            put(&mut out,&path[j].location);
+            put(&mut out,b"\"");
+        } else {
+            put(&mut out,b",.call \"");
+            put(&mut out,&path[j].target);
+            put(&mut out,b"\" ");
+            args(&mut out,&path[j].args)?;
+        }
+        put(&mut out,b") := by\n  cases c with\n  | false => rfl\n  | true => rw [decode_eq]; rfl\n#print axioms ");
+        issue_name(&mut out,s.tag,tag);
+        put(&mut out,b"\n\n");
+    }
+    Some(())
+}
+
+fn calls(out: &mut Writer, path: &[Issue], steps: bool) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for j in 0usize..path.len() {
+        if j >= path.len() { return None; }
+        if path[j].bad && !steps { continue; }
+        if j != 0 { put(&mut out,b","); }
+        if steps { put(&mut out,b"["); } else { put(&mut out,b"("); }
+        number(&mut out,path[j].tag);
+        put(&mut out,b",\"");
+        put(&mut out,&path[j].target);
+        put(&mut out,b"\",");
+        args(&mut out,&path[j].args)?;
+        if !steps { put(&mut out,b")"); }
+        else if path[j].bad { put(&mut out,b",true]"); }
+        else { put(&mut out,b",false]"); }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn trace(out: &mut Writer, s: &Sample, path: &[Issue]) -> Option<()> uses alloc {
+    if path.len() == 0 { return None; }
+    let last = path.len()-1;
+    put(&mut out,b"theorem trace");
+    number(&mut out,s.tag);
+    put(&mut out,b" (c : Bool) : follow c ");
+    number(&mut out,s.mode);
+    put(&mut out,b" ");
+    number(&mut out,s.word);
+    if path[last].bad { put(&mut out,b" = .error "); } else { put(&mut out,b" = .entry "); }
+    number(&mut out,path[last].tag);
+    put(&mut out,b" ");
+    calls(&mut out,&path,false)?;
+    if path[last].bad { put(&mut out,b" ⟨5,0⟩"); }
+    put(&mut out,b" := by\n  cases c <;> rfl\n#print axioms trace");
+    number(&mut out,s.tag);
+    put(&mut out,b"\n\n");
+    Some(())
+}
+
+pub fn program(mode: &[u8], tables: &[u8], rows: &[u8]) -> Option<Vec<u8>> {
+    let boot = equal(&mode,b"boot");
+    let retry = equal(&mode,b"retry");
+    let map = std::json_object::index(&rows,0)?;
+    let mut out = writer();
+    if boot {
+        put(&mut out,b"import DispatchProgram\nnamespace NiuePay.Dispatch.Boot\n");
+        put(&mut out,b"set_option maxHeartbeats 10000000\nset_option maxRecDepth 65536\n\n");
+    } else if retry {
+        put(&mut out,b"import DecodeRetry\nnamespace NiuePay.TopControl.Retry\n");
+        put(&mut out,b"set_option maxHeartbeats 12000000\nset_option maxRecDepth 65536\n\n");
+    } else if equal(&mode,b"steps") {
+        put(&mut out,b"{");
+    } else { return None; }
+    let mut count = 0usize;
+    for i in 0usize..map.keys.len() {
+        if i >= map.keys.len() { return None; }
+        let s = decode::sample(&rows,map.keys[i].value)?;
+        let path = decode::path(&tables,&s)?;
+        if boot {
+            issuance(&mut out,&s,&path)?;
+            if path.len() > usize::MAX-count { return None; }
+            count += path.len();
+        } else if retry {
+            trace(&mut out,&s,&path)?;
+        } else {
+            let a = map.keys[i].start;
+            let b = map.keys[i].end;
+            if a > b || b > map.names.len() { return None; }
+            let key = std::json_string::encode(&map.names[a..b])?;
+            if i != 0 { put(&mut out,b","); }
+            put(&mut out,&key);
+            put(&mut out,b":");
+            calls(&mut out,&path,true)?;
+        }
+    }
+    if boot {
+        if count != 48 { return None; }
+        put(&mut out,b"end NiuePay.Dispatch.Boot\n");
+    } else if retry { put(&mut out,b"end NiuePay.TopControl.Retry\n"); }
+    else { put(&mut out,b"}"); }
+    let body = finish(out)?;
+    if body.len() < 2 { return None; }
+    Some(body)
+}

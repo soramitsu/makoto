@@ -1,0 +1,111 @@
+/// Join a nonempty base directory and a nonempty relative name with '/'.
+/// Accepts raw bytes, without normalizing components or resolving symlinks.
+/// This operation does not confine the result to the base directory.
+pub fn join(dir: &[u8], name: &[u8]) -> Result<Vec<u8>, i64>
+    uses alloc
+    ensures match result {
+        Ok(path) => dir.len() > 0
+            && name.len() > 0
+            && dir.len() + name.len() <= path.len()
+            && path.len() <= dir.len() + name.len() + 1,
+        Err(e) => e == -12 || e == -22,
+    };
+
+example join(b"a", b"b") admits Ok([97, 47, 98]);
+example join(b"a/", b"b") admits Ok([97, 47, 98]);
+example join(b"a", b"b") forbids Ok([97]);
+example join(b"", b"b") forbids Ok([98]);
+
+/// Return the path relative to a nonempty directory on a component boundary.
+/// The inputs use normalized '/' separators. Equal paths yield an empty name.
+/// Comparison is bytewise. Resolve links and dot components before calling
+/// when filesystem identity matters.
+pub fn relative_to(path: &[u8], root: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(name) => root.len() > 0 && root.len() <= path.len()
+            && name.len() <= path.len() - root.len()
+            && path.len() - root.len() <= name.len() + 1,
+        None => true,
+    };
+
+example relative_to(b"/a/b/c", b"/a") admits Some([98, 47, 99]);
+example relative_to(b"/a/b", b"/a/") admits Some([98]);
+example relative_to(b"/a", b"/") admits Some([97]);
+example relative_to(b"a", b"a") admits Some([]);
+example relative_to(b"C:/lib/A", b"C:/lib") admits Some([65]);
+example relative_to(b"/ab/c", b"/a") admits None;
+example relative_to(b"/a", b"/a/b") admits None;
+example relative_to(b"", b"") forbids Some([]);
+example relative_to(b"/a/b", b"/a") forbids Some([]);
+
+/// The last nonempty component other than "." in a slash-separated
+/// path. Preserve ".." literally. Return empty bytes for the root or
+/// a path with no such component, and None on allocation failure.
+pub fn file_name(path: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() <= path.len(), None => true, };
+
+example file_name(b"") admits Some([]);
+example file_name(b"/./") admits Some([]);
+example file_name(b"z/a//./") admits Some([97]);
+example file_name(b"a/..") admits Some([46,46]);
+example file_name(b"/") forbids Some([97,98]);
+
+/// Remove the last nonempty extension of the file name. A leading
+/// period alone does not introduce an extension. Keep trailing dots.
+pub fn file_stem(path: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(text) => text.len() <= path.len(), None => true, };
+
+example file_stem(b"a/b.c.d") admits Some([98,46,99]);
+example file_stem(b"a/.x") admits Some([46,120]);
+example file_stem(b".x.y") admits Some([46,120]);
+example file_stem(b"a.x.") admits Some([97,46,120,46]);
+example file_stem(b"..") admits Some([46,46]);
+example file_stem(b"") forbids Some([46]);
+
+/// Spell path relative to directory, using ".." for each component
+/// removed from directory. Equal paths yield ".". Both arguments must
+/// be absolute, normalized POSIX paths. Reject NUL, empty components,
+/// "." and ".." in either input. No filesystem or link resolution occurs.
+pub fn relative_between(path: &[u8], directory: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result {
+        Some(name) => path.len() > 0 && directory.len() > 0 && name.len() > 0,
+        None => true,
+    };
+
+example relative_between(b"/a/b", b"/a/c") admits Some([46,46,47,98]);
+example relative_between(b"/ab", b"/a") admits Some([46,46,47,97,98]);
+example relative_between(b"/a", b"/a/b/c") admits Some([46,46,47,46,46]);
+example relative_between(b"/a/b", b"/a") admits Some([98]);
+example relative_between(b"/a/b", b"/") admits Some([97,47,98]);
+example relative_between(b"/", b"/a") admits Some([46,46]);
+example relative_between(b"/", b"/") admits Some([46]);
+example relative_between(b"/a/b", b"/a/b") admits Some([46]);
+example relative_between(b"/a", b"b") admits None;
+example relative_between(b"/a//x", b"/") admits None;
+example relative_between(b"/a/..", b"/x") admits None;
+example relative_between(b"/a", b"/./x") admits None;
+example relative_between(b"/a", b"/x/") admits None;
+example relative_between(b"/a\0x", b"/") admits None;
+example relative_between(b"/a", b"/a/b") admits Some([46,46]);
+example relative_between(b"/a", b"/a/b") forbids Some([]);
+
+/// A nonempty POSIX relative name with no NUL, empty, "." or ".."
+/// component. This is a lexical check. It does not resolve symlinks.
+pub fn is_normal_relative(path: &[u8]) -> bool
+    ensures result ==> path.len() > 0;
+
+example is_normal_relative(b"a/b") admits true;
+example is_normal_relative(b".cache/.../x") admits true;
+example is_normal_relative(b"") admits false;
+example is_normal_relative(b"/a") admits false;
+example is_normal_relative(b"a//b") admits false;
+example is_normal_relative(b"a/./b") admits false;
+example is_normal_relative(b"../b") admits false;
+example is_normal_relative(b"a/..") admits false;
+example is_normal_relative(b"a/b/") admits false;
+example is_normal_relative(b"a/b\0") admits false;
+example is_normal_relative(b"") forbids true;

@@ -1,0 +1,109 @@
+use std::byte_fields::line;
+use std::byte_fields::normalize_newlines;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::decimal::parse_i64;
+use std::sha256::hex;
+use std::source_text::section;
+
+fn check(out: &mut Writer, row: &[u64;8], status: i64) -> Option<()> uses alloc {
+    if status < 0 && status != -22 { return None; }
+    let seal = row[0] == 1;
+    if status >= 0 {
+        let size = row[6];
+        if seal {
+            if (size as u128) + 16 != status as u128 { return None; }
+        } else if status as u64 + 16 != size { return None; }
+    }
+    put(&mut out,b"#guard decide (admitted ");
+    if seal { put(&mut out,b"true"); }
+    else { put(&mut out,b"false"); }
+    for i in 1usize..8 {
+        put(&mut out,b" ");
+        number(&mut out,row[i]);
+    }
+    if status < 0 { put(&mut out,b") == false\n"); }
+    else { put(&mut out,b") == true\n"); }
+    Some(())
+}
+
+fn emit(out: &mut Writer, row: &[u64;8], log: &[u8], at: usize) -> Option<usize> uses alloc {
+    if log.len() > 0 {
+        let field = line(&log,at)?;
+        let status = parse_i64(&log[field.start..field.end])?;
+        check(&mut out,&row,status)?;
+        return Some(field.next);
+    }
+    put(&mut out,b"printf(\"%lld\\n\", (long long)checked(");
+    for i in 0usize..8 {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,row[i]);
+        put(&mut out,b"ULL");
+    }
+    put(&mut out,b"));\n");
+    Some(at)
+}
+
+fn boundaries(out: &mut Writer, log: &[u8]) -> Option<()> uses alloc {
+    let sizes = [0u64,1,15,16,17,2147483631,2147483632,u64::MAX];
+    let aad = [2147483647u64,2147483648,u64::MAX];
+    let mut at = 0usize;
+    for seal in 0usize..2 {
+        for i in 0usize..8 {
+            let n = sizes[i];
+            let mut need = 0u64;
+            if seal == 1 {
+                need = if n > u64::MAX-16 { u64::MAX } else { n+16 };
+            } else if n >= 16 { need = n-16; }
+            let mut row = [seal as u64,32,12,16,16,n,n,need];
+            at = emit(&mut out,&row,&log,at)?;
+            for k in 1usize..8 {
+                let original = row[k];
+                if original > 0 {
+                    row[k] = original-1;
+                    at = emit(&mut out,&row,&log,at)?;
+                }
+                if original < u64::MAX {
+                    row[k] = original+1;
+                    at = emit(&mut out,&row,&log,at)?;
+                }
+                row[k] = original;
+            }
+        }
+        for j in 0usize..3 {
+            let row = [seal as u64,32,12,aad[j],aad[j],32,32,48];
+            at = emit(&mut out,&row,&log,at)?;
+        }
+    }
+    if at != log.len() { return None; }
+    Some(())
+}
+
+pub fn adapter(host: &[u8]) -> Option<Vec<u8>> {
+    if host.len() < 16 { return None; }
+    let source = normalize_newlines(&host)?;
+    let wrapper = section(&source,b"static int64_t chacha(",b"#undef AEAD_PARAMETERS")?;
+    let sha = hex(&wrapper);
+    if !equal(&sha,b"075723da8d63283a65fce122a3e14c633a48b401f3bfbc8b47528680ed03d271") { return None; }
+    let guard = section(&wrapper,b"if (keylen",b"EVP_CIPHER_CTX *ctx")?;
+    let mut out = writer();
+    put(&mut out,b"\n#include <errno.h>\n#include <limits.h>\n#include <stdint.h>\n#include <stdio.h>\n");
+    put(&mut out,b"static int64_t checked(int seal, uint64_t keylen, uint64_t noncelen, uint64_t aadcap,\n");
+    put(&mut out,b"                       uint64_t aadlen, uint64_t datacap, uint64_t used, uint64_t cap) {\n");
+    put(&mut out,&guard);
+    put(&mut out,b"\n    return (int64_t)need;\n}\nint main(void) {\n");
+    boundaries(&mut out,b"")?;
+    put(&mut out,b"return 0;\n}\n");
+    finish(out)
+}
+
+pub fn admitted(log: &[u8]) -> Option<Vec<u8>> {
+    if log.len() < 233 { return None; }
+    let mut out = writer();
+    boundaries(&mut out,&log)?;
+    finish(out)
+}

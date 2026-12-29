@@ -12,11 +12,11 @@ import json
 from pathlib import Path
 import re
 
-import dispatch_formals as dec
-import dispatch_source as source
-import regenerated_census as census
+from dispatch_audit import DecoderSignatures as dec
+import dispatch_c as source
+import regenerated_tokens as census
 
-check, encode, insert = source.check, dec.encode, dec.insert
+check, encode = source.check, dec.encode
 REPORT = "64811e5be7d4bf7a3128be6259d109c0ed8cb5602be21d97a2e714f2c372b743"
 INSERT = "zdecode_ins_advsimd_elt_aarch64_instrs_vector_transfer_vector_insert"
 LENGTHS = (128, 256, 512, 1024, 2048)
@@ -43,6 +43,11 @@ class Parameter:
     name: str
     typ: str
     abi: str
+
+
+def insert(mapping, name, value):
+    check(name not in mapping,"duplicate name "+name)
+    mapping[name] = value
 
 
 def finite(domains, key, values):

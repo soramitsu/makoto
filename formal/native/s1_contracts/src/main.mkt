@@ -1,0 +1,420 @@
+// Stage the exact Core and ordered receipt bytes consumed by
+// WindowsContractsProbe. Rebuild the table after Lean exits and compare
+// every file with its input. Archive names never become output paths.
+use flate_crc::crc32;
+use flate_inflate::inflate;
+use flate_inflate::Inflated;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::repeat;
+use std::bytes::starts_with;
+use std::directory::names;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::fs::read;
+use std::fs::write_new;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_object::unique_names;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::makoto_digest::v1;
+use std::path::join;
+use std::zip::Directory;
+use std::zip::directory;
+use std::zip::member;
+
+fn document(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact(&raw)?;
+    if !unique_names(&doc) { return None; }
+    Some(doc)
+}
+
+fn field(doc: &[u8], pos: usize, key: &[u8]) -> Option<usize> uses alloc {
+    let table = index(&doc,pos)?;
+    get(&table,&key)
+}
+
+fn text(doc: &[u8], pos: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = field(&doc,pos,&key)?;
+    string(&doc,start)
+}
+
+fn rows(doc: &[u8], pos: usize, key: &[u8]) -> Option<Vec<usize>> uses alloc {
+    let start = field(&doc,pos,&key)?;
+    array_offsets(&doc,start)
+}
+
+fn extract(archive: &[u8], dir: &Directory, path: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc {
+    let m = member(&dir,&archive,&path)?;
+    let a = m.start;
+    let b = m.end;
+    if a > b || b > archive.len() || m.size > limit { return None; }
+    if m.method == 0 {
+        if b-a != m.size || crc32(&archive[a..b]) != m.crc { return None; }
+        return copy(&archive[a..b]);
+    }
+    if m.method != 8 { return None; }
+    let mut raw = repeat(0,m.size)?;
+    let mut done = Inflated { consumed:0, produced:0 };
+    let inflated = inflate(&archive[a..b],0,&mut raw,&mut done);
+    match inflated {
+        Ok(n) => {
+            if n != m.size || done.consumed != b-a || done.produced != n { return None; }
+        },
+        Err(_) => { return None; },
+    }
+    if crc32(&raw) != m.crc { return None; }
+    Some(raw)
+}
+
+fn evidence(archive: &[u8], dir: &Directory, prefix: &[u8], key: &[u8], limit: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    if key.len() != 71 || !starts_with(&key,b"sha256:") { return None; }
+    let path = concat(&prefix,&key[7..71])?;
+    let raw = extract(&archive,&dir,&path,limit)?;
+    // Compute the identity on unmodified evidence, before JSON decoding.
+    let digest = v1(b"evidence",&raw)?;
+    if !equal(&digest,&key) { return None; }
+    Some(raw)
+}
+
+fn qualified(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let at = field(&doc,pos,b"name")?;
+    let module = text(&doc,at,b"module")?;
+    let name = text(&doc,at,b"name")?;
+    let prefix = concat(&module,b"::")?;
+    concat(&prefix,&name)
+}
+
+fn owners(doc: &[u8], key: &[u8], other: &Pool) -> Option<Pool> uses alloc {
+    let items = rows(&doc,0,&key)?;
+    let mut table = pool();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let name = qualified(&doc,items[i])?;
+        match locate(&other,&name) { Some(_) => { return None; }, None => {}, }
+        let inserted = intern(&mut table,&name);
+        if inserted? != i { return None; }
+    }
+    Some(table)
+}
+
+struct Receipt {
+    row: usize,
+    column: usize,
+    bytes: Vec<u8>,
+}
+
+struct Table {
+    defined: bool,
+    counts: Vec<usize>,
+    items: Vec<Receipt>,
+}
+
+fn empty(defined: bool) -> Table uses alloc {
+    let counts: Vec<usize> = vec_new();
+    let items: Vec<Receipt> = vec_new();
+    Table { defined:defined, counts:counts, items:items }
+}
+
+fn bind(raw: &[u8], base: &[u8], id: &[u8], goal: &[u8]) -> Option<()> uses alloc {
+    let receipt = document(&raw)?;
+    let actual_base = text(&receipt,0,b"base")?;
+    let actual_id = text(&receipt,0,b"id")?;
+    let actual_goal = text(&receipt,0,b"goal")?;
+    if !equal(&base,&actual_base) || !equal(&id,&actual_id) || !equal(&goal,&actual_goal) { return None; }
+    Some(())
+}
+
+fn receipts(name: &[u8], doc: &[u8], packet: &[u8], archive: &[u8]) -> Option<Table> uses alloc {
+    let blank = pool();
+    let functions = owners(&doc,b"fns",&blank)?;
+    let examples = owners(&doc,b"examples",&functions)?;
+    let prefix = concat(&name,b".evidence/")?;
+    let dir = directory(&archive)?;
+    let goals = rows(&packet,0,b"obligations")?;
+    let mut seen = pool();
+    let mut table = empty(false);
+    for j in 0usize..size(&functions) {
+        let room = vec_try_reserve(&mut table.counts,1);
+        if !room { return None; }
+        vec_push(&mut table.counts,0usize);
+    }
+    if goals.len() == 0 { return Some(table); }
+    let base = text(&packet,0,b"base")?;
+    let mut remaining = 268435456usize;
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let pos = goals[i];
+        let id = text(&packet,pos,b"id")?;
+        let split = find(&id,b"#",0);
+        if split >= id.len() || id.len()-split < 2 { return None; }
+        let added = intern(&mut seen,&id);
+        let status = text(&packet,pos,b"status")?;
+        let axioms = rows(&packet,pos,b"axioms")?;
+        if added? != i || !equal(&status,b"proved") || axioms.len() != 0 { return None; }
+        let key = text(&packet,pos,b"evidence")?;
+        let raw = evidence(&archive,&dir,&prefix,&key,remaining)?;
+        if raw.len() > remaining { return None; }
+        remaining -= raw.len();
+        let goal = text(&packet,pos,b"goal")?;
+        bind(&raw,&base,&id,&goal)?;
+        // Examples must also have a valid proof, but never take a
+        // function's receipt slot.
+        match locate(&examples,&id[0..split]) {
+            Some(_) => {
+                let label = text(&packet,pos,b"class")?;
+                if !equal(&label,b"example") { return None; }
+                continue;
+            },
+            None => {},
+        }
+        let slot = locate(&functions,&id[0..split])?;
+        if slot >= table.counts.len() { return None; }
+        let col = table.counts[slot];
+        if col == usize::MAX { return None; }
+        table.counts[slot] = col+1;
+        let room = vec_try_reserve(&mut table.items,1);
+        if !room { return None; }
+        vec_push(&mut table.items,Receipt { row:slot, column:col, bytes:raw });
+    }
+    Some(table)
+}
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn file(dir: &[u8], name: &[u8], data: &[u8], check: bool) -> Option<()> uses alloc, fs {
+    let target = path(&dir,&name)?;
+    if check {
+        let actual = match read(&target,data.len()) { Ok(v) => v, Err(_) => { return None; }, };
+        if !equal(&actual,&data) { return None; }
+    } else {
+        match write_new(&target,&data) { Ok(_) => {}, Err(_) => { return None; }, }
+    }
+    Some(())
+}
+
+fn stage(dir: &[u8], raw: &[u8], table: &Table, check: bool) -> Option<()> uses alloc, fs {
+    let mut limit = 0usize;
+    if check {
+        limit = 1;
+        if !table.defined {
+            if table.items.len() > usize::MAX-2 { return None; }
+            limit = table.items.len()+2;
+        }
+    }
+    let listed = match names(&dir,limit) { Ok(v) => v, Err(_) => { return None; }, };
+    if listed.len() != limit { return None; }
+    file(&dir,b"core.json",&raw,check)?;
+    if table.defined { return Some(()); }
+    let mut counts = writer();
+    for i in 0usize..table.counts.len() {
+        if i >= table.counts.len() { return None; }
+        number(&mut counts,table.counts[i] as u64);
+        put(&mut counts,b"\n");
+    }
+    let summary = finish(counts)?;
+    file(&dir,b"counts",&summary,check)?;
+    for i in 0usize..table.items.len() {
+        if i >= table.items.len() { return None; }
+        let mut out = writer();
+        number(&mut out,table.items[i].row as u64);
+        put(&mut out,b".");
+        number(&mut out,table.items[i].column as u64);
+        put(&mut out,b".cert");
+        let label = finish(out)?;
+        file(&dir,&label,&table.items[i].bytes,check)?;
+    }
+    Some(())
+}
+
+fn service(name: &[u8]) -> bool {
+    equal(&name,b"gate") || equal(&name,b"files") || equal(&name,b"echo")
+        || equal(&name,b"crypto") || equal(&name,b"tls")
+}
+
+fn windows(name: &[u8]) -> bool {
+    equal(&name,b"mask") || equal(&name,b"divrem") || equal(&name,b"search")
+        || equal(&name,b"transfer") || equal(&name,b"codec") || equal(&name,b"fill")
+        || equal(&name,b"ledger") || equal(&name,b"octet") || equal(&name,b"pair")
+        || equal(&name,b"workspace")
+}
+
+fn prepare(name: &[u8], raw: &[u8], packet: &[u8]) -> Option<Table> uses alloc, fs, env {
+    if service(&name) { return Some(empty(false)); }
+    if !windows(&name) { return None; }
+    let doc = document(&raw)?;
+    let specs = rows(&doc,0,b"spec_fns")?;
+    let lemmas = rows(&doc,0,b"lemmas")?;
+    if specs.len() != 0 || lemmas.len() != 0 { return Some(empty(true)); }
+    let archive = read_argument(5,536870912)?;
+    receipts(&name,&doc,&packet,&archive)
+}
+
+fn arity(n: usize) -> bool uses env requires n < usize::MAX {
+    let mut data = [0u8;1];
+    let result_code = os_arg(n+1,&mut data);
+    result_code == -2
+}
+
+// Each row has the program name, [target, build] and the independently
+// observed body count. Exactly one of each Windows route is required.
+fn suite(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = document(&raw)?;
+    let entries = array_offsets(&doc,0)?;
+    if entries.len() != 15 { return None; }
+    let mut known = pool();
+    let mut target: Vec<u8> = vec_new();
+    let mut build: Vec<u8> = vec_new();
+    let mut total = 0u64;
+    let mut covered = 0u64;
+    let mut out = writer();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = array_offsets(&doc,entries[i])?;
+        if row.len() != 3 { return None; }
+        let name = string(&doc,row[0])?;
+        if !windows(&name) && !service(&name) { return None; }
+        let id = intern(&mut known,&name);
+        if id? != i { return None; }
+        let fields = array_offsets(&doc,row[1])?;
+        if fields.len() != 2 { return None; }
+        let t = string(&doc,fields[0])?;
+        let b = string(&doc,fields[1])?;
+        if i == 0 {
+            target = t;
+            build = b;
+        } else {
+            if !equal(&target,&t) || !equal(&build,&b) { return None; }
+        }
+        let count = unsigned(&doc,row[2])?;
+        if total > u64::MAX-count { return None; }
+        total += count;
+        // Echo has worker proofs but no complete contract derivation.
+        if equal(&name,b"echo") {
+            put(&mut out,b"refused echo\n");
+        } else {
+            if covered > u64::MAX-count { return None; }
+            covered += count;
+            put(&mut out,b"checked ");
+            put(&mut out,&name);
+            put(&mut out,b" ");
+            number(&mut out,count);
+            put(&mut out,b"\n");
+        }
+    }
+    put(&mut out,b"Windows contracts: 14/15 programs, ");
+    number(&mut out,covered);
+    put(&mut out,b"/");
+    number(&mut out,total);
+    put(&mut out,b" bodies\n");
+    finish(out)
+}
+
+// Collect every addressed object for the independent receipt reader.
+// Use only decoded lower-case content addresses as destination names.
+struct Addressed {
+    key: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+fn unpack(name: &[u8], archive: &[u8], dest: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if !service(&name) { return None; }
+    let dir = directory(&archive)?;
+    let member_name = concat(&name,b".ofuda")?;
+    let raw = extract(&archive,&dir,&member_name,67108864)?;
+    let packet = document(&raw)?;
+    let pkg = text(&packet,field(&packet,0,b"package")?,b"name")?;
+    if !equal(&name,&pkg) { return None; }
+    let goals = rows(&packet,0,b"obligations")?;
+    let prefix = concat(&name,b".evidence/")?;
+    let mut data: Vec<Addressed> = vec_new();
+    let mut seen = pool();
+    let mut remaining = 268435456usize;
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let address = text(&packet,goals[i],b"evidence")?;
+        let key = std::makoto_digest::key(&address)?;
+        let n = intern(&mut seen,&key)?;
+        if n != i { return None; }
+        let bytes = evidence(&archive,&dir,&prefix,&address,remaining)?;
+        if bytes.len() > remaining { return None; }
+        remaining -= bytes.len();
+        let room = vec_try_reserve(&mut data,1);
+        if !room { return None; }
+        vec_push(&mut data,Addressed { key:key, raw:bytes });
+    }
+    let listed = match names(&dest,0) { Ok(v) => v, Err(_) => { return None; }, };
+    if listed.len() != 0 { return None; }
+    for i in 0usize..data.len() {
+        if i >= data.len() { return None; }
+        file(&dest,&data[i].key,&data[i].raw,false)?;
+    }
+    Some(raw)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, env, fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"unpack") && arity(4) {
+        let name = path_argument(2)?;
+        let archive = read_argument(3,536870912)?;
+        let dest = path_argument(4)?;
+        return unpack(&name,&archive,&dest);
+    }
+    if equal(&mode,b"member") && arity(3) {
+        let archive = read_argument(2,268435456)?;
+        let name = path_argument(3)?;
+        let dir = directory(&archive)?;
+        return extract(&archive,&dir,&name,67108864);
+    }
+    if equal(&mode,b"suite") && arity(2) {
+        let raw = read_argument(2,1048576)?;
+        return suite(&raw);
+    }
+    let check = equal(&mode,b"verify");
+    if !arity(6) || (!check && !equal(&mode,b"stage")) { return None; }
+    let name = path_argument(2)?;
+    let raw = read_argument(3,67108864)?;
+    let release = read_argument(4,67108864)?;
+    let packet = document(&release)?;
+    let dest = path_argument(6)?;
+    let target = text(&packet,field(&packet,0,b"codegen")?,b"target")?;
+    let build = text(&packet,field(&packet,0,b"toolchain")?,b"build")?;
+    let table = prepare(&name,&raw,&packet)?;
+    let t = encode(&target)?;
+    let b = encode(&build)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&t);
+    put(&mut out,b",");
+    put(&mut out,&b);
+    put(&mut out,b"]");
+    let tag = finish(out)?;
+    stage(&dest,&raw,&table,check)?;
+    Some(tag)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"Invalid Windows contract input, receipt, archive or staging directory\n"); 1 },
+    }
+}

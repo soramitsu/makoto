@@ -1,0 +1,163 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::ends_with;
+use std::bytes::starts_with;
+use std::byte_index::compare;
+use std::byte_fields::contains_word;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_fields::normalize_newlines;
+use std::directory::names;
+use std::path::join;
+use std::fs::read;
+
+pub fn source(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 || name.len() == 0 { return None; }
+    let path = match join(&dir,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    let data = match read(&path,4194304) { Ok(v) => v, Err(_) => { return None; }, };
+    normalize_newlines(&data)
+}
+
+fn letter(c: u8) -> bool {
+    c == 95 || (65 <= c && c <= 90) || (97 <= c && c <= 122) || (48 <= c && c <= 57)
+}
+
+pub fn symbol(text: &[u8]) -> bool {
+    if text.len() == 0 { return false; }
+    for i in 0usize..text.len() {
+        if i >= text.len() || !letter(text[i]) { return false; }
+    }
+    true
+}
+
+fn add(list: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
+    for i in 0usize..list.len() {
+        if i >= list.len() || equal(&list[i],&name) { return None; }
+    }
+    let ok = vec_try_reserve(&mut list,1);
+    if !ok { return None; }
+    let item = copy(&name)?;
+    vec_push(&mut list,item);
+    Some(())
+}
+
+fn includes(policy: &[u8], pair: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < policy.len() decreases policy.len()-i {
+        let s = match line(&policy,i) { Some(x) => x, None => { return false; }, };
+        if equal(&policy[s.start..s.end],&pair) { return true; }
+        i = s.next;
+    }
+    false
+}
+
+fn definition(list: &mut Vec<Vec<u8>>, text: &[u8], approved: &[u8]) -> Option<()> uses alloc {
+    let header = word(&text,0)?;
+    let library = word(&text,header.next)?;
+    let exports = word(&text,library.next)?;
+    if !equal(&text[header.start..header.end],b"LIBRARY")
+        || !equal(&text[exports.start..exports.end],b"EXPORTS") { return None; }
+    let prefix = concat(&text[library.start..library.end],b" ")?;
+    let mut i = exports.next;
+    let mut seen = false;
+    while i < text.len() decreases text.len()-i {
+        let s = match word(&text,i) { Some(x) => x, None => { break; }, };
+        if !symbol(&text[s.start..s.end]) { return None; }
+        if approved.len() > 0 {
+            let pair = concat(&prefix,&text[s.start..s.end])?;
+            if !includes(&approved,&pair) { return None; }
+        }
+        let ok = add(&mut list,&text[s.start..s.end]);
+        ok?;
+        seen = true;
+        i = s.next;
+    }
+    if !seen { return None; }
+    Some(())
+}
+
+pub fn policy(dir: &[u8]) -> Option<()> {
+    if dir.len() == 0 { return None; }
+    let approved = source(&dir,b"provider-imports.txt")?;
+    if !includes(&approved,b"WS2_32.dll getaddrinfo") ||
+        !includes(&approved,b"WS2_32.dll freeaddrinfo") { return None; }
+    let mut i = 0usize;
+    let mut prev = 0usize;
+    let mut end = 0usize;
+    while i < approved.len() decreases approved.len()-i {
+        let s = line(&approved,i)?;
+        if prev > end || end > approved.len() || s.start == s.end { return None; }
+        if i > 0 && compare(&approved[prev..end],&approved[s.start..s.end]) >= 0 { return None; }
+        prev = s.start;
+        end = s.end;
+        i = s.next;
+    }
+    let files = match names(&dir,4096) { Ok(v) => v, Err(_) => { return None; }, };
+    let mut winsock = false;
+    for k in 0usize..files.len() {
+        if k >= files.len() { return None; }
+        if ends_with(&files[k],b".def") {
+            let text = source(&dir,&files[k])?;
+            if equal(&files[k],b"ws2_32.def") {
+                winsock = true;
+                if contains_word(&text,b"getaddrinfo") || contains_word(&text,b"freeaddrinfo") { return None; }
+            }
+            let mut list: Vec<Vec<u8>> = vec_new();
+            let ok = definition(&mut list,&text,&approved);
+            ok?;
+        }
+    }
+    if !winsock { return None; }
+    Some(())
+}
+
+fn declared(list: &mut Vec<Vec<u8>>, row: &[u8]) -> Option<()> uses alloc {
+    if !starts_with(&row,b"WIN ") && !starts_with(&row,b"WIN\t") { return Some(()); }
+    let end = find(&row,b"(",0);
+    if end >= row.len() { return Some(()); }
+    let mut start = end;
+    while start > 0 && start <= row.len() && letter(row[start-1]) decreases start {
+        start -= 1;
+    }
+    if start >= end || start < 4 { return None; }
+    add(&mut list,&row[start..end])
+}
+
+pub fn services(dir: &[u8], sources: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+    if dir.len() == 0 { return None; }
+    let mut imports: Vec<Vec<u8>> = vec_new();
+    let libs = b"services.def ntdll.def advapi32.def bcrypt.def shell32.def ws2_32.def";
+    let mut i = 0usize;
+    while i < libs.len() decreases libs.len()-i {
+        let s = word(&libs,i)?;
+        let text = source(&dir,&libs[s.start..s.end])?;
+        let ok = definition(&mut imports,&text,b"");
+        ok?;
+        i = s.next;
+    }
+    let mut list: Vec<Vec<u8>> = vec_new();
+    for k in 0usize..sources.len() {
+        if k >= sources.len() { return None; }
+        let mut pos = 0usize;
+        while k < sources.len() && pos < sources[k].len()
+            decreases sources[k].len()-pos
+        {
+            let row = line(&sources[k],pos)?;
+            let ok = declared(&mut list,&sources[k][row.start..row.end]);
+            ok?;
+            pos = row.next;
+        }
+    }
+    if list.len() != imports.len() { return None; }
+    for j in 0usize..imports.len() {
+        let mut found = false;
+        for k in 0usize..list.len() {
+            if j >= imports.len() || k >= list.len() { return None; }
+            if equal(&imports[j],&list[k]) { found = true; }
+        }
+        if !found { return None; }
+    }
+    Some(imports)
+}

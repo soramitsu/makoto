@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,10 +11,39 @@ import ssl
 import subprocess
 import tempfile
 
+from build import msvc_environment
 from fixture import build, require
+from formal.native.core_binding import run_checker
+from stage import WINDOWS
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+
+
+def trace(arch, provider, output, linker):
+    """Supply MSVC and process observations to the Makoto history checker."""
+    env = msvc_environment(arch)
+    compiler = shutil.which("cl.exe", path=env["PATH"])
+    require(compiler, "missing MSVC compiler for TLS probe")
+    inputs = [(provider / "provider.lock").read_bytes(),
+              (WINDOWS / "tls.c").read_bytes(), (WINDOWS / "tls.h").read_bytes()]
+    with tempfile.TemporaryDirectory(prefix="tls-probe-") as tmp:
+        work = Path(tmp)
+        plan = json.loads(run_checker(
+            "windows/tls_cases", ["probe", arch], [*inputs, (provider / "lib/tls.obj").read_bytes()],
+            trailing=[work, WINDOWS, provider / "include", ROOT / "formal/native/windows/tls_probe.c"]))
+        options = dict(env=env, cwd=work, timeout=60, stdin=subprocess.DEVNULL)
+        subprocess.run([compiler, *plan["compile"]], check=True, **options)
+        subprocess.run([linker, *plan["tls"]], check=True, **options)
+        histories = subprocess.check_output([work / "tls.exe"], **options)
+        subprocess.run([linker, *plan["changed"]], check=True, **options)
+        control = subprocess.run([work / "changed.exe"], capture_output=True, **options)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    report = json.loads(run_checker(
+        "windows/tls_cases", ["publish", arch], [*inputs, histories, control.stdout, control.stderr],
+        trailing=[str(control.returncode), output]))
+    print(f"{arch} matched the ROOT setup checks and {len(histories)} compiled handshake histories "
+          f"for {report['object']}")
 
 
 def certificates(tool, directory):
@@ -247,9 +277,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kamotsu", type=Path, default=ROOT / "target/release/kamotsu.exe")
     parser.add_argument("--architecture", choices=("x86_64", "aarch64"))
-    parser.add_argument("--export", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--export", type=Path)
+    mode.add_argument("--trace-output", type=Path, help="run the compiled TLS history probes only")
+    parser.add_argument("--lld-link", type=Path, default=Path("C:/Program Files/LLVM/bin/lld-link.exe"))
     parser.add_argument("--openssl", type=Path, help="OpenSSL 3 CLI for temporary test credentials")
     args = parser.parse_args()
+    if args.trace_output:
+        if not args.architecture:
+            parser.error("--trace-output requires --architecture")
+        os.environ.setdefault("KAMOTSU", str(args.kamotsu.resolve()))
+        trace(args.architecture, Path(os.environ["MAKOTO_WINDOWS_CRYPTO"]).resolve(strict=True),
+              args.trace_output, args.lld_link.resolve(strict=True))
+        raise SystemExit(0)
     openssl = args.openssl or next((p for p in (
         Path("C:/Program Files/Git/mingw64/bin/openssl.exe"),
         Path("C:/Program Files/Git/usr/bin/openssl.exe")) if p.is_file()), None) or shutil.which("openssl")

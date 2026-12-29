@@ -1,0 +1,341 @@
+// Only validated blocks and their named edits reach this printer.
+// Resolve the decoded operands, callees, patterns and nominal types
+// again when choosing a Lean instruction. Never splice strings from Core.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::canonical_u64;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+fn num(d: &[u8], p: usize) -> Option<u64> {
+    let n = unsigned(&d,p)?;
+    if n > 4294967295 { return None; }
+    Some(n)
+}
+
+fn slot(ids: &[u8], i: usize) -> Option<u64> {
+    num(&ids,item(&ids,0,i))
+}
+
+fn operand(w: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let copied = field(&d,p,b"Copy");
+    let moved = field(&d,p,b"Move");
+    if copied < d.len() {
+        put(&mut w,b"(.copy ");
+        number(&mut w,num(&d,copied)?);
+    } else if moved < d.len() {
+        put(&mut w,b"(.move ");
+        number(&mut w,num(&d,moved)?);
+    } else {
+        let literal = field(&d,p,b"Const");
+        if is_value(&d,literal,b"\"Unit\"") { put(&mut w,b".unit"); return Some(()); }
+        if is_value(&d,literal,b"{\"Int\":{\"ty\":\"Usize\",\"value\":\"0\"}}") {
+            put(&mut w,b".zero");
+            return Some(());
+        }
+        let flag = field(&d,literal,b"Bool");
+        if is_value(&d,flag,b"true") { put(&mut w,b"(.flag true"); }
+        else if is_value(&d,flag,b"false") { put(&mut w,b"(.flag false"); }
+        else { return None; }
+    }
+    put(&mut w,b")");
+    Some(())
+}
+
+fn dst(w: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    put(&mut w,b" ");
+    number(&mut w,num(&d,field(&d,p,b"dst"))?);
+    Some(())
+}
+
+fn named(w: &mut Writer, d: &[u8], p: usize, tag: &[u8], src: usize) -> Option<()> uses alloc {
+    put(&mut w,&tag);
+    dst(&mut w,&d,p)?;
+    put(&mut w,b" ");
+    operand(&mut w,&d,src)
+}
+
+fn call(w: &mut Writer, d: &[u8], p: usize, method: usize, ids: &[u8]) -> Option<()> uses alloc {
+    let id = num(&d,field(&d,field(&d,p,b"callee"),b"Fn"))?;
+    let args = field(&d,p,b"args");
+    let first = item(&d,args,0);
+    let borrowed = field(&d,first,b"Shared");
+    let loan = field(&d,first,b"Mut");
+    let arg = field(&d,item(&d,args,1),b"Value");
+    let arity = num(&d,field(&d,p,b"ghost_args"))?;
+    let proof_args = id == slot(&ids,3)? || id == slot(&ids,4)? || id == slot(&ids,5)? || id == slot(&ids,6)?;
+    if arity != (if proof_args { 2u64 } else { 0u64 }) { return None; }
+    if method < 2 {
+        if id == slot(&ids,8)? {
+            put(&mut w,b"hashKey");
+            dst(&mut w,&d,p)?;
+            put(&mut w,b" ");
+            number(&mut w,num(&d,field(&d,borrowed,b"local"))?);
+        } else if id == slot(&ids,9)? || proof_args {
+            let search = id == slot(&ids,9)?;
+            if search { put(&mut w,b"findKey"); }
+            else if id == slot(&ids,3)? { put(&mut w,b"appendAt"); }
+            else if id == slot(&ids,5)? { put(&mut w,b"replaceAt"); }
+            else if id == slot(&ids,6)? { put(&mut w,b"eraseAt"); }
+            else { return None; }
+            dst(&mut w,&d,p)?;
+            let place = if search { borrowed } else { loan };
+            let path = field(&d,place,b"proj");
+            if num(&d,field(&d,place,b"local"))? != 0 || count(&d,path)? != 2
+                || !is_value(&d,item(&d,path,0),b"{\"Field\":0}") { return None; }
+            put(&mut w,b" ");
+            number(&mut w,num(&d,field(&d,item(&d,path,1),b"Index"))?);
+            if search {
+                let key = field(&d,item(&d,args,1),b"Shared");
+                put(&mut w,b" ");
+                number(&mut w,num(&d,field(&d,key,b"local"))?);
+            } else {
+                let length = count(&d,args)?;
+                if length < 2 { return None; }
+                for i in 1usize..length {
+                    put(&mut w,b" ");
+                    operand(&mut w,&d,field(&d,item(&d,args,i),b"Value"))?;
+                }
+            }
+        } else if id == slot(&ids,14)? {
+            put(&mut w,b"empty");
+            dst(&mut w,&d,p)?;
+        } else if id == slot(&ids,18)? {
+            put(&mut w,b"swap");
+            dst(&mut w,&d,p)?;
+            put(&mut w,b" ");
+            number(&mut w,num(&d,field(&d,loan,b"local"))?);
+            put(&mut w,b" ");
+            operand(&mut w,&d,arg)?;
+        } else { return None; }
+        return Some(());
+    }
+    if num(&d,field(&d,loan,b"local"))? != 0 || count(&d,args)? != 2 { return None; }
+    if method == 2 && id == slot(&ids,15)? {
+        let literal = field(&d,field(&d,arg,b"Const"),b"Int");
+        if !is_value(&d,field(&d,literal,b"ty"),b"\"Usize\"") { return None; }
+        let digits = string(&d,field(&d,literal,b"value"))?;
+        put(&mut w,b"reserve");
+        dst(&mut w,&d,p)?;
+        put(&mut w,b" ");
+        number(&mut w,canonical_u64(&digits)?);
+    } else if method == 2 && id == slot(&ids,16)? {
+        put(&mut w,b"push ");
+        operand(&mut w,&d,arg)?;
+    } else if method == 3 && id == slot(&ids,2)? {
+        named(&mut w,&d,p,b"invoke helper",arg)?;
+    } else if method == 4 && id == slot(&ids,18)? {
+        named(&mut w,&d,p,b"swap",arg)?;
+    } else if method == 5 && id == slot(&ids,4)? {
+        let path = field(&d,loan,b"proj");
+        let checked = num(&d,field(&d,item(&d,path,0),b"Index"))?;
+        put(&mut w,b"setAt setBody");
+        dst(&mut w,&d,p)?;
+        put(&mut w,b" ");
+        number(&mut w,checked);
+        put(&mut w,b" ");
+        operand(&mut w,&d,arg)?;
+    } else if method == 6 && id == slot(&ids,17)? {
+        named(&mut w,&d,p,b"removeAt",arg)?;
+    } else { return None; }
+    Some(())
+}
+
+fn assign(w: &mut Writer, d: &[u8], p: usize, method: usize, ids: &[u8]) -> Option<()> uses alloc {
+    let rv = field(&d,p,b"rv");
+    let use_op = field(&d,rv,b"Use");
+    let present = field(&d,rv,b"Some");
+    let unary = field(&d,rv,b"Unary");
+    let record = field(&d,rv,b"Struct");
+    let variant = field(&d,rv,b"Variant");
+    if is_value(&d,rv,b"\"None\"") {
+        put(&mut w,b"absent");
+        dst(&mut w,&d,p)?;
+    } else if use_op < d.len() { named(&mut w,&d,p,b"assign",use_op)?; }
+    else if present < d.len() { named(&mut w,&d,p,b"present",present)?; }
+    else if unary < d.len() {
+        if !is_value(&d,field(&d,unary,b"op"),b"\"Not\"") { return None; }
+        named(&mut w,&d,p,b"negate",field(&d,unary,b"arg"))?;
+    } else if record < d.len() {
+        let ty = num(&d,field(&d,record,b"ty"))?;
+        let fields = field(&d,record,b"fields");
+        if ty == slot(&ids,22)? && count(&d,fields)? == 0 {
+            put(&mut w,b"allocError");
+            dst(&mut w,&d,p)?;
+        } else if ty == slot(&ids,21)? && count(&d,fields)? == 2 {
+            named(&mut w,&d,p,b"pack",item(&d,fields,0))?;
+            put(&mut w,b" ");
+            operand(&mut w,&d,item(&d,fields,1))?;
+        } else { return None; }
+    } else if variant < d.len() {
+        let ty = num(&d,field(&d,variant,b"ty"))?;
+        let tag = num(&d,field(&d,variant,b"index"))?;
+        if tag > 1 { return None; }
+        if method == 0 && ty == slot(&ids,23)? { put(&mut w,b"result"); }
+        else if method == 2 && ty == slot(&ids,24)? { put(&mut w,b"variant"); }
+        else { return None; }
+        dst(&mut w,&d,p)?;
+        put(&mut w,b" ");
+        number(&mut w,tag);
+        put(&mut w,b" ");
+        operand(&mut w,&d,item(&d,field(&d,variant,b"fields"),0))?;
+    } else { return None; }
+    Some(())
+}
+
+fn newline(w: &mut Writer, n: usize) uses alloc {
+    put(&mut w,b"\n");
+    for i in 0usize..n { put(&mut w,b" "); }
+}
+
+fn block(w: &mut Writer, d: &[u8], p: usize, method: usize, ids: &[u8], depth: usize, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 || depth > 3 { return None; }
+    let rows = array_offsets(&d,p)?;
+    put(&mut w,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 {
+            put(&mut w,b",");
+            if method < 2 || depth == 0 { newline(&mut w,3+3*depth); }
+            else { put(&mut w,b" "); }
+        }
+        let k = rows[i];
+        let invoke = field(&d,k,b"Call");
+        let bind = field(&d,k,b"Let");
+        let drop_at = field(&d,k,b"Drop");
+        let check = field(&d,k,b"BoundsCheck");
+        let exit = field(&d,k,b"Return");
+        let choice = field(&d,k,b"Switch");
+        let cond = field(&d,k,b"If");
+        if invoke < d.len() { call(&mut w,&d,invoke,method,&ids)?; }
+        else if bind < d.len() { assign(&mut w,&d,bind,method,&ids)?; }
+        else if drop_at < d.len() {
+            put(&mut w,b"release ");
+            number(&mut w,num(&d,field(&d,field(&d,drop_at,b"place"),b"local"))?);
+        } else if check < d.len() {
+            named(&mut w,&d,check,b"bounds",field(&d,check,b"index"))?;
+        } else if exit < d.len() {
+            put(&mut w,b"exit ");
+            operand(&mut w,&d,field(&d,exit,b"value"))?;
+        } else if choice < d.len() || cond < d.len() {
+            let arms = field(&d,choice,b"arms");
+            let wrap = method == 3 && choice < d.len();
+            if cond < d.len() {
+                put(&mut w,b"branch ");
+                operand(&mut w,&d,field(&d,cond,b"cond"))?;
+            } else {
+                if count(&d,arms)? != 2 { return None; }
+                if wrap { put(&mut w,b"switchOn "); }
+                else { put(&mut w,b"select "); }
+                operand(&mut w,&d,field(&d,choice,b"scrutinee"))?;
+                if wrap { put(&mut w,b" ["); }
+                else {
+                    let pattern = field(&d,item(&d,arms,0),b"pattern");
+                    put(&mut w,b" ");
+                    number(&mut w,num(&d,field(&d,pattern,b"Some"))?);
+                }
+            }
+            for j in 0usize..2 {
+                let arm = item(&d,arms,j);
+                if wrap {
+                    if j > 0 { put(&mut w,b", "); }
+                    let pattern = field(&d,field(&d,arm,b"pattern"),b"Bind");
+                    put(&mut w,b"(");
+                    number(&mut w,num(&d,field(&d,pattern,b"variant"))?);
+                    put(&mut w,b", ");
+                } else if method < 2 { newline(&mut w,5+3*depth); }
+                else { put(&mut w,b" "); }
+                let mut child = field(&d,arm,b"body");
+                if cond < d.len() {
+                    if j == 0 { child = field(&d,cond,b"then_block"); }
+                    else { child = field(&d,cond,b"else_block"); }
+                }
+                block(&mut w,&d,child,method,&ids,depth+1,fuel-1)?;
+                if wrap { put(&mut w,b")"); }
+            }
+            if wrap { put(&mut w,b"]"); }
+        } else { return None; }
+    }
+    put(&mut w,b"]");
+    Some(())
+}
+
+pub fn instructions(d: &[u8], method: usize, ids: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || method >= 7 { return None; }
+    let mut out = writer();
+    put(&mut out,b"  ");
+    block(&mut out,&d,0,method,&ids,0,4)?;
+    finish(out)
+}
+
+// The fresh table and store constructors use the history ID space.
+// Their independent models have checked the types of every local and
+// operand. Preserve the actual move order, including in the controls.
+pub fn constructor(d: &[u8], table: bool, ids: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || ids.len() == 0 { return None; }
+    let rows = array_offsets(&d,0)?;
+    let mut w = writer();
+    put(&mut w,b"  [");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut w,b",\n   "); }
+        let row = rows[i];
+        let invoke = field(&d,row,b"Call");
+        let ret = field(&d,row,b"Return");
+        let binding = field(&d,row,b"Let");
+        if invoke < d.len() {
+            let target = num(&d,field(&d,field(&d,invoke,b"callee"),b"Fn"))?;
+            if !is_value(&d,field(&d,invoke,b"args"),b"[]") || num(&d,field(&d,invoke,b"ghost_args"))? != 0 { return None; }
+            if table && target == slot(&ids,25)? { put(&mut w,b"fresh make"); }
+            else if !table && target == slot(&ids,15)? { put(&mut w,b"invoke result"); }
+            else { return None; }
+            dst(&mut w,&d,invoke)?;
+        } else if ret < d.len() {
+            put(&mut w,b"exit ");
+            operand(&mut w,&d,field(&d,ret,b"value"))?;
+        } else if binding < d.len() {
+            let rv = field(&d,binding,b"rv");
+            let coerce = field(&d,rv,b"Coerce");
+            let array = field(&d,rv,b"Array");
+            let record = field(&d,rv,b"Struct");
+            if is_value(&d,rv,b"\"None\"") {
+                put(&mut w,b"emptyStack");
+                dst(&mut w,&d,binding)?;
+            } else if coerce < d.len() { named(&mut w,&d,binding,b"refineStore",coerce)?; }
+            else {
+                let mut args = array;
+                let mut n = 4usize;
+                if array < d.len() && table { put(&mut w,b"array4"); }
+                else if record < d.len() {
+                    let ty = num(&d,field(&d,record,b"ty"))?;
+                    args = field(&d,record,b"fields");
+                    if table && ty == slot(&ids,26)? {
+                        put(&mut w,b"wrapTable");
+                        n = 1;
+                    } else if !table && ty == slot(&ids,34)? {
+                        put(&mut w,b"wrapStore");
+                        n = 2;
+                    } else { return None; }
+                } else { return None; }
+                if count(&d,args)? != n { return None; }
+                dst(&mut w,&d,binding)?;
+                for j in 0usize..n {
+                    put(&mut w,b" ");
+                    operand(&mut w,&d,item(&d,args,j))?;
+                }
+            }
+        } else { return None; }
+    }
+    put(&mut w,b"]");
+    finish(w)
+}

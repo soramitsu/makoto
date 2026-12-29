@@ -1,0 +1,225 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_fields::split_ranges;
+use std::byte_pattern::search;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::decimal::parse_u64;
+use std::json_members::add;
+use std::json_members::ordered_object;
+use patterns::pattern;
+
+pub fn location(name: &[u8], text: &[u8], preceding: usize, pos: usize, literal: &[u8]) -> Option<Vec<u8>> {
+    if pos > text.len() || !starts_with(&text[pos..text.len()],&literal) { return None; }
+    let place = std::diagnostics::position(&text,pos)?;
+    if preceding > usize::MAX-place[0] || literal.len() > usize::MAX-place[1] { return None; }
+    let row = (preceding+place[0]) as u64;
+    let mut out = writer();
+    put(&mut out,&name);
+    put(&mut out,b":");
+    number(&mut out,row);
+    put(&mut out,b".");
+    number(&mut out,place[1] as u64);
+    put(&mut out,b"-");
+    number(&mut out,row);
+    put(&mut out,b".");
+    number(&mut out,(place[1]+literal.len()) as u64);
+    finish(out)
+}
+
+fn negative(guard: &[u8], width: u64) -> Option<Vec<u8>> uses alloc {
+    if guard.len() == 0 { return copy(b"[]"); }
+    let hit = search(&guard,b"Slice(__opcode, @d@, 4) != 0b1111 & ",0)?;
+    if hit.start != 0 || hit.end != guard.len() || hit.captures.len() != 1 { return None; }
+    let bit = parse_u64(&hit.captures[0])?;
+    if width < 4 || bit > width-4 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    number(&mut out,bit);
+    put(&mut out,b",4,15]]");
+    finish(out)
+}
+
+// Reconstruct the exact left-associated expression. A second operator,
+// different parenthesization or a missing test changes the exception path.
+fn predicate(expr: &[u8], width: u64) -> Option<Vec<u8>> uses alloc {
+    let leaves = std::byte_pattern::all(&expr,b"[__opcode[@d@]] != 0b@d@")?;
+    let n = leaves.len();
+    if n == 0 { return None; }
+    let mut tree = writer();
+    let mut out = writer();
+    put(&mut out,b"[");
+    if n > 2 {
+        for i in 2usize..n { put(&mut tree,b"("); }
+    }
+    for i in 0usize..n {
+        if i >= leaves.len() || leaves[i].captures.len() != 2 { return None; }
+        let bit = parse_u64(&leaves[i].captures[0])?;
+        let value = parse_u64(&leaves[i].captures[1])?;
+        if bit >= width || leaves[i].captures[1].len() != 1 || value > 1 { return None; }
+        let a = leaves[i].start;
+        let b = leaves[i].end;
+        if a >= b || b > expr.len() { return None; }
+        if i > 1 { put(&mut tree,b")"); }
+        if i > 0 {
+            put(&mut tree,b" | ");
+            put(&mut out,b",");
+        }
+        put(&mut tree,&expr[a..b]);
+        put(&mut out,b"[");
+        number(&mut out,bit);
+        put(&mut out,b",");
+        number(&mut out,value);
+        put(&mut out,b"]");
+    }
+    let parsed = finish(tree)?;
+    if !equal(&parsed,&expr) { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Fields {
+    names: std::byte_pool::Pool,
+    slices: Vec<[u64;2]>,
+}
+
+fn bind(fields: &mut Fields, line: &[u8], width: u64) -> Option<()> uses alloc {
+    let hit = search(&line,b"    let @w@ = Slice(__opcode, @d@, @d@);",0)?;
+    if hit.start != 0 || hit.end != line.len() || hit.captures.len() != 3 { return None; }
+    let lo = parse_u64(&hit.captures[1])?;
+    let len = parse_u64(&hit.captures[2])?;
+    if len == 0 || lo > width || len > width-lo || equal(&hit.captures[0],b"pc") ||
+       equal(&hit.captures[0],b"SEE") || equal(&hit.captures[0],b"__opcode") { return None; }
+    let index = intern(&mut fields.names,&hit.captures[0])?;
+    if index != fields.slices.len() { return None; }
+    let room = vec_try_reserve(&mut fields.slices,1);
+    if !room { return None; }
+    vec_push(&mut fields.slices,[lo,len]);
+    Some(())
+}
+
+fn arguments(fields: &Fields, text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if text.len() == 0 {
+        if fields.slices.len() != 0 { return None; }
+        return copy(b"[]");
+    }
+    let args = split_ranges(&text,b", ")?;
+    if args.len() != fields.slices.len() { return None; }
+    let mut used = pool();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        let a = args[i].start;
+        let b = args[i].end;
+        if a >= b || b > text.len() { return None; }
+        let id = std::byte_pool::locate(&fields.names,&text[a..b])?;
+        let index = intern(&mut used,&text[a..b])?;
+        if index != i || id >= fields.slices.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,fields.slices[id][0]);
+        put(&mut out,b",");
+        number(&mut out,fields.slices[id][1]);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn call(bindings: &Fields, line: &[u8], row: &mut Vec<u8>) -> Option<()> uses alloc {
+    let hit = search(&line,b"decode_@w@(",0)?;
+    if hit.start == 0 || hit.end >= line.len() || !ends_with(&line,b")") { return None; }
+    for i in 0usize..hit.start { if line[i] != 32 { return None; } }
+    let a = hit.start;
+    let b = hit.end;
+    if a >= b || b >= line.len() { return None; }
+    let escaped = std::source_text::replace_all(&line[a..b-1],b"z",b"zz")?;
+    let target = std::bytes::concat(b"z",&escaped)?;
+    let fields = arguments(&bindings,&line[b..line.len()-1])?;
+    add(&mut row,b"target",&target,true)?;
+    add(&mut row,b"fields",&fields,false)
+}
+
+fn body(name: &[u8], text: &[u8], preceding: usize, from: usize, tag: &[u8], width: u64,
+        row: &mut Vec<u8>) -> Option<()> uses alloc {
+    let n = text.len();
+    if n < 2 || from >= n-2 || !ends_with(&text,b"\n}") { return None; }
+    let write = search(&text,b"    SEE = @d@;\n",from)?;
+    if write.start != from || write.end >= n-2 || write.captures.len() != 1 ||
+       !equal(&write.captures[0],&tag) { return None; }
+    let mut fields = Fields { names:pool(), slices:vec_new() };
+    let mut cursor = write.end;
+    while cursor < n-2 && starts_with(&text[cursor..n-2],b"    let ")
+        decreases n-cursor
+    {
+        let stop = find(&text,b"\n",cursor);
+        if cursor >= stop || stop >= n-2 { return None; }
+        bind(&mut fields,&text[cursor..stop],width)?;
+        cursor = stop+1;
+    }
+    if cursor >= n-2 { return None; }
+    if starts_with(&text[cursor..n-2],b"    if ") {
+        let stop = find(&text,b"\n",cursor);
+        if stop >= n-2 || stop < cursor || stop-cursor <= 14 ||
+           !ends_with(&text[cursor..stop],b" then {") { return None; }
+        let invalid = predicate(&text[cursor+7..stop-7],width)?;
+        add(&mut row,b"invalid",&invalid,false)?;
+        let tail = b"\n        throw(Error_ConstrainedUnpredictable())\n    } else {\n";
+        if !starts_with(&text[stop..n-2],&tail) || tail.len() > n-2-stop ||
+           !ends_with(&text,b"\n    }\n}") || n < 8 || stop+tail.len() >= n-8 { return None; }
+        let loc = location(&name,&text,preceding,stop+9,b"throw(Error_ConstrainedUnpredictable())")?;
+        call(&fields,&text[stop+tail.len()..n-8],&mut row)?;
+        add(&mut row,b"location",&loc,true)?;
+    } else {
+        add(&mut row,b"invalid",b"[]",false)?;
+        call(&fields,&text[cursor..n-2],&mut row)?;
+        add(&mut row,b"location",b"",true)?;
+    }
+    Some(())
+}
+
+pub fn clause(name: &[u8], text: &[u8], preceding: usize) -> Option<Vec<u8>> {
+    let start = search(&text,b"function clause __Decode@w@ ((pc, (",0)?;
+    if start.start != 0 || start.captures.len() != 1 { return None; }
+    let group = copy(&start.captures[0])?;
+    let width = if equal(&group,b"T16") { 16usize } else { 32usize };
+    let sep = b" as __opcode)) if ";
+    let end = find(&text,&sep,start.end);
+    if end >= text.len() || end <= start.end || sep.len() > text.len()-end ||
+       find(&text,b"\n",start.end) < end { return None; }
+    let need = pattern(&text[start.end..end],width)?;
+    let a = end+sep.len();
+    let test = search(&text,b"SEE < @d@) = {\n",a)?;
+    let b = test.start;
+    if b < a || b >= text.len() || test.captures.len() != 1 { return None; }
+    let tag = parse_u64(&test.captures[0])?;
+    let digits = std::decimal::digits(tag)?;
+    let special = b"not_bool((match Slice(__opcode, 0, 5) {\n  [bitone, bitone, _, _, _] => true,\n  _ => false\n}) : bool) & ";
+    let nested = equal(&text[a..b],&special);
+    let avoid = if nested { copy(b"[]")? } else { negative(&text[a..b],width as u64)? };
+    let mut row: Vec<u8> = vec_new();
+    add(&mut row,b"tag",&digits,false)?;
+    add(&mut row,b"need",&need,false)?;
+    add(&mut row,b"avoid",&avoid,false)?;
+    if nested { add(&mut row,b"nested",b"true",false)?; }
+    else { add(&mut row,b"nested",b"false",false)?; }
+    body(&name,&text,preceding,test.end,&test.captures[0],width as u64,&mut row)?;
+    let data = ordered_object(&row)?;
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&group);
+    put(&mut out,b"\",");
+    put(&mut out,&data);
+    put(&mut out,b"]");
+    let encoded = finish(out)?;
+    if encoded.len() <= 2 { return None; }
+    Some(encoded)
+}

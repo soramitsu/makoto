@@ -1,0 +1,115 @@
+/// Byte order is explicit so the same data produces the same result on every host.
+pub enum Endian {
+    Little,
+    Big,
+}
+
+spec fn fits(length: int, at: int, end: int, width: int) -> bool {
+    1 <= width <= 8 && 0 <= at && at + width <= end <= length
+}
+
+/// 256^width over the admissible widths. A table, so that the native
+/// checker never evaluates a power.
+pub spec fn modulus(width: int) -> int
+    requires 0 <= width <= 8
+{
+    if width == 0 {
+        1
+    } else if width == 1 {
+        256
+    } else if width == 2 {
+        65536
+    } else if width == 3 {
+        16777216
+    } else if width == 4 {
+        4294967296
+    } else if width == 5 {
+        1099511627776
+    } else if width == 6 {
+        281474976710656
+    } else if width == 7 {
+        72057594037927936
+    } else {
+        18446744073709551616
+    }
+}
+
+/// The unsigned value of bytes[at .. at + width] in the given order.
+pub spec fn unsigned(bytes: Seq<u8>, at: int, width: int, order: Endian) -> int
+    requires 0 <= at && 0 <= width <= 8 && at + width <= bytes.len()
+    decreases width
+{
+    if width == 0 {
+        0
+    } else if order == Endian::Little {
+        bytes[at] as int + 256 * unsigned(bytes, at + 1, width - 1, order)
+    } else {
+        bytes[at + width - 1] as int + 256 * unsigned(bytes, at, width - 1, order)
+    }
+}
+
+spec fn signed(value: int, width: int) -> int
+    requires 1 <= width <= 8
+{
+    if value < modulus(width) / 2 { value } else { value - modulus(width) }
+}
+
+spec fn preserved(before: Seq<u8>, after: Seq<u8>, at: int, width: int) -> bool {
+    before.len() == after.len()
+        && forall |i in 0..before.len()| (i < at || i >= at + width) ==> before[i] == after[i]
+}
+
+pub fn read_uint(data: &[u8], at: usize, end: usize, width: usize, order: Endian) -> Option<u64>
+    ensures match result {
+        Some(n) => fits(data.len(), at as int, end as int, width as int)
+            && n == unsigned(data, at as int, width as int, order)
+            && n < modulus(width as int),
+        None => !fits(data.len(), at as int, end as int, width as int),
+    };
+
+pub fn read_int(data: &[u8], at: usize, end: usize, width: usize, order: Endian) -> Option<i64>
+    ensures match result {
+        Some(n) => fits(data.len(), at as int, end as int, width as int)
+            && n == signed(unsigned(data, at as int, width as int, order), width as int),
+        None => !fits(data.len(), at as int, end as int, width as int),
+    };
+
+pub fn write_uint(
+    out: &mut [u8],
+    at: usize,
+    end: usize,
+    width: usize,
+    order: Endian,
+    value: u64,
+) -> bool
+    ensures result
+        == (fits(out.len(), at as int, end as int, width as int) && value < modulus(width as int))
+    ensures !result ==> out == old(out)
+    ensures result
+        ==> preserved(old(out), out, at as int, width as int)
+            && unsigned(out, at as int, width as int, order) == value;
+
+pub fn write_int(
+    out: &mut [u8],
+    at: usize,
+    end: usize,
+    width: usize,
+    order: Endian,
+    value: i64,
+) -> bool
+    ensures result
+        == (fits(out.len(), at as int, end as int, width as int)
+            && -(modulus(width as int) / 2) <= value < modulus(width as int) / 2)
+    ensures !result ==> out == old(out)
+    ensures result
+        ==> preserved(old(out), out, at as int, width as int)
+            && signed(unsigned(out, at as int, width as int, order), width as int) == value;
+
+example read_uint([1u8, 2], 0, 2, 2, Endian::Big) == Some(258u64);
+example read_uint([1u8, 2], 0, 2, 2, Endian::Little) != Some(258u64);
+example read_int([255u8, 254], 0, 2, 2, Endian::Little) == Some(-257i64);
+example read_int([255u8], 0, 1, 1, Endian::Big) != Some(255i64);
+example write_uint([0u8, 0, 9] => [1u8, 2, 9], 0, 2, 2, Endian::Big, 258) == true;
+example write_uint([0u8, 0] => [0u8, 0], 0, 2, 1, Endian::Big, 256) != true;
+example write_int([0u8, 0] => [255u8, 254], 0, 2, 2, Endian::Little, -257) == true;
+example write_int([0u8] => [0u8], 0, 1, 1, Endian::Big, 128) != true;

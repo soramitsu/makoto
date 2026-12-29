@@ -1,0 +1,77 @@
+use std::byte_fields::word;
+use std::source_text::find_last;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::concat;
+use std::bytes::repeat;
+use std::json_string::encode;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+pub fn final_row(data: &[u8]) -> Option<End> {
+    let mut end = data.len();
+    while end > 0 invariant end <= data.len() decreases end {
+        let c = data[end-1];
+        if c != 32 && (c < 9 || c > 13) { break; }
+        end -= 1;
+    }
+    if end == 0 || end > data.len() { return None; }
+    let at = find_last(&data[0..end],b"\n");
+    let start = if at < end { at+1 } else { 0usize };
+    let prefix = if at < end { at } else { 0usize };
+    let id = word(&data,start)?;
+    let literal = word(&data,id.next)?;
+    if !equal(&data[literal.start..literal.end],b"0") { return None; }
+    let missing = concat(&data[id.start..id.end],b" 0 0\n")?;
+    if missing.len() == 0 || prefix >= data.len() { return None; }
+    Some(End { prefix:prefix, missing:missing })
+}
+
+fn patch(out: &mut Writer, target: &[u8], label: &[u8], reason: &[u8],
+         start: usize, end: usize, value: &[u8]) -> Option<()> uses alloc {
+    let text = encode(&value)?;
+    put(&mut out,b"[\"");
+    put(&mut out,&target);
+    put(&mut out,b"\",\"");
+    put(&mut out,&label);
+    put(&mut out,b"\",\"");
+    put(&mut out,&reason);
+    put(&mut out,b"\",");
+    number(&mut out,start as u64);
+    put(&mut out,b",");
+    number(&mut out,end as u64);
+    put(&mut out,b",");
+    put(&mut out,&text);
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn plan(problem: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    if problem.len() < 5 { return None; }
+    let at = find(&problem,b"\n1 0\n",0);
+    if at > problem.len()-5 { return None; }
+    let last = match final_row(&data) {
+        Some(row) => row,
+        None => { eprint_bytes(b"expected final empty clause\n"); return None; },
+    };
+    let mut out = writer();
+    put(&mut out,b"[");
+    patch(&mut out,b"cnf",b"changed formula",b"wrong formula",at+1,at+2,b"-1")?;
+    put(&mut out,b",");
+    let short = b"proof contains no empty clause";
+    patch(&mut out,b"lrat",b"empty proof",&short,0,data.len(),b"")?;
+    put(&mut out,b",");
+    patch(&mut out,b"lrat",b"truncated proof",&short,last.prefix,data.len(),b"")?;
+    put(&mut out,b",");
+    patch(&mut out,b"lrat",b"missing hints",b"clause has no conflict",0,data.len(),&last.missing)?;
+    put(&mut out,b",");
+    // The production host selects streaming replay at 1 MiB.
+    let padding = repeat(10,1048576)?;
+    let streamed = concat(&padding,&last.missing)?;
+    patch(&mut out,b"lrat",b"missing hints (native)",b"no RUP conflict",0,data.len(),&streamed)?;
+    put(&mut out,b"]");
+    finish(out)
+}

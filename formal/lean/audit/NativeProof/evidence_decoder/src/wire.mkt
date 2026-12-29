@@ -1,0 +1,175 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::fs::write_new;
+use std::hex::decode;
+use std::json::field;
+use std::json::item;
+use std::json::only_member;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::source_text::lower_camel_case;
+use std::path::join;
+
+fn digest(out: &mut Writer, doc: &[u8], field_name: &[u8]) -> Option<()> uses alloc {
+    let raw = string(&doc,field(&doc,0,&field_name))?;
+    if raw.len() != 71 || !starts_with(&raw,b"sha256:") { return None; }
+    let data = decode(&raw[7..71])?;
+    decimal_bytes(&mut out,&data,false);
+    Some(())
+}
+
+fn selector(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let name = string(&doc,pos)?;
+    let id = lower_camel_case(&name)?;
+    put(&mut out,b".");
+    put(&mut out,&id);
+    Some(())
+}
+
+fn step(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    if pos >= doc.len() { return None; }
+    if doc[pos] == 34 {
+        selector(&mut out,&doc,pos)?;
+        return Some(());
+    }
+    let member = only_member(&doc,pos)?;
+    selector(&mut out,&doc,member.key)?;
+    put(&mut out,b" ");
+    let v = member.value;
+    if doc[v] == 91 {
+        let args = array_offsets(&doc,v)?;
+        for i in 0usize..args.len() {
+            if i >= args.len() { return None; }
+            if i > 0 { put(&mut out,b" "); }
+            put_json(&mut out,&doc,args[i])?;
+        }
+    } else if doc[v] == 34 { selector(&mut out,&doc,v)?; }
+    else if doc[v] == 45 {
+        put(&mut out,b"(BitVec.ofInt 16 (");
+        put_json(&mut out,&doc,v)?;
+        put(&mut out,b"))");
+    } else { put_json(&mut out,&doc,v)?; }
+    Some(())
+}
+
+fn sequence(out: &mut Writer, doc: &[u8], key: &[u8], steps: bool) -> Option<()> uses alloc {
+    let p = field(&doc,0,&key);
+    put(&mut out,b"[");
+    if p < doc.len() {
+        let entries = array_offsets(&doc,p)?;
+        for i in 0usize..entries.len() {
+            if i >= entries.len() { return None; }
+            if i > 0 { put(&mut out,b","); }
+            if steps { step(&mut out,&doc,entries[i])?; }
+            else { selector(&mut out,&doc,entries[i])?; }
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn certificate(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{ toExpected := ⟨");
+    put_json(&mut out,&doc,field(&doc,0,b"profile"))?;
+    put(&mut out,b",");
+    digest(&mut out,&doc,b"base")?;
+    put(&mut out,b",");
+    put_json(&mut out,&doc,field(&doc,0,b"id"))?;
+    put(&mut out,b",");
+    digest(&mut out,&doc,b"goal")?;
+    put(&mut out,b"⟩, translation := ");
+    selector(&mut out,&doc,field(&doc,0,b"translation"))?;
+    put(&mut out,b", parts := ");
+    sequence(&mut out,&doc,b"components",false)?;
+    put(&mut out,b", cuts := ");
+    let cuts = field(&doc,0,b"cuts");
+    if cuts == doc.len() { put(&mut out,b"[]"); }
+    else { put_json(&mut out,&doc,cuts)?; }
+    put(&mut out,b", steps := ");
+    sequence(&mut out,&doc,b"steps",true)?;
+    put(&mut out,b", weights := ");
+    put_json(&mut out,&doc,field(&doc,0,b"weights"))?;
+    if is_value(&doc,field(&doc,0,b"prepared"),b"true") { put(&mut out,b" , prepared := true"); }
+    put(&mut out,b" }");
+    finish(out)
+}
+
+fn selected(doc: &[u8], p: usize) -> Option<bool> uses alloc {
+    if is_value(&doc,item(&doc,p,2),b"\"accepted\"") { return Some(true); }
+    let name = string(&doc,item(&doc,p,0))?;
+    Some(starts_with(&name,b"select-") || equal(&name,b"max-i64")
+         || equal(&name,b"empty-branches") || equal(&name,b"wire-steps"))
+}
+
+fn emit(out: &mut Writer, expected: &mut Writer, theorem: &mut Writer, cases: &[u8], initial: usize) -> Option<usize> uses alloc {
+    let rows = array_offsets(&cases,0)?;
+    let mut count = initial;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if selected(&cases,rows[i])? {
+            let hex = string(&cases,item(&cases,rows[i],1))?;
+            let raw = decode(&hex)?;
+            let term = certificate(&raw)?;
+            if count == 0 {
+                let literal = encode(&raw)?;
+                put(&mut theorem,b"set_option maxRecDepth 8192\nset_option cbv.maxSteps 4000000\nset_option maxHeartbeats 12000000\n");
+                put(&mut theorem,b"theorem exactBytes : canonical (");
+                put(&mut theorem,&term);
+                put(&mut theorem,b" : Cert) = some ");
+                put(&mut theorem,&literal);
+                put(&mut theorem,b".toUTF8.toList := by cbv\n");
+            } else { put(&mut out,b",\n    "); }
+            put(&mut out,&term);
+            put(&mut expected,&raw);
+            put(&mut expected,b"\n");
+            if count >= 1048576 { return None; }
+            count += 1;
+        }
+    }
+    if count <= initial { return None; }
+    Some(count)
+}
+
+fn save(dir: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let path = match join(&dir,&name) { Ok(file) => file, Err(_) => { return None; }, };
+    match write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+pub fn prepare(dir: &[u8], direct: &[u8], services: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 || direct.len() == 0 { return None; }
+    let mut out = writer();
+    let mut expected = writer();
+    let mut theorem = writer();
+    let header = b"import audit.NativeProof.EvidenceWire\nopen NativeProof.EvidenceReplay NativeProof.EvidenceWire\n";
+    put(&mut out,&header);
+    put(&mut theorem,&header);
+    put(&mut out,b"def main : IO Unit := do\n  let cases : List Cert := [\n    ");
+    let n = emit(&mut out,&mut expected,&mut theorem,&direct,0)?;
+    let total = emit(&mut out,&mut expected,&mut theorem,&services,n)?;
+    put(&mut out,b"]\n  for c in cases do\n");
+    put(&mut out,b"    let some bytes := canonical c | throw (IO.userError \"encoding rejected\")\n");
+    put(&mut out,b"    let some text := String.fromUTF8? (ByteArray.mk bytes.toArray) | throw (IO.userError \"invalid UTF8\")\n");
+    put(&mut out,b"    IO.println text\n");
+    let program = finish(out)?;
+    let data = finish(expected)?;
+    let reduction = finish(theorem)?;
+    save(&dir,b"wire.lean",&program)?;
+    save(&dir,b"wire.expected",&data)?;
+    save(&dir,b"reduce.lean",&reduction)?;
+    let mut summary = writer();
+    put(&mut summary,b"Independent Lean encoder matched ");
+    number(&mut summary,total as u64);
+    put(&mut summary,b" Rust-checked serialized certificate encodings\n");
+    finish(summary)
+}

@@ -1,0 +1,387 @@
+// Parse the arms used to learn interval facts. Each comparison must select
+// at most one orientation. An absent comparison emits a missing observation.
+use std::bytes::append;
+use std::bytes::find;
+use std::bytes::equal;
+
+fn index(name: &[u8]) -> Option<usize> {
+    if equal(&name, b"Op::Le") {
+        return Some(0);
+    }
+    if equal(&name, b"Op::Ge") {
+        return Some(1);
+    }
+    if equal(&name, b"Op::Lt") {
+        return Some(2);
+    }
+    if equal(&name, b"Op::Gt") {
+        return Some(3);
+    }
+    if equal(&name, b"Op::Eq") {
+        return Some(4);
+    }
+    if equal(&name, b"Op::Ne") {
+        return Some(5);
+    }
+    if equal(&name, b"Op::Iff") {
+        return Some(6);
+    }
+    if equal(&name, b"Op::Imp") {
+        return Some(7);
+    }
+    None
+}
+
+fn label(out: &mut Vec<u8>, i: usize, facts: bool) -> bool
+    uses alloc
+{
+    if i == 0 {
+        return append(&mut out, b".le");
+    }
+    if i == 1 {
+        return append(&mut out, b".ge");
+    }
+    if i == 2 {
+        return append(&mut out, b".lt");
+    }
+    if i == 3 {
+        return append(&mut out, b".gt");
+    }
+    if i == 4 && facts {
+        return append(&mut out, b".equal");
+    }
+    if i == 5 && facts {
+        return append(&mut out, b".unequal");
+    }
+    if i == 4 {
+        return append(&mut out, b".eq");
+    }
+    if i == 5 {
+        return append(&mut out, b".ne");
+    }
+    if i == 6 {
+        return append(&mut out, b".iff");
+    }
+    if i == 7 {
+        return append(&mut out, b".imp");
+    }
+    false
+}
+fn reflexive(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len() - p
+    {
+        let end = find(&text, b"|", p);
+        if p >= end || end > text.len() {
+            return None;
+        }
+        let i = index(&text[p..end])?;
+        if p > 0 {
+            let space = append(&mut out, b" | ");
+            if !space {
+                return None;
+            }
+        }
+        let ok = label(&mut out, i, false);
+        if !ok {
+            return None;
+        }
+        if end == text.len() {
+            return Some(out);
+        }
+        p = end + 1;
+    }
+    None
+}
+fn observations(s: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut seen = [false; 6];
+    let mut swap = [false; 6];
+    let mut strict = [false; 6];
+    let mut p = 0usize;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let a = find(&s, b"=>(", p);
+        if a <= p || a >= s.len() || s.len() - a < 3 {
+            return None;
+        }
+        let b = find(&s, b",i128::from(op==", a + 3);
+        if b < a + 3 || b >= s.len() || s.len() - b < 16 {
+            return None;
+        }
+        let reverse = equal(&s[a + 3..b], b"b.as_ref(),a.as_ref()");
+        if !reverse && !equal(&s[a + 3..b], b"a.as_ref(),b.as_ref()") {
+            return None;
+        }
+        let c = find(&s, b")),", b + 16);
+        if c <= b + 16 || c >= s.len() || s.len() - c < 3 {
+            return None;
+        }
+        let delta = index(&s[b + 16..c])?;
+        let mut start = p;
+        while start < a
+            decreases a - start
+        {
+            let pipe = find(&s, b"|", start);
+            let end = if pipe < a { pipe } else { a };
+            if end <= start || end > s.len() {
+                return None;
+            }
+            let i = index(&s[start..end])?;
+            if i >= 6 || seen[i] {
+                return None;
+            }
+            seen[i] = true;
+            swap[i] = reverse;
+            strict[i] = i == delta;
+            if end == a {
+                break;
+            }
+            if end >= a || end + 1 >= a {
+                return None;
+            }
+            start = end + 1;
+        }
+        p = c + 3;
+    }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..6 {
+        let head = append(&mut out, b"  | ");
+        let name = label(&mut out, i, true);
+        if !head || !name {
+            return None;
+        }
+        if !seen[i] {
+            let ok = append(&mut out, b" => none\n");
+            if !ok {
+                return None;
+            }
+        } else {
+            let a = if swap[i] {
+                append(&mut out, b" => some (true, ")
+            } else {
+                append(&mut out, b" => some (false, ")
+            };
+            let b = if strict[i] { append(&mut out, b"1") } else { append(&mut out, b"0") };
+            let c = if i == 4 {
+                append(&mut out, b", true)\n")
+            } else {
+                append(&mut out, b", false)\n")
+            };
+            if !a || !b || !c {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+pub fn interval_ops(s: &[u8], facts: bool) -> Option<Vec<u8>> {
+    if s.len() == 0 {
+        return None;
+    }
+    if facts { observations(&s) } else { reflexive(&s) }
+}
+
+// The countdown checker and the range analyzer use the same six relation
+// constructors. Countdown emits both polarities, ordered by the Lean name.
+fn condition(s: &[u8]) -> Option<usize> {
+    let split = find(&s, b",", 0);
+    if split >= s.len() {
+        return None;
+    }
+    let op = index(&s[0..split])?;
+    if op >= 6 {
+        return None;
+    }
+    if equal(&s[split + 1..s.len()], b"true") {
+        return Some(2 * op + 1);
+    }
+    if equal(&s[split + 1..s.len()], b"false") {
+        return Some(2 * op);
+    }
+    None
+}
+
+fn comparisons(s: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut result_op = [6usize; 12];
+    let mut swap = [false; 12];
+    let mut p = 0usize;
+    for arm in 0usize..6 {
+        if p >= s.len() || s[p] != 40 {
+            return None;
+        }
+        let a = find(&s, b")|(", p);
+        if a <= p || a >= s.len() || s.len() - a < 3 {
+            return None;
+        }
+        let b = find(&s, b")=>(", a + 3);
+        if b <= a + 3 || b >= s.len() || s.len() - b < 4 {
+            return None;
+        }
+        let c = find(&s, b",", b + 4);
+        if c <= b + 4 || c >= s.len() || s.len() - c < 6 {
+            return None;
+        }
+        let first = condition(&s[p + 1..a])?;
+        let second = condition(&s[a + 3..b])?;
+        let op = index(&s[b + 4..c])?;
+        let changed = equal(&s[c..c + 6], b",b,a),");
+        if !changed && !equal(&s[c..c + 6], b",a,b),") {
+            return None;
+        }
+        if op >= 6 || first >= 12 || second >= 12 || first == second {
+            return None;
+        }
+        if result_op[first] != 6 || result_op[second] != 6 {
+            return None;
+        }
+        result_op[first] = op;
+        result_op[second] = op;
+        swap[first] = changed;
+        swap[second] = changed;
+        p = c + 6;
+    }
+    if p != s.len() {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let order = [4usize, 1, 3, 0, 2, 5];
+    for i in 0usize..6 {
+        let tag = order[i];
+        if tag >= 6 {
+            return None;
+        }
+        for truth in 0usize..2 {
+            let k = 2 * tag + truth;
+            if k >= 12 || result_op[k] >= 6 {
+                return None;
+            }
+            let a = append(&mut out, b"  | ");
+            let b = label(&mut out, tag, true);
+            let c = if truth == 1 {
+                append(&mut out, b", true => (")
+            } else {
+                append(&mut out, b", false => (")
+            };
+            let d = label(&mut out, result_op[k], true);
+            let e = if swap[k] {
+                append(&mut out, b", true)\n")
+            } else {
+                append(&mut out, b", false)\n")
+            };
+            if !a || !b || !c || !d || !e {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn assign_actions(s: &[u8], action: u8, choices: &mut [u8; 6]) -> Option<bool> {
+    let mut p = 0usize;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let stop = find(&s, b"|", p);
+        if stop <= p || stop > s.len() {
+            return None;
+        }
+        let k = index(&s[p..stop])?;
+        if k >= 6 || choices[k] != 0 {
+            return None;
+        }
+        choices[k] = action;
+        if stop == s.len() {
+            return Some(true);
+        }
+        p = stop + 1;
+    }
+    None
+}
+
+fn lower_actions(s: &[u8], choices: &mut [u8; 6]) -> Option<bool> {
+    let mut p = 0usize;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let end = find(&s, b"=>", p);
+        if end <= p || end >= s.len() || s.len() - end < 2 {
+            return None;
+        }
+        let a = end + 2;
+        let width = if a < s.len() && s[a] == 123 { find(&s, b"}", a) } else { find(&s, b",", a) };
+        if width <= a || width >= s.len() {
+            return None;
+        }
+        let action = if equal(&s[a..width + 1], b"c,") {
+            1u8
+        } else if equal(&s[a..width + 1], b"c.saturating_add(1),") {
+            2u8
+        } else if equal(&s[a..width + 1], b"{nonzero|=c==0;continue;}") {
+            3u8
+        } else {
+            return None;
+        };
+        let ok = assign_actions(&s[p..end], action, &mut choices);
+        ok?;
+        p = width + 1;
+    }
+    Some(true)
+}
+
+pub fn descent_ops(s: &[u8], kind: &[u8]) -> Option<Vec<u8>> {
+    if s.len() == 0 {
+        return None;
+    }
+    if equal(&kind, b"guards") {
+        return comparisons(&s);
+    }
+    let order = [4usize, 1, 3, 0, 2, 5];
+    let mut choices = [0u8; 6];
+    let forward = equal(&kind, b"forward");
+    if forward {
+        let ok = assign_actions(&s, 1, &mut choices);
+        ok?;
+    } else if equal(&kind, b"bounds") {
+        let ok = lower_actions(&s, &mut choices);
+        ok?;
+    } else {
+        return None;
+    }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..6 {
+        let k = order[i];
+        if k >= 6 {
+            return None;
+        }
+        let a = append(&mut out, b"  | ");
+        let b = label(&mut out, k, true);
+        let c = if forward {
+            if choices[k] == 1 {
+                append(&mut out, b" => true\n")
+            } else {
+                append(&mut out, b" => false\n")
+            }
+        } else if choices[k] == 1 {
+            append(&mut out, b" => .weak\n")
+        } else if choices[k] == 2 {
+            append(&mut out, b" => .strict\n")
+        } else if choices[k] == 3 {
+            append(&mut out, b" => .nonzero\n")
+        } else {
+            append(&mut out, b" => .skip\n")
+        };
+        if !a || !b || !c {
+            return None;
+        }
+    }
+    Some(out)
+}

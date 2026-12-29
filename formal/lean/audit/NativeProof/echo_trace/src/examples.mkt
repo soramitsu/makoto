@@ -1,0 +1,154 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::decimal_bytes;
+use traces::Call;
+use traces::Peer;
+
+// Preserve every unused byte of a large Core buffer while keeping its
+// zero suffix compact enough for Lean to reduce.
+fn buffer(out: &mut Writer, bytes: &[u8]) uses alloc {
+    let mut n = bytes.len();
+    while n > 0
+        invariant n <= bytes.len()
+        decreases n
+    {
+        if bytes[n-1] != 0 { break; }
+        n -= 1;
+    }
+    if n == bytes.len() { decimal_bytes(&mut out,&bytes,true); }
+    else {
+        put(&mut out,b"(");
+        decimal_bytes(&mut out,&bytes[0..n],true);
+        put(&mut out,b" ++ List.replicate ");
+        number(&mut out,(bytes.len()-n) as u64);
+        put(&mut out,b" 0)");
+    }
+}
+
+fn call(out: &mut Writer, c: &Call, edit: usize) -> Option<()> uses alloc {
+    put(&mut out,b"\xe2\x9f\xa8");
+    if edit == 1 {
+        if c.handle < 0 || (c.handle as u64) == u64::MAX { return None; }
+        number(&mut out,(c.handle as u64)+1);
+    } else { integer(&mut out,c.handle); }
+    if c.sending || edit == 8 { put(&mut out,b", true, "); }
+    else { put(&mut out,b", false, "); }
+    buffer(&mut out,&c.buffer);
+    put(&mut out,b", ");
+    if edit == 2 { number(&mut out,c.start ^ 1); }
+    else { number(&mut out,c.start); }
+    put(&mut out,b", ");
+    if edit == 5 {
+        if c.buffer.len() == usize::MAX { return None; }
+        number(&mut out,(c.buffer.len()+1) as u64);
+    } else if edit == 7 { put(&mut out,b"0"); }
+    else { number(&mut out,c.requested); }
+    put(&mut out,b", ");
+    if edit == 3 {
+        if c.requested == u64::MAX { return None; }
+        number(&mut out,c.requested+1);
+    } else if edit == 4 || edit == 6 { put(&mut out,b"-1"); }
+    else { integer(&mut out,c.returned); }
+    put(&mut out,b"\xe2\x9f\xa9");
+    Some(())
+}
+
+fn verdict(out: &mut Writer, calls: &[Call], peer: &Peer, change: usize) -> Option<()> uses alloc {
+    if calls.len() < 2 { return None; }
+    let last = calls.len()-1;
+    put(&mut out,b"Host.accepts ");
+    integer(&mut out,calls[0].handle);
+    put(&mut out,b" [");
+    let mut sent = false;
+    for i in 0usize..last {
+        if i >= calls.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        let alter = !sent && calls[i].sending && change <= 5;
+        if calls[i].sending { sent = true; }
+        call(&mut out,&calls[i],if alter { change } else { 0 })?;
+    }
+    if !sent || last >= calls.len() { return None; }
+    put(&mut out,b"] ");
+    call(&mut out,&calls[last],if change >= 6 { change } else { 0 })?;
+    put(&mut out,b" ");
+    decimal_bytes(&mut out,&peer.input,true);
+    put(&mut out,b" ");
+    if change == 9 { decimal_bytes(&mut out,b"b\na\n",true); }
+    else { decimal_bytes(&mut out,&peer.output,true); }
+    Some(())
+}
+
+fn examples(out: &mut Writer, calls: &[Call], peer: &Peer) -> Option<()> uses alloc {
+    put(&mut out,b"example : (");
+    decimal_bytes(&mut out,&peer.output,true);
+    put(&mut out,b" : Bytes) = complete ");
+    decimal_bytes(&mut out,&peer.input,true);
+    put(&mut out,b" := by\n  have ok : ");
+    verdict(&mut out,&calls,&peer,0)?;
+    put(&mut out,b" = true := by decide\n  exact Host.exact ok\n");
+    for i in 1usize..10usize {
+        put(&mut out,b"example : ");
+        verdict(&mut out,&calls,&peer,i)?;
+        put(&mut out,b" = false := by decide\n");
+    }
+    Some(())
+}
+
+pub fn module(first: &[u8], second: &[u8], pair: bool) -> Option<Vec<u8>> {
+    if first.len() == 0 { return None; }
+    let a = traces::read(&first,pair)?;
+    if a.peers.len() == 0 || a.first.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"import audit.NativeProof.EchoHost\nopen NativeProof.EchoTrace\n");
+    if pair || a.first[0].buffer.len() == 4096 {
+        put(&mut out,b"set_option maxRecDepth 32768\nset_option maxHeartbeats 6000000\n");
+    } else {
+        put(&mut out,b"set_option maxRecDepth 8192\nset_option maxHeartbeats 2000000\n");
+    }
+    examples(&mut out,&a.first,&a.peers[0])?;
+    if pair {
+        if a.peers.len() != 2 { return None; }
+        examples(&mut out,&a.second,&a.peers[1])?;
+    } else {
+        let b = traces::read(&second,false)?;
+        if b.peers.len() != 1 { return None; }
+        examples(&mut out,&b.first,&b.peers[0])?;
+    }
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+fn transfers(out: &mut Writer, calls: &[Call], pair: bool) -> Option<()> uses alloc {
+    if pair { put(&mut out,b"Observed transfers: ["); }
+    else { put(&mut out,b"Core TCP windows: ["); }
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        if calls[i].sending { put(&mut out,b"(True, "); }
+        else { put(&mut out,b"(False, "); }
+        number(&mut out,calls[i].start);
+        put(&mut out,b", ");
+        number(&mut out,calls[i].requested);
+        put(&mut out,b", ");
+        integer(&mut out,calls[i].returned);
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]\n");
+    Some(())
+}
+
+pub fn report(first: &[u8], pair: bool) -> Option<Vec<u8>> {
+    if first.len() == 0 { return None; }
+    let observed = traces::read(&first,pair)?;
+    let mut out = writer();
+    transfers(&mut out,&observed.first,pair)?;
+    if pair { transfers(&mut out,&observed.second,true)?; }
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

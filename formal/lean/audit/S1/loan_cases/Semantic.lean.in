@@ -1,0 +1,37 @@
+import Lean
+import TOPLEVEL
+open Lean
+
+private def inspectGraph (env : Environment) (blocked : Array Name) (seeds : List Name) :
+    Elab.Command.CommandElabM (Nat × Option Name) := do
+  let mut queue := seeds
+  let mut visited : NameSet := {}
+  let mut count := 0
+  for _ in [:1000000] do
+    let head :: tail := queue | return (count,none)
+    queue := tail
+    if visited.contains head then continue
+    if blocked.contains head then return (count,some head)
+    visited := visited.insert head
+    count := count + 1
+    let some info := env.find? head | throwError "absent dependency {head}"
+    for dep in info.getUsedConstantsAsSet do
+      unless visited.contains dep do queue := dep :: queue
+  throwError "dependency budget exhausted"
+
+set_option maxHeartbeats 120000000 in
+run_cmd do
+  let env := (← getEnv).setExporting false
+  let blocked := #[BLOCKED]
+  for b in blocked do
+    unless env.contains b do throwError "unresolved exclusion {b}"
+  let mut roots := [ROOTS]
+  for mod in #[MODULES] do
+    let some i := env.getModuleIdx? mod | throwError "missing {mod}"
+    let some data := env.header.moduleData[i]? | throwError "absent {mod}"
+    for decl in data.constants do roots := decl.name :: roots
+  let (n,hit) ← inspectGraph env blocked roots
+  if let some bad := hit then throwError "unexpected semantic dependency {bad}"
+  let (_,control) ← inspectGraph env #[`Makoto.S1.Loans.Nested.Borrow.Sequence.forecast] [CONTROL]
+  unless control == some `Makoto.S1.Loans.Nested.Borrow.Sequence.forecast do throwError "missed the old prediction dependency"
+  logInfo m!"Visited {n} declarations. Excluded {blocked.size} dependencies. Control detected."

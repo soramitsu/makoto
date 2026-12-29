@@ -1,7 +1,7 @@
 # Arm execution call arguments and conditional entry
 
 The repaired Arm v9.4-A C file has 11,235 surviving direct execution
-calls in 3,909 decoder bodies. The [site table](execution_sites.py)
+calls in 3,909 decoder bodies. The [site table](ordered_sites/src/main.mkt)
 indexes every position of every such call. There are 2,573 execution
 targets. A unit dummy counts as a position. Statically present calls
 include paths that may be unreachable.
@@ -118,7 +118,7 @@ are part of the scalar family.
 outer Sail and repaired C gate, the getter, the call to `ConditionHolds`,
 the false return, and the nesting of the execution calls inside the
 true block. It maps 39 local names and two labels bijectively for
-the [condition interpreter](condition_body.py). [EntryCondition](EntryCondition.lean)
+the [condition interpreter](condition_programs/src/main.mkt). [EntryCondition](EntryCondition.lean)
 uses the four-bit stored condition and NZCV at the read. It makes no
 claim that fetch produced the architecturally intended condition.
 There are 1,022 such decoders, 433 targets and 5,547 arguments across
@@ -136,6 +136,9 @@ not run the true branch of those decoders or observe every state cell.
 
 ## Reproduction
 
+Use `kamotsu` and `makotoc` built from this checkout on PATH. See the
+[decoder regression commands](README.md#decoder-and-operand-regressions) for generated inputs.
+
 Run the following Bash commands from the repository root. Set `base` to
 the directory containing the three extracted parent qualification
 directories. Set `leanbin` to the Lean 4.30.0 bin directory and `gmp` to
@@ -152,7 +155,8 @@ d=formal/native/reconciliation
 packet="$base/qualification-sail-20261221"
 arm="$base/qualification-dispatch-20261221/arm64"
 prior="$base/qualification-retry-20261221"
-python3.12 -OBS "$d/register_objects.py" --packet "$packet" --arm "$arm" \
+export KAMOTSU="$PWD/target/release/kamotsu"
+sh "$d/register_objects.sh" --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --out "$work/objects"
 native=(--object "$work/objects/fixed/armv9.o" --gmp "$gmp")
 common=(--packet "$packet" --arm "$arm" --root "$prior" --lean-bin "$leanbin")
@@ -175,18 +179,17 @@ check_operands closure execution_closure "${families[@]}" --helpers "$work/helpe
 parts=(--closure "$work/closure" --condition "$work/condition" "${families[@]}")
 check_operands entry execution_entry "${parts[@]}" \
   --carry "$work/carry" --replies "$work/replies"
-check_operands sites execution_sites "${parts[@]}" --entry "$work/entry"
+check_operands sites operand_proofs --run-sites "${parts[@]}" --entry "$work/entry"
 ```
 
 The final proof builds the 28 modules in a fresh directory with
 `leanchecker` and checks 258 declaration dependencies. Earlier counts
 include shared modules. The expected SHA-256 for `sites/report.json` is
 `e209eb26f9432344d8b1d84de75146cfbd655f07910de52a778f5699a2699c85`.
-For the complete offline replay set `root` to the extracted operand
-packet, apply its source snapshot to the specified base as described in
-its README and run the following there. It regenerates inputs and
-verifies archived results without running Lean or native code.
+For historical replay use the reader listed in the packet README.
+For the [current checker](packets/README.md), set `root` to an extracted
+operand packet matching this checkout.
 
 ```sh
-python3.12 -OBS formal/native/reconciliation/operand_archive.py "$root" --jobs 2
+python3.12 -OBS formal/native/reconciliation/semantics_packet.py --stage operands "$root" --jobs 2
 ```

@@ -70,7 +70,7 @@ The remaining input is the formal parameter of `ASR_C`.
 
 [The selector proof](IntegratedWires.lean) connects the repaired result
 and carry to the earlier A32 operation `rotate`. The wrapper forwards
-the carry input on a zero shift. [The generator](integrated_proof_bank.py)
+the carry input on a zero shift. [The generator](wire_tables/src/main.mkt)
 reconstructs both bank definitions from the Sail and C helper bodies and
 compares the terms with the earlier A32 packet. `IntegratedBank.checked`
 checks all 8,448 selectors for ASR with the kernel. `arithmeticShift`

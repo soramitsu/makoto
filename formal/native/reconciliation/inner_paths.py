@@ -5,7 +5,6 @@ from pathlib import Path
 import re
 
 import execution_writes
-import execution_writes_lean as rows
 import inner_lengths
 import inner_predicates as pred
 import inner_returns as exits
@@ -156,47 +155,6 @@ def make(k,s,q,ctx,multi,assertions,unreachable,throws,stats):
     return (tuple(events),tuple(checks)),(records,erased,gated,calls)
 
 
-class Table(rows.Proof):
-    def __init__(self):
-        self.refs = {}
-        self.lines = ["import InnerPaths", "namespace NiuePay.InnerPaths",
-          "open ExecutionWrites","set_option maxRecDepth 32768",
-          "set_option maxHeartbeats 12000000",""]
-
-    def action(self,z):
-        op,*args = z
-        quote = json.dumps
-        if op=="error":
-            return ".raise (.error "+" ".join(map(quote,args))+")"
-        if op=="failed":
-            return ".raise (.failed "+quote(args[0])+")"
-        if op=="compatible":
-            return ".compatible "+self.bind(args[0])
-        if op=="helper":
-            return ".helper "+quote(args[0])+" "+str(args[1])
-        check(op=="require","other action")
-        return ".require "+self.bind(args[0])+" "+quote(args[1])
-
-    def write(self,result):
-        codes = []
-        for (events,checks),_ in result.values():
-            early = ["⟨"+self.bind(active)+","+self.action(action)+"⟩" for active,action in events]
-            arms = ["⟨"+str(i)+","+self.bind(guard)+","+json.dumps(loc)+"⟩" for i,guard,loc in checks]
-            codes.append("⟨["+",".join(early)+"],["+",".join(arms)+"]⟩")
-        names = []
-        for i in range(0,len(codes),32):
-            name = "chunk"+str(i)
-            self.lines.append("def "+name+" : List Code := [\n"+",\n".join(codes[i:i+32])+"]")
-            names.append(name)
-        self.lines.extend(["def inventory : List Code := ["+",".join(names)+"].flatten",
-           "theorem count : inventory.length = 3909 := by rfl",
-           "theorem effects : (inventory.map (fun p => p.early.length)).sum = 7348 := by rfl",
-           "theorem checks : (inventory.map (fun p => p.checks.length)).sum = 75 := by rfl",
-           "#print axioms count","#print axioms effects","#print axioms checks",
-           "end NiuePay.InnerPaths",""])
-        return "\n".join(self.lines)
-
-
 def run(rs,tags,ls,throws):
     selection = json.loads(ls["paths.json"])
     checks = {(k,a):i for k,a,i,b in json.loads(ls["assertions.json"]) if a==b}
@@ -222,21 +180,20 @@ def run(rs,tags,ls,throws):
 
 
 def tables(result,stats):
-    t = Table()
-    raw = t.write(result)
+    refs,raw = proof.expressions("paths",[row for row,_ in result.values()])
     events = {}
     erased = Counter()
     for k,((early,checks),(records,drop,gate,count)) in result.items():
         erased.update(item[0] for item in drop)
         def render(a):
-            return [t.refs[x] if isinstance(x,tuple) else x for x in a]
-        events[k] = [gate,count,[[n,m,t.refs[q],render(a)]
+            return [refs[x] if isinstance(x,tuple) else x for x in a]
+        events[k] = [gate,count,[[n,m,refs[q],render(a)]
                       for (n,m),(q,a) in zip(records,early,strict=True)],
                       [render(v) for v in checks],drop]
-    report = dict(totals=stats,expressions=len(t.refs),erasures=erased,
-                  oracles=rows.contracts(tuple(t.refs)),returns=exits.REPORT,
+    report = dict(totals=stats,expressions=len(refs),erasures=erased,
+                  oracles=proof.contracts([list(refs)])[0],returns=exits.REPORT,
                   lengths=inner_lengths.REPORT)
-    return raw,dict(events=events,expressions={v:k for k,v in t.refs.items()}),report
+    return raw,dict(events=events,expressions={v:k for k,v in refs.items()}),report
 
 
 

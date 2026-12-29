@@ -1,0 +1,181 @@
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::sha256::hex;
+
+pub fn message(error: Failure) -> Option<Vec<u8>> {
+    let mut out = writer();
+    match error {
+        Failure::Length => put(&mut out,b"short grouped chain"),
+        Failure::Storage => put(&mut out,b"allocation failed"),
+        Failure::Address(pc) => {
+            put(&mut out,b"address pair 0x");
+            hexadecimal(&mut out,pc as u64,0);
+        },
+        Failure::Branch(pc) => {
+            put(&mut out,b"branch 0x");
+            hexadecimal(&mut out,pc as u64,0);
+        },
+        Failure::Digest(index) => {
+            put(&mut out,b"different ");
+            if index == 0 { put(&mut out,b"closure"); }
+            else if index == 1 { put(&mut out,b"adapter"); }
+            else if index == 2 { put(&mut out,b"thunk"); }
+            else if index == 3 { put(&mut out,b"handler"); }
+            else { put(&mut out,b"counter"); }
+        },
+    }
+    let result_text = finish(out)?;
+    if result_text.len() == 0 { return None; }
+    Some(result_text)
+}
+
+// Only the panic body and selected literals move in this link.
+fn moved(original: usize) -> usize
+    requires original <= 0x70000
+    ensures result <= 0x70f00
+{
+    if (original >= 0x45b78 && original <= 0x460a4) || original == 0x4d439 ||
+       original == 0x501c5 || original == 0x50985 || original == 0x5197d { original+0xf00 } else { original }
+}
+
+// Fetch order includes both continuations after the atomic operation.
+fn site(i: usize) -> usize
+    requires i < 479
+    ensures result <= 0x46fa0
+{
+    if i < 281 { 0x3080 + 4*i }
+    else if i < 358 { 0x1098c + 4*(i-281) }
+    else if i < 368 { 0x3628 + 4*(i-358) }
+    else if i < 377 { 0x46a78 + 4*(i-368) }
+    else if i < 382 { 0x4457c + 4*(i-377) }
+    else if i < 405 { 0x46ed0 + 4*(i-382) }
+    else if i < 418 { 0x46f70 + 4*(i-405) }
+    else if i < 426 { 0x40ddc + 4*(i-418) }
+    else if i < 446 { 0x408a8 + 4*(i-426) }
+    else if i < 468 { 0x21494 + 4*(i-446) }
+    else { 0x21908 + 4*(i-468) }
+}
+
+// Decode every PC-sensitive site, including unchanged pairs and jumps
+// to the following instruction. Ignore no other differences when hashing.
+fn restore(words: &mut [u8]) -> Result<(),Failure> {
+    let pages = [
+        (0x45b88usize,1u32,0x5c0b0usize),(0x45b90,6,0x5c228),(0x45fe4,8,0x4d439),
+        (0x45ffc,9,0x13b10),(0x46008,8,0x13b30),(0x46020,0,0x50985),
+        (0x408e8,1,0x5d570),(0x214bc,9,0x60cd0),(0x214dc,0,0x60c00),
+        (0x2190c,9,0x21c30),(0x2191c,9,0x13b30),(0x21928,1,0x5197d),
+    ];
+    for i in 0usize..12usize {
+        let (original,reg,target) = pages[i];
+        if original > 0x70000 || target > 0x70000 { return Err(Failure::Address(original)); }
+        let pc = moved(original);
+        let actual = (load32(&words,pc),load32(&words,pc+4));
+        if relocation::pair(pc as u64,reg,moved(target) as u64) != Some(actual) {
+            return Err(Failure::Address(original));
+        }
+        let (page,add) = match relocation::pair(original as u64,reg,target as u64) {
+            Some(pair) => pair, None => { return Err(Failure::Address(original)); },
+        };
+        let page_ok = store32(&mut words,pc,page);
+        let add_ok = store32(&mut words,pc+4,add);
+        if !page_ok || !add_ok {
+            return Err(Failure::Length);
+        }
+    }
+    let edges = [
+        (0x45b98usize,true,0x4457cusize),(0x4458c,false,0x45fd0),(0x46028,false,0x46070),
+        (0x46078,true,0x4607c),(0x460a0,true,0x40ddc),(0x40df8,true,0x408a8),
+        (0x408b0,true,0x408b4),(0x408f4,true,0x21494),(0x34e0,true,0x45b78),
+    ];
+    for i in 0usize..9usize {
+        let (original,link,target) = edges[i];
+        if original > 0x70000 || target > 0x70000 { return Err(Failure::Branch(original)); }
+        let pc = moved(original);
+        if relocation::branch(pc as u64,link,moved(target) as u64) != Some(load32(&words,pc)) {
+            return Err(Failure::Branch(original));
+        }
+        let base = match relocation::branch(original as u64,link,target as u64) {
+            Some(word) => word, None => { return Err(Failure::Branch(original)); },
+        };
+        let stored = store32(&mut words,pc,base);
+        if !stored { return Err(Failure::Length); }
+    }
+    Ok(())
+}
+
+fn matches(index: usize, hash: &[u8]) -> bool {
+    if index == 0 { return equal(&hash,b"5dfa17216e9bafd1263743d121675b1995fbacb8e36c058eb35703136955fa73"); }
+    if index == 1 { return equal(&hash,b"c077971cd52228f443ff1305a20ee05e044cbf8ad66f1279e7e21e0385f3c693"); }
+    if index == 2 { return equal(&hash,b"5673c9bdf738332aebc72841da66b80c41d66bec7bb604def5a5dee6966b8570"); }
+    if index == 3 { return equal(&hash,b"7aa5f546de07ca4d8a2a86604b6aa3ff5cf4105959d5f448038960408d10ba92"); }
+    equal(&hash,b"81e046bc169cc10d6d77a20e4f2526233ef8433da4c10ef8d60b965d143902fd")
+}
+
+pub fn canonical(image: &[u8]) -> Result<Vec<u8>,Failure> {
+    if image.len() < 0x46fa4 { return Err(Failure::Length); }
+    let mut words = match copy(&image[0..0x46fa4]) {
+        Some(bytes) => bytes, None => { return Err(Failure::Storage); },
+    };
+    let checked = restore(&mut words);
+    checked?;
+    let mut changed = writer();
+    put(&mut changed,b"[");
+    let mut comma = false;
+    let bounds = [0usize,281,358,368,459,479];
+    for index in 0usize..5usize {
+        let mut body = writer();
+        let end = bounds[index+1];
+        if end > 479 { return Err(Failure::Length); }
+        for i in bounds[index]..end {
+            let pc = site(i);
+            if pc+4 > words.len() { return Err(Failure::Length); }
+            if load32(&image,pc) != load32(&words,pc) {
+                if comma { put(&mut changed,b","); }
+                number(&mut changed,pc as u64);
+                comma = true;
+            }
+            put(&mut body,&words[pc..pc+4]);
+        }
+        let bytes = match finish(body) { Some(raw) => raw, None => { return Err(Failure::Storage); }, };
+        let hash = hex(&bytes);
+        if !matches(index,&hash) { return Err(Failure::Digest(index)); }
+    }
+    put(&mut changed,b"]");
+    match finish(changed) { Some(raw) => Ok(raw), None => Err(Failure::Storage), }
+}
+
+pub fn sweep(image: &[u8]) -> Option<Vec<u8>> {
+    if image.len() < 0x46fa4 { return None; }
+    match canonical(&image) { Err(_) => { return None; }, Ok(_) => {} }
+    let mut changed = copy(&image)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..479usize {
+        let pc = site(i);
+        if pc >= changed.len() { return None; }
+        changed[pc] = image[pc] ^ 1;
+        let reason = match canonical(&changed) {
+            Ok(_) => { return None; },
+            Err(Failure::Storage) => { return None; },
+            Err(Failure::Length) => { return None; },
+            Err(error) => message(error)?,
+        };
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,pc as u64);
+        put(&mut out,b",\"");
+        put(&mut out,&reason);
+        put(&mut out,b"\"]");
+        changed[pc] = image[pc];
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

@@ -1,0 +1,164 @@
+use std::byte_writer::Writer;
+use std::bit_fields::relative;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::little_endian::load32;
+use std::sha256::hex;
+use std::template::render;
+
+// Use offsets throughout the search. Only the loop fragment keeps an
+// index and a byte class, so the other blocks have just one state per PC.
+fn inside(p: u64) -> bool {
+    36 <= p && p < 104
+}
+
+// Memoized longest path. Mark a state before descending to rule out
+// cycles. The existing scalar contract caps every complete path at 142.
+fn visit(raw: &[u8], p: u64, shift: usize, byte: usize, memo: &mut [u64], fuel: usize) -> Option<u64>
+    decreases fuel
+{
+    if p%4 != 0 || p >= raw.len() as u64 || p > 4092 || shift > 10 || byte > 2 { return None; }
+    let offset = p as usize;
+    if offset > 4092 || offset+4 > raw.len() { return None; }
+    let state = (offset/4)*33 + shift*3 + byte;
+    if state >= memo.len() || fuel == 0 || memo[state] > 142 { return None; }
+    if memo[state] > 0 { return Some(memo[state]); }
+    memo[state] = 143;
+    let w = load32(&raw, offset) as u64;
+    let mut targets = [p+4;3];
+    let mut count = 1usize;
+    let mut cost = 1u64;
+    if inside(p) {
+        if p == 52 {
+            count = 3;
+        } else if p == 56 || p == 64 || p == 96 {
+            // The compare and its conditional branch are one abstract step.
+            if offset+8 > raw.len() { return None; }
+            let br = load32(&raw, offset+4) as u64;
+            let dst = relative(p+4, (br >> 5) & 0x7ffff, 19, 2)?;
+            cost = 2;
+            if p == 96 {
+                targets[0] = p+8;
+                targets[1] = dst;
+                count = 2;
+            } else {
+                let taken = if p == 56 { shift != 9 } else { byte != 1 };
+                targets[0] = if taken { dst } else { p+8 };
+            }
+        } else if p == 84 && byte != 2 {
+            targets[0] = relative(p, (w >> 5) & 0x3fff, 14, 2)?;
+        }
+    } else if w == 0xd65f03c0 {
+        count = 0;
+    } else if (w & 0x7c000000) == 0x14000000 {
+        if w >> 31 != 0 { return None; }
+        targets[0] = relative(p, w & 0x03ffffff, 26, 2)?;
+    } else if (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 {
+        targets[1] = relative(p, (w >> 5) & 0x7ffff, 19, 2)?;
+        count = 2;
+    } else if (w & 0x7e000000) == 0x36000000 {
+        targets[1] = relative(p, (w >> 5) & 0x3fff, 14, 2)?;
+        count = 2;
+    }
+    let mut longest = 0u64;
+    for j in 0usize..count {
+        if j >= 3 { return None; }
+        let q = targets[j];
+        if !inside(p) && inside(q) && q != 36 { return None; }
+        let retain = inside(p) && inside(q) && p != 36;
+        let index = if p == 88 { shift+1 } else if retain { shift } else { 0usize };
+        let class = if p == 52 { j } else if retain { byte } else { 0usize };
+        let child = visit(&raw, q, index, class, &mut memo, fuel-1)?;
+        if child > longest { longest = child; }
+    }
+    if cost > 2 || longest > 142 || cost+longest > 142 || state >= memo.len() { return None; }
+    memo[state] = cost+longest;
+    Some(cost+longest)
+}
+
+fn table(out: &mut Writer, rows: &[[u64;2]], fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if rows.len() == 0 { put(&mut out, b".nil"); return Some(()); }
+    let mid = rows.len()/2;
+    if fuel == 0 || mid >= rows.len() { return None; }
+    put(&mut out, b"(.node ");
+    number(&mut out, rows[mid][0]);
+    put(&mut out, b" ⟨0x0,");
+    number(&mut out, rows[mid][1]);
+    put(&mut out, b",0,0⟩ ");
+    table(&mut out, &rows[0..mid], fuel-1)?;
+    put(&mut out, b" ");
+    table(&mut out, &rows[mid+1..rows.len()], fuel-1)?;
+    put(&mut out, b")");
+    Some(())
+}
+
+fn push(args: &mut Vec<Vec<u8>>, v: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut args, 1);
+    if !ok { return None; }
+    vec_push(&mut args, v);
+    Some(())
+}
+
+fn decimal(args: &mut Vec<Vec<u8>>, n: u64) -> Option<()> uses alloc {
+    let mut buf = writer();
+    number(&mut buf, n);
+    push(&mut args, finish(buf)?)
+}
+
+pub fn ranked(base: u64, raw: &[u8], model: &[u8], template: &[u8], words: &[u8]) -> Option<Proposal> {
+    if raw.len() < 104 || raw.len() > 4096 || raw.len()%4 != 0
+        || base%4 != 0 || base > 0x00ffffffffffefff { return None; }
+    let mut memo: Vec<u64> = vec_new();
+    for i in 0usize..raw.len()/4*33 {
+        let ok = vec_try_reserve(&mut memo, 1);
+        if !ok { return None; }
+        vec_push(&mut memo, 0u64);
+    }
+    let bound = visit(&raw, 0, 0, 0, &mut memo, 142)?;
+    let mut rows: Vec<[u64;2]> = vec_new();
+    for i in 0usize..memo.len() {
+        if i >= memo.len() || i >= 33792 { return None; }
+        if memo[i] == 0 { continue; }
+        let pc = base + 4*((i/33) as u64);
+        let sub = (i%33) as u64;
+        if pc > 0x00ffffffffffffff || sub >= 33 { return None; }
+        let key = 256*pc + 4*(sub/3) + sub%3;
+        let ok = vec_try_reserve(&mut rows, 1);
+        if !ok { return None; }
+        vec_push(&mut rows, [key, memo[i]]);
+    }
+    let mut tree = writer();
+    table(&mut tree, &rows, 16)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    let mut rules = writer();
+    put(&mut rules, &model);
+    push(&mut args, finish(rules)?)?;
+    decimal(&mut args, base)?;
+    let mut body = writer();
+    put(&mut body, &words);
+    push(&mut args, finish(body)?)?;
+    push(&mut args, finish(tree)?)?;
+    decimal(&mut args, bound)?;
+    decimal(&mut args, 256*(base+88)+2)?;
+    decimal(&mut args, 256*(base+92)+2)?;
+    let source = render(&template, &args)?;
+    let mut report = writer();
+    let code = hex(&raw);
+    let digest = hex(&source);
+    put(&mut report, b"\"code_sha256\":\"");
+    put(&mut report, &code);
+    put(&mut report, b"\",\"source_sha256\":\"");
+    put(&mut report, &digest);
+    put(&mut report, b"\",\"start\":");
+    number(&mut report, base);
+    put(&mut report, b",\"bound\":");
+    number(&mut report, bound);
+    put(&mut report, b",\"abstract_states\":");
+    number(&mut report, rows.len() as u64);
+    put(&mut report, b",\"shift_mutation\":");
+    number(&mut report, base+88);
+    put(&mut report, b"}");
+    Some(Proposal { source: source, fields: finish(report)? })
+}

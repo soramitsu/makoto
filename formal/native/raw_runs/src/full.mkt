@@ -1,0 +1,162 @@
+use arithmetic::agrees;
+use files::capture;
+use files::tally;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::starts_with;
+use std::decimal::digits;
+use std::directory::names;
+use std::frequency::record;
+use std::frequency::Entry;
+use std::json::field;
+use std::json::is_value;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_order::sorted_utf8;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+struct Counts {
+    kinds: Vec<Entry>,
+    operations: Vec<Entry>,
+    types: Vec<Entry>,
+    signed: Vec<Entry>,
+    scalar: u64,
+    bad: u64,
+    runs: u64,
+    ticks: u64,
+}
+
+fn counts() -> Counts uses alloc {
+    Counts { kinds:vec_new(),operations:vec_new(),types:vec_new(),signed:vec_new(),
+        scalar:0,bad:0,runs:0,ticks:0 }
+}
+
+fn operation(core: &[u8], function: usize) -> Option<Vec<u8>> uses alloc {
+    let name = string(&core,field(&core,field(&core,function,b"name"),b"name"))?;
+    let mut end = name.len();
+    while end > 0 && end <= name.len() decreases end {
+        let c = name[end-1];
+        if c < 48 || c > 57 { break; }
+        end -= 1;
+    }
+    if end == 0 || end > name.len() { return None; }
+    copy(&name[0..end])
+}
+
+fn program(stats: &mut Counts, core: &[u8], runs: &[u8], ty: &[u8]) -> Option<()> uses alloc {
+    let functions = array_offsets(&core,field(&core,0,b"fns"))?;
+    let doc = compact(&runs)?;
+    let groups = array_offsets(&doc,0)?;
+    if groups.len() == 0 { return None; }
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let group = array_offsets(&doc,groups[i])?;
+        if group.len() != 3 { return None; }
+        let fid = unsigned(&doc,group[0])? as usize;
+        if fid >= functions.len() { return None; }
+        let function = functions[fid];
+        let rows = array_offsets(&doc,group[2])?;
+        let op = operation(&core,function)?;
+        if ty.len() > 0 && rows.len() > 0 {
+            let key = concat(&op,&ty)?;
+            record(&mut stats.types,&key)?;
+            if equal(&op,b"neg") { record(&mut stats.signed,&ty)?; }
+        }
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let row = array_offsets(&doc,rows[j])?;
+            if row.len() != 5 || !is_value(&doc,row[4],b"[]") { return None; }
+            let kind = string(&doc,row[1])?;
+            let steps = unsigned(&doc,row[3])?;
+            if stats.runs == u64::MAX || steps > u64::MAX-stats.ticks { return None; }
+            stats.runs += 1;
+            stats.ticks += steps;
+            record(&mut stats.kinds,&kind)?;
+            if ty.len() > 0 {
+                if !agrees(&op,&core,function,&doc,&row,&kind)? {
+                    if stats.bad == u64::MAX { return None; }
+                    stats.bad += 1;
+                }
+                if stats.scalar == u64::MAX { return None; }
+                stats.scalar += 1;
+                record(&mut stats.operations,&op)?;
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn differences(core: &[u8], runs: &[u8]) -> Option<u64> {
+    if core.len() == 0 || runs.len() == 0 { return None; }
+    let mut stats = counts();
+    program(&mut stats,&core,&runs,b"scalar")?;
+    Some(stats.bad)
+}
+
+fn observe(stats: &mut Counts, folder: &[u8], name: &[u8], files: &mut Vec<u8>) -> Option<bool> uses alloc,fs {
+    let file = concat(&name,b".json")?;
+    let core = capture(&folder,&file,&mut files)?;
+    let canonical = sorted_utf8(&core)?;
+    if !equal(&core,&canonical) { return None; }
+    if starts_with(&name,b"no_") {
+        let diag = concat(&name,b".refused")?;
+        let data = capture(&folder,&diag,&mut files)?;
+        let doc = compact(&data)?;
+        let pair = array_offsets(&doc,0)?;
+        if pair.len() != 2 { return None; }
+        let codes = array_offsets(&doc,pair[0])?;
+        if codes.len() == 0 { return None; }
+        return Some(false);
+    }
+    let file_name = concat(&name,b".runs")?;
+    let runs = capture(&folder,&file_name,&mut files)?;
+    let offset = if starts_with(&name,b"cast_") { 5usize }
+        else if starts_with(&name,b"int_") { 4usize } else { name.len() };
+    if offset > name.len() { return None; }
+    program(&mut stats,&core,&runs,&name[offset..name.len()])?;
+    Some(true)
+}
+
+fn count(data: &mut Vec<u8>, key: &[u8], n: u64) -> Option<()> uses alloc {
+    let val = digits(n)?;
+    add(&mut data,&key,&val,false)
+}
+
+pub fn survey(folder: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let list = match names(&folder,4096) { Ok(v) => v, Err(_) => { return None; }, };
+    let mut stats = counts();
+    let mut files: Vec<u8> = vec_new();
+    let mut passed = 0u64;
+    let mut refused = 0u64;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        if ends_with(&list[i],b".json") {
+            let n = list[i].len();
+            if n <= 5 || passed >= 4096 || refused >= 4096 { return None; }
+            let ok = observe(&mut stats,&folder,&list[i][0..n-5],&mut files)?; if ok { passed += 1; }
+            else { refused += 1; }
+        }
+    }
+    if passed > 4096 || refused > 4096 || 2*(passed+refused) != list.len() as u64 ||
+        stats.bad != 0 || stats.operations.len() != 24 || stats.signed.len() != 5 ||
+        stats.types.len() != 258 { return None; }
+    let manifest = object(&files)?;
+    let operators = tally(&stats.operations)?;
+    let kinds = tally(&stats.kinds)?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"files",&manifest,false)?;
+    add(&mut data,b"operators",&operators,false)?;
+    add(&mut data,b"kinds",&kinds,false)?;
+    count(&mut data,b"programs",passed)?;
+    count(&mut data,b"refused",refused)?;
+    count(&mut data,b"ticks",stats.ticks)?;
+    count(&mut data,b"scalar",stats.scalar)?;
+    count(&mut data,b"runs",stats.runs)?;
+    object(&data)
+}

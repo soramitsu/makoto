@@ -1,0 +1,186 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::template::render_one;
+
+pub fn declarations(d: &[u8]) -> Option<Vec<Key>> {
+    let blocks = std::byte_fields::split_ranges(&d,b"\n\n")?;
+    let mut keys: Vec<Key> = vec_new();
+    for i in 0usize..blocks.len() {
+        if i >= blocks.len() { return None; }
+        let a = blocks[i].start;
+        let b = blocks[i].end;
+        if a > b || b > d.len() { return None; }
+        if b-a > 4 && starts_with(&d[a..b],b"def ") && find(&d[a..b],b"termination_by",0) == b-a {
+            let p = a+4;
+            let end = find(&d,b" ",p);
+            if end > p && end < b && std::bytes::find(&d[p..end],b"\n",0) == end-p {
+                let room = vec_try_reserve(&mut keys,1);
+                if !room { return None; }
+                vec_push(&mut keys,Key { start:p, end:end, value:b });
+            }
+        }
+    }
+    let sorted = std::byte_index::sort_unique(&d,&mut keys);
+    if !sorted || keys.len() > d.len() { return None; }
+    Some(keys)
+}
+
+pub fn changed(defs: &[u8]) -> Option<Vec<u8>> {
+    if defs.len() == 0 { return None; }
+    let blocks = std::byte_fields::split_ranges(&defs,b"\n\n")?;
+    let mut start = defs.len();
+    let mut stop = defs.len();
+    for i in 0usize..blocks.len() {
+        if i >= blocks.len() { return None; }
+        let a = blocks[i].start;
+        let b = blocks[i].end;
+        if a > b || b > defs.len() { return None; }
+        if starts_with(&defs[a..b],b"def m_encoder.sf_write_state ") {
+            if start != defs.len() { return None; }
+            start = find(&defs,b"\n",a);
+            if start >= b { return None; }
+            stop = b;
+        }
+    }
+    if start >= stop { return None; }
+    std::source_text::replace_span(&defs,start,stop,b"\n  False")
+}
+
+fn identifier(text: &[u8], p: usize, prefix: &[u8]) -> Option<usize> {
+    let s = std::byte_fields::identifier(&text,p)?;
+    if p != s.start || s.end > text.len() || s.end <= p || s.end-p <= prefix.len()
+        || !starts_with(&text[p..s.end],&prefix) { return None; }
+    Some(s.end)
+}
+
+fn reference(text: &[u8], p: usize) -> Option<usize> {
+    let end = identifier(&text,p,b"m_")?;
+    if end >= text.len() || text[end] != 46 { return None; }
+    identifier(&text,end+1,b"sf_")
+}
+
+fn mark(defs: &[u8], keys: &[Key], symbol: &[u8], direct: bool, state: &mut [u8]) -> Option<()> {
+    for i in 0usize..keys.len() {
+        if i >= keys.len() || i >= state.len() { return None; }
+        let a = keys[i].start;
+        let b = keys[i].end;
+        let stop = keys[i].value;
+        if a > b || b > stop || stop > defs.len() { return None; }
+        if equal(&defs[a..b],&symbol) {
+            if state[i] == 0 {
+                let line = find(&defs,b"\n",a);
+                let end = if line < stop { line } else { stop };
+                if end < a || end > defs.len() { return None; }
+                let predicate = find(&defs[a..end],b" : Prop :=",0) < end-a;
+                state[i] = if direct && predicate { 2u8 } else { 1u8 };
+            }
+            return Some(());
+        }
+    }
+    Some(())
+}
+
+fn references(text: &[u8], defs: &[u8], keys: &[Key], direct: bool, state: &mut [u8]) -> Option<()> {
+    let prefix = b"MakotoPkg.";
+    let mut p = 0usize;
+    while p < text.len()
+        invariant p <= text.len()
+        decreases text.len()-p
+    {
+        let a = find(&text,&prefix,p);
+        if a == text.len() { break; }
+        let start = a+prefix.len();
+        match reference(&text,start) {
+            None => {},
+            Some(end) => {
+                if start > end || end > text.len() { return None; }
+                mark(&defs,&keys,&text[start..end],direct,&mut state)?;
+            },
+        }
+        p = start;
+    }
+    Some(())
+}
+
+fn closure(statement: &[u8], defs: &[u8], keys: &[Key]) -> Option<Vec<u8>> uses alloc {
+    if keys.len() > defs.len() { return None; }
+    let mut state = std::bytes::repeat(0,keys.len())?;
+    references(&statement,&defs,&keys,true,&mut state)?;
+    // Visit each newly referenced declaration once, including cycles.
+    // Tags 1 and 2 become 3 and 4 after expanding their dependencies.
+    for pass in 0usize..keys.len() {
+        let mut next = keys.len();
+        for i in 0usize..state.len() {
+            if i >= state.len() { return None; }
+            if state[i] == 1 || state[i] == 2 { next = i; break; }
+        }
+        if next == keys.len() { break; }
+        if next >= keys.len() || next >= state.len() { return None; }
+        state[next] = if state[next] == 2 { 4u8 } else { 3u8 };
+        let start = keys[next].start;
+        let end = keys[next].value;
+        if start > end || end > defs.len() { return None; }
+        references(&defs[start..end],&defs,&keys,false,&mut state)?;
+    }
+    Some(state)
+}
+
+fn names(defs: &[u8], keys: &[Key], state: &[u8], predicates: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut first = true;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() || i >= state.len() { return None; }
+        let a = keys[i].start;
+        let b = keys[i].end;
+        if a > b || b > defs.len() || state[i] == 1 || state[i] == 2 { return None; }
+        if state[i] == 4 || (!predicates && state[i] == 3) {
+            if !first { put(&mut out,b", "); }
+            put(&mut out,b"MakotoPkg.");
+            put(&mut out,&defs[a..b]);
+            first = false;
+        }
+    }
+    finish(out)
+}
+
+fn choices(refs: &[u8], predicates: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"first\n  | decide +kernel");
+    if predicates.len() > 0 {
+        let text = render_one(b"\n  | simp only [@0@] <;> decide +kernel",&predicates)?;
+        put(&mut out,&text);
+    }
+    if refs.len() > 0 {
+        let text = render_one(b"\n  | simp [@0@] <;> decide +kernel",&refs)?;
+        put(&mut out,&text);
+    }
+    let primitive = if refs.len() > 0 { render_one(b"@0@, Makoto.Seq.len, Makoto.Seq.get",&refs)? }
+        else { copy(b"Makoto.Seq.len, Makoto.Seq.get")? };
+    let tactics = render_one(b"\n  | solve | simp [@0@] <;> intros <;> omega\n  | solve | simp [@0@] <;> intros <;> grind\n  | solve | simp [@0@] <;> decide +kernel",&primitive)?;
+    put(&mut out,&tactics);
+    finish(out)
+}
+
+pub fn tactics(name: &[u8], statement: &[u8], defs: &[u8], keys: &[Key]) -> Option<Vec<u8>> {
+    // These negated contracts have a directly contradictory conjunct.
+    // Avoid unfolding unused recursive calls and the full default buffer.
+    let text = if equal(&name,b"payload::@example34#d.example.2") {
+        copy(b"intro h\n  have bad := (h.2.2.2 (by simp [Makoto.toBool])).1\n  change (1 : Int) = 0 + 8 at bad\n  omega")?
+    } else if equal(&name,b"text::@example6#d.example.2") {
+        copy(b"intro h\n  have bad := (h.2.2.2.1 (by decide)).1.1\n  change (0 : Int) = 1 at bad\n  omega")?
+    } else if equal(&name,b"text::@example8#d.example.2") {
+        copy(b"intro h\n  exact (by decide : \xc2\xac ((0 : Int) < 0)) h.1.1.1.1.1.1")?
+    } else {
+        let state = closure(&statement,&defs,&keys)?;
+        let refs = names(&defs,&keys,&state,false)?;
+        let predicates = names(&defs,&keys,&state,true)?;
+        choices(&refs,&predicates)?
+    };
+    if text.len() == 0 { return None; }
+    Some(text)
+}

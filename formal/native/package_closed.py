@@ -1,13 +1,17 @@
 """Defined returns of zero-argument codec fixtures with private mutable buffers."""
+import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 
-from core_arm import signed
+from core_arm import run as execute, signed
+from core_binding import encoded, run_checker
 from core_closed import ClosedCalls, FORMAL, run as closed_run
-from core_expr import Term, Unsupported, boolean, num
-from literal_io import formatter_cache
-from macho import require
+from core_expr import Term, Terms, Unsupported, boolean, num
+from core_binding import formatter_cache
+from macho import Image, proof_inventory, require
 from core_stack import StackPointer, stack_read, stack_write
 
 NAMES = {
@@ -193,9 +197,96 @@ def add(image, core, work, results):
     results["package-closed"] = [*rows, text_fixture(image, core, work, available)]
 
 
+def text_stack(routine, image, imports, probes, *, release=False, declaration=None):
+    """Bind Flow's imports and the actual fetched words to the native stack checker."""
+    import struct
+    from native_suite import linked_address
+
+    probe = routine.base + 0x20
+    slot, guard = linked_address(routine, 0x18, 16), linked_address(routine, 0x2c, 8)
+    # Independently bind the memcpy byte count to the imported ABI and keep
+    # the precise instruction diagnostic used by the domain controls.
+    routine.fixed(0xac, [0x529fffe2])  # MOV W2, #65535
+    copy = linked_address(routine, 0xb0)
+    require(probe in probes and image.bind_names.get(slot) == ("___chkstk_darwin", 1, 0),
+            "unbound large frame probe")
+    require(image.bind_names.get(guard) == ("___stack_chk_guard", 1, 0), "unbound guard")
+    require(imports.get(copy) == "_memcpy", "large fixture copy provider")
+    data = dict(base=routine.base, release=release, probe=probe, probe_slot=slot,
+                guard_slot=guard, memcpy=copy)
+    mode = "--prefix"
+    if declaration is not None:
+        failure = linked_address(routine, 4*len(routine.words)-4)
+        require(imports.get(failure) == "___stack_chk_fail", "unexpected epilogue")
+        data.update(failure=failure, function={key: declaration[key] for key in ("ret", "params", "requires", "effects")})
+        mode = "--closed"
+    code = struct.pack(f"<{len(routine.words)}I", *routine.words)
+    template = Path(__file__).resolve().parent / "release/text_loans/initial.lean.inc"
+    return json.loads(run_checker("release/text_loans", [mode], [encoded(data), code], trailing=[template]))
+
+
+def closed_text(image, core, available, calls_model, *, release=False):
+    """Execute the suffix independently, with uninitialized stack bytes still poisoned."""
+    from core_closed import closed_theorem
+    from core_stack import Saved
+    from macho import linkage
+    from utf8 import Routine
+
+    name = "text::owns_validated_bytes_and_preserves_failures"
+    i, = [i for i, fn in enumerate(core["fns"]) if fn["name"] == {"module": "text", "name": name.split("::")[1]}]
+    address, data = image.core_entries(core)[i]
+    imports, probes = linkage(image)
+    plan = text_stack(Routine(address, data), image, imports, probes,
+                      release=release, declaration=core["fns"][i])
+    text, temp, frame = plan["text"], plan["temp"], plan["frame"]
+    save, capacity, restore = plan["save"], plan["capacity"], plan["restore"]
+    fp = frame + 32
+
+    class Calls(calls_model):
+        def step(self, word, regs, get, put):
+            # The linked epilogue was checked above. No other instruction in
+            # the suffix may begin or enter its restoration sequence.
+            k = regs.get("_restoreIndex", 0)
+            if word == restore[0] or k:
+                if k >= len(restore) or word != restore[k]:
+                    raise Unsupported("unexpected stack restore")
+                if k == 0 and len(regs[-3]) != frame + save:
+                    raise Unsupported("wrong stack size at return")
+                if k >= 2:
+                    a, b, off = ((29, 30, 32), (20, 19, 16), (22, 21, 0))[k-2]
+                    for index, reg in enumerate((a,b)):
+                        regs[reg] = stack_read(self.t, regs, frame+off+8*index,64)
+                if k == len(restore)-1:
+                    if any(regs[j] != Saved(j) for j in range(19,31)):
+                        raise Unsupported("ABI restoration changed an incoming register")
+                    del regs[-3]
+                    del regs["_restoreIndex"]
+                else:
+                    regs["_restoreIndex"] = k+1
+                return True
+            return super().step(word, regs, get, put)
+
+    t = Terms()
+    t.concrete_stack = True
+    # None poisons any unaccounted read; it cannot silently supply a value.
+    cells = [None]*(frame+save)
+    cells[temp:temp+capacity] = cells[text:text+capacity] = [num(0, 8)]*capacity
+    regs = {-3:tuple(cells), **{j:Saved(j) for j in range(19,31)}}
+    for j, off in ((22,0), (21,8), (20,16), (19,24), (29,32), (30,40)):
+        stack_write(t, regs, frame+off, 64, regs[j])
+    stack_write(t, regs, fp-40, 64, t.var("processCanary",64))
+    regs[19], regs[21], regs[29], regs[30] = StackPointer(text+capacity), StackPointer(text), StackPointer(fp), Saved(-1)
+    calls = Calls(core, image, t, available)
+    paths, bad = execute(data[0xb4:], regs, t, boolean(True), 1, True, address+0xb4, image, calls=calls)
+    require(paths, f"no returning Text path: {bad}")
+    claim, _ = t.outcomes(paths, 1)
+    row = {key: plan[key] for key in ("machine_sha256", "proof", "domain")}
+    row.update(id=i, name=name, address=address, requires_entries=sorted(calls.used), excluded_paths=bad)
+    return row, plan["theorem"] + closed_theorem(t, "textFixture", claim)
+
+
 def text_fixture(image, core, work, available, *, release=False):
-    import closed_text
-    row, theorem = closed_text.run(image, core, available, PackageCalls, release=release)
+    row, theorem = closed_text(image, core, available, PackageCalls, release=release)
     folder = (work/"closed-text-fixture").resolve()
     folder.mkdir(parents=True,exist_ok=True)
     src = folder/"ClosedTextFixture.lean"
@@ -211,3 +302,63 @@ def text_fixture(image, core, work, available, *, release=False):
                     str(src.with_suffix(".olean")),str(src)], cwd=FORMAL,env=env,check=True)
     subprocess.run(["lake","env","leanchecker","ClosedTextFixture"],cwd=FORMAL,env=env,check=True)
     return row
+
+
+def _reject_identities(image, core, metadata):
+    good, *changes = json.loads(run_checker("image_controls", ["identities"], [metadata, image.data]))
+    _, calls = proof_inventory(image, core, good)
+    run_checker("image_controls", ["calls"], [encoded(calls)])
+    for key, changed in changes:
+        try:
+            proof_inventory(image, core, changed)
+        except ValueError as error:
+            if str(error) not in ("invalid proof identity or dependency",
+                                  "circular or ungrounded proof dependencies"):
+                raise
+            continue
+        raise ValueError(f"proof identity accepted altered {key}")
+    return len(changes)
+
+
+def reject_bad_loans(image, core, *, literals_only=False):
+    """Send Makoto's edited images to the same independent symbolic executors."""
+    from macho import linkage
+    from utf8 import Routine
+
+    class Cached(PackageCalls):
+        helper_total = True
+
+    metadata = encoded(image.entry_metadata(core))
+    controls = 0 if literals_only else _reject_identities(image, core, metadata)
+    mode = "literals" if literals_only else "plan"
+    plan = json.loads(run_checker("image_controls", [mode], [metadata]))
+    with TemporaryDirectory(prefix="closed-loan-control-") as folder:
+        file = Path(folder) / "mutant.dylib"
+        for edit in plan["edits"]:
+            file.write_bytes(run_checker("image_controls", ["edit"], [metadata, image.data],
+                                         trailing=[str(edit["index"])]))
+            changed = Image(file)
+            addr, data = changed.core_entries(core)[edit["id"]]
+            if edit["text"]:
+                imports, probes = linkage(changed)
+                try:
+                    text_stack(Routine(addr, data), changed, imports, probes)
+                except ValueError:
+                    continue
+                raise ValueError("accepted " + edit["label"])
+            terms = Terms()
+            terms.concrete_stack = True
+            calls = Cached(core, changed, terms, set(plan["available"]))
+            paths, _ = execute(data, {}, terms, boolean(True), 1, True, addr, changed, calls=calls)
+            require(not paths, "accepted " + edit["label"])
+    return len(plan["edits"]) + controls
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=reject_bad_loans.__doc__)
+    parser.add_argument("--mutations", action="store_true", required=True)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("core", type=Path)
+    args = parser.parse_args()
+    count = reject_bad_loans(Image(args.image), json.loads(args.core.read_bytes()))
+    print(f"{count} closed-proof and identity mutations rejected.")

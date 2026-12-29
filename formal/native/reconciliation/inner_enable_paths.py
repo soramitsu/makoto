@@ -2,7 +2,8 @@
 from collections import Counter
 import re
 
-import inner_effects_reader as ir
+from execution_helpers_paths import HelperReader
+from operand_proofs import helper_c
 from open_operands import check
 
 ROOT = "CheckSVEEnabled"
@@ -26,7 +27,7 @@ NORMAL = ("normal",0)
 INVALID = ("unsupported",0)
 
 
-class SailReader(ir.HelperReader):
+class SailReader(HelperReader):
     def s_stmt(self):
         if self.peek()=="return":
             self.expect("return (")
@@ -63,7 +64,7 @@ def sail(k,text):
 
 
 def c_body(k,text):
-    _,args,body = ir.parse("z"+k,text)
+    _,args,body = helper_c("z"+k,text)
     return tuple(n for _,n in args),body
 
 

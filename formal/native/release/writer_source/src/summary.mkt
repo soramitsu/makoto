@@ -1,0 +1,146 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::hex::decode;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json_edit::remove_member;
+use std::json_value::boolean;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn without_directory(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let q = end(&d, p);
+    if p >= q || q > d.len() || d[p] != 123 { return None; }
+    if field(&d, p, b"proof_directory") < d.len() {
+        return remove_member(&d[p..q], 0, b"proof_directory");
+    }
+    copy(&d[p..q])
+}
+
+// The field and byte proofs each regenerate a local copy of the span
+// proof. Only its generated directory name may differ. String proofs
+// require the byte-exact receipts at every level.
+pub fn archive(d: &[u8]) -> bool {
+    if d.len() == 0 { return false; }
+    match check(&d) { Some(_) => true, None => false, }
+}
+
+fn check(d: &[u8]) -> Option<()> uses alloc {
+    if boolean(&d, field(&d, 0, b"string"))? {
+        let published = field(&d, 0, b"published");
+        let copies = field(&d, 0, b"copies");
+        if count(&d, published)? != 3 || !same(&d, published, copies) { return None; }
+    } else {
+        let parent = without_directory(&d, field(&d, 0, b"span"))?;
+        let nested = without_directory(&d, field(&d, 0, b"nested"))?;
+        if !equal(&parent, &nested) { return None; }
+    }
+    Some(())
+}
+
+fn value(out: &mut Writer, d: &[u8], p: usize, name: &[u8]) -> Option<()> uses alloc {
+    put_json(&mut out, &d, field(&d, p, &name))
+}
+
+// The compiled machine and the instruction rows live in separate
+// observations. Hash the whole routine even when a row bypasses a call.
+fn entry(out: &mut Writer, d: &[u8], row: usize, cases: usize, text: bool, span: bool) -> Option<()> uses alloc {
+    let bytes = string(&d, field(&d, row, b"code"))?;
+    let code = decode(&bytes)?;
+    let n = count(&d, field(&d, row, b"rows"))?;
+    let base = unsigned(&d, field(&d, row, b"base"))?;
+    if n != cases || code.len() == 0 || code.len()%4 != 0 || base%4 != 0 { return None; }
+    let id = hex(&code);
+    put(&mut out, b"\"start\":");
+    number(&mut out, base);
+    put(&mut out, b",\"machine_sha256\":\"");
+    put(&mut out, &id);
+    if span { put(&mut out, b"\",\"instruction_words\":"); }
+    else { put(&mut out, b"\",\"machine_words\":"); }
+    number(&mut out, (code.len()/4) as u64);
+    put(&mut out, b",\"discriminant_cases\":");
+    number(&mut out, n as u64);
+    if text { put(&mut out, b",\"mutation_controls\":"); }
+    else { put(&mut out, b",\"native_mutations\":"); }
+    value(&mut out, &d, row, b"controls")
+}
+
+fn append_rows(out: &mut Writer, d: &[u8], row: usize, first: bool) -> Option<()> uses alloc {
+    let rows = field(&d, row, b"rows");
+    if count(&d, rows)? != 24 { return None; }
+    for i in 0usize..24 {
+        if !first || i != 0 { put(&mut out, b","); }
+        put_json(&mut out, &d, item(&d, rows, i))?;
+    }
+    Some(())
+}
+
+pub fn summary(d: &[u8], kind: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let entries = field(&d, 0, b"entries");
+    let mut out = writer();
+    if equal(&kind, b"report-text") {
+        let row = field(&d, entries, b"write_text");
+        put(&mut out, b"{\"entry\":\"encoder::write_text\",\"theorem\":\"Norito.Release.EncoderText.verified\",");
+        entry(&mut out, &d, row, 24, true, false)?;
+        put(&mut out, b",\"callee\":");
+        value(&mut out, &d, 0, b"target")?;
+        put(&mut out, b",\"proof_sha256\":");
+        value(&mut out, &d, 0, b"theorem")?;
+        put(&mut out, b",\"source_mutation_sha256\":");
+        value(&mut out, &d, 0, b"control")?;
+    } else {
+        let hashes = field(&d, 0, b"hashes");
+        if count(&d, hashes)? != 3 || !same(&d, hashes, field(&d, 0, b"after")) { return None; }
+        if equal(&kind, b"report-span") {
+            let a = field(&d, entries, b"write_field");
+            let b = field(&d, entries, b"write_bytes");
+            put(&mut out, b"{\"entries\":{\"encoder::write_field\":{");
+            entry(&mut out, &d, a, 24, false, true)?;
+            put(&mut out, b"},\"encoder::write_bytes\":{");
+            entry(&mut out, &d, b, 24, false, true)?;
+            put(&mut out, b"}},\"observed_rows\":[");
+            append_rows(&mut out, &d, a, true)?;
+            append_rows(&mut out, &d, b, false)?;
+            put(&mut out, b"],\"native_callee\":{\"payload::put_span\":");
+            value(&mut out, &d, 0, b"target")?;
+            put(&mut out, b"},\"module_sha256\":");
+            value(&mut out, &d, 0, b"theorem")?;
+            put(&mut out, b",\"signed_control_sha256\":");
+            value(&mut out, &d, 0, b"control")?;
+            put(&mut out, b",\"caller_receipt_sha256\":");
+            put_json(&mut out, &d, item(&d, hashes, 2))?;
+            put(&mut out, b",\"public_receipt_sha256\":");
+        } else if equal(&kind, b"report-string") {
+            let row = field(&d, entries, b"write_string");
+            put(&mut out, b"{");
+            entry(&mut out, &d, row, 48, false, false)?;
+            put(&mut out, b",\"native_callees\":{\"simdutf8::valid_utf8\":");
+            value(&mut out, &d, 0, b"utf")?;
+            put(&mut out, b",\"payload::put_span\":");
+            value(&mut out, &d, 0, b"target")?;
+            put(&mut out, b"},\"proof_sha256\":");
+            value(&mut out, &d, 0, b"theorem")?;
+            put(&mut out, b",\"source_control_sha256\":");
+            value(&mut out, &d, 0, b"control")?;
+            put(&mut out, b",\"string_receipt_sha256\":");
+            put_json(&mut out, &d, item(&d, hashes, 2))?;
+            put(&mut out, b",\"validator_receipt_sha256\":");
+        } else { return None; }
+        put_json(&mut out, &d, item(&d, hashes, 0))?;
+        put(&mut out, b",\"span_receipt_sha256\":");
+        put_json(&mut out, &d, item(&d, hashes, 1))?;
+    }
+    put(&mut out, b"}");
+    finish(out)
+}

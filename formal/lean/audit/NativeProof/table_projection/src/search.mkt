@@ -1,0 +1,352 @@
+// The five executable search bodies have already passed the independent
+// shape check. Read the operands again, including those of the four
+// rejected candidates used as Lean counterexamples.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::decimal::canonical_u64;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+struct Scan {
+    method: usize,
+    cursor: u64,
+    saved: u64,
+    accumulator: u64,
+}
+
+fn number_at(d: &[u8], p: usize) -> Option<u64> {
+    let n = unsigned(&d,p)?;
+    if n > 4294967295 { return None; }
+    Some(n)
+}
+
+fn literal(d: &[u8], p: usize) -> Option<u64> uses alloc {
+    let value = field(&d,field(&d,p,b"Const"),b"Int");
+    if !is_value(&d,field(&d,value,b"ty"),b"\"Usize\"") { return None; }
+    let digits = string(&d,field(&d,value,b"value"))?;
+    canonical_u64(&digits)
+}
+
+fn flag(w: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let value = field(&d,field(&d,p,b"Return"),b"value");
+    if boolean(&d,field(&d,field(&d,value,b"Const"),b"Bool"))? { put(&mut w,b"true"); }
+    else { put(&mut w,b"false"); }
+    Some(())
+}
+
+fn bound(w: &mut Writer, method: usize, slot: u64) -> Option<()> uses alloc {
+    if method == 5 && slot == 0 { put(&mut w,b"key"); }
+    else if method == 6 && slot == 0 { put(&mut w,b"a"); }
+    else if method == 6 && slot == 1 { put(&mut w,b"b"); }
+    else if method == 7 && slot == 0 { put(&mut w,b"xs"); }
+    else if method == 7 && slot == 1 { put(&mut w,b"key"); }
+    else { return None; }
+    Some(())
+}
+
+fn register(w: &mut Writer, scan: &Scan, n: u64) -> Option<()> uses alloc {
+    if n == scan.cursor { put(&mut w,b"next"); }
+    else if n == scan.saved { put(&mut w,b"saved"); }
+    else if scan.method == 5 && n == scan.accumulator { put(&mut w,b"acc"); }
+    else if n < 2 { bound(&mut w,scan.method,n)?; }
+    else { put(&mut w,b"v"); number(&mut w,n); }
+    Some(())
+}
+
+fn operand(w: &mut Writer, scan: &Scan, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let cp = field(&d,p,b"Copy");
+    if cp < d.len() { return register(&mut w,&scan,number_at(&d,cp)?); }
+    number(&mut w,literal(&d,p)?);
+    Some(())
+}
+
+fn local(d: &[u8], call: usize) -> Option<u64> {
+    let args = field(&d,call,b"args");
+    number_at(&d,field(&d,field(&d,item(&d,args,0),b"Shared"),b"local"))
+}
+
+fn rv(d: &[u8], row: usize) -> usize {
+    field(&d,field(&d,row,b"Let"),b"rv")
+}
+
+fn field_number(d: &[u8], p: usize, key: &[u8]) -> Option<u64> {
+    number_at(&d,field(&d,p,&key))
+}
+
+fn binding(w: &mut Writer, d: &[u8], instruction: usize) -> Option<()> uses alloc {
+    put(&mut w,b"  let v");
+    number(&mut w,field_number(&d,instruction,b"dst")?);
+    put(&mut w,b" ← ");
+    Some(())
+}
+
+fn call(w: &mut Writer, scan: &Scan, d: &[u8], p: usize, ids: &[u8]) -> Option<()> uses alloc {
+    let target = field_number(&d,field(&d,p,b"callee"),b"Fn")?;
+    let args = field(&d,p,b"args");
+    if count(&d,args)? != 2 { return None; }
+    let left = field(&d,item(&d,args,0),b"Shared");
+    let right = item(&d,args,1);
+    if target == number_at(&ids,item(&ids,0,6))? {
+        let first = item(&d,field(&d,left,b"proj"),0);
+        put(&mut w,b"sameKey ");
+        register(&mut w,&scan,field_number(&d,first,b"Index")?)?;
+        put(&mut w,b".1 ");
+        register(&mut w,&scan,field_number(&d,field(&d,right,b"Shared"),b"local")?)?;
+    } else if target == number_at(&ids,item(&ids,0,4))? {
+        register(&mut w,&scan,field_number(&d,left,b"local")?)?;
+        put(&mut w,b"[");
+        operand(&mut w,&scan,&d,field(&d,right,b"Value"))?;
+        put(&mut w,b"]?");
+    } else { return None; }
+    Some(())
+}
+
+fn expression(w: &mut Writer, scan: &Scan, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let cast = field(&d,p,b"Cast");
+    if cast < d.len() {
+        put(&mut w,b"widen ");
+        return operand(&mut w,&scan,&d,field(&d,cast,b"arg"));
+    }
+    let binary = field(&d,p,b"Binary");
+    let op = field(&d,binary,b"op");
+    let rhs = field(&d,binary,b"rhs");
+    let rem = is_value(&d,op,b"\"Rem\"");
+    if rem {
+        if literal(&d,rhs)? == 0 { return None; }
+        put(&mut w,b"some (");
+    } else { put(&mut w,b"word ("); }
+    operand(&mut w,&scan,&d,field(&d,binary,b"lhs"))?;
+    if rem { put(&mut w,b" % "); }
+    else if is_value(&d,op,b"\"Add\"") { put(&mut w,b" + "); }
+    else if is_value(&d,op,b"\"Mul\"") { put(&mut w,b" * "); }
+    else { return None; }
+    operand(&mut w,&scan,&d,rhs)?;
+    put(&mut w,b")");
+    Some(())
+}
+
+fn body(d: &[u8], rows: &[usize], ids: &[u8], scan: &Scan, last: usize) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    let mut comparison = d.len();
+    let mut done = false;
+    if rows.len() < 4 { return None; }
+    for i in 3usize..rows.len() {
+        if i >= rows.len() || done { return None; }
+        let row = rows[i];
+        let bind = field(&d,row,b"Let");
+        let invoke = field(&d,row,b"Call");
+        let check = field(&d,row,b"BoundsCheck");
+        let write = field(&d,row,b"Assign");
+        let cond = field(&d,row,b"If");
+        if bind < d.len() {
+            let value = field(&d,bind,b"rv");
+            let binary = field(&d,value,b"Binary");
+            if is_value(&d,field(&d,binary,b"op"),b"\"Ne\"") {
+                comparison = bind;
+                continue;
+            }
+            binding(&mut w,&d,bind)?;
+            expression(&mut w,&scan,&d,value)?;
+        } else if invoke < d.len() {
+            binding(&mut w,&d,invoke)?;
+            call(&mut w,&scan,&d,invoke,&ids)?;
+        } else if check < d.len() {
+            binding(&mut w,&d,check)?;
+            register(&mut w,&scan,field_number(&d,field(&d,check,b"place"),b"local")?)?;
+            put(&mut w,b"[");
+            operand(&mut w,&scan,&d,field(&d,check,b"index"))?;
+            put(&mut w,b"]?");
+        } else if write < d.len() {
+            if scan.method != 5 || field_number(&d,field(&d,write,b"place"),b"local")? != scan.accumulator {
+                return None;
+            }
+            put(&mut w,b"  return .inl ");
+            operand(&mut w,&scan,&d,field(&d,write,b"src"))?;
+            done = true;
+        } else if cond < d.len() {
+            let test = field(&d,cond,b"cond");
+            let first = item(&d,field(&d,cond,b"then_block"),0);
+            put(&mut w,b"  if ");
+            if scan.method == 7 {
+                operand(&mut w,&scan,&d,test)?;
+                put(&mut w,b" then return .inr (some ");
+                operand(&mut w,&scan,&d,field(&d,rv(&d,first),b"Some"))?;
+                put(&mut w,b") else return .inl none");
+            } else {
+                if scan.method != 6 || field_number(&d,test,b"Copy")? != field_number(&d,comparison,b"dst")? {
+                    return None;
+                }
+                let binary = field(&d,field(&d,comparison,b"rv"),b"Binary");
+                operand(&mut w,&scan,&d,field(&d,binary,b"lhs"))?;
+                put(&mut w,b" ≠ ");
+                operand(&mut w,&scan,&d,field(&d,binary,b"rhs"))?;
+                put(&mut w,b" then return .inr ");
+                flag(&mut w,&d,first)?;
+                put(&mut w,b" else return .inl ");
+                flag(&mut w,&d,last)?;
+            }
+            done = true;
+        } else { return None; }
+        put(&mut w,b"\n");
+    }
+    if !done { return None; }
+    finish(w)
+}
+
+fn label(w: &mut Writer, method: usize, change: usize) -> Option<()> uses alloc {
+    if method == 5 && change == 0 { put(&mut w,b"hash"); }
+    else if method == 6 && change == 0 { put(&mut w,b"sameKey"); }
+    else if method == 7 && change == 0 { put(&mut w,b"locate"); }
+    else if method == 5 && change == 1 { put(&mut w,b"wrongHash"); }
+    else if method == 6 && change == 2 { put(&mut w,b"selfCompare"); }
+    else if method == 7 && change == 3 { put(&mut w,b"advancedRead"); }
+    else if method == 7 && change == 4 { put(&mut w,b"advancedHit"); }
+    else { return None; }
+    Some(())
+}
+
+fn witness(w: &mut Writer, method: usize, change: usize) -> Option<()> uses alloc {
+    put(&mut w,b"\ntheorem ");
+    label(&mut w,method,change)?;
+    put(&mut w,b"_witness : ");
+    label(&mut w,method,0)?;
+    if method == 5 { put(&mut w,b" [1, 0] = some 3 ∧\n    "); }
+    else if method == 6 { put(&mut w,b" [0] [1] = some false ∧\n    "); }
+    else { put(&mut w,b" [([0], [])] [0] = some (some 0) ∧\n    "); }
+    label(&mut w,method,change)?;
+    if change == 1 { put(&mut w,b" [1, 0] = some 2"); }
+    else if change == 2 { put(&mut w,b" [0] [1] = some true"); }
+    else if change == 3 { put(&mut w,b" [([0], [])] [0] = none"); }
+    else { put(&mut w,b" [([0], [])] [0] = some (some 1)"); }
+    put(&mut w,b" := by decide +kernel\nrun_cmd checkNativeProofAxioms ``");
+    label(&mut w,method,change)?;
+    put(&mut w,b"_witness");
+    Some(())
+}
+
+fn params(w: &mut Writer, method: usize) uses alloc {
+    if method == 5 { put(&mut w,b" (key : Bytes)"); }
+    else if method == 6 { put(&mut w,b" (a b : Bytes)"); }
+    else { put(&mut w,b" (xs : Chain) (key : Bytes)"); }
+}
+
+fn state(w: &mut Writer, method: usize) uses alloc {
+    if method == 5 { put(&mut w,b"Nat"); }
+    else if method == 6 { put(&mut w,b"Bool"); }
+    else { put(&mut w,b"(Option Nat)"); }
+}
+
+fn definitions(w: &mut Writer, method: usize, change: usize, code: &[u8]) -> Option<()> uses alloc {
+    put(&mut w,b"def ");
+    label(&mut w,method,change)?;
+    put(&mut w,b"Body");
+    params(&mut w,method);
+    put(&mut w,b" (");
+    if find(&code,b"saved",0) == code.len() { put(&mut w,b"_"); }
+    put(&mut w,b"saved ");
+    if find(&code,b"next",0) == code.len() { put(&mut w,b"_"); }
+    put(&mut w,b"next : Nat) (");
+    if method == 5 { put(&mut w,b"acc"); } else { put(&mut w,b"_state"); }
+    put(&mut w,b" : ");
+    state(&mut w,method);
+    put(&mut w,b") :\n    Option (Sum ");
+    state(&mut w,method);
+    put(&mut w,b" ");
+    state(&mut w,method);
+    put(&mut w,b") := do\n");
+    put(&mut w,&code);
+    put(&mut w,b"\ndef ");
+    label(&mut w,method,change)?;
+    params(&mut w,method);
+    put(&mut w,b" : Option ");
+    state(&mut w,method);
+    put(&mut w,b" :=\n  ");
+    Some(())
+}
+
+fn cursor(d: &[u8], top: &[usize], position: usize, rows: &[usize], method: usize) -> Option<Scan> {
+    if position < 4 || position >= top.len() || rows.len() < 4 { return None; }
+    let loop_row = field(&d,top[position],b"While");
+    let first = item(&d,field(&d,loop_row,b"head"),0);
+    let guard = field(&d,rv(&d,first),b"Binary");
+    let current = field_number(&d,field(&d,guard,b"lhs"),b"Copy")?;
+    let limit = field_number(&d,field(&d,guard,b"rhs"),b"Copy")?;
+    if !is_value(&d,field(&d,guard,b"op"),b"\"Lt\"")
+        || field_number(&d,field(&d,loop_row,b"cond"),b"Copy")? != field_number(&d,field(&d,first,b"Let"),b"dst")?
+        || field_number(&d,field(&d,top[position-2],b"Let"),b"dst")? != limit
+        || field_number(&d,field(&d,top[position-1],b"Let"),b"dst")? != current { return None; }
+    let saved = field_number(&d,field(&d,rows[0],b"Let"),b"dst")?;
+    let add = field(&d,rv(&d,rows[1]),b"Binary");
+    let assign = field(&d,rows[2],b"Assign");
+    if !is_value(&d,field(&d,add,b"op"),b"\"Add\"")
+        || field_number(&d,field(&d,add,b"lhs"),b"Copy")? != current
+        || field_number(&d,field(&d,rv(&d,rows[0]),b"Use"),b"Copy")? != current
+        || field_number(&d,field(&d,assign,b"place"),b"local")? != current
+        || field_number(&d,field(&d,assign,b"src"),b"Copy")? != field_number(&d,field(&d,rows[1],b"Let"),b"dst")? {
+        return None;
+    }
+    let mut acc = 0u64;
+    if method == 5 { acc = field_number(&d,field(&d,top[0],b"Let"),b"dst")?; }
+    Some(Scan { method: method, cursor: current, saved: saved, accumulator: acc })
+}
+
+pub fn scan(d: &[u8], ids: &[u8], method: usize, change: usize) -> Option<Vec<u8>> {
+    if d.len() == 0 || method < 5 || method > 7 || change > 4 { return None; }
+    let top = array_offsets(&d,0)?;
+    let index = if method == 5 { 5usize } else if method == 6 { 8usize } else { 4usize };
+    if index < 4 || index >= top.len() { return None; }
+    let loop_row = field(&d,top[index],b"While");
+    let rows = array_offsets(&d,field(&d,loop_row,b"body"))?;
+    let plan = cursor(&d,&top,index,&rows,method)?;
+    if top.len() == 0 || rows.len() < 4 { return None; }
+    let last = top[top.len()-1];
+    let code = body(&d,&rows,&ids,&plan,last)?;
+    let length = top[index-3];
+    let owner = if method == 7 { field_number(&d,field(&d,rv(&d,length),b"Len"),b"local")? }
+                else { local(&d,field(&d,length,b"Call"))? };
+    let start = literal(&d,field(&d,rv(&d,top[index-4]),b"Use"))?;
+    let add = field(&d,rv(&d,rows[1]),b"Binary");
+    let delta = literal(&d,field(&d,add,b"rhs"))?;
+    let mut w = writer();
+    definitions(&mut w,method,change,&code)?;
+    if method == 6 {
+        if top.len() < 4 { return None; }
+        put(&mut w,b"if ");
+        bound(&mut w,method,local(&d,field(&d,top[0],b"Call"))?)?;
+        put(&mut w,b".length ≠ ");
+        bound(&mut w,method,local(&d,field(&d,top[1],b"Call"))?)?;
+        put(&mut w,b".length then some ");
+        let branch = field(&d,field(&d,top[3],b"If"),b"then_block");
+        flag(&mut w,&d,item(&d,branch,0))?;
+        put(&mut w,b" else\n  ");
+    }
+    put(&mut w,b"drive ");
+    number(&mut w,delta);
+    put(&mut w,b" (");
+    label(&mut w,method,change)?;
+    if method == 5 { put(&mut w,b"Body key) "); }
+    else if method == 6 { put(&mut w,b"Body a b) "); }
+    else { put(&mut w,b"Body xs key) "); }
+    bound(&mut w,method,owner)?;
+    put(&mut w,b".length (");
+    bound(&mut w,method,owner)?;
+    put(&mut w,b".length + 1) ");
+    number(&mut w,start);
+    put(&mut w,b" ");
+    if method == 5 { number(&mut w,literal(&d,field(&d,rv(&d,top[0]),b"Use"))?); }
+    else if method == 6 { flag(&mut w,&d,last)?; }
+    else { put(&mut w,b"none"); }
+    put(&mut w,b"\n");
+    if change != 0 { witness(&mut w,method,change)?; }
+    finish(w)
+}

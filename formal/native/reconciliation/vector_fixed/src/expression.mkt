@@ -1,0 +1,109 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json_string::encode;
+use std::template::render_two;
+use std::template::render_three;
+use std::decimal::parse_u64;
+use std::decimal::digits;
+use std::byte_fields::digit_run;
+use std::byte_fields::identifier;
+
+struct Parsed {
+    term: Vec<u8>,
+    end: usize,
+}
+
+fn space(text: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let c = text[i];
+        if c != 32 && (c < 9 || c > 13) { break; }
+        i += 1;
+    }
+    i
+}
+
+fn natural(s: &[u8]) -> bool {
+    match parse_u64(&s) { Some(n) => true, None => false }
+}
+
+fn unary(name: &[u8], arg: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if name.len() == 0 { return copy(&arg); }
+    if equal(&name,b"negate") {
+        if equal(&arg,b"0") { return copy(b"0"); }
+        if natural(&arg) { return concat(b"-",&arg); }
+        if arg.len() > 1 && arg[0] == 45 && natural(&arg[1..arg.len()]) {
+            return copy(&arg[1..arg.len()]);
+        }
+    }
+    let op = if equal(&name,b"Real") { copy(b"real")? }
+        else if equal(&name,b"UInt") { copy(b"uint")? }
+        else if equal(&name,b"negate") { copy(b"neg")? }
+        else if equal(&name,b"RoundDown") { copy(b"floor")? }
+        else if equal(&name,b"pow2") { copy(b"pow2")? }
+        else { return None; };
+    render_two(b"[\"@0@\",@1@]",&op,&arg)
+}
+
+fn read_term(text: &[u8], start: usize, minimum: u8, depth: usize)
+    -> Option<Parsed> uses alloc decreases depth
+{
+    let i = space(&text,start);
+    if i >= text.len() || depth == 0 { return None; }
+    let mut p = i;
+    let mut left: Vec<u8> = vec_new();
+    if text[p] != 40 {
+        let id = identifier(&text,i)?;
+        if id.start != i || id.end <= i || id.end > text.len() { return None; }
+        p = id.end;
+    }
+    if p < i || p > text.len() { return None; }
+    let name = copy(&text[i..p])?;
+    let after = space(&text,p);
+    if after < text.len() && text[after] == 40 {
+        let arg = read_term(&text,after+1,1,depth-1)?;
+        let stop = space(&text,arg.end);
+        if stop >= text.len() || text[stop] != 41 { return None; }
+        left = unary(&name,&arg.term)?;
+        p = stop+1;
+    } else {
+        if p == i || equal(&name,b"UInt") || equal(&name,b"Real") ||
+            equal(&name,b"RoundDown") || equal(&name,b"negate") || equal(&name,b"pow2") { return None; }
+        match parse_u64(&name) {
+            Some(n) => {
+                if p < text.len() && text[p] == 46 {
+                    let f = digit_run(&text,p+1,10)?;
+                    if f.end < i || f.end > text.len() { return None; }
+                    p = f.end;
+                    left = encode(&text[i..p])?;
+                } else { left = digits(n)?; }
+            },
+            None => { left = encode(&name)?; },
+        }
+    }
+    for j in 0usize..text.len() {
+        let pos = space(&text,p);
+        if pos >= text.len() { break; }
+        let c = text[pos];
+        let prec = if c == 43 || c == 45 { 1u8 } else if c == 42 { 2u8 }
+                   else if c == 94 { 3u8 } else { 0u8 };
+        if prec == 0 || prec < minimum || prec > 3 { break; }
+        let op = if c == 43 { b"add" } else if c == 45 { b"sub" }
+                 else if c == 42 { b"mul" } else { b"pow" };
+        let right = read_term(&text,pos+1,prec+1,depth-1)?;
+        if right.end <= pos || right.end > text.len() { return None; }
+        left = render_three(b"[\"@0@\",@1@,@2@]",&op,&left,&right.term)?;
+        p = right.end;
+    }
+    Some(Parsed { term:left,end:p })
+}
+
+pub fn parse(source: &[u8]) -> Option<Vec<u8>> {
+    if source.len() > 4096 { return None; }
+    let parsed = read_term(&source,0,1,64)?;
+    if space(&source,parsed.end) != source.len() || parsed.term.len() == 0 { return None; }
+    copy(&parsed.term)
+}

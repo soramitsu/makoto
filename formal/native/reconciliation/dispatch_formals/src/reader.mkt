@@ -1,0 +1,386 @@
+use std::byte_fields::identifier;
+use std::byte_fields::line;
+use std::byte_pattern::all;
+use std::byte_pattern::search;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::json_members::add;
+use std::json_members::ordered_object;
+
+struct Symbols {
+    keys: Pool,
+    values: Vec<Vec<u8>>,
+}
+
+struct Locals {
+    keys: Pool,
+    slices: Vec<[u64;2]>,
+}
+
+fn valid(name: &[u8]) -> bool {
+    if name.len() == 0 || (name[0] >= 48 && name[0] <= 57) { return false; }
+    match identifier(&name,0) {
+        Some(v) => v.start == 0 && v.end == name.len(),
+        None => false,
+    }
+}
+
+pub fn encode(name: &[u8]) -> Option<Vec<u8>> {
+    if !valid(&name) { return None; }
+    let value = std::source_text::replace_all(&name,b"z",b"zz")?;
+    let encoded = std::bytes::concat(b"z",&value)?;
+    if encoded.len() <= name.len() { return None; }
+    Some(encoded)
+}
+
+fn insert(table: &mut Symbols, key: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    let i = intern(&mut table.keys,&key)?;
+    if i != table.values.len() { return None; }
+    let value = copy(&text)?;
+    let ok = vec_try_reserve(&mut table.values,1);
+    if !ok { return None; }
+    vec_push(&mut table.values,value);
+    if table.values.len() == 0 { return None; }
+    Some(())
+}
+
+fn define(locals: &mut Locals, key: &[u8], low: &[u8], width: &[u8]) -> Option<()> uses alloc {
+    let i = intern(&mut locals.keys,&key)?;
+    if i != locals.slices.len() { return None; }
+    let a = parse_u64(&low)?;
+    let b = parse_u64(&width)?;
+    let ok = vec_try_reserve(&mut locals.slices,1);
+    if !ok { return None; }
+    vec_push(&mut locals.slices,[a,b]);
+    if locals.slices.len() == 0 { return None; }
+    Some(())
+}
+
+fn resolve(locals: &Locals, args: &[u8], sail: bool) -> Option<[Vec<u8>;2]> uses alloc {
+    if args.len() == 0 {
+        if !sail || locals.slices.len() > 0 { return None; }
+        return Some([copy(b"[]")?,copy(b"[]")?]);
+    }
+    if !sail && equal(&args,b"UNIT") { return Some([copy(b"[\"UNIT\"]")?,copy(b"[]")?]); }
+    let parts = std::byte_fields::split_ranges(&args,b", ")?;
+    if sail && parts.len() != locals.slices.len() { return None; }
+    let mut names = writer();
+    let mut values = writer();
+    let mut seen = pool();
+    put(&mut names,b"[");
+    put(&mut values,b"[");
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let a = parts[i].start;
+        let b = parts[i].end;
+        if a >= b || b > args.len() || !valid(&args[a..b]) { return None; }
+        let j = locate(&locals.keys,&args[a..b])?;
+        if j >= locals.slices.len() { return None; }
+        if sail {
+            let num = intern(&mut seen,&args[a..b])?;
+            if num != i { return None; }
+        }
+        if i > 0 { put(&mut names,b","); put(&mut values,b","); }
+        put(&mut names,b"\"");
+        put(&mut names,&args[a..b]);
+        put(&mut names,b"\"");
+        put(&mut values,b"[");
+        number(&mut values,locals.slices[j][0]);
+        put(&mut values,b",");
+        number(&mut values,locals.slices[j][1]);
+        put(&mut values,b"]");
+    }
+    put(&mut names,b"]");
+    put(&mut values,b"]");
+    let x = finish(names)?;
+    let y = finish(values)?;
+    if x.len() < 2 || y.len() < 2 { return None; }
+    Some([x,y])
+}
+
+// Sail declarations and actual arguments.
+struct Sail {
+    signatures: Symbols,
+    definitions: Symbols,
+}
+
+fn source_declarations(text: &[u8]) -> Option<Sail> uses alloc {
+    let mut sig = Symbols { keys:pool(), values:vec_new() };
+    let mut defs = Symbols { keys:pool(), values:vec_new() };
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let piece = line(&text,p)?;
+        let a = piece.start;
+        let b = piece.end;
+        if a > b || b > text.len() || piece.next <= p { return None; }
+        p = piece.next;
+        if starts_with(&text[a..b],b"val decode_") {
+            let decl = search(&text[a..b],b"val @w@ : @l@",0)?;
+            if decl.start != 0 || decl.captures.len() != 2 { return None; }
+            insert(&mut sig,&decl.captures[0],&decl.captures[1])?;
+        } else if starts_with(&text[a..b],b"function decode_") {
+            let decl = search(&text[a..b],b"function @w@ ",0)?;
+            if decl.start != 0 || decl.captures.len() != 1 ||
+               !ends_with(&text[a..b],b" = {") || b-a < 4 || decl.end >= b-a-4 {
+                return None;
+            }
+            insert(&mut defs,&decl.captures[0],&text[a+decl.end..b-4])?;
+        }
+    }
+    if sig.values.len() != defs.values.len() { return None; }
+    Some(Sail { signatures:sig, definitions:defs })
+}
+
+fn site(body: &[u8]) -> Option<[Vec<u8>;3]> uses alloc {
+    let assignments = std::byte_pattern::all(&body,b"    let @w@ = Slice(__opcode, @d@, @d@);")?;
+    let mut locals = Locals { keys:pool(), slices:vec_new() };
+    for i in 0usize..assignments.len() {
+        if i >= assignments.len() || assignments[i].captures.len() != 3 { return None; }
+        define(&mut locals,&assignments[i].captures[0],&assignments[i].captures[1],
+                        &assignments[i].captures[2])?;
+    }
+    let mut pos = 0usize;
+    let mut start = 0usize;
+    let mut stop = 0usize;
+    while pos < body.len()
+        decreases body.len()-pos
+    {
+        let row = line(&body,pos)?;
+        let mut a = row.start;
+        let b = row.end;
+        if a > b || b > body.len() || row.next <= pos { return None; }
+        pos = row.next;
+        while a < b && body[a] == 32
+            invariant a <= b && b <= body.len()
+            decreases b-a
+        { a += 1; }
+        if a == row.start || !starts_with(&body[a..b],b"decode_") { continue; }
+        if stop != 0 { return None; }
+        start = a;
+        stop = b;
+    }
+    if start >= stop || stop > body.len() || body[stop-1] != 41 { return None; }
+    let key = identifier(&body,start)?;
+    if key.start != start || key.end >= stop-1 || body[key.end] != 40 { return None; }
+    let fields = resolve(&locals,&body[key.end+1..stop-1],true)?;
+    Some([copy(&body[start..key.end])?,copy(&fields[0])?,copy(&fields[1])?])
+}
+
+fn source_collect(text: &[u8], file: &[u8], seen: &mut std::byte_pool::Pool,
+           output: &mut Vec<u8>) -> Option<()> uses alloc {
+    let catalog = source_declarations(&text)?;
+    let mut p = 0usize;
+    let mut count = 0usize;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let head = search(&text,b"function clause __Decode@w@ ((pc, (",p)?;
+        if head.start == head.end { break; }
+        if head.start > 0 && text[head.start-1] != 10 { p = head.end; continue; }
+        let mask = find(&text,b" as __opcode)) if ",head.end);
+        let mark = search(&text,b"SEE < @d@) = {\n",head.end)?;
+        if mask <= head.end || mask >= mark.start || mark.captures.len() != 1 ||
+           head.captures.len() != 1 || mark.end <= p { return None; }
+        let stop = find(&text,b"\n}",mark.end);
+        if stop <= mark.end || stop >= text.len() { return None; }
+        let fields = site(&text[mark.end..stop])?;
+        let key = encode(&fields[0])?;
+        let n = size(&seen);
+        let slot = intern(&mut seen,&key)?;
+        if slot != n || count == usize::MAX { return None; }
+        count += 1;
+        let s = locate(&catalog.signatures.keys,&fields[0])?;
+        let t = locate(&catalog.definitions.keys,&fields[0])?;
+        if s >= catalog.signatures.values.len() || t >= catalog.definitions.values.len() { return None; }
+        let mut row: Vec<u8> = vec_new();
+        add(&mut row,b"file",&file,true)?;
+        add(&mut row,b"group",&head.captures[0],true)?;
+        add(&mut row,b"tag",&mark.captures[0],false)?;
+        add(&mut row,b"name",&fields[0],true)?;
+        add(&mut row,b"signature",&catalog.signatures.values[s],true)?;
+        add(&mut row,b"pattern",&catalog.definitions.values[t],true)?;
+        add(&mut row,b"args",&fields[1],false)?;
+        add(&mut row,b"slices",&fields[2],false)?;
+        let doc = ordered_object(&row)?;
+        add(&mut output,&key,&doc,false)?;
+        p = stop;
+    }
+    if count != catalog.signatures.values.len() { return None; }
+    Some(())
+}
+
+pub fn source(names: &[u8], texts: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let keys = std::json_value::array_offsets(&names,0)?;
+    if keys.len() != texts.len() { return None; }
+    let mut seen = pool();
+    let mut output: Vec<u8> = vec_new();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() || i >= texts.len() { return None; }
+        let file = std::json_value::string(&names,keys[i])?;
+        source_collect(&texts[i],&file,&mut seen,&mut output)?;
+    }
+    let data = ordered_object(&output)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}
+
+// Generated declarations and actual arguments.
+struct Generated {
+    prototypes: Symbols,
+    definitions: Symbols,
+    called: Pool,
+    output: Vec<u8>,
+}
+
+fn target_declarations(model: &[u8]) -> Option<Generated> uses alloc {
+    let mut sig = Symbols { keys:pool(), values:vec_new() };
+    let mut defs = Symbols { keys:pool(), values:vec_new() };
+    let mut p = 0usize;
+    while p < model.len()
+        decreases model.len()-p
+    {
+        let a = find(&model,b"unit zdecode_",p);
+        if a < p || a >= model.len() { break; }
+        p = a+1;
+        if a > 0 && model[a-1] != 10 { continue; }
+        let row = line(&model,a)?;
+        let b = row.end;
+        if b > model.len() || a >= b || b-a < 14 { return None; }
+        let name = identifier(&model,a+5)?;
+        let open = name.end;
+        if open >= b-1 || model[open] != 40 { return None; }
+        if ends_with(&model[a..b],b");") {
+            if open+1 >= b-2 { return None; }
+            insert(&mut sig,&model[a+5..open],&model[open+1..b-2])?;
+        } else {
+            if model[b-1] != 41 || open+1 >= b-1 || !starts_with(&model[b..model.len()],b"\n{\n") {
+                return None;
+            }
+            insert(&mut defs,&model[a+5..open],&model[open+1..b-1])?;
+            if starts_with(&model[open+1..b-1],b"unit ") {
+                let stop = find(&model,b"\n}\n",b);
+                if b >= stop || stop >= model.len() || b-open <= 7 ||
+                   std::byte_fields::contains_identifier(&model[b..stop],&model[open+6..b-1]) {
+                    return None;
+                }
+            }
+        }
+        p = b;
+    }
+    if sig.values.len() != defs.values.len() { return None; }
+    Some(Generated { prototypes:sig, definitions:defs, called:pool(), output:vec_new() })
+}
+
+fn indented(region: &[u8], pos: usize) -> bool {
+    if pos >= region.len() || region[pos] != 32 { return false; }
+    let mut p = pos;
+    while p > 0 && region[p-1] == 32
+        invariant p <= pos
+        decreases p
+    { p -= 1; }
+    p == 0 || region[p-1] == 10
+}
+
+fn boundary(region: &[u8], pos: usize) -> bool {
+    if pos == 0 { return true; }
+    if pos > region.len() { return false; }
+    let c = region[pos-1];
+    c != 95 && !(c >= 48 && c <= 57) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122)
+}
+
+// Read only the local assignments that extract a field of the incoming
+// instruction. Temporaries derived from unrelated values are excluded.
+fn locals(region: &[u8]) -> Option<Locals> uses alloc {
+    let mut operands = pool();
+    let opcode = all(&region,b" @w@ = zmergez3var.ztup1;\n")?;
+    for i in 0usize..opcode.len() {
+        if i >= opcode.len() || opcode[i].captures.len() != 1 { return None; }
+        if !indented(&region,opcode[i].start) || !starts_with(&opcode[i].captures[0],b"z") { continue; }
+        let key = intern(&mut operands,&opcode[i].captures[0])?;
+    }
+    let mut out = Locals { keys:pool(), slices:vec_new() };
+    let mask = b" uint64_t @w@;@s@@w@ = (safe_rshift(UINT64_MAX, 64 - @d@) & (@w@ >> INT64_C(@d@)));\n";
+    let mut p = 0usize;
+    while p < region.len()
+        decreases region.len()-p
+    {
+        let hit = search(&region,&mask,p)?;
+        if hit.start == hit.end { break; }
+        if hit.end <= p || hit.captures.len() != 5 { return None; }
+        p = hit.end;
+        let stop = find(&region,b";",hit.start);
+        if stop >= region.len() || stop+1 >= region.len() || !indented(&region,hit.start) ||
+           region[stop+1] > 32 || !equal(&hit.captures[0],&hit.captures[1]) ||
+           !starts_with(&hit.captures[0],b"z") { continue; }
+        match locate(&operands,&hit.captures[3]) {
+            Some(_) => { define(&mut out,&hit.captures[0],&hit.captures[4],&hit.captures[2])?; },
+            None => {},
+        };
+    }
+    Some(out)
+}
+
+fn record(catalog: &mut Generated, vars: &Locals, key: &[u8], actuals: &[u8])
+    -> Option<()> uses alloc {
+    let n = size(&catalog.called);
+    let slot = intern(&mut catalog.called,&key)?;
+    if slot != n { return None; }
+    let sig = locate(&catalog.prototypes.keys,&key)?;
+    let def = locate(&catalog.definitions.keys,&key)?;
+    if sig >= catalog.prototypes.values.len() || def >= catalog.definitions.values.len() { return None; }
+    let fields = resolve(&vars,&actuals,false)?;
+    let mut row: Vec<u8> = vec_new();
+    add(&mut row,b"prototype",&catalog.prototypes.values[sig],true)?;
+    add(&mut row,b"definition",&catalog.definitions.values[def],true)?;
+    add(&mut row,b"args",&fields[0],false)?;
+    add(&mut row,b"slices",&fields[1],false)?;
+    let doc = ordered_object(&row)?;
+    add(&mut catalog.output,&key,&doc,false)
+}
+
+fn target_collect(catalog: &mut Generated, region: &[u8], tables: &[u8], at: usize)
+    -> Option<()> uses alloc {
+    let vars = locals(&region)?;
+    let rows = std::json_value::array_offsets(&tables,at)?;
+    let calls = all(&region,b"zcbz3@d@ = zdecode_@w@(@*@);")?;
+    if calls.len() != rows.len() { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= calls.len() || calls[i].captures.len() != 3 { return None; }
+        if !boundary(&region,calls[i].start) { return None; }
+        let target = std::json_value::string(&tables,std::json::field(&tables,rows[i],b"target"))?;
+        let key = concat(b"zdecode_",&calls[i].captures[1])?;
+        if !equal(&key,&target) { return None; }
+        record(&mut catalog,&vars,&key,&calls[i].captures[2])?;
+    }
+    Some(())
+}
+
+pub fn target(model: &[u8], tables: &[u8], regions: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let groups = std::json_value::member_offsets(&tables,0)?;
+    if groups.len() != regions.len() { return None; }
+    let mut catalog = target_declarations(&model)?;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() || i >= regions.len() { return None; }
+        target_collect(&mut catalog,&regions[i],&tables,groups[i].value)?;
+    }
+    if size(&catalog.called) != catalog.prototypes.values.len() { return None; }
+    let doc = ordered_object(&catalog.output)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}

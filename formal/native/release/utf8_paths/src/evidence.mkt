@@ -1,0 +1,273 @@
+// Compare a canonical observation with the independent signed binding and
+// the original bytes loaded for each endpoint. The host supplies no hashes
+// for the image, core, changed words or the generated proof files.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::concat;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::sha256::hex;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_object::checked;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::json_value::array_offsets;
+use std::little_endian::load32;
+use std::little_endian::store32;
+
+pub fn edit(code: &[u8], request: &[u8]) -> Option<Vec<u8>> {
+    if code.len() < 4 || code.len()%4 != 0 { return None; }
+    let d = checked(&request)?;
+    let offset = unsigned(&d,item(&d,0,0))? as usize;
+    let expected = item(&d,0,1);
+    let replacement = unsigned(&d,item(&d,0,2))?;
+    if offset%4 != 0 || offset > code.len()-4 || replacement > 0xffffffff { return None; }
+    let original = load32(&code,offset) as u64;
+    if original == replacement || (!is_value(&d,expected,b"null") && unsigned(&d,expected)? != original) {
+        return None;
+    }
+    let mut changed = copy(&code)?;
+    let ok = store32(&mut changed,offset,replacement as u32);
+    if !ok { return None; }
+    Some(changed)
+}
+
+fn file(i: usize) -> Option<Vec<u8>> uses alloc, env, fs {
+    let data = read_argument(i,67108864)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn carry(out: &mut Writer, d: &[u8], key: &[u8]) -> Option<()> uses alloc {
+    put(&mut out,b",\"");
+    put(&mut out,&key);
+    put(&mut out,b"\":");
+    put_json(&mut out,&d,field(&d,0,&key))
+}
+
+fn digest(out: &mut Writer, key: &[u8], data: &[u8]) uses alloc {
+    let id = hex(&data);
+    put(&mut out,b",\"");
+    put(&mut out,&key);
+    put(&mut out,b"\":\"");
+    put(&mut out,&id);
+    put(&mut out,b"\"");
+}
+
+fn file_digest(out: &mut Writer, key: &[u8], i: usize) -> Option<()> uses alloc, env, fs {
+    let data = file(i)?;
+    digest(&mut out,&key,&data);
+    Some(())
+}
+
+fn claims(out: &mut Writer, d: &[u8], defs: &[u8], receipt: &[u8]) -> Option<()> uses alloc {
+    let cert = checked(&receipt)?;
+    let expected = string(&cert,field(&cert,0,b"definitions"))?;
+    let actual = std::makoto_digest::v1(b"definitions",&defs)?;
+    if !equal(&actual,&expected) { return None; }
+    let ids = array_offsets(&cert,field(&cert,0,b"obligations"))?;
+    let names = array_offsets(&d,field(&d,0,b"public_entries"))?;
+    if names.len() != 2 { return None; }
+    put(&mut out,b",\"postconditions\":{");
+    let mut found = 0u8;
+    for i in 0usize..2 {
+        if i >= names.len() { return None; }
+        let name = string(&d,names[i])?;
+        if equal(&name,b"simdutf8::valid_utf8") { found = found | 1; }
+        else if equal(&name,b"payload::valid_utf8") { found = found | 2; }
+        else { return None; }
+        let prefix = concat(&name,b"#")?;
+        if i != 0 { put(&mut out,b","); }
+        put_json(&mut out,&d,names[i])?;
+        put(&mut out,b":[");
+        let mut any = false;
+        for j in 0usize..ids.len() {
+            if j >= ids.len() { return None; }
+            let row = ids[j];
+            if !is_value(&cert,field(&cert,row,b"class"),b"\"postcondition\"") { continue; }
+            let key = field(&cert,row,b"id");
+            let id = string(&cert,key)?;
+            if !starts_with(&id,&prefix) { continue; }
+            if any { put(&mut out,b","); }
+            any = true;
+            put_json(&mut out,&cert,key)?;
+        }
+        if !any { return None; }
+        put(&mut out,b"]");
+    }
+    if found != 3 { return None; }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn modules(d: &[u8]) -> Option<()> uses alloc {
+    let sources = index(&d,field(&d,0,b"modules"))?;
+    let linked = index(&d,field(&d,0,b"compiled_modules"))?;
+    if sources.keys.len() != 12 { return None; }
+    get(&sources,b"Utf8ScalarRows")?;
+    get(&sources,b"Utf8FullWord")?;
+    get(&sources,b"Utf8Complete")?;
+    get(&sources,b"MakotoPkg.Defs")?;
+    get(&sources,b"audit.Norito.Utf8Machine")?;
+    for i in 0usize..sources.keys.len() {
+        if i >= sources.keys.len() { return None; }
+        let a = sources.keys[i].start;
+        let b = sources.keys[i].end;
+        if a >= b || b > sources.names.len() { return None; }
+        let received = get(&linked,&sources.names[a..b])?;
+        let wanted = get(&sources,&sources.names[a..b])?;
+        if !same(&d,wanted,field(&d,received,b"source_sha256")) { return None; }
+    }
+    Some(())
+}
+
+fn public_result(out: &mut Writer, d: &[u8], image: &[u8]) -> Option<()> uses alloc, env, fs {
+    let block = field(&d,0,b"block");
+    let digest_id = string(&d,field(&d,block,b"image_sha256"))?;
+    if !equal(&image,&digest_id) || !same(&d,field(&d,block,b"source"),field(&d,0,b"signed")) { return None; }
+    let definitions = file(5)?;
+    let ofuda = file(6)?;
+    let selected = string(&d,field(&d,block,b"definitions_sha256"))?;
+    let id = hex(&definitions);
+    if !equal(&selected,&id) { return None; }
+    modules(&d)?;
+    claims(&mut out,&d,&definitions,&ofuda)?;
+    digest(&mut out,b"definitions_sha256",&definitions);
+    carry(&mut out,&d,b"signed")?;
+    carry(&mut out,&d,b"checked_entries")?;
+    carry(&mut out,&d,b"modules")?;
+    carry(&mut out,&d,b"native_mutations_rejected")?;
+    carry(&mut out,&d,b"public_entries")?;
+    carry(&mut out,&d,b"code_sha256")?;
+    put(&mut out,b",\"evidence\":{\"signed_word\":\"block/utf8-block-source.json\"");
+    carry(&mut out,&d,b"eight_byte_assembly")?;
+    carry(&mut out,&d,b"validator_axioms")?;
+    put(&mut out,b"},\"source_mutations\":[\"overlong\",\"maximumScalar\"],\"theorem\":\"Norito.Release.Utf8Complete.validator\"");
+    put(&mut out,b",\"domain\":\"Every addressable immutable byte slice and every unsigned 64-bit start and end, including invalid ranges.\"");
+    Some(())
+}
+
+fn block_result(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc, env, fs {
+    put(&mut out,b",\"source\":");
+    put_json(&mut out,&d,field(&d,0,b"signed"))?;
+    file_digest(&mut out,b"definitions_sha256",5)?;
+    file_digest(&mut out,b"word_proof_sha256",6)?;
+    file_digest(&mut out,b"cnf_sha256",7)?;
+    file_digest(&mut out,b"lrat_sha256",8)?;
+    file_digest(&mut out,b"source_proof_sha256",9)?;
+    file_digest(&mut out,b"mutation_proof_sha256",10)?;
+    put(&mut out,b",\"theorem\":\"Norito.Release.Utf8BlockSource.block\",\"domain\":\"All 64-bit current and previous words with the previous final byte at most 0xF4.\"");
+    Some(())
+}
+
+fn private_result(out: &mut Writer, d: &[u8], parent: &[u8]) -> Option<()> uses alloc, env, fs {
+    let checked_words = field(&parent,field(&parent,0,b"checked_entries"),b"simdutf8::utf8_words");
+    if !same_encoded(&d,field(&d,0,b"checked_instructions"),&parent,checked_words) { return None; }
+    carry(&mut out,&d,b"public_proof_directory")?;
+    carry(&mut out,&d,b"entry_address")?;
+    carry(&mut out,&d,b"checked_instructions")?;
+    carry(&mut out,&d,b"rejected_mutations")?;
+    carry(&mut out,&d,b"rejected_source_mutations")?;
+    carry(&mut out,&d,b"code_sha256")?;
+    put(&mut out,b",\"signed_core_sha256\":");
+    put_json(&mut out,&d,field(&d,field(&d,0,b"signed"),b"signed_core_sha256"))?;
+    file_digest(&mut out,b"proof_sha256",7)?;
+    file_digest(&mut out,b"proof_object_sha256",8)?;
+    file_digest(&mut out,b"verifier_sha256",9)?;
+    put(&mut out,b",\"entry\":\"simdutf8::utf8_words\",\"theorem\":\"Norito.Release.Utf8WordsResult.returned\",\"domain\":\"start <= end <= length, as required by the signed private function.\"");
+    Some(())
+}
+
+fn assignment(out: &mut Writer, d: &[u8], code: &[u8]) -> Option<()> uses alloc, env, fs {
+    if code.len() < 4 || code.len()%4 != 0 { return None; }
+    let start = unsigned(&d,field(&d,0,b"start"))?;
+    let changes = array_offsets(&d,field(&d,0,b"native_controls"))?;
+    if changes.len() != 17 { return None; }
+    let mut previous = start;
+    for i in 0usize..17 {
+        if i >= changes.len() { return None; }
+        let row = changes[i];
+        let pc = unsigned(&d,field(&d,row,b"pc"))?;
+        if pc <= previous { return None; }
+        previous = pc;
+        if pc < start || pc-start > (code.len()-4) as u64 || (pc-start)%4 != 0 { return None; }
+        let observed = load32(&code,(pc-start) as usize) as u64;
+        let new = unsigned(&d,field(&d,row,b"replacement"))?;
+        if observed != unsigned(&d,field(&d,row,b"original"))? || observed == new || new > 0xffffffff { return None; }
+        let message = string(&d,field(&d,row,b"reason"))?;
+        if message.len() == 0 { return None; }
+    }
+    carry(&mut out,&d,b"signed")?;
+    carry(&mut out,&d,b"start")?;
+    carry(&mut out,&d,b"validator")?;
+    carry(&mut out,&d,b"observed")?;
+    carry(&mut out,&d,b"native_controls")?;
+    carry(&mut out,&d,b"reachable_words")?;
+    put(&mut out,b",\"function_words\":");
+    number(&mut out,(code.len()/4) as u64);
+    file_digest(&mut out,b"signed_post_sha256",7)?;
+    file_digest(&mut out,b"proof_sha256",8)?;
+    file_digest(&mut out,b"source_control_sha256",9)?;
+    file_digest(&mut out,b"span_heap_sha256",10)?;
+    put(&mut out,b",\"entry\":\"text::assign\",\"theorem\":\"Norito.Release.TextAssignResult.verified\"");
+    put(&mut out,b",\"domain\":\"Darwin arm64 mapped nonwrapping mutable Text, disjoint immutable slice and descriptor, private native stack, returning Darwin memcpy.\"");
+    Some(())
+}
+
+pub fn receipt(raw: &[u8], image: &[u8], core: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || image.len() == 0 || core.len() == 0 { return None; }
+    let d = checked(&raw)?;
+    let mode = field(&d,0,b"mode");
+    let block = is_value(&d,mode,b"\"block\"");
+    let main = is_value(&d,mode,b"\"public\"");
+    let words = is_value(&d,mode,b"\"words\"");
+    let assign = is_value(&d,mode,b"\"assign\"");
+    if !block && !main && !words && !assign { return None; }
+    let mut extra = [0u8;1];
+    let excess = os_arg(if main { 7 } else if words { 10 } else { 11 },&mut extra);
+    if excess != -2 { return None; }
+    let signed = field(&d,0,b"signed");
+    let expected = string(&d,field(&d,signed,b"checked_core_sha256"))?;
+    let actual = hex(&core);
+    if !equal(&expected,&actual) { return None; }
+    let id = hex(&image);
+    let mut out = writer();
+    put(&mut out,b"{\"image_sha256\":\"");
+    put(&mut out,&id);
+    put(&mut out,b"\"");
+    if main || assign {
+        carry(&mut out,&d,b"compiled_modules")?;
+        carry(&mut out,&d,b"stale_module_control")?;
+        carry(&mut out,&d,b"proof_directory")?;
+    }
+    if main {
+        public_result(&mut out,&d,&id)?;
+    } else if block {
+        block_result(&mut out,&d)?;
+    } else {
+        let source = file(5)?;
+        let parent = checked(&source)?;
+        let prior = string(&parent,field(&parent,0,b"image_sha256"))?;
+        if !equal(&id,&prior) || !same_encoded(&d,signed,&parent,field(&parent,0,b"signed"))
+            || !is_value(&parent,field(&parent,0,b"theorem"),b"\"Norito.Release.Utf8Complete.validator\"") { return None; }
+        digest(&mut out,b"public_receipt_sha256",&source);
+        let code = file(6)?;
+        digest(&mut out,b"machine_sha256",&code);
+        if words { private_result(&mut out,&d,&parent)?; }
+        else { assignment(&mut out,&d,&code)?; }
+    }
+    put(&mut out,b"}");
+    finish(out)
+}

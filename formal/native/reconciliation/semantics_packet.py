@@ -1,32 +1,28 @@
-"""Authenticate the control, choices, runtime and Core evidence without executing archived code."""
+"""Run the Makoto packet checks with local auditors and authenticated ZIP inputs."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import shutil
+import sys
 from tempfile import TemporaryDirectory
 
-import closure_packet as parent
-from operand_proofs import check, digest, read
+import dispatch_archive as dispatch
+from operand_proofs import JOIN_REPORT, check, digest, read
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-dispatch,joint = parent.dispatch,parent.joint
-CLOSURE = "68058d41c43b7b870200b90913d72d57c6abf00af4166f2e508191c5b01cae3c"
+PACKETS = HERE / "packets"
+MANIFEST = (PACKETS / "manifest.json").read_bytes()
+STAGES = json.loads(MANIFEST)
+
+sys.path.insert(0, str(HERE.parent))
+from core_binding import encoded, run_checker
+sys.path.pop(0)
+
 REGRESSION = "bb04cc8f53fc821a9884f9e34422f59a8ee29ef76816bd1affa5ea1db99b7abb"
 REVIEW = "30f47dd85c6610b4cfd6b5d74c994f6206a04807710290ed03c67af693c81f3f"
 EXEC = "crates/makoto-interp/src/exec.rs"
-
-
-def sources(root,before):
-    old = json.loads(read(before/"sources.json",1<<20))
-    new = json.loads(read(root/"sources.json",1<<20))
-    check(old["base_commit"]==new["base_commit"],"base revision")
-    old,new = old["source_files"],new["source_files"]
-    task = "docs/native-proof-tasks.md"
-    read(root/"closure-task-list.md",2<<20,old[task])
-    check(len(old)==1456 and old.keys()<=new.keys() and EXEC not in old and EXEC in new
-          and all(new[k]==v for k,v in old.items() if k!=task),"changed parent sources")
-    print("Matched all",len(old),"previous sources with the saved task list.",flush=True)
 
 
 def frozen(folder,expected):
@@ -39,9 +35,9 @@ def regressions(root):
     r = root/"regression"
     frozen(r,REGRESSION)
     frozen(root/"loop","b81382c0d10f7cdd4ac330d2837cd7f5f50e921b92e0e18b5e51bcafa437e79c")
-    native = joint.S1.parent/"NativeProof"
-    dispatch.run(native/"loop_cut.py")
-    dispatch.run(native/"loop_initialization.py","--archive",root/"loop/masks")
+    native = dispatch.S1.parent/"NativeProof"
+    dispatch.run(native/"loop_cut.sh")
+    dispatch.run(native/"loop_initialization.sh","--archive",root/"loop/masks")
     check(read(root/"loop/loop.log",1<<20).count(b"Mutation rejected by LoopCut:")==41,
           "loop control count")
     frozen(root/"drop-review",REVIEW)
@@ -62,8 +58,9 @@ def regressions(root):
         read(ROOT/name,32<<20,h)
     check(len(inputs)==1449,"frozen source count")
     check(read(r/"before.sha256",1024)==read(r/"after.sha256",1024),"changed test compiler")
-    check(read(r/"post_repair.py",1<<20)==read(joint.S1/"cooperative_repair.py",1<<20),
-          "post-repair observer")
+    # This archived file records the original observer. Check its bytes
+    # without depending on an installed Python copy of the old driver.
+    read(r/"post_repair.py", 1 << 20, "25f2813f15d62bf12097b869da520b0123bb7fe61412734695a2bd5aec11c1f6")
     post = read(r/"post_repair.log",1<<20).decode()
     check("Matched 9363 " in post and digest(read(root/"tasks/lean.txt",1<<20)) in post,
           "different scheduler log")
@@ -88,62 +85,151 @@ def regressions(root):
     print("Checked the interpreter change, 40 native tests, 317 fixture and 2,804 Norito rows.",flush=True)
 
 
-def checks(root,prior,model,packet,jobs):
-    base = ["--packet",packet,"--arm",model/"arm64"]
-    shared = base+["--integrated",prior]
-    ir = ["--ir",root/"ir"]
-    graph = ir+["--flow",root/"flow"]
-    def verify(name,args):
-        dispatch.run(HERE/("semantics_"+name+".py"),*args,"--archive",root/name)
-    def core():
-        for file,folder in (("raw_semantics","core"),("cooperative_tasks","tasks"),("raw_data","core-data"),
-                            ("frame_replay","frames"),("data_prefix","prefix")):
-            dispatch.run(joint.S1/(file+".py"),"--archive",root/folder)
-        regressions(root)
-    def decoder():
-        verify("decode",shared)
-        verify("choices",shared)
-        verify("link",["--semantics",root,"--integrated",prior])
-        verify("abi",shared+["--semantics",root])
-        verify("reached",shared+["--semantics",root])
-    def program():
-        verify("ir",base)
-        verify("flow",ir)
-    def storage():
-        verify("bits",base+graph)
-        verify("pending",graph)
+def native(mode, stage, *inputs):
+    return run_checker("reconciliation/packets", [mode, stage], [MANIFEST, *inputs])
+
+
+def parents(stage):
+    return json.loads(native("parents", stage))
+
+
+def sources(stage, root, parent, previous):
+    old, new = (encoded(json.loads(read(folder / "sources.json", 1 << 20)))
+                for folder in (previous, root))
+    saved = read(root / (parent + "-task-list.md"), 2 << 20)
+    print(native("sources", stage, old, new, saved).decode(), flush=True)
+
+
+def effect_inventory(root, inner, arm):
+    import effect_a32, effect_graph, effect_mops, effect_search, effect_vector
+    import inner_effects
+    from open_operands import abi, dims
+
+    # The checker takes original packet bytes. Only the signed parent
+    # identities, file paths and order of the family inputs live here.
+    inputs = []
+    for directory, pin, first, second in [
+        (arm/"compiler/execution-formals", abi.REPORT, "signatures", "sites"),
+        (inner/"join", JOIN_REPORT, "labels", "sites"),
+        (root/"graph", effect_graph.REPORT, "targets", "graphs"),
+        (root/"values", effect_graph.VALUE_REPORT, "targets", "indices"),
+        (root/"a32", effect_a32.REPORT, "targets", "calls"),
+        (inner/"effects", inner_effects.REPORT, "targets", "calls"),
+        (root/"mops", effect_mops.REPORT, "targets", "sites"),
+        (root/"predicate", effect_vector.STAGES["predicate"]["report"], "targets", "calls"),
+        (root/"remaining", effect_vector.STAGES["remaining"]["report"], "targets", "calls"),
+        (root/"search", effect_search.REPORT, "targets", "labels"),
+        (root/"vector", effect_vector.REPORT, "targets", "calls"),
+    ]:
+        _, data = dims.pinned(directory, pin)
+        inputs.extend((data[first+".json"], data[second+".json"]))
+    output = run_checker("reconciliation/effect_index", [], inputs)
+    totals, rows = output.split(b"\n\n", 1)
+    print(totals.decode(), flush=True)
+    return rows
+
+
+def inventory(stage, paths):
+    root = paths[stage]
+    if stage == "effects":
+        return effect_inventory(root, paths["inner"], paths["dispatch"] / "arm64")
+    if stage == "integrated":
+        return native("inventory", stage, read(paths["effects"] / "targets.csv", 2 << 20))
+    if stage == "concrete":
+        import concrete_replay
+        return native("inventory", stage,
+                      read(paths["integrated"] / "targets.csv", 2 << 20, concrete_replay.PRIOR),
+                      read(root / "scalar/targets.json", 4 << 20),
+                      read(root / "vector/targets.json", 1 << 20),
+                      read(root / "replay/inventory.json", 2 << 20),
+                      read(root / "replay/independent.txt", 1 << 20),
+                      read(root / "supplement/independent.txt", 1 << 20))
+    check(stage == "closure", "unexpected inventory")
+    import closure_execution
+    previous = paths["concrete"]
+    execution = root / "execution"
+    report = read(execution / "report.json", 1 << 20, closure_execution.REPORT)
+    hashes = json.loads(report)["files"]
+    logs = [read(execution / name, 8 << 20, hashes[name])
+            for name in ("bank.txt", "memory.txt", "verdicts.txt")]
+    return native("inventory", stage, read(previous / "targets.csv", 2 << 20),
+                  report, *logs,
+                  read(previous / "replay/c-memory.txt", 2 << 20),
+                  read(previous / "supplement/c-memory.txt", 2 << 20))
+
+
+def checks(stage, paths, jobs):
+    root = paths[stage]
+    bindings = {k: str(v) for k, v in paths.items()}
+    recipe = (PACKETS / (stage + ".json")).read_bytes()
+    phases = json.loads(native("schedule", stage, recipe, encoded(dict(bindings, jobs=jobs))))
+
+    def run_group(group):
+        for tool, *args in group:
+            if tool == ":coverage":
+                check(read(root / "targets.csv", 2 << 20) == inventory(stage, paths),
+                      "changed " + stage + " coverage")
+            elif tool == ":memo":
+                import concrete_replay
+                read(root / "z3_problems", 8 << 20, concrete_replay.MEMO)
+            elif tool == ":copy":
+                shutil.copytree(*args)
+            elif tool == ":regressions":
+                regressions(root)
+            else:
+                path = Path(tool)
+                local = path.parent in (HERE, dispatch.S1) and path.suffix == ".py"
+                launcher = path.parent == dispatch.S1 and path.name in {
+                    "cooperative_tasks.sh", "data_prefix.sh", "frame_replay.sh",
+                    "raw_semantics.sh", "raw_data.sh", "open_core.sh", "counter_matrices.sh",
+                    "counter.sh", "counter_goals.sh", "unified.sh", "aggregate.sh", "combined.sh",
+                }
+                check(local or launcher, "expected a local audit")
+                dispatch.run(path, *args)
+
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(f) for f in (program,storage,decoder,core)]
-        for f in futures:
-            f.result()
+        for phase in phases:
+            list(pool.map(run_group, phase))
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("folder",type=Path)
-    p.add_argument("--jobs",type=int,choices=(1,2,3,4),default=1)
-    a = p.parse_args()
-    root = a.folder.resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--stage", choices=[k for k, v in STAGES.items() if "jobs" in v],
+                        default="semantics")
+    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--records", type=Path, help="full recordings for integrated")
+    args = parser.parse_args()
+    stage = args.stage
+    limit = STAGES[stage]["jobs"]
+    if not 1 <= args.jobs <= limit:
+        parser.error(f"{stage} requires 1 to {limit} jobs")
+    if args.records and stage != "integrated":
+        parser.error("--records requires --stage integrated")
+    root = args.folder.resolve()
     dispatch.base.verify_files(root)
     with TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
-        before = dispatch.unpack(root/"closure.zip",CLOSURE,tmp/"parent")
-        sources(root,before)
-        previous = dispatch.unpack(before/"concrete.zip",parent.CONCRETE,tmp)
-        parent.sources(before,previous)
-        prior = dispatch.unpack(previous/"integrated.zip",parent.parent.PARENT,tmp)
-        parent.parent.sources(previous,prior)
-        effects = dispatch.unpack(prior/"effects.zip",joint.EFFECTS,tmp)
-        inner = dispatch.unpack(effects/"inner.zip",joint.parent.INNER,tmp)
-        operands = dispatch.unpack(inner/"operands.zip",joint.parent.parent.OPERANDS,tmp)
-        retry = dispatch.unpack(operands/"retry.zip",joint.parent.parent.parent.RETRY,tmp)
-        model = dispatch.unpack(retry/"dispatch.zip",joint.parent.parent.parent.parent.DISPATCH,tmp)
-        packet = dispatch.unpack(model/"base.zip",dispatch.SAIL,tmp)
-        parent.parent.checks(previous,prior,effects,inner,retry,model,packet,a.jobs)
-        parent.checks(before,tmp,previous,prior,effects,inner,retry,model,packet,a.jobs)
-        checks(root,prior,model,packet,a.jobs)
-    print("Verified the recorded control, decoder, runtime, interpreter and Core checks. Assurance S0.")
+        work = Path(tmp)
+        paths = {stage: root, "arm": HERE, "s1": dispatch.S1, "work": work}
+        if args.records:
+            paths["records"] = args.records
+        # The final packets also replay all concrete and closure checks.
+        stages = [stage]
+        if stage == "semantics":
+            stages.append("closure")
+        if stage in ("closure", "semantics"):
+            stages.append("concrete")
+        current = stage
+        for name, sha in parents(stage):
+            destination = work / "parent" if current == "semantics" else work
+            paths[name] = dispatch.unpack(paths[current] / (name + ".zip"), sha, destination)
+            if current in stages:
+                sources(current, paths[current], name, paths[name])
+            current = name
+        for name in reversed(stages):
+            checks(name, paths, args.jobs)
+    print(STAGES[stage]["summary"])
 
 
-if __name__=="__main__":
+if __name__ == "__main__":
     main()

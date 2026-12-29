@@ -1,0 +1,88 @@
+// Read the published wire format with explicit dispatch for the bootstrap.
+// A truncated byte or word has a sentinel outside its legal range.
+fn byte() -> usize uses io {
+    let v = match read_byte() { Some(c) => c, None => { return 256; } };
+    v as usize
+}
+
+fn word() -> usize uses io {
+    let low = byte();
+    let high = byte();
+    if low == 256 || high == 256 { return 65536; }
+    low + high * 256
+}
+
+fn main() -> u8 uses io {
+    let mut source = [0u8; 1500];
+    let mut j: usize = 0;
+    while j < source.len()
+        decreases source.len() - j
+    {
+        source[j] = (j % 251) as u8;
+        j += 1;
+    }
+    let runs = byte();
+    if runs > 255 { return 1; }
+    let mut run: usize = 0;
+    let mut comparisons: u64 = 0;
+    while run < runs
+        decreases runs - run
+    {
+        let cap = word();
+        let steps = word();
+        let mut storage = [0u8; 1488];
+        if cap > storage.len() || steps > 65535 { return 1; }
+        let mut vector = arrayvec::new(cap);
+        let mut i: usize = 0;
+        while i < steps
+            decreases steps - i
+        {
+            let tag = byte();
+            let at = word();
+            let count = word();
+            if tag > 3 || at > 65535 || count > 65535 { return 1; }
+            let mut value: usize = 0;
+            let mut ok: bool = false;
+            if tag == 0 {
+                if at > 255 { return 1; }
+                let pushed = arrayvec::try_push(&mut vector, &mut storage, at as u8);
+                ok = pushed;
+            } else if tag == 1 {
+                let added = arrayvec::try_extend_from_slice(&mut vector, &mut storage, &source, at, count);
+                ok = added;
+            } else if tag == 2 {
+                let last = arrayvec::pop(&mut vector, &storage);
+                match last {
+                    Some(v) => { value = v as usize; ok = true; }
+                    None => { ok = false; }
+                }
+            } else {
+                arrayvec::truncate(&mut vector, at);
+                ok = true;
+            }
+            let accepted = byte();
+            let expected = byte();
+            let size = word();
+            let n = arrayvec::len(&vector);
+            if (ok && accepted != 1) || (!ok && accepted != 0) || expected != value || size != n {
+                return 2;
+            }
+            let mut k: usize = 0;
+            while k < n
+                decreases n - k
+            {
+                let observed = byte();
+                if observed != storage[k] as usize { return 3; }
+                k += 1;
+            }
+            i += 1;
+            comparisons += 1;
+        }
+        run += 1;
+    }
+    let trailing = byte();
+    if trailing != 256 { return 1; }
+    print_uint(comparisons);
+    println();
+    0
+}

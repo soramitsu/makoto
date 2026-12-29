@@ -1,0 +1,782 @@
+mod controls;
+use controls::controls;
+// Check the linked kvstore destructor calls against immutable simulator
+// observations. Allocation numbers are one-based. Zero denotes absence.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::decimal::digits;
+use std::decimal::canonical_u64;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json::member;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same;
+use std::json_value::unsigned;
+use std::little_endian::load64;
+use std::little_endian::store64;
+
+const STACK: u64 = 0x700000000;
+
+fn check(ok: bool, reason: &[u8]) -> Option<()> uses io {
+    if ok { return Some(()); }
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn add(a: u64, b: u64) -> Option<u64> {
+    if a > u64::MAX-b { return None; }
+    Some(a+b)
+}
+
+fn value(d: &[u8], pos: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,pos,&key))
+}
+
+fn optional(d: &[u8], pos: usize) -> Option<u64> {
+    if is_value(&d,pos,b"null") { return Some(0); }
+    unsigned(&d,pos)
+}
+
+fn col(d: &[u8], pos: usize, i: usize) -> Option<u64> {
+    unsigned(&d,item(&d,pos,i))
+}
+
+fn bytes(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let text = string(&d,pos)?;
+    decode(&text)
+}
+
+
+fn maybe(out: &mut Writer, n: usize) uses alloc {
+    if n == 0 { put(&mut out,b"null"); } else { number(&mut out,n as u64); }
+}
+
+fn address(out: &mut Writer, pc: u64) uses alloc {
+    put(&mut out,b"\"0x");
+    hexadecimal(&mut out,pc,1);
+    put(&mut out,b"\"");
+}
+
+struct Run {
+    main_pc: u64,
+    put_pc: u64,
+    node: u64,
+    box_pc: u64,
+    store: u64,
+    stub: u64,
+    code: usize,
+    failure: usize,
+    calls: usize,
+    output: Vec<u8>,
+    granted: [u64;29],
+    sizes: [u64;29],
+    events: Vec<usize>,
+}
+
+fn scenario(d: &[u8]) -> Option<Run> uses alloc,io {
+    let fail = field(&d,0,b"failure");
+    check(same(&d,fail,field(&d,0,b"observed")) && is_value(&d,field(&d,0,b"pending"),b"[]"),
+          b"incomplete drop run")?;
+    let k = optional(&d,fail)?;
+    if k > 28 || (k == 0 && !is_value(&d,fail,b"null")) { return None; }
+    let n = if k == 0 { 28usize } else { (k-1) as usize };
+    let grants = array_offsets(&d,field(&d,0,b"granted"))?;
+    let calls = array_offsets(&d,field(&d,0,b"calls"))?;
+    check(grants.len() == n && n <= 28 && calls.len() >= n,b"unexpected allocation identities")?;
+    let mut pointers = [0u64;29];
+    let mut sizes = [0u64;29];
+    for i in 0usize..grants.len() {
+        if i >= grants.len() { return None; }
+        let id = col(&d,grants[i],0)? as usize;
+        let ptr = col(&d,grants[i],1)?;
+        if id == 0 || id > n || id >= 29 || id > calls.len() || ptr == 0 || pointers[id] != 0 {
+            eprint_bytes(b"unexpected allocation identities\n");
+            return None;
+        }
+        for j in 1usize..29 {
+            check(pointers[j] != ptr,b"unexpected allocation identities")?;
+        }
+        pointers[id] = ptr;
+        if id-1 >= calls.len() { return None; }
+        sizes[id] = col(&d,calls[id-1],1)?;
+    }
+    Some(Run { main_pc: value(&d,0,b"main")?, put_pc: value(&d,0,b"put")?, node: value(&d,0,b"node")?,
+               box_pc: value(&d,0,b"box")?, store: value(&d,0,b"store")?,
+               stub: add(value(&d,0,b"stubs")?,48)?, code: field(&d,0,b"code"),
+               failure: k as usize, calls: calls.len(), output: bytes(&d,field(&d,0,b"output"))?,
+               granted: pointers, sizes: sizes, events: array_offsets(&d,field(&d,0,b"events"))? })
+}
+
+fn instruction(d: &[u8], run: &Run, pc: u64) -> Option<usize> uses alloc {
+    let key = digits(pc)?;
+    let pos = field(&d,run.code,&key);
+    if pos >= d.len() { return None; }
+    Some(pos)
+}
+
+fn branch(d: &[u8], run: &Run, pc: u64, dest: u64, tail: bool) -> Option<bool> uses alloc {
+    let pos = instruction(&d,&run,pc)?;
+    let mut out = writer();
+    if tail { put(&mut out,b"[\"b\",["); } else { put(&mut out,b"[\"bl\",["); }
+    address(&mut out,dest);
+    put(&mut out,b"]]");
+    let expected = finish(out)?;
+    Some(is_value(&d,pos,&expected))
+}
+
+struct Cursor {
+    next: usize,
+    released: Vec<u64>,
+}
+
+fn advance(cursor: &mut Cursor, run: &Run) -> Option<usize> {
+    if cursor.next >= run.events.len() { return None; }
+    let pos = run.events[cursor.next];
+    cursor.next += 1;
+    Some(pos)
+}
+
+// Heap entries index the original compact JSON. Only the exact allocation
+// addresses recorded in this run may occur in a live heap.
+fn heap(d: &[u8], run: &Run, pos: usize) -> Option<[usize;29]> uses alloc,io {
+    let mut map = [0usize;29];
+    let n = count(&d,pos)?;
+    if pos >= d.len() || d[pos] != 123 { return None; }
+    let mut off = pos+1;
+    for i in 0usize..n {
+        let m = member(&d,off)?;
+        let text = string(&d,m.key)?;
+        let ptr = canonical_u64(&text)?;
+        let mut found = false;
+        for j in 1usize..29 {
+            if ptr != 0 && run.granted[j] == ptr && map[j] == 0 {
+                map[j] = m.value;
+                found = true;
+            }
+        }
+        check(found,b"unknown live allocation")?;
+        off = m.next;
+    }
+    Some(map)
+}
+
+struct Point {
+    pos: usize,
+    pc: u64,
+    target: u64,
+    pointer: u64,
+    sp: u64,
+    link: u64,
+    depth: u64,
+    saved: [u64;11],
+    stack: Vec<u8>,
+    init: Vec<u8>,
+    heap: [usize;29],
+    allocations: u64,
+    output: Vec<u8>,
+    flushes: u64,
+}
+
+fn point(cursor: &mut Cursor, d: &[u8], run: &Run, kind: &[u8]) -> Option<Point> uses alloc,io {
+    let next = advance(&mut cursor,&run);
+    let pos = match next { Some(p) => p, None => d.len(), };
+    let name = field(&d,pos,b"event");
+    let matches_kind = match string(&d,name) { Some(s) => equal(&s,&kind), None => false, };
+    if !matches_kind {
+        eprint_bytes(b"expected drop ");
+        eprint_bytes(&kind);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    let mut saved = [0u64;11];
+    let regs = array_offsets(&d,field(&d,pos,b"saved"))?;
+    if regs.len() != 11 { return None; }
+    for i in 0usize..11 {
+        if i >= regs.len() { return None; }
+        saved[i] = unsigned(&d,regs[i])?;
+    }
+    Some(Point { pos: pos, pc: value(&d,pos,b"pc")?, target: value(&d,pos,b"target")?,
+                 pointer: optional(&d,field(&d,pos,b"pointer"))?, sp: value(&d,pos,b"sp")?,
+                 link: value(&d,pos,b"link")?, depth: value(&d,pos,b"depth")?, saved: saved,
+                 stack: bytes(&d,field(&d,pos,b"stack"))?, init: bytes(&d,field(&d,pos,b"initialized"))?,
+                 heap: heap(&d,&run,field(&d,pos,b"heap"))?, allocations: value(&d,pos,b"allocations")?,
+                 output: bytes(&d,field(&d,pos,b"output"))?, flushes: value(&d,pos,b"flushes")? })
+}
+
+// A failed allocation can leave the just-built node on the stack. Once
+// it has moved into a box, the caller owns the box, even when a helper
+// takes care of dropping the fields inside it.
+struct Plan {
+    pc: u64, head: usize, second: usize, third: usize,
+    used: u64, depth: u64, local: u64, outer: u64, wrapper: bool,
+}
+
+fn plan(pc: u64, head: usize, second: usize, third: usize, used: u64, depth: u64,
+        local: u64, outer: u64, wrapper: bool) -> Plan {
+    Plan { pc: pc, head: head, second: second, third: third, used: used, depth: depth,
+           local: local, outer: outer, wrapper: wrapper }
+}
+
+fn roots(r: &Run) -> Option<Vec<Plan>> uses alloc {
+    let k = r.failure;
+    let mut plans: Vec<Plan> = vec_new();
+    if k == 6 || k == 15 {
+        let room = vec_try_reserve(&mut plans,1); if !room { return None; }
+        vec_push(&mut plans,plan(add(r.put_pc,0x234)?,k,0,0,0x3d0,3,0x308,0,false));
+    }
+    if k == 20 {
+        let room = vec_try_reserve(&mut plans,1); if !room { return None; }
+        vec_push(&mut plans,plan(add(r.main_pc,0x32c)?,20,0,0,0x230,2,0x148,0,false));
+    }
+    if k == 0 || k > 26 {
+        let room = vec_try_reserve(&mut plans,1); if !room { return None; }
+        vec_push(&mut plans,plan(add(r.main_pc,0x42c)?,20,0,0,0x230,2,0,add(r.main_pc,0x434)?,false));
+        let room = vec_try_reserve(&mut plans,1); if !room { return None; }
+        vec_push(&mut plans,plan(add(r.store,0x20)?,15,6,0,0x250,3,0,add(r.store,0x30)?,false));
+    } else if k >= 21 {
+        let room = vec_try_reserve(&mut plans,1); if !room { return None; }
+        vec_push(&mut plans,plan(add(r.store,0x20)?,20,15,6,0x250,3,0,add(r.store,0x30)?,false));
+    } else if k >= 8 {
+        let site = if k >= 18 { 0x358u64 } else { 0xa4u64 };
+        let a = if k > 15 { 15usize } else { 6usize };
+        let b = if k > 15 { 6usize } else { 0usize };
+        let room = vec_try_reserve(&mut plans,1); if !room { return None; }
+        vec_push(&mut plans,plan(add(r.main_pc,site)?,a,b,0,0x230,2,0,add(r.main_pc,0xac)?,false));
+    } else if k == 7 {
+        let room = vec_try_reserve(&mut plans,1); if !room { return None; }
+        vec_push(&mut plans,plan(add(r.put_pc,0x220)?,6,0,0,0x3d0,3,0,0,true));
+    }
+    Some(plans)
+}
+
+fn ones(data: &[u8]) -> bool {
+    for i in 0usize..data.len() {
+        if data[i] != 1 { return false; }
+    }
+    true
+}
+
+fn node_raw(d: &[u8], r: &Run, p: &Point, ptr: u64, head: usize, local: u64) -> Option<Vec<u8>> uses alloc,io {
+    if local == 0 {
+        if head >= 29 { return None; }
+        check(ptr == r.granted[head],b"wrong history box")?;
+        check(p.heap[head] != 0,b"missing or truncated history node")?;
+        return bytes(&d,p.heap[head]);
+    }
+    if local > STACK { return None; }
+    check(ptr == STACK-local && ptr >= p.sp,b"wrong unboxed local")?;
+    if ptr < p.sp { return None; }
+    let off = (ptr-p.sp) as usize;
+    if off > p.stack.len() || p.stack.len()-off < 72 || off > p.init.len() || p.init.len()-off < 72 {
+        eprint_bytes(b"wrong unboxed local\n");
+        return None;
+    }
+    check(ones(&p.init[off..off+72]),b"uninitialized unboxed node")?;
+    copy(&p.stack[off..off+72])
+}
+
+fn vector(d: &[u8], r: &Run, p: &Point, raw: &[u8], off: usize, id: usize, data: &[u8], cap: usize)
+        -> Option<()> uses alloc,io {
+    if id >= 29 || off > raw.len() || raw.len()-off < 24 { return None; }
+    check(load64(&raw,off) == r.granted[id] && load64(&raw,off+8) == data.len() as u64 &&
+          load64(&raw,off+16) == cap as u64,b"wrong vector header")?;
+    check(p.heap[id] != 0,b"wrong vector allocation or payload")?;
+    let buffer = bytes(&d,p.heap[id])?;
+    check(buffer.len() == cap && starts_with(&buffer,&data),b"wrong vector allocation or payload")
+}
+
+struct Fields {
+    raw: Vec<u8>, key: usize, previous: usize, depth: u64,
+}
+
+fn contents(d: &[u8], r: &Run, p: &Point, ptr: u64, head: usize, rest: usize, local: u64)
+        -> Option<Fields> uses alloc,io {
+    let depth = if head == 6 { 0u64 } else if head == 15 { 1u64 } else { 2u64 };
+    let key = if head == 6 { 2usize } else if head == 15 { 9usize } else { 19usize };
+    let prev = if head == 15 { 14usize } else if head == 20 && local == 0 { 13usize } else { 0usize };
+    let raw = node_raw(&d,&r,&p,ptr,head,local)?;
+    check(raw.len() == 72,b"missing or truncated history node")?;
+    vector(&d,&r,&p,&raw,0,key,b"colour",6)?;
+    if raw.len() <= 24 || rest >= 29 { return None; }
+    let tag = if prev != 0 { 1u8 } else { 0u8 };
+    check(raw[24] == tag,b"wrong saved option")?;
+    if prev == 14 { vector(&d,&r,&p,&raw,32,14,b"red",3)?; }
+    if prev == 13 { vector(&d,&r,&p,&raw,32,13,b"green",8)?; }
+    // Option padding and the inactive payload are deliberately unconstrained.
+    check(load64(&raw,56) == r.granted[rest] && load64(&raw,64) == depth,b"wrong history tail or depth")?;
+    Some(Fields { raw: raw, key: key, previous: prev, depth: depth })
+}
+
+fn same_state(a: &Point, b: &Point) -> bool {
+    a.allocations == b.allocations && a.flushes == b.flushes && equal(&a.output,&b.output)
+}
+
+fn same_regs(a: &[u64;11], b: &[u64;11]) -> bool {
+    for i in 0usize..11 {
+        if a[i] != b[i] { return false; }
+    }
+    true
+}
+
+fn frame(p: &Point, regs: &[u64;11], stack: &[u8], init: &[u8]) -> Option<()> uses io {
+    check(same_regs(&p.saved,&regs) && equal(&p.stack,&stack) && equal(&p.init,&init),
+          b"drop changed saved registers or caller stack")
+}
+
+fn saved_bytes(entry: &Point) -> Option<[u8;32]> {
+    let mut data = [0u8;32];
+    let a = store64(&mut data,0,entry.saved[1]);
+    let b = store64(&mut data,8,entry.saved[0]);
+    let c = store64(&mut data,16,entry.saved[10]);
+    let d = store64(&mut data,24,entry.link);
+    if !a || !b || !c || !d { return None; }
+    Some(data)
+}
+
+fn active(p: &Point, entry: &Point, root: u64) -> Option<()> uses io {
+    let saved = saved_bytes(&entry)?;
+    let mut regs = entry.saved;
+    if entry.sp < 16 || p.stack.len() < 32 || p.init.len() < 32 { return None; }
+    regs[0] = root;
+    regs[10] = entry.sp-16;
+    check(starts_with(&p.stack,&saved) && ones(&p.init[0..32]) &&
+          same_regs(&p.saved,&regs) && equal(&p.stack[32..p.stack.len()],&entry.stack) &&
+          equal(&p.init[32..p.init.len()],&entry.init),b"drop changed saved registers or caller stack")
+}
+
+fn same_block(d: &[u8], a: usize, b: usize) -> bool {
+    if a == 0 || b == 0 { return a == b; }
+    same(&d,a,b)
+}
+
+fn same_heap(d: &[u8], a: &[usize;29], b: &[usize;29], except: usize) -> bool {
+    for i in 1usize..29 {
+        if i != except && !same_block(&d,a[i],b[i]) { return false; }
+    }
+    true
+}
+
+fn unchanged(d: &[u8], p: &Point, entry: &Point, live: &[usize;29]) -> Option<()> uses io {
+    check(same_heap(&d,&p.heap,&live,0),b"drop changed unrelated heap bytes")?;
+    check(same_state(&p,&entry),b"drop allocated or performed I/O")
+}
+
+fn effect(d: &[u8], pos: usize, pc: u64, sp: u64, data: &[u8]) -> Option<bool> uses alloc {
+    let mut out = writer();
+    if data.len() == 0 { put(&mut out,b"[\"sp\","); } else { put(&mut out,b"[\"store\","); }
+    number(&mut out,pc);
+    put(&mut out,b",");
+    number(&mut out,sp);
+    if data.len() != 0 {
+        put(&mut out,b",\"");
+        hex_bytes(&mut out,&data,false);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"]");
+    let expected = finish(out)?;
+    Some(is_value(&d,pos,&expected))
+}
+
+fn expect(cursor: &mut Cursor, d: &[u8], r: &Run, pc: u64, sp: u64, data: &[u8]) -> Option<()> uses alloc,io {
+    let next = advance(&mut cursor,&r);
+    let ok = match next { Some(pos) => effect(&d,pos,pc,sp,&data)?, None => false, };
+    if ok { return Some(()); }
+    let mut out = writer();
+    put(&mut out,b"wrong stack effect at 0x");
+    hexadecimal(&mut out,pc,1);
+    let reason = finish(out)?;
+    check(false,&reason)
+}
+
+fn prologue(cursor: &mut Cursor, d: &[u8], r: &Run, entry: &Point, push: u64) -> Option<()> uses alloc,io {
+    let saved = saved_bytes(&entry)?;
+    if entry.sp < 32 { return None; }
+    let sp = entry.sp-32;
+    expect(&mut cursor,&d,&r,push,sp,b"")?;
+    expect(&mut cursor,&d,&r,push,sp,&saved[0..16])?;
+    expect(&mut cursor,&d,&r,add(push,4)?,sp+16,&saved[16..32])?;
+    Some(())
+}
+
+fn store_return(p: &Point, e: &Point, link: u64) -> Option<()> uses io {
+    if e.stack.len() < 32 || e.init.len() < 32 { return None; }
+    check(load64(&e.stack,24) == link && ones(&e.init[0..32]),b"wrong store return frame")?;
+    let mut regs = e.saved;
+    regs[0] = load64(&e.stack,8);
+    regs[1] = load64(&e.stack,0);
+    regs[10] = load64(&e.stack,16);
+    frame(&p,&regs,&e.stack[32..e.stack.len()],&e.init[32..e.init.len()])
+}
+
+fn release(cursor: &mut Cursor, live: &mut [usize;29], d: &[u8], r: &Run, e: &Point, job: &Plan,
+           site: u64, id: usize, tail: bool, caller: bool) -> Option<()> uses alloc,io {
+    let p = point(&mut cursor,&d,&r,b"free")?;
+    if id == 0 || id >= 29 || job.depth == 0 || e.sp < 32 { return None; }
+    let pop = caller && site == add(r.store,0x30)?;
+    let mut link = if tail { e.link } else { add(site,4)? };
+    let mut sp = e.sp;
+    let mut depth = job.depth;
+    if pop {
+        // Store has already popped its own frame and tail-calls free.
+        link = add(r.main_pc,if job.head == 15 { 0x45cu64 } else { 0x4c8u64 })?;
+        sp = add(e.sp,32)?;
+        depth = job.depth-1;
+        store_return(&p,&e,link)?;
+    } else if caller || tail {
+        frame(&p,&e.saved,&e.stack,&e.init)?;
+    } else {
+        sp = e.sp-32;
+        depth = add(job.depth,1)?;
+        active(&p,&e,e.pointer)?;
+    }
+    check(branch(&d,&r,site,r.stub,tail || pop)? && p.pc == site && p.pointer == r.granted[id] &&
+          p.target == link && p.link == link && p.sp == sp && p.depth == depth,b"wrong free edge or owner")?;
+    check(live[id] != 0,b"missing owned block")?;
+    live[id] = 0;
+    let room = vec_try_reserve(&mut cursor.released,1);
+    if !room { return None; }
+    vec_push(&mut cursor.released,p.pointer);
+    unchanged(&d,&p,&e,&live)
+}
+
+// At the undo site the first load must still see the original chain.
+// Only the head link, the saved slot and the three named registers change.
+fn detach_code(d: &[u8], r: &Run, pc: u64) -> Option<bool> uses alloc {
+    let load = instruction(&d,&r,pc)?;
+    let clear = instruction(&d,&r,add(pc,4)?)?;
+    let save = instruction(&d,&r,add(pc,8)?)?;
+    let arg = instruction(&d,&r,add(pc,12)?)?;
+    Some(is_value(&d,load,b"[\"ldr\",[\"x8\",\"[x20, #0x38]\"]]") &&
+         is_value(&d,clear,b"[\"str\",[\"xzr\",\"[x20, #0x38]\"]]") &&
+         is_value(&d,save,b"[\"str\",[\"x8\",\"[sp, #0xc0]\"]]") &&
+         is_value(&d,arg,b"[\"mov\",[\"x0\",\"x20\"]]"))
+}
+
+fn detach_regs(d: &[u8], before: &Point, entry: &Point, root: u64, tail: u64) -> Option<bool> uses alloc {
+    if !same(&d,field(&d,before.pos,b"flags"),field(&d,entry.pos,b"flags")) { return Some(false); }
+    let prior = field(&d,before.pos,b"registers");
+    let new = field(&d,entry.pos,b"registers");
+    if prior >= d.len() || new >= d.len() || d[prior] != 123 || d[new] != 123 { return None; }
+    let mut n = count(&d,prior)? as u64;
+    if field(&d,prior,b"x0") >= d.len() { n = add(n,1)?; }
+    if field(&d,prior,b"x8") >= d.len() { n = add(n,1)?; }
+    if field(&d,prior,b"x30") >= d.len() { n = add(n,1)?; }
+    if count(&d,new)? as u64 != n || value(&d,new,b"x0")? != root ||
+       value(&d,new,b"x8")? != tail || value(&d,new,b"x30")? != entry.link { return Some(false); }
+    let mut off = prior+1;
+    let total = count(&d,prior)?;
+    for i in 0usize..total {
+        let m = member(&d,off)?;
+        let key = string(&d,m.key)?;
+        if !equal(&key,b"x0") && !equal(&key,b"x8") && !equal(&key,b"x30") &&
+           !same(&d,m.value,field(&d,new,&key)) { return Some(false); }
+        off = m.next;
+    }
+    Some(true)
+}
+
+fn raw_json(out: &mut Writer, buf: &[u8]) uses alloc {
+    put(&mut out,b"\"");
+    hex_bytes(&mut out,&buf,false);
+    put(&mut out,b"\"");
+}
+
+fn detach(d: &[u8], r: &Run, before: &Point, entry: &Point) -> Option<Vec<u8>> uses alloc,io {
+    let pc = add(r.main_pc,0x41c)?;
+    check(before.pc == add(r.main_pc,0x418)? && before.target == pc && entry.pc == add(pc,16)? &&
+          detach_code(&d,&r,pc)?,b"unexpected detach sequence")?;
+    check(before.sp == entry.sp && add(before.depth,1)? == entry.depth &&
+          same_regs(&before.saved,&entry.saved) && same_state(&before,&entry),b"detach changed caller state")?;
+    let root = r.granted[20];
+    let tail = r.granted[15];
+    check(value(&d,field(&d,before.pos,b"registers"),b"x20")? == root &&
+          before.saved[1] == root,b"wrong detach owner")?;
+    let head = contents(&d,&r,&before,root,20,15,0)?;
+    let middle = contents(&d,&r,&before,tail,15,6,0)?;
+    let last = contents(&d,&r,&before,r.granted[6],6,0,0)?;
+    let mut cleared = copy(&head.raw)?;
+    let ok = store64(&mut cleared,56,0);
+    let actual = bytes(&d,entry.heap[20])?;
+    check(ok && equal(&cleared,&actual) && same_heap(&d,&before.heap,&entry.heap,20),
+          b"detach must clear only the head link")?;
+    let mut stack = copy(&before.stack)?;
+    let wrote = store64(&mut stack,192,tail);
+    check(wrote && before.init.len() >= 200 && load64(&before.stack,192) == 0 &&
+          ones(&before.init[192..200]) && equal(&before.init,&entry.init) && equal(&stack,&entry.stack),
+          b"wrong detach slot or caller stack")?;
+    check(detach_regs(&d,&before,&entry,root,tail)?,b"wrong detach registers or flags")?;
+    let mut out = writer();
+    put(&mut out,b"{\"load_pc\":");
+    address(&mut out,pc);
+    put(&mut out,b",\"history\":[20,15,6],\"slot\":192,\"saved\":15,\"node_bytes\":[");
+    raw_json(&mut out,&head.raw);
+    put(&mut out,b",");
+    raw_json(&mut out,&middle.raw);
+    put(&mut out,b",");
+    raw_json(&mut out,&last.raw);
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+struct Response {
+    entry: Point, heap: [usize;29], nodes: Vec<u8>, raw: Vec<u8>, peak: u64, rows: Vec<u8>,
+}
+
+fn record(out: &mut Writer, entry: &Point, r: &Run, f: &Fields) -> Option<()> uses alloc {
+    if f.key >= 29 || f.previous >= 29 { return None; }
+    put(&mut out,b"[");
+    number(&mut out,entry.pointer);
+    put(&mut out,b",");
+    number(&mut out,r.granted[f.key]);
+    if f.previous == 0 {
+        put(&mut out,b",6,0,0,0,");
+    } else {
+        put(&mut out,b",6,1,");
+        number(&mut out,r.granted[f.previous]);
+        put(&mut out,b",");
+        number(&mut out,r.sizes[f.previous]);
+        put(&mut out,b",");
+    }
+    number(&mut out,f.depth);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn row(job: &Plan, f: &Fields, first: usize, cursor: &Cursor, peak: u64, nodes: &[u8], raw: &[u8],
+       detached: &[u8], children: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"allocation\":");
+    maybe(&mut out,if job.local == 0 { job.head } else { 0usize });
+    put(&mut out,b",\"call_pc\":");
+    address(&mut out,job.pc);
+    put(&mut out,b",\"caller_free\":");
+    maybe(&mut out,if job.outer != 0 { job.head } else { 0usize });
+    put(&mut out,b",\"depth\":");
+    number(&mut out,f.depth);
+    if detached.len() > 0 {
+        put(&mut out,b",\"detach\":");
+        put(&mut out,&detached);
+    }
+    put(&mut out,b",\"frame_bytes\":32,\"frees\":[");
+    if job.wrapper {
+        number(&mut out,job.head as u64);
+        put(&mut out,b"],\"helper\":\"box\"");
+    } else {
+        number(&mut out,f.key as u64);
+        if f.previous != 0 {
+            put(&mut out,b",");
+            number(&mut out,f.previous as u64);
+        }
+        if job.second != 0 {
+            put(&mut out,b",");
+            number(&mut out,job.second as u64);
+        }
+        put(&mut out,b"],\"helper\":\"node\"");
+    }
+    put(&mut out,b",\"key\":");
+    number(&mut out,f.key as u64);
+    put(&mut out,b",\"node_bytes\":[");
+    put(&mut out,&raw);
+    put(&mut out,b"],\"nodes\":[");
+    put(&mut out,&nodes);
+    put(&mut out,b"],\"peak_bytes\":");
+    number(&mut out,peak);
+    put(&mut out,b",\"previous\":");
+    maybe(&mut out,f.previous);
+    put(&mut out,b",\"released\":[");
+    if first > cursor.released.len() { return None; }
+    for i in first..cursor.released.len() {
+        if i > first { put(&mut out,b","); }
+        number(&mut out,cursor.released[i]);
+    }
+    put(&mut out,b"],\"rest\":");
+    maybe(&mut out,job.second);
+    put(&mut out,b",\"stack_bytes\":");
+    number(&mut out,job.used);
+    put(&mut out,b"}");
+    if children.len() > 0 {
+        put(&mut out,b",");
+        put(&mut out,&children);
+    }
+    finish(out)
+}
+
+fn validate_entry(d: &[u8], r: &Run, e: &Point, job: &Plan, target: u64) -> Option<()> uses alloc,io {
+    if job.used > STACK { return None; }
+    check(e.pc == job.pc && e.target == target && e.link == add(job.pc,4)? && e.depth == job.depth &&
+          e.sp == STACK-job.used && branch(&d,&r,job.pc,target,false)?,b"wrong destructor edge or frame")?;
+    check(e.stack.len() as u64 == job.used && e.init.len() == e.stack.len(),b"wrong live stack range")?;
+    for i in 1usize..29 {
+        if e.heap[i] != 0 {
+            let block = bytes(&d,e.heap[i])?;
+            check(i as u64 <= e.allocations && block.len() as u64 == r.sizes[i],b"unknown live allocation")?;
+        }
+    }
+    Some(())
+}
+
+fn child(job: &Plan, r: &Run) -> Option<Plan> {
+    let used = add(job.used,32)?;
+    let depth = add(job.depth,1)?;
+    if job.wrapper {
+        return Some(plan(add(r.box_pc,0x14)?,job.head,job.second,job.third,used,depth,0,0,false));
+    }
+    Some(plan(add(r.node,0x44)?,job.second,job.third,0,used,depth,0,0,false))
+}
+
+// Follow a box wrapper or one link per child. The demo constructs at most
+// three history nodes. Running out of fuel always refuses the observation.
+fn helper(cursor: &mut Cursor, d: &[u8], r: &Run, job: &Plan, fuel: usize) -> Option<Response>
+    uses alloc,io
+    decreases fuel
+{
+    if fuel == 0 || job.depth == 0 { return None; }
+    let before = if job.pc == add(r.main_pc,0x42c)? {
+        let b = point(&mut cursor,&d,&r,b"detach")?;
+        Some(b)
+    } else { None };
+    let e = point(&mut cursor,&d,&r,b"call")?;
+    let target = if job.wrapper { r.box_pc } else { r.node };
+    validate_entry(&d,&r,&e,&job,target)?;
+    let f = contents(&d,&r,&e,e.pointer,job.head,job.second,job.local)?;
+    let first = cursor.released.len();
+    let detached = match before { Some(b) => detach(&d,&r,&b,&e)?, None => copy(b"")?, };
+    let mut nodes = writer();
+    let mut raw = writer();
+    let mut children = writer();
+    let mut peak = 32u64;
+    record(&mut nodes,&e,&r,&f)?;
+    raw_json(&mut raw,&f.raw);
+    let push = if job.wrapper { add(target,4)? } else { target };
+    prologue(&mut cursor,&d,&r,&e,push)?;
+    let mut live = e.heap;
+    if !job.wrapper {
+        release(&mut cursor,&mut live,&d,&r,&e,&job,add(r.node,0x1c)?,f.key,false,false)?;
+        if f.previous != 0 {
+            release(&mut cursor,&mut live,&d,&r,&e,&job,add(r.node,0x34)?,f.previous,false,false)?;
+        }
+    }
+    let recurs = job.wrapper || job.second != 0;
+    if recurs {
+        let next = child(&job,&r)?;
+        if next.head >= 29 { return None; }
+        let nested = helper(&mut cursor,&d,&r,&next,fuel-1)?;
+        unchanged(&d,&nested.entry,&e,&live)?;
+        active(&nested.entry,&e,r.granted[next.head])?;
+        live = nested.heap;
+        if !job.wrapper {
+            put(&mut nodes,b",");
+            put(&mut nodes,&nested.nodes);
+            put(&mut raw,b",");
+            put(&mut raw,&nested.raw);
+        }
+        put(&mut children,&nested.rows);
+        peak = add(peak,nested.peak)?;
+        let pop = if job.wrapper { add(r.box_pc,0x20)? } else { add(r.node,0x50)? };
+        expect(&mut cursor,&d,&r,pop,e.sp,b"")?;
+        release(&mut cursor,&mut live,&d,&r,&e,&job,add(pop,4)?,next.head,true,false)?;
+    } else {
+        expect(&mut cursor,&d,&r,add(r.node,0x5c)?,e.sp,b"")?;
+    }
+    let ret = point(&mut cursor,&d,&r,b"return")?;
+    let exit_pc = if recurs { add(r.stub,8)? } else { add(r.node,0x60)? };
+    check(ret.pc == exit_pc && ret.target == e.link && ret.link == e.link &&
+          ret.depth == job.depth-1 && ret.sp == e.sp,b"wrong destructor return")?;
+    frame(&ret,&e.saved,&e.stack,&e.init)?;
+    unchanged(&d,&ret,&e,&live)?;
+    let records = finish(nodes)?;
+    let data = finish(raw)?;
+    let rest = finish(children)?;
+    let rows = row(&job,&f,first,&cursor,peak,&records,&data,&detached,&rest)?;
+    // A caller's free is excluded from this invocation's internal releases.
+    if job.outer != 0 {
+        release(&mut cursor,&mut live,&d,&r,&e,&job,job.outer,job.head,false,true)?;
+    }
+    Some(Response { entry: e, heap: live, nodes: records, raw: data, peak: peak, rows: rows })
+}
+
+fn cleanup(r: &Run, p: &Point, pops: bool) -> Option<()> uses io {
+    let expected = if pops { 26usize } else { r.calls };
+    let output = if pops { equal(&p.output,b"green\n-\n") } else { equal(&p.output,&r.output) };
+    let mut lines = 0u64;
+    for i in 0usize..p.output.len() {
+        if p.output[i] == 10 { lines = add(lines,1)?; }
+    }
+    check(p.allocations == expected as u64 && output && lines == p.flushes,b"wrong cleanup point")
+}
+
+fn retained(d: &[u8], r: &Run, prior: &Point, p: &Point) -> Option<bool> {
+    let slot = add(prior.sp,192)?;
+    if slot < p.sp || p.pointer != p.saved[0] || p.pointer != r.granted[15] { return Some(false); }
+    let off = (slot-p.sp) as usize;
+    if off > p.stack.len() || p.stack.len()-off < 8 || off > p.init.len() || p.init.len()-off < 8 ||
+       prior.stack.len() < 200 { return Some(false); }
+    if !ones(&p.init[off..off+8]) || load64(&p.stack,off) != load64(&prior.stack,192) { return Some(false); }
+    let ids = [15usize,9,14,6,2];
+    for i in 0usize..5 {
+        let id = ids[i];
+        if id >= 29 || prior.heap[id] == 0 || !same(&d,p.heap[id],prior.heap[id]) { return Some(false); }
+    }
+    Some(true)
+}
+
+fn audit(d: &[u8], r: &Run) -> Option<Vec<u8>> uses alloc,io {
+    let jobs = roots(&r)?;
+    let mut cursor = Cursor { next: 0, released: vec_new() };
+    let mut out = writer();
+    put(&mut out,b"[");
+    if jobs.len() > 0 {
+        let a = helper(&mut cursor,&d,&r,&jobs[0],4)?;
+        let pops = jobs[0].pc == add(r.main_pc,0x42c)?;
+        cleanup(&r,&a.entry,pops)?;
+        put(&mut out,&a.rows);
+        if jobs.len() > 1 {
+            let b = helper(&mut cursor,&d,&r,&jobs[1],4)?;
+            cleanup(&r,&b.entry,false)?;
+            if pops {
+                check(retained(&d,&r,&a.entry,&b.entry)?,b"detached tail changed before final cleanup")?;
+            }
+            put(&mut out,b",");
+            put(&mut out,&b.rows);
+        }
+    }
+    check(jobs.len() <= 2 && cursor.next == r.events.len(),b"unexpected destructor observation")?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,io,env,fs {
+    let data = read_argument(1,1048576)?;
+    let d = compact(&data)?;
+    let r = scenario(&d)?;
+    let mut mode = [0u8;32];
+    let n = os_arg(2,&mut mode);
+    if n > 0 {
+        if !equal(&mode[0..n as usize],b"controls") { return None; }
+        let _accepted = audit(&d,&r)?;
+        return controls(&d,r.failure,&r.granted);
+    }
+    audit(&d,&r)
+}
+
+fn main() -> u8 uses alloc,io,env,fs {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid ownership observation\n"); 1 },
+    }
+}

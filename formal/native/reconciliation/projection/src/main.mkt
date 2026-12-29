@@ -1,0 +1,597 @@
+// These are candidate Lean sources. The external proof runner always checks
+// them against the actual release and replays the resulting objects.
+mod graph;
+mod controls;
+use std::file_args::path_argument;
+mod image;
+use image::image;
+use graph::graph;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::equal;
+use std::little_endian::load32;
+use std::sha256::hex;
+use std::fs::read;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::json_string::encode;
+use std::decimal::parse_u64;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+use std::source_text::section;
+
+fn read_arg(i: usize) -> Option<Vec<u8>>
+    uses env, alloc, fs
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 16 * 1024 * 1024) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn index(d: &[u8], row: usize, col: usize) -> Option<usize> {
+    let p = item(&d, row, col);
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    let v = parse_u64(&d[p..q])?;
+    if v > 989 {
+        return None;
+    }
+    Some(v as usize)
+}
+
+fn string(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    decode(&d[p..q])
+}
+
+fn lookup(d: &[u8], key: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    string(&d, field(&d, 0, &key))
+}
+
+fn module(out: &mut Writer, name: &[u8], text: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let quoted = encode(&text)?;
+    let key = encode(&name)?;
+    put(&mut out, b",");
+    put(&mut out, &key);
+    put(&mut out, b":");
+    put(&mut out, &quoted);
+    Some(true)
+}
+
+fn sealed(raw: &[u8]) -> bool
+    uses alloc
+{
+    if raw.len() != 3956 {
+        return false;
+    }
+    let h = hex(&raw);
+    equal(&h, b"6ed1ba9ee33c19c0bc461e68286f27493caf2a75333586ff72831f9a99062c59")
+        || equal(&h, b"9baf39932e17a3bc5dd23e142d7857de4ec81f5c544c26f7792f59b8c6a367e1")
+        || equal(&h, b"d2b003f65dc8477d59f9f1b4d179100ed50fc7d04dda65b5062df362cf4d5180")
+}
+
+fn sample(raw: &[u8]) -> bool
+    uses alloc
+{
+    if raw.len() != 3956 {
+        return false;
+    }
+    let h = hex(&raw[684..2996]);
+    equal(&h, b"f467c1ebd7088492a30edb4daeee27900419bd1ded103b59f92ec229ec5cd7ba")
+}
+
+fn frame(raw: &[u8]) -> bool
+    uses alloc
+{
+    if raw.len() != 3956 || !sample(&raw) {
+        return false;
+    }
+    let saves = hex(&raw[96..144]);
+    let inputs = hex(&raw[156..188]);
+    let restore = hex(&raw[3904..3956]);
+    equal(&saves, b"3891f084028ecd893c6a69446846d4f89d74ec9c4863a98f19e959b090de86f9")
+        && equal(&inputs, b"b5d2554f4202e32862e6599bf028e5fe02f0d8fb311e9c1c33c05963f46958b1")
+        && equal(&restore, b"0d30f1f068f9c69fd7c8031e4548eb488fc8e1a7ca5d0cb0c9804ceae7aae6e2")
+}
+
+fn word(out: &mut Writer, raw: &[u8], pc: usize, width: usize)
+    uses alloc
+    requires pc < 989
+{
+    put(&mut out, b"0x");
+    hexadecimal(&mut out, load32(&raw, pc * 4) as u64, width);
+}
+
+fn selector(raw: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    if raw.len() < 749 * 4 || raw.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out, b"import AdaptiveSelectorRelease\nnamespace NiuePay.Selector.ISA\ndef code : List Nat := [\n  ");
+    for i in 171usize..749 {
+        if i > 171 {
+            if (i - 171) % 8 == 0 {
+                put(&mut out, b",\n  ");
+            } else {
+                put(&mut out, b", ");
+            }
+        }
+        word(&mut out, &raw, i, 0);
+    }
+    put(&mut out, b"\n]\nend NiuePay.Selector.ISA\n");
+    finish(out)
+}
+
+// Count each scalar instruction once even at a shared exit. An opaque
+// frame instruction may only lie in the saved, pointer or return blocks.
+fn mark(d: &[u8], key: &[u8], seen: &mut [u8], bit: u8) -> Option<u64> {
+    let list = field(&d, 0, &key);
+    let mut count = 0u64;
+    for i in 0usize..990 {
+        let r = item(&d, list, i);
+        if r == d.len() {
+            break;
+        }
+        let lo = index(&d, r, 1)?;
+        let hi = index(&d, r, 2)?;
+        if lo >= hi || hi > seen.len() {
+            return None;
+        }
+        for j in lo..hi {
+            if seen[j] & bit != 0 || count >= 989 {
+                return None;
+            }
+            seen[j] = seen[j] | bit;
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+fn coverage(d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut seen = [0u8; 989];
+    let entry = mark(&d, b"entry", &mut seen, 1);
+    let regular = mark(&d, b"regular", &mut seen, 2);
+    let mixed = mark(&d, b"mixed", &mut seen, 4);
+    let checked = mark(&d, b"checked", &mut seen, 8);
+    let other = mark(&d, b"frame", &mut seen, 16);
+    if other? == 0 {
+        return None;
+    }
+    let mut total = 0u64;
+    for i in 0usize..989 {
+        let opaque = (i >= 24 && i < 36) || (i >= 39 && i < 47) || i >= 976;
+        if i >= 171 && i < 749 {
+            if seen[i] & 15 != 0 {
+                return None;
+            }
+        } else if opaque {
+            if seen[i] != 16 {
+                return None;
+            }
+        } else {
+            if seen[i] & 15 == 0 || total >= 989 {
+                return None;
+            }
+            total += 1;
+        }
+    }
+    let mut out = writer();
+    put(&mut out, b"{\"scalar\":");
+    number(&mut out, total);
+    put(&mut out, b",\"sample\":578,\"pointer_frame_and_abi\":33,\"scalar_block_words_including_sharing\":{\"entry\":");
+    number(&mut out, entry?);
+    put(&mut out, b",\"regular\":");
+    number(&mut out, regular?);
+    put(&mut out, b",\"mixed\":");
+    number(&mut out, mixed?);
+    put(&mut out, b",\"checked\":");
+    number(&mut out, checked?);
+    put(&mut out, b"}}");
+    finish(out)
+}
+
+fn literals(raw: &[u8], d: &[u8], key: &[u8], ns: &[u8], digits: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    if raw.len() != 3956 || (equal(&key, b"entry") && !frame(&raw)) {
+        return None;
+    }
+    let list = field(&d, 0, &key);
+    let mut out = writer();
+    if equal(&key, b"regular") {
+        put(&mut out, b"import ResidualAgreement");
+    } else {
+        put(&mut out, b"import AdaptiveInduction");
+    }
+    put(&mut out, b"\nnamespace NiuePay.");
+    put(&mut out, &ns);
+    for i in 0usize..990 {
+        let row = item(&d, list, i);
+        if row == d.len() {
+            if i == 0 {
+                return None;
+            }
+            break;
+        }
+        let name = string(&d, item(&d, row, 0))?;
+        let lo = index(&d, row, 1)?;
+        let hi = index(&d, row, 2)?;
+        if lo >= hi || hi > 989 {
+            return None;
+        }
+        put(&mut out, b"\ndef ");
+        put(&mut out, &name);
+        put(&mut out, b" : List Nat := [");
+        for j in lo..hi {
+            if j != lo {
+                put(&mut out, b", ");
+            }
+            word(&mut out, &raw, j, digits);
+        }
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"\nend NiuePay.");
+    put(&mut out, &ns);
+    put(&mut out, b"\n");
+    finish(out)
+}
+
+fn destination(out: &mut Writer, pc: usize)
+    uses alloc
+{
+    if pc == 84 {
+        put(&mut out, b"backedge");
+    } else if pc == 976 {
+        put(&mut out, b"finish");
+    } else {
+        put(&mut out, b"at");
+        number(&mut out, pc as u64);
+        put(&mut out, b" r");
+    }
+}
+
+fn checked(raw: &[u8], d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    if !sealed(&raw) {
+        return None;
+    }
+    let runs = field(&d, 0, b"checked");
+    let edges = field(&d, 0, b"edges");
+    let mut defined = [false; 990];
+    defined[84] = true;
+    defined[976] = true;
+    let mut out = writer();
+    put(&mut out, b"import ResidualCheckedMachine\nnamespace NiuePay.A64.Residual.Checked\nopen NiuePay.Batch\nset_option autoImplicit false\n");
+    for k in 0usize..3 {
+        let range = item(&d, runs, 2 - k);
+        let lo = index(&d, range, 1)?;
+        let hi = index(&d, range, 2)?;
+        if lo >= hi || hi > 989 {
+            return None;
+        }
+        let mut stop = hi;
+        for i in 0usize..34 {
+            let pair = item(&d, edges, 33 - i);
+            let start = index(&d, pair, 0)?;
+            let target = index(&d, pair, 1)?;
+            if start < lo || start >= hi {
+                continue;
+            }
+            if start >= stop || stop > 989 || target > 989 {
+                return None;
+            }
+            put(&mut out, b"private def at");
+            number(&mut out, start as u64);
+            put(&mut out, b" (r : Row) (a : CPU) : Option Adaptive.Stop := do\n");
+            let sequential = if target == 989 { stop } else { stop - 1 };
+            for pc in start..sequential {
+                if pc >= 989 { return None; }
+                put(&mut out, b"  let a ← update r a ");
+                word(&mut out, &raw, pc, 0);
+                put(&mut out, b"\n");
+            }
+            if target == 989 {
+                if !defined[stop] { return None; }
+                put(&mut out, b"  ");
+                destination(&mut out, stop);
+                put(&mut out, b" a\n\n");
+            } else {
+                if !defined[target] { return None; }
+                put(&mut out, b"  jump (fun j => if j = ");
+                number(&mut out, target as u64);
+                put(&mut out, b" then ");
+                destination(&mut out, target);
+                put(&mut out, b" else ");
+                if defined[stop] {
+                    put(&mut out, b"if j = ");
+                    number(&mut out, stop as u64);
+                    put(&mut out, b" then ");
+                    destination(&mut out, stop);
+                    put(&mut out, b" else ");
+                }
+                put(&mut out, b"fun _ => none) ");
+                number(&mut out, (stop - 1) as u64);
+                put(&mut out, b" ");
+                word(&mut out, &raw, stop - 1, 0);
+                put(&mut out, b" a\n\n");
+            }
+            defined[start] = true;
+            stop = start;
+        }
+        if stop != lo { return None; }
+    }
+    if item(&d, edges, 34) < d.len() || item(&d, runs, 3) < d.len() {
+        return None;
+    }
+    put(&mut out, b"def checked (n : Lengths) (_s d : Totals) (i : Word) (r : Row) : Option Adaptive.Stop :=\n  at84 r (initial n d i)\nend NiuePay.A64.Residual.Checked\n");
+    finish(out)
+}
+
+fn project(raw: &[u8], d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let counts = coverage(&d)?;
+    let a = literals(&raw, &d, b"mixed", b"A64.Residual", 0)?;
+    let b = literals(&raw, &d, b"frame", b"A64.Residual.Frame", 0)?;
+    let c = literals(&raw, &d, b"entry", b"A64.Residual.Entry", 8)?;
+    let e = literals(&raw, &d, b"regular", b"A64.Residual.Regular", 8)?;
+    let f = checked(&raw, &d)?;
+    let mut out = writer();
+    put(&mut out, b"{\"coverage\":");
+    put(&mut out, &counts);
+    let aa = module(&mut out, b"ResidualCode", &a);
+    let bb = module(&mut out, b"ResidualFrameCode", &b);
+    let cc = module(&mut out, b"ResidualEntryCode", &c);
+    let ee = module(&mut out, b"ResidualRegularCode", &e);
+    let ff = module(&mut out, b"ResidualCheckedCode", &f);
+    if !aa? || !bb? || !cc? || !ee? || !ff? { return None; }
+    put(&mut out, b"}");
+    finish(out)
+}
+
+// Replay the original Lean continuation wiring with an instrumented state.
+// Require every left side so changes to the source cannot drop a rewrite.
+fn rewrite(text: Vec<u8>, rules: &[u8], key: &[u8], head: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let list = field(&rules, 0, &key);
+    let mut current = text;
+    for i in 0usize..rules.len() {
+        let row = item(&rules, list, i);
+        if row == rules.len() {
+            if i == 0 { return None; }
+            return Some(current);
+        }
+        let before = string(&rules, item(&rules, row, 0))?;
+        let after = string(&rules, item(&rules, row, 1))?;
+        let needle = replace_all(&before, b"@head@", &head)?;
+        let new = replace_all(&after, b"@head@", &head)?;
+        if find(&current, &needle, 0) == current.len() { return None; }
+        current = replace_all(&current, &needle, &new)?;
+    }
+    None
+}
+
+fn branch(rules: &[u8], sources: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let step = lookup(&sources, b"ResidualPhysicalStep")?;
+    let body = section(&step, b"def jump (ctx", b"end NiuePay.A64.Residual.Physical")?;
+    let choose = rewrite(body, &rules, b"choose", b"")?;
+    let template = lookup(&sources, b"ResidualPublicationJump")?;
+    replace_unique(&template, b"@body@", &choose)
+}
+
+fn cuts(raw: &[u8], d: &[u8], rules: &[u8], sources: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let machine = lookup(&sources, b"ResidualMachine")?;
+    let fork = section(&machine, b"def fork ", b"end NiuePay")?;
+    let mixed = rewrite(fork, &rules, b"fast", b"mixed")?;
+    let regular = lookup(&sources, b"ResidualRegular")?;
+    let code = section(&regular, b"def branch ", b"def heldWords")?;
+    let fast = rewrite(code, &rules, b"fast", b"regular")?;
+    let entry = lookup(&sources, b"ResidualEntry")?;
+    let prefix = section(&entry, b"def jump ", b"def finish ")?;
+    let suffix = section(&entry, b"def entry ", b"end NiuePay")?;
+    let mut both = writer();
+    put(&mut both, &prefix);
+    put(&mut both, &suffix);
+    let joined = finish(both)?;
+    let begin = rewrite(joined, &rules, b"entry", b"")?;
+    let slow = lookup(&sources, b"ResidualCheckedMachine")?;
+    let jump = section(&slow, b"def jump ", b"def backedge ")?;
+    let next = rewrite(jump, &rules, b"jump", b"")?;
+    let original = checked(&raw, &d)?;
+    let runs = section(&original, b"private def at970", b"end NiuePay")?;
+    let body = rewrite(runs, &rules, b"checked", b"")?;
+    let template = lookup(&sources, b"ResidualStoresCuts")?;
+    let a = replace_unique(&template, b"@mixed@", &mixed)?;
+    let b = replace_unique(&a, b"@regular@", &fast)?;
+    let c = replace_unique(&b, b"@entry@", &begin)?;
+    let e = replace_unique(&c, b"@jump@", &next)?;
+    replace_unique(&e, b"@checked@", &body)
+}
+
+fn combined(raw: &[u8], d: &[u8], rules: &[u8], sources: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    if !sealed(&raw) || !frame(&raw) { return None; }
+    let code = selector(&raw)?;
+    let first = encode(&code)?;
+    let physical = graph(&raw, false)?;
+    let flow = graph(&raw, true)?;
+    let jump = branch(&rules, &sources)?;
+    let stores = cuts(&raw, &d, &rules, &sources)?;
+    let mut out = writer();
+    put(&mut out, b"{\"SelectorISACode\":");
+    put(&mut out, &first);
+    let a = module(&mut out, b"ResidualPhysicalCode", &physical);
+    let publication = rewrite(physical, &rules, b"publication", b"")?;
+    let b = module(&mut out, b"ResidualPublicationJump", &jump);
+    let c = module(&mut out, b"ResidualPublicationCode", &publication);
+    let e = module(&mut out, b"LinkedFlowProof", &flow);
+    let f = module(&mut out, b"ResidualStoresCuts", &stores);
+    if !a? || !b? || !c? || !e? || !f? { return None; }
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn edits(out: &mut Writer, d: &[u8], sources: &[u8], flow: &[u8], group: &[u8], count: usize) -> Option<bool>
+    uses alloc
+{
+    let list = field(&d, 0, &group);
+    if item(&d, list, count) != d.len() { return None; }
+    let first = equal(&group, b"flow");
+    for i in 0usize..count {
+        let r = item(&d, list, i);
+        if r == d.len() { return None; }
+        let name = string(&d, item(&d, r, 0))?;
+        let key = string(&d, item(&d, r, 1))?;
+        let needle = string(&d, item(&d, r, 2))?;
+        let new = string(&d, item(&d, r, 3))?;
+        let expected = string(&d, item(&d, r, 4))?;
+        let mut body = writer();
+        if first {
+            let boundary = find(&flow, b"private theorem block751", 0);
+            if boundary >= flow.len() || !equal(&key, b"LinkedFlowProof") { return None; }
+            let changed = replace_unique(&flow[0..boundary], &needle, &new)?;
+            put(&mut body, &changed);
+            put(&mut body, b"\nend NiuePay.A64.Residual.Fetch\n");
+        } else {
+            let original = lookup(&sources, &key)?;
+            let changed = replace_unique(&original, &needle, &new)?;
+            put(&mut body, &changed);
+        }
+        let text = finish(body)?;
+        let value = encode(&text)?;
+        let label = encode(&name)?;
+        let message = encode(&expected)?;
+        if i != 0 || !first { put(&mut out, b","); }
+        put(&mut out, &label);
+        put(&mut out, b":[");
+        put(&mut out, &value);
+        put(&mut out, b",");
+        put(&mut out, &message);
+        put(&mut out, b"]");
+    }
+    Some(true)
+}
+
+fn changes(raw: &[u8], d: &[u8], sources: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    if !sample(&raw) || !sealed(&raw) { return None; }
+    let flow = graph(&raw, true)?;
+    mutations(&flow,&d,&sources)
+}
+
+fn mutations(flow: &[u8], d: &[u8], sources: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"{");
+    let a = edits(&mut out, &d, &sources, &flow, b"flow", 4);
+    let b = edits(&mut out, &d, &sources, &flow, b"driver", 5);
+    let c = edits(&mut out, &d, &sources, &flow, b"handoffs", 7);
+    if !a? || !b? || !c? { return None; }
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn run(cmd: &[u8]) -> Option<Vec<u8>>
+    uses alloc, env, fs, io
+{
+    let data = read_arg(2)?;
+    if equal(&cmd, b"selector") {
+        return selector(&data);
+    }
+    if equal(&cmd, b"flow") || equal(&cmd, b"physical") {
+        if !sample(&data) { return None; }
+        return graph(&data, equal(&cmd, b"flow"));
+    }
+    let table = read_arg(3)?;
+    if equal(&cmd, b"image") { return image(&table, &data); }
+    let d = compact(&table)?;
+    let stage = equal(&cmd,b"control-plan");
+    if stage || equal(&cmd,b"control-report") {
+        let raw = controls::batch(&data)?;
+        if !sample(&raw) || !sealed(&raw) { return None; }
+        let flow = graph(&raw,true)?;
+        let inventory = read_arg(4)?;
+        let catalog = compact(&inventory)?;
+        let local = path_argument(5)?;
+        let positive_dir = path_argument(6)?;
+        let job = path_argument(7)?;
+        let sources = controls::originals(&catalog,&d,&flow,&local,&positive_dir)?;
+        let edits = mutations(&flow,&d,&sources)?;
+        return controls::controls(&raw,&d,&edits,&job,stage);
+    }
+    if equal(&cmd, b"combined") {
+        let rules = read_arg(4)?;
+        let inputs = read_arg(5)?;
+        let r = compact(&rules)?;
+        let sources = compact(&inputs)?;
+        return combined(&data, &d, &r, &sources);
+    }
+    if equal(&cmd, b"changes") {
+        let inputs = read_arg(4)?;
+        let sources = compact(&inputs)?;
+        return changes(&data, &d, &sources);
+    }
+    if equal(&cmd, b"branch") {
+        let rules = compact(&data)?;
+        return branch(&rules, &d);
+    }
+    if equal(&cmd, b"project") { return project(&data, &d); }
+    if equal(&cmd, b"regular") { return literals(&data, &d, b"regular", b"A64.Residual.Regular", 8); }
+    if equal(&cmd, b"coverage") { return coverage(&d); }
+    None
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    let mut cmd = [0u8; 32];
+    let n = os_arg(1, &mut cmd);
+    if n <= 0 { return 2; }
+    match run(&cmd[0..n as usize]) {
+        Some(text) => {
+            print_bytes(&text);
+            0
+        },
+        None => {
+            eprint_bytes(b"invalid reconciliation image, projection or source template\n");
+            1
+        },
+    }
+}

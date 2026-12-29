@@ -1,0 +1,145 @@
+use std::json_value::string;
+use edits::record;
+use std::json::field;
+use std::json::item;
+use std::json_edit::replace_value;
+use std::json_array::reverse;
+use std::json_order::sorted_utf8;
+use std::json_order::sorted_ascii;
+use std::json_order::compact_ascii;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_string::encode;
+use std::json_text::indented;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::sha256::hex;
+
+fn edit(out: &mut Vec<u8>, doc: &[u8], at: usize, key: &[u8], value: &[u8],
+        label: &[u8], reason: &[u8]) -> Option<()> uses alloc {
+    let pos = field(&doc,at,&key);
+    if pos >= doc.len() { return None; }
+    let changed = replace_value(&doc,pos,&value)?;
+    if equal(&doc,&changed) { return None; }
+    record(&mut out,b"ofuda",&label,&reason,&changed)
+}
+
+fn capacity_edit(out: &mut Vec<u8>, doc: &[u8], entry: usize) -> Option<()> uses alloc {
+    let bad = b"\"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"";
+    let tree = field(&doc,0,b"sources");
+    let summary = field(&doc,0,b"summary");
+    edit(&mut out,&doc,tree,b"tree",&bad,b"source tree",b"source inventory")?;
+    edit(&mut out,&doc,0,b"core",&bad,b"Core digest",b"Core changed")?;
+    edit(&mut out,&doc,summary,b"open",b"1",b"open obligation",b"proof summary")?;
+    edit(&mut out,&doc,0,b"assumptions",b"[\"extra\"]",b"assumption",b"assumptions")?;
+    edit(&mut out,&doc,entry,b"goal",&bad,b"goal digest",b"capacity receipt")?;
+    edit(&mut out,&doc,entry,b"evidence",&bad,b"evidence digest",b"evidence inventory")?;
+    edit(&mut out,&doc,entry,b"depends_on",b"[\"extra\"]",b"dependency",b"capacity receipt")
+}
+
+fn grouped(out: &mut Vec<u8>, doc: &[u8], entry: usize, bad: &[u8]) -> Option<()> uses alloc {
+    let summary = field(&doc,0,b"summary");
+    edit(&mut out,&doc,0,b"assumptions",b"[\"extra\"]",b"assumption",b"assumptions")?;
+    edit(&mut out,&doc,summary,b"open",b"1",b"reopened",b"proof summary")?;
+    edit(&mut out,&doc,entry,b"status",b"\"open\"",b"unproved",b"changed")?;
+    edit(&mut out,&doc,entry,b"goal",&bad,b"changed goal",b"grouped receipt")?;
+    edit(&mut out,&doc,entry,b"depends_on",b"[\"extra\"]",b"dependency",b"grouped receipt")
+}
+
+fn count(out: &mut Vec<u8>, doc: &[u8], entry: usize, bad: &[u8]) -> Option<()> uses alloc {
+    let extra = b"[\"extra\"]";
+    edit(&mut out,&doc,0,b"assumptions",&extra,b"assumptions",b"assumptions")?;
+    edit(&mut out,&doc,0,b"summary",b"{\"open\":1}",b"summary",b"proof summary")?;
+    edit(&mut out,&doc,0,b"partial",&extra,b"partial",b"assumptions")?;
+    edit(&mut out,&doc,0,b"intrinsics",&extra,b"intrinsics",b"assumptions")?;
+    edit(&mut out,&doc,entry,b"goal",&bad,b"goal",b"count-first receipt")?;
+    edit(&mut out,&doc,entry,b"depends_on",&extra,b"depends_on",b"count-first receipt")?;
+    edit(&mut out,&doc,entry,b"status",b"\"open\"",b"status",b"changed")?;
+    edit(&mut out,&doc,entry,b"axioms",&extra,b"axioms",b"changed")
+}
+
+fn carry(out: &mut Vec<u8>, doc: &[u8], first: usize, payment: bool) -> Option<()> uses alloc {
+    let summary = field(&doc,0,b"summary");
+    let sources = field(&doc,0,b"sources");
+    let tools = field(&doc,0,b"toolchain");
+    let second = item(&doc,field(&doc,0,b"obligations"),1);
+    let id = string(&doc,field(&doc,first,b"id"))?;
+    let repeated = string(&doc,field(&doc,second,b"id"))?;
+    let duplicate = encode(&repeated)?;
+    let bad = b"\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"";
+    let extra = b"[\"extra\"]";
+    edit(&mut out,&doc,0,b"assumptions",&extra,b"assumption",b"assumptions")?;
+    edit(&mut out,&doc,0,b"partial",&extra,b"partial function",b"assumptions")?;
+    edit(&mut out,&doc,0,b"intrinsics",&extra,b"intrinsic",b"assumptions")?;
+    edit(&mut out,&doc,summary,b"open",b"1",b"open count",b"proof summary")?;
+    if payment {
+        edit(&mut out,&doc,summary,b"proved",b"1161",b"proved count",b"proof summary")?;
+    } else {
+        edit(&mut out,&doc,summary,b"proved",b"838",b"proved count",b"proof summary")?;
+    }
+    edit(&mut out,&doc,first,b"id",&duplicate,b"duplicate ID",b"unique goals")?;
+    // Carry compares every shared statement by ID. Payment also changes
+    // old statements and checks the sizes of the changed and shared sets.
+    if payment {
+        edit(&mut out,&doc,first,b"goal",&bad,b"goal",b"goal counts")?;
+        edit(&mut out,&doc,first,b"depends_on",&extra,b"dependency",b"goal counts")?;
+    } else {
+        edit(&mut out,&doc,first,b"goal",&bad,b"goal",&id)?;
+        edit(&mut out,&doc,first,b"depends_on",&extra,b"dependency",&id)?;
+    }
+    edit(&mut out,&doc,first,b"status",b"\"assumed\"",b"proof status",&id)?;
+    edit(&mut out,&doc,first,b"axioms",&extra,b"axiom",&id)?;
+    edit(&mut out,&doc,first,b"evidence",&bad,b"evidence",b"evidence inventory")?;
+    edit(&mut out,&doc,0,b"core",&bad,b"Core",b"Core changed")?;
+    edit(&mut out,&doc,sources,b"tree",&bad,b"tree",b"source inventory")?;
+    edit(&mut out,&doc,tools,b"build",&bad,b"build",b"release changed")?;
+    edit(&mut out,&doc,tools,b"saniwa_profile",b"\"saniwa/0.1\"",b"profile",b"release changed")
+}
+
+pub fn receipt(out: &mut Vec<u8>, family: &[u8], artifact: &[u8], original: &[u8]) -> Option<()> {
+    if original.len() == 0 { return None; }
+    let doc = sorted_utf8(&original)?;
+    let obligations = field(&doc,0,b"obligations");
+    let entry = item(&doc,obligations,0);
+    if entry >= doc.len() { return None; }
+    let core = concat(&artifact,b" ")?;
+    let receipt = concat(&original,b"\n")?;
+    if equal(&family,b"carry") || equal(&family,b"payment") {
+        record(&mut out,b"core",b"artifact bytes",b"artifact changed",&core)?;
+        record(&mut out,b"ofuda",b"noncanonical Ofuda",b"noncanonical",&receipt)?;
+        return carry(&mut out,&doc,entry,equal(&family,b"payment"));
+    }
+    if equal(&family,b"count") {
+        record(&mut out,b"core",b"Core",b"artifact changed",&core)?;
+        record(&mut out,b"ofuda",b"encoding",b"noncanonical",&receipt)?;
+    } else {
+        record(&mut out,b"core",b"Core bytes",b"artifact changed",&core)?;
+        record(&mut out,b"ofuda",b"Ofuda encoding",b"noncanonical",&receipt)?;
+    }
+    let bad = b"\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"";
+    if equal(&family,b"room") { return capacity_edit(&mut out,&doc,entry); }
+    if equal(&family,b"grouped") { return grouped(&mut out,&doc,entry,&bad); }
+    if equal(&family,b"count") { return count(&mut out,&doc,entry,&bad); }
+    None
+}
+
+pub fn reverse_payment(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = sorted_utf8(&raw)?;
+    let pos = field(&doc,0,b"obligations");
+    let changed = reverse(&doc,pos)?;
+    if equal(&doc,&changed) { return None; }
+    Some(changed)
+}
+
+pub fn rehash(raw: &[u8], name: &[u8], data: &[u8], sorted: bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = if sorted { sorted_ascii(&raw)? } else { compact_ascii(&raw)? };
+    let files = index(&doc,field(&doc,0,b"files"))?;
+    let pos = get(&files,&name)?;
+    let digest = hex(&data);
+    let quoted = encode(&digest)?;
+    let updated = replace_value(&doc,pos,&quoted)?;
+    let pretty = indented(&updated,2)?;
+    concat(&pretty,b"\n")
+}

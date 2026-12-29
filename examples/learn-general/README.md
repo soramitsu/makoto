@@ -31,6 +31,172 @@ The [expression ranking benchmark](../../docs/learn-ranking.md) compares
 `--induce --ranking learned` with size ordering and other wide-record
 learners. It also checks both generated versions of `contrast::preview`
 against the absolute difference contract.
+The [adaptive search benchmark](../../docs/learn-adaptive.md) checks
+guarded arithmetic, `xor_half` and rare exceptions on every byte pair.
+Pass `--previous PATH` to `adaptive.py` to compare an earlier adaptive
+compiler. Pass `--wide` to compare eight isolated exceptions in
+32-bit and 64-bit teachers with source guidance, blind sampling at two
+budgets, a synthetic list of candidate IDs and an unrelated list.
+The candidate list contains the eight relevant scalar IDs at each
+width among 56 distractors. The driver supplies no pairings or labels.
+Each published function is compiled and tested on 5,124 full-width pairs.
+Pass `--opaque` to test black-box probes on ten teachers with shifts,
+isolated pairs, thresholds and interior intervals. Both suites include
+`adaptive+feedback`. This mode gets runtime comparison orderings with
+each label and receives no input IDs or teacher source. Its teacher
+interface is stronger than the label-only `adaptive+opaque` baseline.
+The [wide-input comparison](../../docs/learn-adaptive.md#black-box-probes-for-opaque-teachers)
+includes 96 Rust panels and separates discovery from successful fitting.
+
+Use `adaptive.py --multiple` to compare 32 more teachers with three or
+four isolated exceptions each. This suite supplies no input values.
+With `--previous PATH`, the previous compiler must support `feedback`,
+`guided` and `opaque`. The [results and reproduction commands](../../docs/learn-adaptive.md#multiple-isolated-exceptions)
+include the matching Rust experiment.
+
+Run `adaptive.py --multiple --bit` to add `adaptive+bit` and a separate
+summary for the 24 teachers missed by label-only search. This mode requests
+one extra boolean on selected probes. It tells the learner whether an odd
+number of executed integer equality tests had the left operand below the
+right, counting up to 32 tests. No input values are supplied. Add
+`--controls` to include discovery, memory, representation and bit trees.
+`--wide` and `--opaque` also accept `--bit`. The [comparison](../../docs/learn-adaptive.md#one-bit-of-comparison-feedback)
+includes three alternative signals tested with the Rust driver.
+
+Use `adaptive.py --parity-case --controls` for the 32-bit teacher whose
+four exceptional pairs were hidden by cancellation. Add
+`--previous /path/to/434bd3ac/kamotsu` to compare the previous parity
+search. The [cancellation benchmark](../../docs/learn-adaptive.md#when-parity-changes-cancel)
+also covers 512 teachers using the Rust driver's `--fresh` option.
+
+Run `adaptive.py --cancellations --controls` for the 14 misses on
+the next two sets. Add `--previous /path/to/ec014a29/kamotsu` to
+reproduce the earlier failures. The [full comparison](../../docs/learn-adaptive.md#resolving-the-remaining-cancellations)
+also runs the Rust driver's `--paired` and `--held` suites on all
+64 and 1,024 teachers, respectively. No input values are supplied.
+
+Use `adaptive.py --close-pairs --controls` for the two later 64-bit
+misses and `adaptive.py --two --controls` to measure the cost of
+searching for an extra pair on 64 teachers with just two exceptions.
+Add `--previous /path/to/40e3dc12/kamotsu` to either run. The
+[comparison](../../docs/learn-adaptive.md#choosing-how-far-to-look-for-another-pair)
+includes the full Rust suites under `--stress` and `--stress-held`.
+
+Use `adaptive.py --tight --controls` for the two 32-bit misses on the
+next stress test. Compare `--two` with `--random-two` to measure cost on
+64 teachers with separated guards and 256 with independently placed
+guards. All three accept `--previous /path/to/84bde429/kamotsu`.
+The [benchmark](../../docs/learn-adaptive.md#staggered-probes-for-hidden-pairs)
+also covers the Rust driver's `--tight-stress` and `--tight-held` suites.
+
+Use `adaptive.py --three --controls` for two hidden pairs and one
+shared guard from the [next comparison](../../docs/learn-adaptive.md#shared-guards-and-flat-sweeps).
+Add `--previous /path/to/1ceebfc9/kamotsu` to replay those failures.
+The same comparison works with `--wide --bit` and `--opaque --bit`
+for measuring query cost. The Rust driver replays the two complete
+sets of 1,408 teachers with `--extra` and `--blind`.
+
+Use `adaptive.py --new-three --controls` to replay the next three
+misses. Add `--previous /path/to/0a28d13c/kamotsu` for the earlier
+parity search. The Rust `counterexamples` example accepts `--new-three`
+for the same teachers and `--follow` and `--holdout` for their original
+sets of 1,408 teachers each. Use `--extended` for the development cases
+and `--unseen` for the separate holdout, each with 1,408 teachers.
+The [benchmark](../../docs/learn-adaptive.md#staggered-retries-and-shorter-sweeps)
+compares query counts with fixed feedback and budgets.
+
+Use `adaptive.py --holdout-three --controls` for the three misses from
+`--unseen`. Add `--previous /path/to/02decfe1/kamotsu` to compare the
+previous search. The Rust example accepts `--holdout-three` for the
+same cases, `--validation` for an additional development set and
+`--reserve` for a separate holdout of 1,408 teachers. See the
+[query counts and coverage](../../docs/learn-adaptive.md#shorter-sweeps-and-alternating-cuts).
+
+Use `adaptive.py --shared-case --controls` for the 64-bit teacher at
+seed 38125. Add `--previous /path/to/42800e84/kamotsu` to compare
+with the previous search. The Rust example accepts `--shared-case`
+for the same teacher, `--reserve` for its original set,
+`--guard-holdout` for the development cases and `--guard-test` for
+1,408 independent teachers. See the
+[shared guard results](../../docs/learn-adaptive.md#finding-the-hidden-pair-at-seed-38125).
+
+Use `adaptive.py --guard-three --controls` for the three 32-bit
+teachers at seeds 40055, 41008 and 44085. Add
+`--previous /path/to/e834f261/kamotsu` for the earlier parity search.
+The Rust example accepts `--guard-three` for the same comparison
+cases and `--trio-holdout` for 1,408 new teachers. See the
+[parity benchmarks](../../docs/learn-adaptive.md#three-kinds-of-parity-cancellation).
+
+Run `adaptive.py --trio-six --controls` to replay the six misses
+from `--trio-holdout`. Add `--previous /path/to/574f1db6/kamotsu`
+for the previous parity search. The Rust example accepts
+`--trio-six` for the same teachers and `--six-holdout` for 1,408
+new teachers. See the [six replays and query costs](../../docs/learn-adaptive.md#six-missed-pairs-on-the-wide-holdout).
+
+Run `adaptive.py --six-three --controls` for seeds 48075, 49028 and
+50018. Add `--previous /path/to/db2ac048/kamotsu` to compare with
+the previous parity search. The Rust example also accepts
+`--six-three`, plus `--next-holdout` and `--next-validation` for
+two separate sets of 1,408 teachers. See
+[flat sweeps and a shared guard](../../docs/learn-adaptive.md#flat-sweeps-and-a-shared-guard).
+
+Run `adaptive.py --next-seven --controls` to replay the seven misses
+from those two sets. Add `--previous /path/to/f899bc6d/kamotsu` to
+compare parity versions. The Rust example accepts `--next-seven`
+for the replays and `--seven-holdout` and `--seven-validation` for
+two new sets of 1,408 teachers. See the
+[results and limitations](../../docs/learn-adaptive.md#seven-hidden-pairs).
+
+Run `adaptive.py --seven-eight --controls` for the eight misses from
+those sets. Add `--previous /path/to/76e4b7ee/kamotsu` to compare
+parity versions. The Rust example accepts `--seven-eight` for the
+same replays and `--eight-holdout` and `--eight-validation` for two
+more sets of 1,408 teachers. See the
+[eight parity replays](../../docs/learn-adaptive.md#eight-parity-replays).
+
+Run `adaptive.py --eight-one --controls` for the 32-bit shared guard
+at seed 65042. Add `--previous /path/to/b66fd234/kamotsu` to compare
+parity versions. The Rust example accepts `--eight-one` for the same
+replay and `--nine-holdout` and `--nine-validation` for two new sets
+of 1,408 teachers. See the
+[shared-guard results](../../docs/learn-adaptive.md#shared-guard-at-seed-65042).
+
+Run `adaptive.py --nine-six --controls` for the six missed pairs from
+those sets. Add `--previous /path/to/aa546156/kamotsu` for the previous
+parity search. The Rust example accepts `--nine-six` for the same
+replays and `--ten-holdout` and `--ten-validation` for two more sets
+of 1,408 teachers. See the
+[six pair results](../../docs/learn-adaptive.md#six-cancelling-pairs).
+
+Run `adaptive.py --ten-eight --controls` to replay the eight misses
+from those two sets. Add `--previous /path/to/b69e8a33/kamotsu` to
+compare parity sweeps. The Rust example supports `--ten-eight` and
+two new sets of 1,408 teachers each, `--eleven-holdout` and
+`--eleven-validation`. See the
+[wide and shared guard results](../../docs/learn-adaptive.md#eight-parity-misses-on-wide-and-shared-guards).
+
+Run `adaptive.py --eleven-five --controls` and
+`adaptive.py --twelve-five --controls` to replay two groups of five
+misses from build `b84408d7`. Add `--previous /path/to/b84408d7/kamotsu`
+for the matched comparison. The Rust driver accepts the same replay
+flags. It also supports `--twelve-holdout`, `--twelve-validation`,
+`--thirteen-holdout` and `--thirteen-validation`, each with 1,408
+teachers. See the
+[ten replays and held-out results](../../docs/learn-adaptive.md#ten-cancelling-pairs-and-four-outer-guards).
+
+Run `adaptive.py --thirteen-three --controls` for the three misses
+from those last two sets. Add `--previous /path/to/e7979053/kamotsu`
+to compare with the previous sweep. The Rust example accepts
+`--thirteen-three` and two new sets of 1,408 teachers each,
+`--fourteen-holdout` and `--fourteen-validation`. See the
+[results for deferred outer probes](../../docs/learn-adaptive.md#three-cancelling-pairs-and-deferred-outer-probes).
+
+Run `adaptive.py --fourteen-five --controls` to replay the five misses
+from those sets. Add `--previous /path/to/dab38c77/kamotsu` to compare
+with the previous parity sweep. The Rust example accepts
+`--fourteen-five`, `--fifteen-holdout` and `--fifteen-validation`.
+Use `--two` and `--random-two` for the 320 two-exception controls.
+See [adaptive interval subdivision](../../docs/learn-adaptive.md#adaptive-interval-subdivision).
 
 ## Fit the same calibration two ways
 
@@ -131,15 +297,15 @@ case for this fitter because every branch tests one coordinate.
 
 ## Run the exhaustive native benchmark
 
-With Python 3 and Clang on macOS or Linux, reuse the shell variables above.
+With jq and Clang on macOS or Linux, reuse the shell variables above.
 
 ```sh
-python3 -B examples/learn-general/benchmark.py \
+examples/learn-general/benchmark.sh \
   --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
   --report "$out/photometry.json"
 ```
 
-The [script](benchmark.py) fits all four previews with automatic selection
+The [script](benchmark.sh) fits all four previews with automatic selection
 in temporary packages. It checks that forcing an exact affine fit to contrast
 fails without publishing anything. It runs the package's native tests and
 compiles the emitted release C with [batch loops](bench.c) using Clang at
@@ -147,11 +313,11 @@ compiles the emitted release C with [batch loops](bench.c) using Clang at
 
 The benchmark shuffles all 65,536 channel pairs, then repeats that order 16
 times per batch. Each single-channel input occurs equally often. Independent
-Python formulas check every possible input and bound the preview error before
+Makoto formulas check every possible input and bound the preview error before
 timing. After each batch the harness compares all outputs with the expected
 reference or the validated preview values.
 
-The [paired timing helper](../learn/benchmark.py) discards four warmup pairs
+The [paired timing adapter](../learn/bench/batches.c) discards four warmup pairs
 and measures 40 pairs in balanced random order. Use `--trials 4` for a smoke
 test. The report includes each command's elapsed time, its fit report,
 the host, compiler, error statistics and raw native timings. Speedup is the

@@ -1,0 +1,491 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json::only_member;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+const GUARD: u8 = 0;
+const LET: u8 = 1;
+const FORALL: u8 = 2;
+const PATTERN: u8 = 3;
+const BAD_FIELD: u8 = 1;
+const BAD_WIDTH: u8 = 2;
+
+fn ty(d: &[u8], node: usize) -> usize {
+    field(&d,node,b"ty")
+}
+
+fn math(d: &[u8], node: usize) -> bool {
+    is_value(&d,ty(&d,node),b"\"MathInt\"")
+}
+
+fn prop(d: &[u8], node: usize) -> bool {
+    is_value(&d,ty(&d,node),b"\"Bool\"")
+}
+
+fn push(xs: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut xs,1);
+    if !room { return None; }
+    vec_push(&mut xs,value);
+    Some(())
+}
+
+fn label(prefix: &[u8], index: u64) -> Option<Vec<u8>> uses alloc {
+    let n = digits(index)?;
+    concat(&prefix,&n)
+}
+
+fn params(d: &[u8], fn_pos: usize) -> Option<Vec<Param>> uses alloc {
+    let slots = array_offsets(&d,field(&d,fn_pos,b"params"))?;
+    let locals = field(&d,fn_pos,b"locals");
+    let mut out: Vec<Param> = vec_new();
+    for i in 0usize..slots.len() {
+        if i >= slots.len() { return None; }
+        let n = unsigned(&d,slots[i])?;
+        for j in 0usize..out.len() {
+            if j >= out.len() || out[j].slot == n { return None; }
+        }
+        let kind = ty(&d,item(&d,locals,n as usize));
+        if kind >= d.len() { return None; }
+        let param = Param { slot:n, ty:kind, name:label(b"p",i as u64)? };
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,param);
+    }
+    Some(out)
+}
+
+fn root(d: &[u8], t: &Table, i: usize) -> Option<Projection> uses alloc {
+    if i >= t.functions.len() { return None; }
+    let at = t.functions[i];
+    let name = types::spec_name(&d,at)?;
+    let recursive = boolean(&d,field(&d,at,b"recursive"))?;
+    let parameters = params(&d,at)?;
+    let ret = field(&d,at,b"ret");
+    Some(Projection { name:name, index:i, recursive:recursive, params:parameters,
+        ret:ret, guard:vec_new(), rank:vec_new(), value:vec_new(), proposition_if:false,
+        paths:vec_new(), sites:vec_new(), failure:0 })
+}
+
+// Links are one-based offsets. Visiting one side of a branch appends
+// nodes, but a sibling resumes from the parent link and sees none of them.
+fn lookup(paths: &[Step], path: usize, id: u64) -> Option<usize> uses alloc {
+    let mut p = path;
+    while p > 0
+        decreases p
+    {
+        if p > paths.len() { return None; }
+        let i = p-1;
+        if paths[i].kind != GUARD && paths[i].id == id { return Some(i); }
+        if paths[i].parent >= p { return None; }
+        p = paths[i].parent;
+    }
+    None
+}
+
+fn step(w: &mut Projection, path: usize, kind: u8, id: u64, ty: usize, term: Vec<u8>) -> Option<usize> uses alloc {
+    if path > w.paths.len() { return None; }
+    if kind != GUARD {
+        match lookup(&w.paths,path,id) { Some(_) => { return None; }, None => {}, }
+    }
+    let room = vec_try_reserve(&mut w.paths,1);
+    if !room { return None; }
+    vec_push(&mut w.paths,Step { parent:path, kind:kind, id:id, ty:ty, term:term });
+    Some(w.paths.len())
+}
+
+fn variable(d: &[u8], n: u64, node: usize, local: bool, w: &Projection, path: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    if w.recursive && prop(&d,node) { return None; }
+    if local {
+        for i in 0usize..w.params.len() {
+            if i >= w.params.len() { return None; }
+            if w.params[i].slot == n && same(&d,ty(&d,node),w.params[i].ty) { return copy(&w.params[i].name); }
+        }
+        return None;
+    }
+    let slot = lookup(&w.paths,path,n)?;
+    if slot >= w.paths.len() || !same(&d,ty(&d,node),w.paths[slot].ty) { return None; }
+    label(b"v",n)
+}
+
+fn store_call(w: &mut Projection, path: usize, args: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let tuple = render_one(b"\xe2\x9f\xa8@0@\xe2\x9f\xa9",&args)?;
+    let value = render_one(b"(go @0@)",&tuple)?;
+    let room = vec_try_reserve(&mut w.sites,1);
+    if !room { return None; }
+    vec_push(&mut w.sites,Call { path:path, arguments:tuple });
+    Some(value)
+}
+
+fn stored(text: Vec<u8>, truth: bool) -> Option<Vec<u8>> uses alloc {
+    if truth { return render_one(b"(@0@ = true)",&text); }
+    Some(text)
+}
+
+fn read(d: &[u8], t: &Table, node: usize, path: usize, data: bool, body: bool, w: &mut Projection, fuel: usize)
+    -> Option<Vec<u8>> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let want = ty(&d,node);
+    let carrier = types::carrier(&d,&t,want,false)?;
+    let kind = only_member(&d,field(&d,node,b"kind"))?;
+    let op = string(&d,kind.key)?;
+    let p = kind.value;
+    let ordinary = !w.recursive;
+    let truth = prop(&d,node);
+    let local = equal(&op,b"Local");
+    let reference = local || equal(&op,b"Bound");
+    let is_field = equal(&op,b"Field");
+    if data && ordinary && truth && !reference && !is_field && !equal(&op,b"Bool") {
+        let value = read(&d,&t,node,path,false,body,&mut w,fuel-1)?;
+        return render_one(b"(Makoto.toBool @0@)",&value);
+    }
+    if reference {
+        let value = variable(&d,unsigned(&d,p)?,node,local,&w,path)?;
+        return stored(value,ordinary && truth && !data);
+    }
+    if equal(&op,b"Int") { return operators::literal(&d,want,p); }
+    if equal(&op,b"Bool") && truth {
+        let v = boolean(&d,p)?;
+        if ordinary && data {
+            if v { return copy(b"true"); }
+            return copy(b"false");
+        }
+        if v { return copy(b"True"); }
+        return copy(b"False");
+    }
+    if ordinary && equal(&op,b"IntMax") {
+        if !same(&d,field(&d,want,b"Int"),p) { return None; }
+        let word = string(&d,p)?;
+        let range = types::limits(&word)?;
+        let high = digits(range.high)?;
+        return render_one(b"(@0@ : Int)",&high);
+    }
+    if ordinary && equal(&op,b"Not") && truth && prop(&d,p) {
+        let v = read(&d,&t,p,path,false,body,&mut w,fuel-1)?;
+        return render_one(b"(\xc2\xac @0@)",&v);
+    }
+    if equal(&op,b"Lift") && math(&d,node) {
+        let k = types::split(&d,ty(&d,p))?;
+        if !equal(&k.tag,b"Int") { return None; }
+        let x = read(&d,&t,p,path,false,body,&mut w,fuel-1)?;
+        return Some(x);
+    }
+    let a = item(&d,p,0);
+    let b = item(&d,p,1);
+    let c = item(&d,p,2);
+    let n = count(&d,p)?;
+    if is_field && n == 2 {
+        let fields = types::fields(&d,&t,ty(&d,a))?;
+        let index = match unsigned(&d,b) { Some(i) => i as usize, None => { w.failure = BAD_FIELD; return None; }, };
+        if index >= fields.len() { w.failure = BAD_FIELD; return None; }
+        if !same(&d,want,fields[index].ty) { return None; }
+        let owner = read(&d,&t,a,path,ordinary,body,&mut w,fuel-1)?;
+        let value = render_two(b"(@0@.@1@)",&owner,&fields[index].name)?;
+        return stored(value,ordinary && truth && !data);
+    }
+    if equal(&op,b"Binary") && n == 3 {
+        let left = read(&d,&t,b,path,false,body,&mut w,fuel-1)?;
+        let mut route = path;
+        if !ordinary && body && (is_value(&d,a,b"\"And\"") || is_value(&d,a,b"\"Or\"")) {
+            let test = if is_value(&d,a,b"\"And\"") { copy(&left)? } else { render_one(b"\xc2\xac (@0@)",&left)? };
+            route = step(&mut w,path,GUARD,0,0,test)?;
+        }
+        let right = read(&d,&t,c,route,false,body,&mut w,fuel-1)?;
+        return operators::binary(&d,want,p,&left,&right,!ordinary,body);
+    }
+    if equal(&op,b"If") && n == 3 {
+        if !prop(&d,a) || !same(&d,ty(&d,b),want) || !same(&d,ty(&d,c),want) { return None; }
+        if ordinary && truth { w.proposition_if = true; }
+        let test = read(&d,&t,a,path,false,body,&mut w,fuel-1)?;
+        let yes = step(&mut w,path,GUARD,0,0,copy(&test)?)?;
+        let no = step(&mut w,path,GUARD,0,0,render_one(b"\xc2\xac (@0@)",&test)?)?;
+        let lhs = read(&d,&t,b,yes,false,body,&mut w,fuel-1)?;
+        let rhs = read(&d,&t,c,no,false,body,&mut w,fuel-1)?;
+        return render_three(b"(if @0@ then @1@ else @2@)",&test,&lhs,&rhs);
+    }
+    if equal(&op,b"Let") && n == 3 {
+        let id = unsigned(&d,field(&d,a,b"id"))?;
+        let bound = ty(&d,a);
+        if prop(&d,a) || !is_value(&d,field(&d,a,b"range"),b"null")
+            || !same(&d,bound,ty(&d,b)) || !same(&d,ty(&d,c),want) { return None; }
+        let name = label(b"v",id)?;
+        let typ = types::carrier(&d,&t,bound,false)?;
+        let rhs = read(&d,&t,b,path,false,body,&mut w,fuel-1)?;
+        let line = render_three(b"let @0@ : @1@ := @2@",&name,&typ,&rhs)?;
+        let inner = step(&mut w,path,LET,id,bound,copy(&line)?)?;
+        let value = read(&d,&t,c,inner,false,body,&mut w,fuel-1)?;
+        return render_two(b"(@0@; @1@)",&line,&value);
+    }
+    let universal = equal(&op,b"Forall");
+    if n == 2 && (universal || (ordinary && equal(&op,b"Exists"))) {
+        if !truth || !prop(&d,b) { return None; }
+        let bindings = array_offsets(&d,a)?;
+        if !ordinary && bindings.len() != 1 { return None; }
+        let mut route = path;
+        let mut guards: Vec<Vec<u8>> = vec_new();
+        let mut names: Vec<Vec<u8>> = vec_new();
+        for i in 0usize..bindings.len() {
+            if i >= bindings.len() { return None; }
+            let binder = bindings[i];
+            let id = unsigned(&d,field(&d,binder,b"id"))?;
+            let name = label(b"v",id)?;
+            let range = field(&d,binder,b"range");
+            let lo = item(&d,range,0);
+            let hi = item(&d,range,1);
+            if count(&d,range)? != 2 || !math(&d,binder) || !math(&d,lo) || !math(&d,hi) { return None; }
+            let lower = read(&d,&t,lo,route,false,body,&mut w,fuel-1)?;
+            let upper = read(&d,&t,hi,route,false,body,&mut w,fuel-1)?;
+            let cond = render_three(b"(@0@ \xe2\x89\xa4 @1@ \xe2\x88\xa7 @1@ < @2@)",&lower,&name,&upper)?;
+            let decl = render_one(b"(@0@ : Int)",&name)?;
+            route = step(&mut w,route,FORALL,id,ty(&d,binder),decl)?;
+            route = step(&mut w,route,GUARD,0,0,copy(&cond)?)?;
+            push(&mut names,name)?;
+            push(&mut guards,cond)?;
+        }
+        let mut value = read(&d,&t,b,route,false,body,&mut w,fuel-1)?;
+        for j in 0usize..names.len() {
+            if j >= names.len() { return None; }
+            let i = names.len()-1-j;
+            if i >= names.len() || i >= guards.len() { return None; }
+            if !ordinary {
+                value = render_three(b"(\xe2\x88\x80 @0@ : Int, if @1@ then @2@ else True)",&names[i],&guards[i],&value)?;
+            } else if universal {
+                value = render_three(b"(\xe2\x88\x80 @0@ : Int, @1@ \xe2\x86\x92 @2@)",&names[i],&guards[i],&value)?;
+            } else {
+                value = render_three(b"(\xe2\x88\x83 @0@ : Int, @1@ \xe2\x88\xa7 @2@)",&names[i],&guards[i],&value)?;
+            }
+        }
+        return Some(value);
+    }
+    if equal(&op,b"Array") || equal(&op,b"Repeat") {
+        let k = types::split(&d,want)?;
+        if !equal(&k.tag,b"Array") { return None; }
+        let elem = item(&d,k.value,0);
+        let size = unsigned(&d,item(&d,k.value,1))?;
+        if equal(&op,b"Repeat") {
+            if n != 2 || unsigned(&d,b)? != size || !same(&d,ty(&d,a),elem) { return None; }
+            let v = read(&d,&t,a,path,false,body,&mut w,fuel-1)?;
+            let amount = digits(size)?;
+            return render_two(b"(List.replicate @0@ @1@)",&amount,&v);
+        }
+        let entries = array_offsets(&d,p)?;
+        if entries.len() as u64 != size { return None; }
+        let mut out = writer();
+        for i in 0usize..entries.len() {
+            if i >= entries.len() || !same(&d,ty(&d,entries[i]),elem) { return None; }
+            let value = read(&d,&t,entries[i],path,false,body,&mut w,fuel-1)?;
+            if i > 0 { put(&mut out,b", "); }
+            put(&mut out,&value);
+        }
+        let values = finish(out)?;
+        return render_two(b"([@0@] : @1@)",&values,&carrier);
+    }
+    let view = equal(&op,b"View");
+    let length = equal(&op,b"SeqLen");
+    let get = equal(&op,b"SeqIndex");
+    let update = equal(&op,b"SeqUpdate");
+    if view || length || get || update || equal(&op,b"SeqSubrange") {
+        let seq = if view || length { p } else { a };
+        let k = types::split(&d,ty(&d,seq))?;
+        let array = equal(&k.tag,b"Array");
+        if !array && !equal(&k.tag,b"Seq") { return None; }
+        let elem = if array { item(&d,k.value,0) } else { k.value };
+        let xs = read(&d,&t,seq,path,false,body,&mut w,fuel-1)?;
+        if view {
+            if !array || !same(&d,field(&d,want,b"Seq"),elem) { return None; }
+            return Some(xs);
+        }
+        if length {
+            if !math(&d,node) { return None; }
+            return render_one(b"(Makoto.Seq.len @0@)",&xs);
+        }
+        if !math(&d,b) { return None; }
+        let at = read(&d,&t,b,path,false,body,&mut w,fuel-1)?;
+        if get {
+            if n != 2 || !same(&d,elem,want) { return None; }
+            return render_two(b"(Makoto.Seq.get @0@ @1@)",&xs,&at);
+        }
+        if n != 3 || !same(&d,want,ty(&d,seq)) { return None; }
+        let z = read(&d,&t,c,path,false,body,&mut w,fuel-1)?;
+        if update {
+            if !same(&d,ty(&d,c),elem) { return None; }
+            return render_three(b"(Makoto.Seq.update @0@ @1@ @2@)",&xs,&at,&z);
+        }
+        if array || !math(&d,c) { return None; }
+        return render_three(b"(Makoto.Seq.subrange @0@ @1@ @2@)",&xs,&at,&z);
+    }
+    if equal(&op,b"Struct") && n == 2 {
+        if !same(&d,field(&d,want,b"Struct"),a) { return None; }
+        let fields = types::fields(&d,&t,want)?;
+        let entries = array_offsets(&d,b)?;
+        if entries.len() != fields.len() { return None; }
+        let mut out = writer();
+        for i in 0usize..entries.len() {
+            if i >= entries.len() || i >= fields.len() || !same(&d,ty(&d,entries[i]),fields[i].ty) { return None; }
+            let value = read(&d,&t,entries[i],path,ordinary,body,&mut w,fuel-1)?;
+            if i > 0 { put(&mut out,b", "); }
+            put(&mut out,&fields[i].name);
+            put(&mut out,b" := ");
+            put(&mut out,&value);
+        }
+        let values = finish(out)?;
+        return render_two(b"({ @0@ } : @1@)",&values,&carrier);
+    }
+    if equal(&op,b"Machine") && n == 3 {
+        if !same(&d,field(&d,want,b"Int"),b) { w.failure = BAD_WIDTH; return None; }
+        let arity = count(&d,c)?;
+        if arity != 1 && arity != 2 { return None; }
+        let lhs = read(&d,&t,item(&d,c,0),path,false,body,&mut w,fuel-1)?;
+        let mut rhs: Vec<u8> = vec_new();
+        if arity == 2 { rhs = read(&d,&t,item(&d,c,1),path,false,body,&mut w,fuel-1)?; }
+        return operators::machine(&d,want,p,&lhs,&rhs,!ordinary);
+    }
+    if equal(&op,b"Call") && n == 2 {
+        let i = unsigned(&d,a)? as usize;
+        if i >= t.functions.len() { return None; }
+        let f = t.functions[i];
+        let self_call = i == w.index;
+        if !same(&d,field(&d,f,b"ret"),want) || (self_call && (ordinary || !body)) { return None; }
+        let actuals = array_offsets(&d,b)?;
+        let slots = array_offsets(&d,field(&d,f,b"params"))?;
+        let locals = field(&d,f,b"locals");
+        if actuals.len() != slots.len() { return None; }
+        let mut out = writer();
+        for j in 0usize..slots.len() {
+            if j >= slots.len() || j >= actuals.len() { return None; }
+            let slot = unsigned(&d,slots[j])? as usize;
+            if !same(&d,ty(&d,actuals[j]),ty(&d,item(&d,locals,slot))) { return None; }
+            let arg = read(&d,&t,actuals[j],path,ordinary,body,&mut w,fuel-1)?;
+            if j > 0 {
+                if self_call { put(&mut out,b","); } else { put(&mut out,b" "); }
+            }
+            put(&mut out,&arg);
+        }
+        let args = finish(out)?;
+        if self_call {
+            let value = store_call(&mut w,path,&args)?;
+            return Some(value);
+        }
+        let fn_name = types::spec_name(&d,f)?;
+        if ordinary && args.len() == 0 { return render_one(b"(MakotoPkg.@0@)",&fn_name); }
+        return render_two(b"(MakotoPkg.@0@ @1@)",&fn_name,&args);
+    }
+    if ordinary && n == 2 && equal(&op,b"Variant") {
+        if !same(&d,field(&d,want,b"Enum"),a) { return None; }
+        return types::variant(&d,&t,want,unsigned(&d,b)? as usize);
+    }
+    if ordinary && n == 2 && equal(&op,b"Match") {
+        let target = ty(&d,a);
+        let k = types::split(&d,target)?;
+        let scrutinee = read(&d,&t,a,path,true,body,&mut w,fuel-1)?;
+        let arms = array_offsets(&d,b)?;
+        let mut out = writer();
+        for i in 0usize..arms.len() {
+            if i >= arms.len() { return None; }
+            let pat = field(&d,arms[i],b"pattern");
+            let term = field(&d,arms[i],b"body");
+            if !same(&d,ty(&d,term),want) { return None; }
+            let mut route = path;
+            let mut alternative: Vec<u8> = vec_new();
+            if equal(&k.tag,b"Enum") {
+                if count(&d,pat)? != 1 { return None; }
+                let j = unsigned(&d,field(&d,pat,b"Variant"))? as usize;
+                alternative = types::variant(&d,&t,target,j)?;
+            } else if equal(&k.tag,b"Option") {
+                if is_value(&d,pat,b"\"None\"") {
+                    alternative = copy(b"none")?;
+                } else {
+                    if count(&d,pat)? != 1 { return None; }
+                    let binder = field(&d,pat,b"Some");
+                    if !same(&d,ty(&d,binder),k.value) || !is_value(&d,field(&d,binder,b"range"),b"null") { return None; }
+                    let id = unsigned(&d,field(&d,binder,b"id"))?;
+                    let name = label(b"v",id)?;
+                    alternative = concat(b"some ",&name)?;
+                    route = step(&mut w,path,PATTERN,id,k.value,name)?;
+                }
+            } else { return None; }
+            let arm = read(&d,&t,term,route,false,body,&mut w,fuel-1)?;
+            let line = render_two(b"| @0@ => @1@",&alternative,&arm)?;
+            if i > 0 { put(&mut out,b" "); }
+            put(&mut out,&line);
+        }
+        let choices = finish(out)?;
+        return render_two(b"(match @0@ with @1@)",&scrutinee,&choices);
+    }
+    None
+}
+
+fn fill(d: &[u8], t: &Table, w: &mut Projection) -> Option<()> uses alloc {
+    if w.index >= t.functions.len() { return None; }
+    let entry = t.functions[w.index];
+    let decreases_at = array_offsets(&d,field(&d,entry,b"decreases"))?;
+    if w.recursive {
+        if decreases_at.len() != 1 || !math(&d,decreases_at[0]) { return None; }
+        let measure_at = decreases_at[0];
+        let mut implicit: Vec<Vec<u8>> = vec_new();
+        for i in 0usize..w.params.len() {
+            if i >= w.params.len() { return None; }
+            let wf = types::domain(&d,&t,w.params[i].ty,&w.params[i].name)?;
+            push(&mut implicit,wf)?;
+        }
+        let required = array_offsets(&d,field(&d,entry,b"requires"))?;
+        let mut explicit: Vec<Vec<u8>> = vec_new();
+        for i in 0usize..required.len() {
+            if i >= required.len() { return None; }
+            let claim = field(&d,required[i],b"prop");
+            if !prop(&d,claim) { return None; }
+            let clause = read(&d,&t,claim,0,false,false,&mut w,1026)?;
+            push(&mut explicit,clause)?;
+        }
+        let terms = [types::conjunction(&implicit)?,types::conjunction(&explicit)?];
+        let guard = types::conjunction(&terms)?;
+        w.guard = if guard.len() == 0 { copy(b"True")? } else { guard };
+        let measure = read(&d,&t,measure_at,0,false,false,&mut w,1026)?;
+        w.rank = render_one(b"(@0@ + (1 : Int)).toNat",&measure)?;
+    } else if decreases_at.len() != 0 { return None; }
+    let expr = field(&d,entry,b"body");
+    if !same(&d,ty(&d,expr),w.ret) { return None; }
+    // A Boolean in a data context may require one extra visit to
+    // reconstruct its propositional expression before Makoto.toBool.
+    let value = read(&d,&t,expr,0,false,true,&mut w,1026)?;
+    w.value = value;
+    Some(())
+}
+
+pub fn project(d: &[u8], t: &Table, i: usize) -> Option<Projection> {
+    if i >= t.functions.len() { return None; }
+    let mut w = root(&d,&t,i)?;
+    fill(&d,&t,&mut w)?;
+    if w.index != i { return None; }
+    Some(w)
+}
+
+fn test_refusal(d: &[u8], t: &Table, i: usize, width: bool) -> Option<bool> uses alloc {
+    let mut w = root(&d,&t,i)?;
+    let outcome = fill(&d,&t,&mut w);
+    let expected = if width { BAD_WIDTH } else { BAD_FIELD };
+    match outcome { Some(_) => Some(false), None => Some(w.failure == expected), }
+}
+
+pub fn rejects(d: &[u8], t: &Table, i: usize, width: bool) -> bool {
+    if i >= t.functions.len() { return false; }
+    match test_refusal(&d,&t,i,width) { Some(v) => v, None => false, }
+}

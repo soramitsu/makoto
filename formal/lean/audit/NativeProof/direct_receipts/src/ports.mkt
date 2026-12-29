@@ -1,0 +1,269 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::repeat;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn node(d: &[u8], p: usize, before: usize) -> Option<Node> uses alloc {
+    let xs = array_offsets(&d,p)?;
+    if xs.len() < 2 || xs.len() > 3 { return None; }
+    let op = string(&d,xs[0])?;
+    if equal(&op,b"atom") && xs.len() == 2 {
+        return Some(Node { op:op, left:0, right:0, row:xs[1], value:false });
+    }
+    if equal(&op,b"constant") && xs.len() == 2 {
+        return Some(Node { op:op, left:0, right:0, row:0, value:boolean(&d,xs[1])? });
+    }
+    let a = unsigned(&d,xs[1])? as usize;
+    if a >= before { return None; }
+    if equal(&op,b"not") && xs.len() == 2 {
+        return Some(Node { op:op, left:a, right:0, row:0, value:false });
+    }
+    if xs.len() != 3 || !(equal(&op,b"and") || equal(&op,b"or") || equal(&op,b"iff")) { return None; }
+    let b = unsigned(&d,xs[2])? as usize;
+    if b >= before { return None; }
+    Some(Node { op:op, left:a, right:b, row:0, value:false })
+}
+
+pub fn read(d: &[u8], p: usize) -> Option<Graph> {
+    if p >= d.len() { return None; }
+    let positions = array_offsets(&d,field(&d,p,b"nodes"))?;
+    let origins = array_offsets(&d,field(&d,p,b"roots"))?;
+    let mut nodes: Vec<Node> = vec_new();
+    let mut roots: Vec<usize> = vec_new();
+    for i in 0usize..positions.len() {
+        if i >= positions.len() { return None; }
+        let item = node(&d,positions[i],i)?;
+        let ok = vec_try_reserve(&mut nodes,1);
+        if !ok { return None; }
+        vec_push(&mut nodes,item);
+    }
+    for i in 0usize..origins.len() {
+        if i >= origins.len() { return None; }
+        let pair = array_offsets(&d,origins[i])?;
+        if pair.len() != 2 { return None; }
+        let index = unsigned(&d,pair[0])? as usize;
+        if index >= nodes.len() || boolean(&d,pair[1])? != (i+1 < origins.len()) { return None; }
+        let ok = vec_try_reserve(&mut roots,1);
+        if !ok { return None; }
+        vec_push(&mut roots,index);
+    }
+    if roots.len() == 0 { return None; }
+    Some(Graph { nodes:nodes, roots:roots })
+}
+
+
+fn mark(facts: &mut Vec<Fact>, i: usize, value: bool, pos: usize) -> Option<()> {
+    if i >= facts.len() { return None; }
+    if value {
+        if pos < facts[i].positive { facts[i].positive = pos; }
+    } else {
+        if pos < facts[i].negative { facts[i].negative = pos; }
+    }
+    Some(())
+}
+
+// Trace the earliest source premise available for each signed node.
+// Only true conjunctions and false disjunctions expose both children.
+fn collect(g: &Graph, count: usize, denied: bool) -> Option<Vec<Fact>> uses alloc {
+    let mut facts: Vec<Fact> = vec_new();
+    for i in 0usize..g.nodes.len() {
+        let ok = vec_try_reserve(&mut facts,1);
+        if !ok { return None; }
+        vec_push(&mut facts,Fact { positive:count, negative:count });
+    }
+    for i in 0usize..count {
+        if i >= g.roots.len() { return None; }
+        mark(&mut facts,g.roots[i],!denied || i+1 < count,i)?;
+    }
+    for j in 0usize..g.nodes.len() {
+        let i = g.nodes.len()-1-j;
+        if i >= g.nodes.len() || i >= facts.len() { return None; }
+        let yes = facts[i].positive;
+        let no = facts[i].negative;
+
+        if equal(&g.nodes[i].op,b"not") {
+            mark(&mut facts,g.nodes[i].left,false,yes)?;
+            mark(&mut facts,g.nodes[i].left,true,no)?;
+        } else if equal(&g.nodes[i].op,b"and") || equal(&g.nodes[i].op,b"or") {
+            let both = equal(&g.nodes[i].op,b"and");
+            let pos = if both { yes } else { no };
+            mark(&mut facts,g.nodes[i].left,both,pos)?;
+            mark(&mut facts,g.nodes[i].right,both,pos)?;
+        }
+    }
+    Some(facts)
+}
+
+struct Cover { found: bool, bits: Vec<u8> }
+struct Pair { yes: Cover, no: Cover }
+
+fn clone_cover(c: &Cover) -> Option<Cover> uses alloc {
+    Some(Cover { found:c.found, bits:copy(&c.bits)? })
+}
+
+fn size(bits: &[u8]) -> Option<usize> {
+    let mut total = 0usize;
+    for i in 0usize..bits.len() {
+        if bits[i] != 0 {
+            if total == usize::MAX { return None; }
+            total += 1;
+        }
+    }
+    Some(total)
+}
+
+fn combine(a: &Cover, b: &Cover, both: bool) -> Option<Cover> uses alloc {
+    if !a.found { return if both { clone_cover(&a) } else { clone_cover(&b) }; }
+    if !b.found { return if both { clone_cover(&b) } else { clone_cover(&a) }; }
+    if !both {
+        if size(&a.bits)? <= size(&b.bits)? { return clone_cover(&a); }
+        return clone_cover(&b);
+    }
+    let mut bits = copy(&a.bits)?;
+    if bits.len() != b.bits.len() { return None; }
+    for i in 0usize..b.bits.len() {
+        if i >= bits.len() { return None; }
+        if b.bits[i] != 0 { bits[i] = 1; }
+    }
+    Some(Cover { found:true, bits:bits })
+}
+
+fn need(n: &Node, truth: bool, pos: usize, count: usize, prior: &[Pair]) -> Option<Cover> uses alloc {
+    if equal(&n.op,b"constant") && n.value == truth {
+        return Some(Cover { found:true, bits:repeat(0,count)? });
+    }
+    if pos < count {
+        let mut bits = repeat(0,count)?;
+        if pos >= bits.len() { return None; }
+        bits[pos] = 1;
+        return Some(Cover { found:true, bits:bits });
+    }
+    let a = n.left;
+    let b = n.right;
+    if equal(&n.op,b"not") {
+        if a >= prior.len() { return None; }
+        if truth { return clone_cover(&prior[a].no); }
+        return clone_cover(&prior[a].yes);
+    }
+    if equal(&n.op,b"and") || equal(&n.op,b"or") {
+        if a >= prior.len() || b >= prior.len() { return None; }
+        let both = equal(&n.op,b"and") == truth;
+        if truth { return combine(&prior[a].yes,&prior[b].yes,both); }
+        return combine(&prior[a].no,&prior[b].no,both);
+    }
+    Some(Cover { found:false, bits:vec_new() })
+}
+
+fn simple(g: &Graph, count: usize, claim: usize) -> Option<Cover> uses alloc {
+    let facts = collect(&g,count,false)?;
+    let mut prior: Vec<Pair> = vec_new();
+    for i in 0usize..g.nodes.len() {
+        if i >= g.nodes.len() || i >= facts.len() { return None; }
+        let yes = need(&g.nodes[i],true,facts[i].positive,count,&prior)?;
+        let no = need(&g.nodes[i],false,facts[i].negative,count,&prior)?;
+        let ok = vec_try_reserve(&mut prior,1);
+        if !ok { return None; }
+        vec_push(&mut prior,Pair { yes:yes, no:no });
+    }
+    if claim >= prior.len() { return None; }
+    clone_cover(&prior[claim].yes)
+}
+
+fn extend(out: &mut Vec<i64>, xs: &[i64]) -> Option<()> uses alloc {
+    for i in 0usize..xs.len() {
+        let ok = vec_try_reserve(&mut out,1);
+        if !ok { return None; }
+        vec_push(&mut out,xs[i]);
+    }
+    Some(())
+}
+
+fn variable(index: usize) -> Option<i64> {
+    if index >= i64::MAX as usize { return None; }
+    let v = index as i64;
+    if v < 0 || v >= i64::MAX { return None; }
+    Some(v+1)
+}
+
+// One variable per observed graph node. Atoms remain independent even
+// when their source rows have the same numerical coefficients.
+fn encode(nodes: &[Node]) -> Option<Vec<i64>> uses alloc {
+    let mut out: Vec<i64> = vec_new();
+    for j in 0usize..nodes.len() {
+
+        let i = variable(j)?;
+        if equal(&nodes[j].op,b"constant") {
+            if i <= 0 { return None; }
+            let c = if nodes[j].value { i } else { -i };
+            let lits = [c,0]; extend(&mut out,&lits)?;
+        } else if !equal(&nodes[j].op,b"atom") {
+            let a = variable(nodes[j].left)?;
+            let b = variable(nodes[j].right)?;
+            if i <= 0 || a <= 0 || b <= 0 { return None; }
+            if equal(&nodes[j].op,b"not") { let lits = [i,a,0,-i,-a,0]; extend(&mut out,&lits)?; }
+            else if equal(&nodes[j].op,b"and") { let lits = [-i,a,0,-i,b,0,i,-a,-b,0]; extend(&mut out,&lits)?; }
+            else if equal(&nodes[j].op,b"or") { let lits = [i,-a,0,i,-b,0,-i,a,b,0]; extend(&mut out,&lits)?; }
+            else if equal(&nodes[j].op,b"iff") { let lits = [-i,-a,b,0,-i,a,-b,0,i,a,b,0,i,-a,-b,0]; extend(&mut out,&lits)?; }
+            else { return None; }
+        }
+    }
+    Some(out)
+}
+
+fn impossible(g: &Graph, clauses: &[i64], mask: &[u8], deny: bool) -> Option<bool> uses alloc {
+    let mut cs: Vec<i64> = vec_new();
+    extend(&mut cs,&clauses)?;
+    for j in 0usize..mask.len() {
+        if j >= g.roots.len() { return None; }
+        if mask[j] != 0 {
+            let x = variable(g.roots[j])?;
+            let lits = [x,0]; extend(&mut cs,&lits)?;
+        }
+    }
+    if deny {
+        if mask.len() >= g.roots.len() { return None; }
+        let c = variable(g.roots[mask.len()])?;
+        if c <= 0 { return None; }
+        let lits = [-c,0]; extend(&mut cs,&lits)?;
+    }
+    let sat = std::cnf::satisfiable(g.nodes.len(),&cs,1000000)?;
+    Some(!sat)
+}
+
+// Greedily drop unneeded roots in source order. The result need not
+// be of minimum size. The proof generator uses the retained positions.
+fn minimize(g: &Graph, clauses: &[i64], count: usize) -> Option<Cover> uses alloc {
+    let mut mask = repeat(1,count)?;
+    if !impossible(&g,&clauses,&mask,true)? {
+        return Some(Cover { found:false, bits:vec_new() });
+    }
+    for j in 0usize..count {
+        if j >= mask.len() { return None; }
+        mask[j] = 0;
+        if !impossible(&g,&clauses,&mask,true)? {
+            if j >= mask.len() { return None; }
+            mask[j] = 1;
+        }
+    }
+    Some(Cover { found:true, bits:mask })
+}
+
+pub fn support(g: &Graph) -> Option<Ports> {
+    if g.roots.len() == 0 { return None; }
+    let count = g.roots.len()-1;
+    let direct = simple(&g,count,g.roots[count])?;
+    let clauses = encode(&g.nodes)?;
+    let chosen = if direct.found { direct } else { minimize(&g,&clauses,count)? };
+    if !chosen.found { return Some(Ports { selected:vec_new(), closes:false, inconsistent:false }); }
+    let inconsistent = impossible(&g,&clauses,&chosen.bits,false)?;
+    Some(Ports { selected:copy(&chosen.bits)?, closes:true, inconsistent:inconsistent })
+}
+
+pub fn origins(g: &Graph) -> Option<Vec<Fact>> {
+    if g.roots.len() == 0 { return None; }
+    collect(&g,g.roots.len(),true)
+}

@@ -42,16 +42,16 @@ In the default byte pool row `i` is `(i % 256, i / 256)` with integer division.
 
 ## Check all five functions
 
-The [script](benchmark.py) needs Python 3 and Clang on macOS or Linux.
+The [script](benchmark.sh) needs jq and Clang on macOS or Linux.
 It starts each fit from the original package, checks proof replay and
 compiles both functions. It compares their outputs against a separate
-Python formula over every byte pair. It also checks that a two-probe fit
+Makoto formula over every byte pair. It also checks that a two-probe fit
 of the diagonal fails without publishing a package.
 
 ```sh
-python3 -B examples/learn-geometry/benchmark.py --kamotsu "$tools/kamotsu" \
+examples/learn-geometry/benchmark.sh --kamotsu "$tools/kamotsu" \
   --makotoc "$tools/makotoc" --report "$out/checks.json"
-python3 -B examples/learn-geometry/benchmark.py --kamotsu "$tools/kamotsu" \
+examples/learn-geometry/benchmark.sh --kamotsu "$tools/kamotsu" \
   --makotoc "$tools/makotoc" --probes 19 --report "$out/checks19.json"
 cargo run --release --locked -p makoto-learn --example projected -- --prefixes
 cargo run --release --locked -p makoto-learn --example projected

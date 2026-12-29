@@ -9,17 +9,20 @@ and a matching release build of Kamotsu. Run on each native host with
 ```powershell
 $arch = "x86_64"
 & ./scripts/windows-crypto/setup.ps1 -Architecture $arch
-python -B formal/native/windows/chacha.py
+& ./formal/native/windows/provider_cases/run.ps1 -Architecture $arch
 python -B scripts/windows-crypto/check-crypto.py --architecture $arch --kamotsu target/release/kamotsu.exe
 ```
 
 On the Linux audit host, put the [pinned Lean](../../lean/lean-toolchain),
-`leanchecker` and a C11 compiler named `cc` on the tool path.
+`leanchecker`, `xxd` and a C11 compiler named `cc` on the tool path.
+Use Kamotsu built from this checkout.
 
 ```sh
-python3 -B -m unittest discover -s formal/native/windows -p chacha_tests.py
-python3 -B -m unittest discover -s formal/native/windows -p bls_scalar_tests.py
+KAMOTSU="$PWD/target/release/kamotsu" sh formal/native/windows/provider_cases/test.sh
 ```
+
+The [provider checks](provider_cases/README.md) also support an optional
+comparison with the local OpenSSL source archive on the audit host.
 
 ## Native checks
 
@@ -63,10 +66,10 @@ for every 16-word state against a row and column formulation of
 [RFC 8439 section 2.3](https://www.rfc-editor.org/rfc/rfc8439.html#section-2.3).
 Seven theorems cover modular addition, quarter round, schedule, loop,
 feed-forward, little-endian byte extraction and admitted AEAD lengths.
-The [source check](chacha.py) reads the pinned OpenSSL archive used by
+The [source check](provider_cases/src/source.mkt) reads the pinned OpenSSL source used by
 the Windows `no-asm` build. It checks the portable core digest, reconstructs
 the ordered assignments and word indices, checks the loop count, and rejects
-a mutation of each. It also pins the host adapter. The [tests](chacha_tests.py)
+a mutation of each. It also pins the host adapter. The [tests](provider_cases/test.sh)
 compare Lean to 24 independent stream blocks and to the host length checks
 compiled from the adapter over 233 input combinations. The native client
 compares those same blocks against `ChaCha20_ctr32` in the linked library.
@@ -75,10 +78,10 @@ compares those same blocks against `ChaCha20_ctr32` in the linked library.
 predicates return one precisely for a nonzero scalar strictly below the
 supplied modulus, and zero otherwise. Six theorems cover the two flag
 conventions, their equivalence, the zero and borrow tests, and each return
-value. The [PE check](bls_scalar.py) locates the reviewed relocation-free
+value. The [PE check](provider_cases/src/scalar.mkt) locates the reviewed relocation-free
 `check_mod_256` assembler routine and resolves a direct caller passing the
 BLS12-381 group order from read-only data. It permits the code and order
-to move. The [tests](bls_scalar_tests.py) reject changed or duplicated
+to move. The [tests](provider_cases/test.sh) reject changed or duplicated
 code, a missing branch, a changed order and an incorrect data address on
 both architectures.
 

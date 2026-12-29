@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 from random import Random
 import struct
+import sys
 
 import capstone as cs
 import unicorn as uc
@@ -33,6 +34,8 @@ else:
     import isa_crosscheck_symbolic as symbolic
     from isa_crosscheck_spec import Difference, Effects, check, const
 
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 # Unslid addresses and file offsets are bound by LinkedMachProof and the
 # qualification report. Read directly from a complete pinned file here.
@@ -176,34 +179,117 @@ class SingleStep:
                     memory_instructions=sum(bool(e.memory) for e in effects))
 
 
-# Execute altered words against the original effects. For the batch also
-# decode each altered word and ask for a symbolic difference witness.
-CONTROLS = {
-    # (region, word): (original, replacement, expected mismatch)
-    ("closure", 19): (0x94003630, 0x94003631, "pc"),
-    ("closure", 267): (0xa900266a, 0xa900266b, "data memory"),
-    ("adapter", 1): (0x54000082, 0x54000083, "pc"),
-    ("adapter", 10): (0xf940090a, 0xf9400d0a, "access trace"),
-    ("adapter", 74): (0x910283ff, 0x9102c3ff, "sp"),
-    ("batch", 24): (0x6db63bef, 0x6db6bbef, "access trace"),
-    ("batch", 85): (0xf8687a99, 0xf8686a99, "access trace"),
-    ("batch", 92): (0x350068d1, 0xb50068d1, "pc"),
-    ("batch", 93): (0xeb100331, 0xcb100331, "nzcv"),
-    ("batch", 166): (0xa9000c1e, 0xa9000c1f, "data memory"),
-    ("batch", 172): (0x4ddfc100, 0x4d40c100, "x8"),
-    ("batch", 174): (0x6e017800, 0x6e017000, "q0"),
-    ("batch", 179): (0x6f08a422, 0x2f08a422, "q2"),
-}
+# Use the same native changes for the emulator, symbolic steps and SLEIGH.
+def control_words():
+    from core_binding import run_checker
+
+    edits = json.loads(run_checker("reconciliation/isa_checks", ["changes"], []))
+    indexed = {(name, pc): (old, new, reason) for name, pc, old, new, reason in edits}
+    check(len(indexed) == len(edits) == 13, "missing instruction mutation")
+    return indexed
+
+
+class StepReader:
+    """Execute native requests against the actual independent readers."""
+
+    def __init__(self):
+        if __package__:
+            from . import isa_crosscheck_paths as paths
+        else:
+            import isa_crosscheck_paths as paths
+        self.paths = paths
+        self.gates = paths.Circuit()
+
+    def observe(self, command, *args):
+        from tempfile import TemporaryDirectory
+
+        if command == "run":
+            name, pc, word, tested = args
+            effect, = decode(struct.pack("<I", word), BASE + REGIONS[name][0] + 4*pc)
+            return SingleStep({name: bytes(4*pc) + struct.pack("<I", tested)}).run(effect, name)
+        if command == "symbolic":
+            pc, word, tested, head, scalar, vector, pointer = args
+            sym = symbolic
+            proof = sym.proof
+            before = (proof.invariant(head, proof.D, proof.I) if head else
+                      sym.cpu.CPU(proof.LENS, proof.S, proof.ROW, None, self.paths.FRAME))
+            before.x.update({j: sym.variable(j) for j in scalar})
+            before.v.update({j: sym.variable(f"vec{j}", 128) for j in vector})
+            if pointer:
+                before.x[8] = sym.cpu.Address("data", 0)
+            effect, = decode(struct.pack("<I", tested), self.paths.ENTRY + 4*pc)
+            sym.equivalent(before, pc, word, effect)
+            return
+        if command == "image":
+            with TemporaryDirectory() as folder:
+                path = Path(folder) / "measure"
+                path.write_bytes(b"\xff" * args[0])
+                return image(path)
+        if command == "decode":
+            return decode(bytes(args[0]), BASE)
+        if command == "unrecorded":
+            proof = symbolic.proof
+            state = symbolic.Step(proof.invariant(args[0], proof.D, proof.I))
+            prior = state.fork()
+            state.out[args[1]] = symbolic.variable("unrecorded")
+            return list(state.memory_state(prior))
+        if command == "extend":
+            return self.gates.word(z.SignExt(args[1], const(args[0], 8)))
+        if command == "shift":
+            return self.gates.word(const(args[0], 8) << args[1])
+        if command == "symbolic_shift":
+            return self.gates.word(const(1, 8) << z.BitVec("unknown_width", 8))
+        if command == "selector":
+            count, invert = args
+            kinds = [z.BitVec(f"byte_{i}", 8) for i in range(257)]
+            terms = [z.If(a == b, const(0), const(1)) for a, b in zip(kinds, kinds[1:])]
+            if invert:
+                terms[-1] = z.If(kinds[-2] == kinds[-1], const(1), const(0))
+            return self.paths.selector(z.Sum(*terms[:count]), kinds)
+        if command == "proof":
+            with TemporaryDirectory() as folder:
+                directory = Path(folder)
+                (directory / "problem.cnf").write_bytes(self.paths.Circuit().dimacs(z.BoolVal(False)))
+                (directory / "refutation.lrat").write_bytes(args[1].encode())
+                return self.paths.certify(z.BoolVal(args[0]), directory, None, 1)
+        raise ValueError("unknown step request")
+
+
+def exercise(suite):
+    """Keep expected answers in Makoto. Only observations cross back."""
+    from core_binding import encoded, run_checker
+
+    if suite == "steps":
+        reader = StepReader()
+    else:
+        from importlib import import_module
+        module = {"safety": "isa_safety", "architecture": "isa_layout",
+                  "external": "isa_sleigh", "relocated": "isa_relocated"}[suite]
+        adapter = import_module("." + module, __package__) if __package__ else import_module(module)
+        reader = adapter.Reader()
+    package = "reconciliation/isa_checks"
+    fixture = Path(__file__).resolve().parent / "isa_checks/summary.json"
+    inputs = [fixture.read_bytes()] if suite == "relocated" else []
+    observations = []
+    for row in json.loads(run_checker(package, ["requests", suite], inputs)):
+        try:
+            observations.append(reader.observe(*row))
+        except Difference as error:
+            observations.append("Difference: " + str(error))
+        except ValueError as error:
+            observations.append(str(error))
+    return run_checker(package, ["check", suite], [encoded(observations)]).decode()
 
 
 def controls(bodies, effects):
+    changes = control_words()
     bad = {name: bytearray(data) for name, data in bodies.items()}
-    for (name, idx), (old, new, _) in CONTROLS.items():
+    for (name, idx), (old, new, _) in changes.items():
         check(struct.unpack_from("<I", bad[name], idx*4) == (old,), "wrong mutation target")
         struct.pack_into("<I", bad[name], idx*4, new)
     broken = SingleStep({k: bytes(v) for k, v in bad.items()})
     failures = {}
-    for (name, idx), (_, _, reason) in CONTROLS.items():
+    for (name, idx), (_, _, reason) in changes.items():
         label = f"{name}[{idx}]"
         try:
             broken.run(effects[name][idx], label)
@@ -212,7 +298,7 @@ def controls(bodies, effects):
             failures[label] = str(error)
         else:
             raise ValueError("undetected change to " + label)
-    pending = {j for name, j in CONTROLS if name == "batch"}
+    pending = {j for name, j in changes if name == "batch"}
     counterexamples = []
     words = struct.unpack("<989I", bodies["batch"])
     for pc, state in symbolic.contexts(words):
@@ -258,7 +344,19 @@ def audit(path, mutations):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--image", type=Path)
+    suites = ("steps", "safety", "architecture", "external", "relocated")
+    mode.add_argument("--controls", choices=("all", *suites),
+                      help="run standalone checks on synthetic inputs with a current Kamotsu")
     parser.add_argument("--mutations", action="store_true")
     options = parser.parse_args()
-    print(json.dumps(audit(options.image, options.mutations), indent=2))
+    if options.controls:
+        if options.mutations:
+            parser.error("--mutations requires --image")
+        if options.controls == "all":
+            print(json.dumps([json.loads(exercise(suite)) for suite in suites]))
+        else:
+            print(exercise(options.controls))
+    else:
+        print(json.dumps(audit(options.image, options.mutations), indent=2))

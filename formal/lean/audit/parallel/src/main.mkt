@@ -1,0 +1,1610 @@
+// Native extraction of the C and Rust inputs used by the parallel-map proofs.
+// Unknown syntax, extra statements and unmatched controls fail closed.
+
+mod scan;
+use scan::begins;
+use scan::expect;
+use scan::unique;
+use scan::occurrences;
+use scan::digits;
+use scan::decimal;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::argument;
+use std::fs::read;
+use std::little_endian::load64;
+
+fn arg(index: usize) -> Option<Vec<u8>>
+    uses env, alloc
+{
+    let mut data = [0u8; 8192];
+    let n = os_arg(index, &mut data);
+    if n < 0 {
+        return None;
+    }
+    copy(&data[0..n as usize])
+}
+
+fn input(index: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let path = arg(index)?;
+    match read(&path, 16777216) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn copy(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut bytes: Vec<u8> = vec_new();
+    push(&mut bytes, &data)?;
+    Some(bytes)
+}
+
+fn push(out: &mut Vec<u8>, data: &[u8]) -> Option<()>
+    uses alloc
+{
+    let ok = append(&mut out, &data);
+    if ok { Some(()) } else { None }
+}
+
+fn number(out: &mut Vec<u8>, value: u64) -> Option<()>
+    uses alloc
+{
+    let ok = append_decimal(&mut out, value);
+    if ok { Some(()) } else { None }
+}
+
+fn change(code: &[u8], before: &[u8], after: &[u8], times: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    let mut n = 0usize;
+    while pos < code.len()
+        invariant n <= pos
+        decreases code.len() - pos
+    {
+        let i = find(&code, &before, pos);
+        if i >= code.len() {
+            break;
+        }
+        if i < pos || before.len() == 0 || before.len() > code.len() - i {
+            return None;
+        }
+        push(&mut out, &code[pos..i])?;
+        push(&mut out, &after)?;
+        pos = i + before.len();
+        n += 1;
+    }
+    if pos > code.len() || n == 0 || (times != 0 && n != times) {
+        return None;
+    }
+    push(&mut out, &code[pos..code.len()])?;
+    Some(out)
+}
+
+fn region(code: &[u8], start: &[u8], stop: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let i = unique(&code, &start)?;
+    let next = expect(&code, i, &start)?;
+    let j = find(&code, &stop, next);
+    let end = expect(&code, j, &stop)?;
+    if end > code.len() || i >= end {
+        return None;
+    }
+    copy(&code[i..end])
+}
+
+fn fail(message: &[u8]) -> Option<()>
+    uses io
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Whitespace is irrelevant to the dispatcher and emitter grammars.
+// C block comments and the Rust line comments are removed independently.
+fn compact(data: &[u8], rust: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let i = pos;
+        pos += 1;
+        if rust && begins(&data, i, b"//") {
+            let next = find(&data, b"\n", pos);
+            if next < pos {
+                return None;
+            }
+            pos = next;
+        } else if !rust && begins(&data, i, b"/*") {
+            if pos >= data.len() {
+                return None;
+            }
+            let next = find(&data, b"*/", pos + 1);
+            if next < pos || next >= data.len() || data.len() - next < 2 {
+                return None;
+            }
+            pos = next + 2;
+        } else if data[i] != 32 && (data[i] < 9 || data[i] > 13) {
+            push(&mut out, &data[i..pos])?;
+        }
+    }
+    Some(out)
+}
+
+// Holes in the two anchored grammars are single operators, identifiers or
+// decimal literals. No other change to the computation is admitted.
+fn token(data: &[u8], start: usize, kind: u8) -> Option<usize> {
+    if start >= data.len() {
+        return None;
+    }
+    let c = data[start];
+    if kind == 110 {
+        return digits(&data, start);
+    }
+    if kind == 114 {
+        let mut i = start;
+        while i < data.len() && (data[i] == 95 || (data[i] >= 48 && data[i] <= 57))
+            decreases data.len() - i
+        {
+            i += 1;
+        }
+        if i > start && i <= data.len() && data[i - 1] == 95 {
+            i -= 1;
+        }
+        if i <= start {
+            return None;
+        }
+        return Some(i);
+    }
+    if kind == 99 && (c == 60 || c == 62) {
+        let mut i = start + 1;
+        if i < data.len() && data[i] == 61 {
+            i += 1;
+        }
+        return Some(i);
+    }
+    if (kind == 97 || kind == 109) && (c == 42 || c == 47 || c == 37) {
+        return Some(start + 1);
+    }
+    if (kind == 97 || kind == 112) && (c == 43 || c == 45) {
+        return Some(start + 1);
+    }
+    if kind == 119 || kind == 115 {
+        if kind == 119 && c == 102 {
+            return expect(&data, start, b"first");
+        }
+        if kind == 115 && c == 48 {
+            return Some(start + 1);
+        }
+        return expect(&data, start, b"count");
+    }
+    None
+}
+
+fn captures(data: &[u8], start: usize, grammar: &[u8], exact: bool) -> Option<[usize; 34]> {
+    let mut spans = [0usize; 34];
+    let mut pos = start;
+    let mut i = 0usize;
+    let mut n = 0usize;
+    while i < grammar.len()
+        decreases grammar.len() - i
+    {
+        if grammar[i] == 64 {
+            if grammar.len() - i < 2 || n > 32 {
+                return None;
+            }
+            spans[n] = pos;
+            pos = token(&data, pos, grammar[i + 1])?;
+            spans[n + 1] = pos;
+            n += 2;
+            i += 2;
+        } else {
+            if pos >= data.len() || data[pos] != grammar[i] {
+                return None;
+            }
+            pos += 1;
+            i += 1;
+        }
+    }
+    if exact && pos != data.len() {
+        return None;
+    }
+    Some(spans)
+}
+
+fn field(data: &[u8], spans: &[usize], slot: usize) -> Option<()>
+    uses io
+{
+    if slot >= 17 || spans.len() != 34 {
+        return None;
+    }
+    let start = spans[2 * slot];
+    let end = spans[2 * slot + 1];
+    if start >= end || end > data.len() {
+        return None;
+    }
+    print_bytes(&data[start..end]);
+    Some(())
+}
+
+fn dispatcher(source: &[u8], emitter: &[u8], model: &[u8]) -> Option<()>
+    uses io, alloc
+{
+    let c = compact(&source, false)?;
+    let rust = compact(&emitter, true)?;
+    let shape = b"#include<string.h>#ifdefined(__APPLE__)#include<dispatch/dispatch.h>#endiftypedefvoid(*mk_range_fn)(void*,constvoid*,size_t,size_t,constuint64_t*);#ifdefined(__APPLE__)typedefstruct{void*out;constvoid*in;size_tcount,chunks;constuint64_t*args;mk_range_fnkernel;}mk_parallel_job;staticvoidmk_parallel_chunk(void*context,size_tchunk){constmk_parallel_job*job=context;size_tquotient=job->count@ajob->chunks;size_tremainder=job->count@ajob->chunks;size_tfirst=chunk@mquotient@p(chunk@cremainder?chunk:remainder);size_tcount=quotient@a(chunk@cremainder);job->kernel(job->out,job->in,@w,@w,job->args);}#endifstaticinlinevoidmk_parallel_apply(void*out,constvoid*in,size_tcount,size_tgrain,constuint64_t*args,mk_range_fnkernel){#ifdefined(__APPLE__)size_tchunks=count@agrain;if(chunks@c@n){if(chunks@c@n)chunks=@n;mk_parallel_jobjob={out,in,count,chunks,args,kernel};dispatch_apply_f(chunks,DISPATCH_APPLY_AUTO,&job,mk_parallel_chunk);return;}#else(void)grain;#endifkernel(out,in,@s,@s,args);}";
+    let worker = captures(&c, 0, &shape, true)?;
+    let i = unique(&rust, b"fngrain(&self)->Option<usize>")?;
+    let grain = captures(
+        &rust,
+        i,
+        b"fngrain(&self)->Option<usize>{letAction::Map(steps)=&self.actionelse{returnNone;};(steps.len()@c@n).then(||@r_usize.div_ceil(steps.len()).max(@r))}",
+        false,
+    )?;
+    unique(
+        &rust,
+        b"ifletSome(grain)=self.grain(){writeln!(output,\"mk_parallel_apply(out,in,count,{grain},args,{name}_chunk);\").unwrap();}",
+    )?;
+    let mut pos = 0usize;
+    while pos < model.len()
+        decreases model.len() - pos
+    {
+        let at = find(&model, b"@", pos);
+        if at < pos || at > model.len() {
+            return None;
+        }
+        print_bytes(&model[pos..at]);
+        if at == model.len() {
+            break;
+        }
+        if model.len() - at < 2 {
+            return None;
+        }
+        let key = model[at + 1];
+        if key >= 65 && key <= 81 {
+            field(&c, &worker, (key - 65) as usize)?;
+        } else if key >= 82 && key <= 85 {
+            field(&rust, &grain, (key - 82) as usize)?;
+        } else if key == 86 {
+            if begins(&c, worker[30], b"0") && begins(&c, worker[32], b"0") {
+                print_str("_");
+            }
+            print_str("count");
+        } else {
+            return None;
+        }
+        pos = at + 2;
+    }
+    Some(())
+}
+
+// Render a Lean theorem template, rejecting unbound variables.
+fn render(data: &[u8]) -> Option<()>
+    uses io, env, alloc
+{
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let at = find(&data, b"@", pos);
+        if at < pos || at > data.len() {
+            return None;
+        }
+        print_bytes(&data[pos..at]);
+        if at == data.len() {
+            break;
+        }
+        let end = find(&data, b"@", at + 1);
+        if end <= at || end >= data.len() {
+            return None;
+        }
+        let mut matched = false;
+        for index in 3usize..32 {
+            let item = arg(index)?;
+            let eq = find(&item, b"=", 0);
+            if eq >= item.len() {
+                return None;
+            }
+            if equal(&item[0..eq], &data[at + 1..end]) {
+                print_bytes(&item[eq + 1..item.len()]);
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return None;
+        }
+        pos = end + 1;
+    }
+    Some(())
+}
+
+fn probe(source: &[u8], modelcode: &[u8], pair: bool, runtime: bool) -> Option<()>
+    uses io, alloc
+{
+    let mut code = copy(&source)?;
+    let mut contract = copy(&modelcode)?;
+    if runtime {
+        code = change(&code, b"seed: u64)", b"seed: u64, shift: u32)\n    requires shift < 64", 1)?;
+        code = change(&code, b">> 30", b">> shift", 4)?;
+        contract = change(
+            &contract,
+            b") -> u64 {",
+            b", shift: u32) -> u64\n    requires shift < 64\n{",
+            2,
+        )?;
+        contract = change(&contract, b">> 30", b">> shift", 1)?;
+        contract = change(
+            &contract,
+            b"mix_round(mix_round(mix_round(mix_round(word ^ mask))))",
+            b"mix_round(mix_round(mix_round(mix_round(word ^ mask, shift), shift), shift), shift)",
+            1,
+        )?;
+    }
+    if pair {
+        code = change(&code, b"seed: u64", b"keys: &[u64]", 1)?;
+        code = change(&code, b"input[i] ^ seed", b"input[i] ^ keys[i]", 1)?;
+        code = change(
+            &code,
+            b"out.len() == input.len()",
+            b"out.len() == input.len() && out.len() == keys.len()",
+            2,
+        )?;
+    }
+    let mut claim = copy(b"out[k] == mix_word(input[k], ")?;
+    if pair {
+        push(&mut claim, b"keys[k]")?;
+    } else {
+        push(&mut claim, b"seed")?;
+    }
+    if runtime {
+        push(&mut claim, b", shift")?;
+    }
+    push(&mut claim, b")")?;
+    code = change(&code, b"\n{\n", b"\n    ensures forall |k in 0..out.len()| @claim@\n{\n", 1)?;
+    code = change(
+        &code,
+        b"        decreases out.len() - i",
+        b"        invariant forall |k in 0..i| @claim@\n        decreases out.len() - i",
+        1,
+    )?;
+    code = change(&code, b"@claim@", &claim, 2)?;
+    print_bytes(&contract);
+    println();
+    print_bytes(&code);
+    Some(())
+}
+
+fn format(pattern: &[u8], a: usize, b: usize, c: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..pattern.len() {
+        if pattern[i] == 64 {
+            number(&mut out, a as u64)?;
+        } else if pattern[i] == 35 {
+            number(&mut out, b as u64)?;
+        } else if pattern[i] == 36 {
+            number(&mut out, c as u64)?;
+        } else {
+            push(&mut out, &pattern[i..i + 1])?;
+        }
+    }
+    Some(out)
+}
+
+fn show(n: u64) -> Option<()>
+    uses io, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    number(&mut out, n)?;
+    print_bytes(&out);
+    Some(())
+}
+
+// Caller layout, shared by the map and scalar fallback proofs.
+fn cursor(runtime: bool) -> usize
+    ensures result == 3 || result == 4
+{
+    if runtime { 4 } else { 3 }
+}
+
+fn caller_id(code: &[u8], pair: bool, runtime: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut sig = copy(b"(mk_slice_uint64_t *v0, mk_slice_uint64_t *v1, ")?;
+    if pair {
+        push(&mut sig, b"mk_slice_uint64_t *v2")?;
+    } else {
+        push(&mut sig, b"uint64_t v2")?;
+    }
+    if runtime {
+        push(&mut sig, b", uint32_t v3")?;
+    }
+    push(&mut sig, b") {\n")?;
+    let end = unique(&code, &sig)?;
+    let after = expect(&code, end, &sig)?;
+    expect(&code, after, b"    mk_slice_uint64_t view0 = *v0;\n")?;
+    if end >= code.len() {
+        return None;
+    }
+    let mut pos = end;
+    while pos > 0 && code[pos - 1] >= 48 && code[pos - 1] <= 57
+        invariant pos <= code.len()
+        decreases pos
+    {
+        pos -= 1;
+    }
+    let prefix = b"\nstatic mk_unit mk_fn";
+    if pos >= end || pos < prefix.len() || pos < 5 || !begins(&code, pos - prefix.len(), &prefix) {
+        return None;
+    }
+    copy(&code[pos - 5..end])
+}
+
+fn call_line(name: &[u8], pair: bool, runtime: bool, checked: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let i = cursor(runtime);
+    let mut call = format(b"    if (v@ < (*v0).len && (*v0).len <= (*v1).len", i, 0, 0)?;
+    if pair {
+        push(&mut call, b" && (*v0).len <= (*v2).len")?;
+    }
+    if runtime && checked {
+        push(&mut call, b" && v3 < 64U")?;
+    }
+    push(&mut call, b" && ")?;
+    push(&mut call, &name)?;
+    let dst = format(b"(((*v0).data + v@), ", i, 0, 0)?;
+    push(&mut call, &dst)?;
+    let src = if pair {
+        format(b"(const uint64_t *[]){((*v1).data + v@), ((*v2).data + v@)}", i, 0, 0)?
+    } else {
+        format(b"((*v1).data + v@)", i, 0, 0)?
+    };
+    push(&mut call, &src)?;
+    let count = format(b", (*v0).len - v@, ", i, 0, 0)?;
+    push(&mut call, &count)?;
+    if pair {
+        if runtime {
+            push(&mut call, b"(const uint64_t[]){v3}")?;
+        } else {
+            push(&mut call, b"NULL")?;
+        }
+    } else if runtime {
+        push(&mut call, b"(const uint64_t[]){v2, v3}")?;
+    } else {
+        push(&mut call, b"(const uint64_t[]){v2}")?;
+    }
+    let end = format(b")) v@ = (*v0).len;\n", i, 0, 0)?;
+    push(&mut call, &end)?;
+    Some(call)
+}
+
+fn caller_setup(code: &[u8], call: &[u8], pair: bool, runtime: bool) -> Option<usize>
+    uses alloc, io
+{
+    caller_id(&code, pair, runtime)?;
+    let start = unique(&code, b") {\n    mk_slice_uint64_t view0 = *v0;")?;
+    let end = find(&code, b") {\n", start);
+    let mut i = expect(&code, end, b") {\n")?;
+    let slots = if pair { 3usize } else { 2usize };
+    for n in 0usize..slots {
+        let view = format(b"    mk_slice_uint64_t view@ = *v@;\n    v@ = &view@;\n", n, 0, 0)?;
+        i = expect(&code, i, &view)?;
+    }
+    let first = cursor(runtime);
+    for n in 0usize..first {
+        let line = format(b"    (void)&v@;\n", n, 0, 0)?;
+        i = expect(&code, i, &line)?;
+    }
+    let mut declarations: Vec<u8> = vec_new();
+    let count = if pair { 42usize } else { 40usize };
+    for n in 0usize..count {
+        if n % 16 == 0 {
+            push(&mut declarations, b"    MK_UNUSED_LOCAL uint64_t ")?;
+        }
+        let id = first + n + (if n >= 2 { 1usize } else { 0usize });
+        push(&mut declarations, b"v")?;
+        number(&mut declarations, id as u64)?;
+        if n % 16 == 15 || n + 1 == count {
+            push(&mut declarations, b";\n")?;
+        } else {
+            push(&mut declarations, b", ")?;
+        }
+    }
+    let test = format(b"    MK_UNUSED_LOCAL uint8_t v@;\n", first + 2, 0, 0)?;
+    push(&mut declarations, &test)?;
+    if !begins(&code, i, &declarations)
+        || occurrences(&code, b"MK_UNUSED_LOCAL") != 6
+        || occurrences(
+            &code,
+            b"#if defined(__clang__) || defined(__GNUC__)\n#define MK_UNUSED_LOCAL __attribute__((unused))\n#else\n#define MK_UNUSED_LOCAL\n#endif\n",
+        )
+            != 1 {
+        eprint_bytes(b"unexpected scalar local type or setup\n");
+        return None;
+    }
+    i = expect(&code, i, &declarations)?;
+    let zero = format(b"    v@ = UINT64_C(0);\n", first, 0, 0)?;
+    i = expect(&code, i, &zero)?;
+    i = expect(&code, i, &call)?;
+    let header = format(
+        b"    for (;;) {\n        v# = (*v0).len;\n        v$ = ((uint64_t)(v@) < (uint64_t)(v#));\n        if (!(v$)) break;\n",
+        first,
+        first + 1,
+        first + 2,
+    )?;
+    expect(&code, i, &header)
+}
+
+fn wrapper_name(code: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let start = unique(&code, b"static inline int mk_bulk_map64_")?;
+    let begin = expect(&code, start, b"static inline int ")?;
+    let id = expect(&code, begin, b"mk_bulk_map64_")?;
+    let end = digits(&code, id)?;
+    if begin >= end || end > code.len() {
+        return None;
+    }
+    copy(&code[begin..end])
+}
+
+fn wrapper(code: &[u8], pair: bool, definition: &[u8]) -> Option<u64>
+    uses io, alloc
+{
+    let name = wrapper_name(&code)?;
+    let start = unique(&code, b"static inline int mk_bulk_map64_")?;
+    let mut i = expect(&code, start, b"static inline int ")?;
+    i = expect(&code, i, &name)?;
+    i = expect(&code, i, b"(uint64_t *out, const uint64_t *")?;
+    if pair {
+        i = expect(&code, i, b"const *")?;
+    }
+    i = expect(
+        &code,
+        i,
+        b"in, size_t count, const uint64_t *args) {\n    if (count > SIZE_MAX / sizeof(uint64_t)) return 0;\n    uintptr_t d = (uintptr_t)out;\n",
+    )?;
+    let mut slots = [0u8; 2];
+    while i < code.len() && begins(&code, i, b"    uintptr_t s")
+        decreases code.len() - i
+    {
+        let n = expect(&code, i, b"    uintptr_t s")?;
+        if n >= code.len() || code[n] < 48 || code[n] > 49 {
+            return None;
+        }
+        let k = (code[n] - 48) as usize;
+        if k >= 2 || (!pair && k != 0) || slots[k] != 0 {
+            return None;
+        }
+        let address = if pair {
+            format(b"    uintptr_t s@ = (uintptr_t)in[@];\n", k, 0, 0)?
+        } else {
+            format(b"    uintptr_t s@ = (uintptr_t)in;\n", k, 0, 0)?
+        };
+        let check = format(b"    if (d != s@ && (d > s@ ? d - s@ : s@ - d) < count", k, 0, 0)?;
+        let mut pos = expect(&code, i, &address)?;
+        pos = expect(&code, pos, &check)?;
+        slots[k] = 1;
+        if begins(&code, pos, b" * sizeof(uint64_t)") {
+            pos = expect(&code, pos, b" * sizeof(uint64_t)")?;
+            slots[k] = 2;
+        }
+        pos = expect(&code, pos, b") return 0;\n")?;
+        if pos <= i || pos > code.len() {
+            return None;
+        }
+        i = pos;
+    }
+    i = expect(&code, i, b"    mk_parallel_apply(out, in, count, ")?;
+    let end = digits(&code, i)?;
+    let grain = decimal(&code, i, end)?;
+    if grain == 0 {
+        return None;
+    }
+    i = expect(&code, end, b", args, ")?;
+    i = expect(&code, i, &name)?;
+    expect(&code, i, b"_chunk);\n    return 1;\n}")?;
+    if definition.len() > 0 {
+        print_str("def ");
+        print_bytes(&definition);
+        print_str(" (count d : BitVec 64) (source : Fin ");
+        print_int(if pair { 2 } else { 1 });
+        print_str(" → BitVec 64) : Prop :=\n  ¬ (count > BitVec.allOnes 64 / 8)");
+        for k in 0usize..2 {
+            if k == 0 || pair {
+                if slots[k] == 0 {
+                    print_str(" ∧ True");
+                } else {
+                    print_str(" ∧ ¬ (d ≠ ");
+                    let term = format(b"source @ ", k, 0, 0)?;
+                    print_bytes(&term);
+                    print_str("∧ ");
+                    let compare = format(
+                        b"(if d > source @ then d - source @ else source @ - d) < count",
+                        k,
+                        0,
+                        0,
+                    )?;
+                    print_bytes(&compare);
+                    if slots[k] == 2 {
+                        print_str(" * 8");
+                    }
+                    print_str(")");
+                }
+            }
+        }
+        println();
+    }
+    Some(grain)
+}
+
+fn chunk_prefix(name: &[u8], pair: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut header = copy(b"static void ")?;
+    push(&mut header, &name)?;
+    push(
+        &mut header,
+        b"_chunk(void *out, const void *in, size_t first, size_t count, const uint64_t *args) {\n    uint64_t *dst = (uint64_t *)out + first;\n",
+    )?;
+    if pair {
+        push(
+            &mut header,
+            b"    const uint64_t *src0 = ((const uint64_t *const *)in)[0] + first;\n    const uint64_t *src1 = ((const uint64_t *const *)in)[1] + first;\n",
+        )?;
+    } else {
+        push(&mut header, b"    const uint64_t *src0 = (const uint64_t *)in + first;\n")?;
+    }
+    Some(header)
+}
+
+fn inspect(code: &[u8], pair: bool, runtime: bool, checked: bool, source: &[u8]) -> Option<()>
+    uses io, alloc
+{
+    let name = wrapper_name(&code)?;
+    let call = call_line(&name, pair, runtime, checked)?;
+    let prefix = chunk_prefix(&name, pair)?;
+    if occurrences(&code, &call) != 1 || occurrences(&code, &prefix) != 1 {
+        return fail(b"changed slice base, bound or capture");
+    }
+    caller_setup(&code, &call, pair, runtime)?;
+    if occurrences(&code, &source) != 1 {
+        return fail(b"changed dispatcher");
+    }
+    let mut header = copy(&prefix)?;
+    push(&mut header, b"    (void)args;\n")?;
+    if !pair || runtime {
+        push(&mut header, b"    const uint64_t a0 = args[0];\n")?;
+    }
+    if !pair && runtime {
+        push(&mut header, b"    const uint64_t a1 = args[1];\n")?;
+    }
+    push(
+        &mut header,
+        b"    size_t i = 0;\n    if (mk_interleave64) for (; count - i >= 8; i += 8) {\n",
+    )?;
+    if occurrences(&code, &header) != 1
+        || occurrences(&code, b"    }\n    for (; i < count; ++i) {\n") != 1 {
+        return fail(b"changed callback loops");
+    }
+    let caller = caller_id(&code, pair, runtime)?;
+    let grain = wrapper(&code, pair, b"")?;
+    print_bytes(&name);
+    print_str(" ");
+    print_bytes(&caller);
+    print_str(" ");
+    show(grain)?;
+    println();
+    Some(())
+}
+
+fn helpers(code: &[u8], checked: bool) -> Option<()>
+    uses io
+{
+    if occurrences(
+        &code,
+        b"static inline uint64_t mk_i_mask(unsigned width) {\n    return UINT64_MAX >> ((64U - width) & 63U);\n}",
+    )
+        != 1 {
+        return fail(b"unrecognized integer helper mk_i_mask");
+    }
+    if occurrences(
+        &code,
+        b"static inline uint64_t mk_i_narrow(uint64_t x, unsigned width) {\n    return x & mk_i_mask(width);\n}",
+    )
+        != 1 {
+        return fail(b"unrecognized integer helper mk_i_narrow");
+    }
+    if occurrences(
+        &code,
+        b"static inline uint64_t mk_i_shr(uint64_t x, uint64_t k, unsigned width, int is_signed) {\n    k &= (width - 1U) & 63U;\n    if (!is_signed) return x >> k;\n    uint64_t mask = mk_i_mask(width);\n    uint64_t sign = (mask >> 1) + 1;\n    // x ^ sign biases the signed value by 2^(width-1), a multiple of 2^k.\n    // Subtracting the shifted bias recovers the floor quotient, modulo the word width.\n    return (((x ^ sign) >> k) - (sign >> k)) & mask;\n}",
+    )
+        != 1 {
+        return fail(b"unrecognized integer helper mk_i_shr");
+    }
+    if checked
+        && occurrences(
+            &code,
+            b"static inline int mk_i_add_fails(uint64_t a, uint64_t b, unsigned width, int is_signed) {\n    uint64_t result = mk_i_narrow(a + b, width);\n    uint64_t sign = UINT64_C(1) << ((width - 1U) & 63U);\n    if (is_signed) return ((a ^ result) & (b ^ result) & sign) != 0;\n    return result < a;\n}",
+        )
+            != 1 {
+        return fail(b"unrecognized integer helper mk_i_add_fails");
+    }
+    if occurrences(
+        &code,
+        b"static _Noreturn void mk_checked_fault(const char *message, size_t length, int status) {\n    (void)fwrite(message, 1, length, stderr);\n    exit(status);\n}",
+    )
+        != (if checked { 1usize } else { 0usize }) {
+        return fail(b"unexpected scalar fault helper");
+    }
+    unique(&code, b"typedef struct { uint64_t *data; uint64_t len; } mk_slice_uint64_t;")?;
+    Some(())
+}
+
+// Decode the C string as octal bytes. Match its dynamic source span,
+// checked site id, fault class, exit code and declared byte count.
+fn fault(code: &[u8], start: usize, site: usize, status: usize, observe: bool) -> Option<usize>
+    uses alloc, io
+{
+    let mut pos = expect(&code, start, b"            mk_checked_fault(\"")?;
+    let mut msg: Vec<u8> = vec_new();
+    while pos < code.len() && code[pos] == 92
+        decreases code.len() - pos
+    {
+        if code.len() - pos < 4 {
+            return None;
+        }
+        let mut n = 0usize;
+        for k in 1usize..4 {
+            let digit = code[pos + k];
+            if digit < 48 || digit > 55 || n > 31 {
+                return None;
+            }
+            n = n * 8 + ((digit - 48) as usize);
+        }
+        if n > 255 {
+            return None;
+        }
+        let byte = [n as u8];
+        push(&mut msg, &byte)?;
+        pos += 4;
+    }
+    let suffix = format(b"\", @, #);\n        }\n", msg.len(), status, 0)?;
+    if !begins(&code, pos, &suffix) {
+        eprint_bytes(b"wrong fault length or status\n");
+        return None;
+    }
+    let end = expect(&code, pos, &suffix)?;
+    let mut prefix = copy(b"main::mix#s")?;
+    number(&mut prefix, site as u64)?;
+    if status == 101 {
+        push(&mut prefix, b".bounds")?;
+    } else if status == 104 {
+        push(&mut prefix, b".shift")?;
+    } else {
+        push(&mut prefix, b".overflow")?;
+    }
+    push(&mut prefix, b".1 src/main.mkt:")?;
+    if !begins(&msg, 0, &prefix) {
+        eprint_bytes(b"wrong fault site or class\n");
+        return None;
+    }
+    let left = digits(&msg, prefix.len())?;
+    let a = decimal(&msg, prefix.len(), left)?;
+    let i = expect(&msg, left, b"..")?;
+    let right = digits(&msg, i)?;
+    let b = decimal(&msg, i, right)?;
+    if a == 0 || a >= b || right >= msg.len() || msg.len() - right != 1 || msg[right] != 10 {
+        return None;
+    }
+    if observe {
+        print_bytes(&msg);
+    }
+    Some(end)
+}
+
+fn subscript(
+    code: &[u8],
+    pos: usize,
+    fresh: usize,
+    first: usize,
+    slot: usize,
+    checked: bool,
+    observe: bool,
+) -> Option<usize>
+    uses io, alloc
+{
+    if fresh < first || fresh > 99 {
+        return None;
+    }
+    let mut i = pos;
+    if checked {
+        let test = format(b"        if (v@ >= (*v#).len) {\n", first, slot, 0)?;
+        i = expect(&code, i, &test)?;
+        i = fault(&code, i, fresh - first + 1, 101, observe)?;
+    }
+    let index = if checked {
+        format(b"        v@ = v#;\n", fresh, first, 0)?
+    } else {
+        format(
+            b"        v@ = ((v#) < (*v$).len ? (v#) : (v#) % ((*v$).len + ((*v$).len == 0)));\n",
+            fresh,
+            first,
+            slot,
+        )?
+    };
+    expect(&code, i, &index)
+}
+
+fn scalar_operand(
+    code: &[u8],
+    pos: usize,
+    pair: bool,
+    first: usize,
+    fresh: usize,
+    emit: bool,
+) -> Option<usize>
+    uses io, alloc
+{
+    if first > 4 {
+        return None;
+    }
+    if begins(&code, pos, b"UINT64_C(") {
+        let (end, n) = literal(&code, pos)?;
+        if emit {
+            show(n)?;
+        }
+        return Some(end);
+    }
+    let begin = expect(&code, pos, b"v")?;
+    let end = digits(&code, begin)?;
+    let n = decimal(&code, begin, end)?;
+    let initial = first + (if pair { 7usize } else { 5usize });
+    if n == (first + 4) as u64 {
+        if emit {
+            print_str("(xs 0)");
+        }
+    } else if pair && n == (first + 6) as u64 {
+        if emit {
+            print_str("(xs 1)");
+        }
+    } else if !pair && n == 2 {
+        if emit {
+            print_str("seed");
+        }
+    } else if n < initial as u64 || n >= fresh as u64 || n == (initial + 31) as u64 {
+        return None;
+    } else if emit {
+        print_str("v");
+        show(n)?;
+    }
+    Some(end)
+}
+
+fn scalar_op(
+    code: &[u8],
+    pos: usize,
+    first: usize,
+    fresh: usize,
+    pair: bool,
+    runtime: bool,
+    checked: bool,
+    monitor: usize,
+    shifts: usize,
+) -> Option<usize>
+    uses io, alloc
+{
+    if fresh < first || fresh > 99 {
+        return None;
+    }
+    let mut i = pos;
+    let mut tested: Vec<u8> = vec_new();
+    if checked && begins(&code, i, b"        if (((uint64_t)(") {
+        let left = expect(&code, i, b"        if (((uint64_t)(")?;
+        let right = find(&code, b") >= 64U)) {\n", left);
+        if left >= right || right >= code.len() {
+            return None;
+        }
+        push(&mut tested, &code[left..right])?;
+        i = expect(&code, right, b") >= 64U)) {\n")?;
+        i = fault(&code, i, fresh - first + 1, 104, monitor == 104 && shifts == 0)?;
+    }
+    let assignment = format(b"        v@ = ", fresh, 0, 0)?;
+    i = expect(&code, i, &assignment)?;
+    let shift = begins(&code, i, b"mk_i_shr(");
+    if checked && shift != (tested.len() > 0) {
+        eprint_bytes(b"missing scalar shift check\n");
+        return None;
+    }
+    let emit = monitor == 0;
+    if emit {
+        print_str("  let v");
+        show(fresh as u64)?;
+        print_str(" : Word := ");
+    }
+    if shift {
+        i = expect(&code, i, b"mk_i_shr(")?;
+        i = scalar_operand(&code, i, pair, first, fresh, emit)?;
+        i = expect(&code, i, b", ")?;
+        let start = i;
+        if emit {
+            print_str(" >>> (");
+        }
+        if runtime && begins(&code, i, b"v3,") {
+            i = expect(&code, i, b"v3")?;
+            if emit {
+                print_str("(shift.val &&& 63)");
+            }
+        } else {
+            let (end, n) = literal(&code, i)?;
+            if n >= 64 {
+                return None;
+            }
+            if emit {
+                show(n)?;
+            }
+            i = end;
+        }
+        if checked && (i > code.len() || i <= start || !equal(&tested, &code[start..i])) {
+            return None;
+        }
+        i = expect(&code, i, b", 64, 0);\n")?;
+        if emit {
+            print_str(" : Nat)");
+        }
+    } else {
+        i = expect(&code, i, b"mk_i_narrow((uint64_t)(")?;
+        i = scalar_operand(&code, i, pair, first, fresh, emit)?;
+        if begins(&code, i, b") ^ ") {
+            i = expect(&code, i, b") ^ ")?;
+            if emit {
+                print_str(" ^^^ ");
+            }
+        } else {
+            i = expect(&code, i, b") * ")?;
+            if emit {
+                print_str(" * ");
+            }
+        }
+        i = expect(&code, i, b"(uint64_t)(")?;
+        i = scalar_operand(&code, i, pair, first, fresh, emit)?;
+        i = expect(&code, i, b"), 64);\n")?;
+    }
+    if emit {
+        println();
+    }
+    Some(i)
+}
+
+fn scalar(code: &[u8], pair: bool, runtime: bool, checked: bool, monitor: usize) -> Option<()>
+    uses io, alloc
+{
+    helpers(&code, checked)?;
+    let name = wrapper_name(&code)?;
+    let call = call_line(&name, pair, runtime, checked)?;
+    let mut i = caller_setup(&code, &call, pair, runtime)?;
+    let first = cursor(runtime);
+    let mut fresh = first + 3;
+    let arity = if pair { 2usize } else { 1usize };
+    for n in 0usize..arity {
+        if fresh > 90 {
+            return None;
+        }
+        i = subscript(&code, i, fresh, first, n + 1, checked, n == 0 && monitor == 101)?;
+        let load = format(b"        v@ = (*v#).data[v$];\n", fresh + 1, n + 1, fresh)?;
+        i = expect(&code, i, &load)?;
+        fresh += 2;
+    }
+    let mut dst = 0usize;
+    let mut shifts = 0usize;
+    for step in 0usize..33 {
+        if fresh > 90 || shifts > 33 {
+            return None;
+        }
+        if step == 31 {
+            i = subscript(&code, i, fresh, first, 0, checked, false)?;
+            dst = fresh;
+            fresh += 1;
+        }
+        let guarded = begins(&code, i, b"        if (((uint64_t)(");
+        i = scalar_op(&code, i, first, fresh, pair, runtime, checked, monitor, shifts)?;
+        if guarded {
+            shifts += 1;
+        }
+        fresh += 1;
+    }
+    if fresh > 90 || fresh < first || shifts > 33 || arity > 2 {
+        return None;
+    }
+    let store = format(b"        (*v0).data[v@] = ", dst, 0, 0)?;
+    i = expect(&code, i, &store)?;
+    if !begins(&code, i, b"v") {
+        return None;
+    }
+    if monitor == 0 {
+        print_str("  ");
+    }
+    i = scalar_operand(&code, i, pair, first, fresh, monitor == 0)?;
+    if monitor == 0 {
+        println();
+    }
+    let save = format(b";\n        v@ = v#;\n", fresh, first, 0)?;
+    i = expect(&code, i, &save)?;
+    if checked {
+        let check = format(
+            b"        if (mk_i_add_fails(v@, UINT64_C(1), 64, 0)) {\n",
+            fresh,
+            0,
+            0,
+        )?;
+        i = expect(&code, i, &check)?;
+        i = fault(&code, i, fresh - first + 3, 102, false)?;
+    }
+    let inc = format(
+        b"        v@ = mk_i_narrow((uint64_t)(v#) + (uint64_t)(UINT64_C(1)), 64);\n        v$ = v@;\n    }\n    return (mk_unit){0};\n}",
+        fresh + 1,
+        fresh,
+        first,
+    )?;
+    expect(&code, i, &inc)?;
+    let expected = if checked { shifts + arity + 3 } else { 0usize };
+    if occurrences(&code, b"mk_checked_fault") != expected {
+        return None;
+    }
+    Some(())
+}
+
+// Read a complete group in statement order. Temporary names must be
+// distinct, and operands may refer only to earlier bindings or seed.
+fn identifier(line: &[u8], pos: usize) -> Option<usize> {
+    if pos >= line.len() || (line[pos] != 120 && line[pos] != 116) {
+        return None;
+    }
+    let n = digits(&line, pos + 1)?;
+    let j = expect(&line, n, b"_")?;
+    digits(&line, j)
+}
+
+fn literal(line: &[u8], i: usize) -> Option<(usize, u64)> {
+    let start = expect(&line, i, b"UINT64_C(")?;
+    let end = digits(&line, start)?;
+    let value = decimal(&line, start, end)?;
+    let after = expect(&line, end, b")")?;
+    Some((after, value))
+}
+
+fn known(names: &[u8], word: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < names.len()
+        decreases names.len() - i
+    {
+        let end = find(&names, b"\n", i);
+        if end < i || end >= names.len() {
+            return false;
+        }
+        if equal(&names[i..end], &word) {
+            return true;
+        }
+        i = end + 1;
+    }
+    false
+}
+
+fn operand(line: &[u8], start: usize, names: &[u8], pair: bool) -> Option<usize>
+    uses io, alloc
+{
+    if !pair && begins(&line, start, b"a0") {
+        print_str("seed");
+        return expect(&line, start, b"a0");
+    }
+    if begins(&line, start, b"UINT64_C(") {
+        let (end, n) = literal(&line, start)?;
+        show(n)?;
+        return Some(end);
+    }
+    let end = identifier(&line, start)?;
+    if end > line.len() || start >= end || !known(&names, &line[start..end]) {
+        return None;
+    }
+    print_bytes(&line[start..end]);
+    Some(end)
+}
+
+fn shift_count(line: &[u8], start: usize, pair: bool, runtime: bool) -> Option<usize>
+    uses io, alloc
+{
+    if runtime && begins(&line, start, b"(a") {
+        let n = if pair {
+            expect(&line, start, b"(a0 & ")?
+        } else {
+            expect(&line, start, b"(a1 & ")?
+        };
+        let end = digits(&line, n)?;
+        let mask = decimal(&line, n, end)?;
+        if mask >= 64 {
+            return None;
+        }
+        print_str("(shift.val &&& ");
+        show(mask)?;
+        print_str(")");
+        return expect(&line, end, b"U)");
+    }
+    let (end, n) = literal(&line, start)?;
+    if n >= 64 {
+        return None;
+    }
+    print_str("(");
+    show(n)?;
+    print_str(" : Nat)");
+    Some(end)
+}
+
+fn instruction(
+    line: &[u8],
+    start: usize,
+    names: &[u8],
+    pair: bool,
+    runtime: bool,
+    width: usize,
+) -> Option<()>
+    uses io, alloc
+{
+    if begins(&line, start, b"src") {
+        let i = expect(&line, start, b"src")?;
+        let slot = digits(&line, i)?;
+        let stream = decimal(&line, i, slot)?;
+        let j = expect(&line, slot, b"[i + ")?;
+        let bound = digits(&line, j)?;
+        let lane = decimal(&line, j, bound)?;
+        let end = expect(&line, bound, b"];")?;
+        if end != line.len() || stream > 1 || (stream == 1 && !pair) || lane >= width as u64 {
+            return None;
+        }
+        if stream == 0 {
+            print_str("input ");
+        } else {
+            print_str("keys ");
+        }
+        show(lane)?;
+        return Some(());
+    }
+    let a = expect(&line, start, b"(uint64_t)(")?;
+    let mut i = operand(&line, a, &names, pair)?;
+    if begins(&line, i, b" >> ") {
+        i = expect(&line, i, b" >> ")?;
+        print_str(" >>> ");
+        i = match shift_count(&line, i, pair, runtime) {
+            Some(x) => x,
+            None => {
+                return fail(b"shift outside the defined C word operations");
+            },
+        };
+    } else {
+        if begins(&line, i, b" ^ ") {
+            i = expect(&line, i, b" ^ ")?;
+            print_str(" ^^^ ");
+        } else {
+            i = expect(&line, i, b" * ")?;
+            print_str(" * ");
+        }
+        i = operand(&line, i, &names, pair)?;
+    }
+    let end = expect(&line, i, b");")?;
+    if end != line.len() {
+        return None;
+    }
+    Some(())
+}
+
+fn group(body: &[u8], pair: bool, runtime: bool, width: usize) -> Option<()>
+    uses io, alloc
+{
+    let bulk = b"    if (mk_interleave64) for (; count - i >= 8; i += 8) {\n";
+    let tail = b"    }\n    for (; i < count; ++i) {\n";
+    let start = unique(&body, &bulk)?;
+    let split = unique(&body, &tail)?;
+    let end = unique(&body, b"    }\n}")?;
+    if start >= split || split >= end || end > body.len() || body.len() - end != 7 {
+        return None;
+    }
+    let mut pos = if width == 8 {
+        expect(&body, start, &bulk)?
+    } else {
+        expect(&body, split, &tail)?
+    };
+    let limit = if width == 8 { split } else { end };
+    let mut names: Vec<u8> = vec_new();
+    let mut writes = 0usize;
+    print_str("def group");
+    show(width as u64)?;
+    print_str(" (input : Nat → Word) ");
+    if pair {
+        print_str("(keys : Nat → Word)");
+    } else {
+        print_str("(seed : Word)");
+    }
+    if runtime {
+        print_str(" (shift : Fin 64)");
+    }
+    print_str(" : List Word :=\n");
+    while pos < limit
+        decreases limit - pos
+    {
+        let next = find(&body, b"\n", pos);
+        if next >= limit || next < pos || next >= body.len() {
+            return None;
+        }
+        if begins(&body, pos, b"        dst[") {
+            if writes >= width {
+                return None;
+            }
+            let store = format(b"        dst[i + @] = (uint64_t)", writes, 0, 0)?;
+            let i = expect(&body, pos, &store)?;
+            let j = identifier(&body, i)?;
+            if j <= i
+                || j >= next
+                || next - j != 1
+                || body[j] != 59
+                || !known(&names, &body[i..j]) {
+                return None;
+            }
+            if writes == 0 {
+                print_str("  [");
+            } else {
+                print_str(", ");
+            }
+            print_bytes(&body[i..j]);
+            writes += 1;
+        } else {
+            if writes > 0 {
+                return None;
+            }
+            let i = expect(&body, pos, b"        uint64_t ")?;
+            let j = identifier(&body, i)?;
+            if j <= i || j >= next || known(&names, &body[i..j]) {
+                return None;
+            }
+            let rhs = expect(&body, j, b" = ")?;
+            if rhs >= next || (body[i] == 120) != begins(&body, rhs, b"src") {
+                return None;
+            }
+            print_str("  let ");
+            print_bytes(&body[i..j]);
+            print_str(" : Word := ");
+            instruction(&body[0..next], rhs, &names, pair, runtime, width)?;
+            println();
+            push(&mut names, &body[i..j])?;
+            push(&mut names, b"\n")?;
+        }
+        pos = next + 1;
+    }
+    if writes != width {
+        return None;
+    }
+    print_str("]\n");
+    Some(())
+}
+
+// The C harness supplies actual buffers only. Recompute the scalar oracle from
+// the seed, alias case, span, and shift, including untouched memory.
+
+// Scalar specification independent of the checked C spelling and lowering.
+
+fn initial(tag: usize, index: usize) -> u64 {
+    ((index as u64) +% 1) *% 0x9e3779b97f4a7c15 +% (tag as u64) *% 0x243f6a8885a308d3
+}
+
+fn mix(x: u64, key: u64, shift: u32) -> u64
+    requires shift < 64
+{
+    let mut v = x ^ key;
+    for n in 0usize..4 {
+        let a = (v ^ (v >> shift)) *% 0xbf58476d1ce4e5b9;
+        let b = (a ^ (a >> 27)) *% 0x94d049bb133111eb;
+        v = b ^ (b >> 31);
+    }
+    v
+}
+
+fn ref_word(src: u64, key: u64, pair: bool, shift: u32) -> u64
+    requires shift < 64
+{
+    mix(src, if pair { key } else { 0x243f6a8885a308d3 }, shift)
+}
+
+fn report(a: u64, b: u64) -> Option<()>
+    uses io, alloc
+{
+    show(a)?;
+    print_str(" ");
+    show(b)?;
+    println();
+    Some(())
+}
+
+fn check_span(
+    data: &[u8],
+    offset: usize,
+    pair: bool,
+    shift: u32,
+    first: usize,
+    count: usize,
+    alias: usize,
+    variant: usize,
+    interleave: bool,
+) -> Option<usize>
+    uses io, alloc
+{
+    if first > 24
+        || count > 24
+        || shift >= 64
+        || offset > data.len()
+        || data.len() - offset < 576
+        || offset > 16000000 {
+        return None;
+    }
+    for i in 0usize..72 {
+        let mut expected = initial(i / 24, i % 24);
+        if i >= first && i < first + count && i < 24 {
+            let src = initial(if alias == 1 { 0 } else { 1 }, i);
+            let key = initial(if alias == 2 { 0 } else { 2 }, i);
+            expected = ref_word(src, key, pair, shift);
+        }
+        let actual = load64(&data, offset + 8 * i);
+        let differs = (variant == 1 && i == 11)
+            || (variant == 2 && interleave && i == 10)
+            || (variant == 3 && i == 0);
+        if (differs || variant != 3 || i >= 24) && (expected != actual) != differs {
+            return None;
+        }
+        if differs && interleave {
+            report(expected, actual)?;
+        }
+    }
+    Some(offset + 576)
+}
+
+fn observe(data: &[u8], pair: bool, runtime: bool, grain: usize) -> Option<()>
+    uses io, alloc
+{
+    if grain == 0 || grain > 65536 {
+        return None;
+    }
+    let sizes = [0usize, 1, 7, 8, 9, 15, 16, 17];
+    let shifts = [0u32, 32, 63];
+    let mut pos = 0usize;
+    let shift = if runtime { 32u32 } else { 30u32 };
+    for bulk in 0usize..2 {
+        for span in 0usize..17 {
+            let first = if span == 16 { 24usize } else if span >= 8 { 3usize } else { 0usize };
+            let count = if span == 16 { 0usize } else { sizes[span % 8] };
+            for alias in 0usize..3 {
+                if alias == 2 && !pair {
+                    continue;
+                }
+                for k in 0usize..3 {
+                    if k > 0 && !runtime {
+                        continue;
+                    }
+                    let bits = if runtime { shifts[k] } else { 30u32 };
+                    pos = check_span(&data, pos, pair, bits, first, count, alias, 0, bulk == 1)?;
+                }
+            }
+        }
+        pos = check_span(&data, pos, pair, shift, 3, 9, 0, 1, bulk == 1)?;
+        pos = check_span(&data, pos, pair, shift, 3, 8, 1, 2, bulk == 1)?;
+        pos = check_span(&data, pos, pair, shift, 3, 9, 0, 3, bulk == 1)?;
+    }
+    pos = check_span(&data, pos, pair, shift, 0, 0, 0, 0, false)?;
+    if pos > 16000000 || pos > data.len() || data.len() - pos < 576 || shift >= 64 {
+        return None;
+    }
+    let mut sequential = initial(0, 0);
+    for i in 0usize..72 {
+        let mut expected = initial(i / 24, i % 24);
+        if i > 0 && i <= 8 {
+            let key = initial(2, i - 1);
+            sequential = ref_word(sequential, key, pair, shift);
+            expected = ref_word(initial(0, i - 1), key, pair, shift);
+            if i == 2 {
+                if expected == sequential {
+                    return None;
+                }
+                report(sequential, expected)?;
+            }
+        }
+        if load64(&data, pos + i * 8) != expected {
+            return None;
+        }
+    }
+    pos += 576;
+    let words = 4 * grain + 1;
+    if words > 300000 || data.len() != pos + 48 * words {
+        return None;
+    }
+    for variant in 0usize..2 {
+        for i in 0usize..words {
+            if i > 300000 || pos > 16100000 {
+                return None;
+            }
+            let begin = if variant == 1 { pos + 24 * words } else { pos };
+            if begin > 25000000 || words > 300000 {
+                return None;
+            }
+            let expected = ref_word(initial(1, i), initial(2, i), pair, shift);
+            let actual = load64(&data, begin + 8 * i);
+            let missing = variant == 1 && (i + 1 == grain || i == grain);
+            if (expected != actual) != missing || (missing && actual != initial(0, i)) {
+                return None;
+            }
+            if variant == 1 && i == grain {
+                report(expected, actual)?;
+            }
+            if load64(&data, begin + 8 * (words + i)) != initial(1, i)
+                || load64(&data, begin + 8 * (2 * words + i)) != initial(2, i) {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+// Recover the executed address, stride and tail choices from each C control.
+fn plan(body: &[u8]) -> Option<()>
+    uses io, alloc
+{
+    let start = unique(&body, b"    uint64_t *dst = (uint64_t *)out")?;
+    let addr = expect(&body, start, b"    uint64_t *dst = (uint64_t *)out")?;
+    print_str("⟨");
+    if begins(&body, addr, b" + first;\n") {
+        print_str("true, ");
+    } else {
+        expect(&body, addr, b";\n")?;
+        print_str("false, ");
+    }
+    if occurrences(&body, b"for (; ") != 2 {
+        return None;
+    }
+    let bulk = b"for (; count - i >= 8; i += ";
+    let i = unique(&body, &bulk)?;
+    let j = expect(&body, i, &bulk)?;
+    let end = digits(&body, j)?;
+    let stride = decimal(&body, j, end)?;
+    if stride == 0 {
+        return None;
+    }
+    expect(&body, end, b") {\n")?;
+    show(stride)?;
+    if occurrences(&body, b"for (; i < count; ++i) {\n") == 1 {
+        print_str(", fun n i => decide (i < n)⟩");
+    } else {
+        unique(&body, b"for (; count - i > 1; ++i) {\n")?;
+        print_str(", fun n i => decide (n - i > 1)⟩");
+    }
+    Some(())
+}
+
+// Require a single, complete runtime in each emission, even if a source
+// change is supplied consistently to both sides of a negative test.
+fn runtime_source(code: &[u8]) -> Option<()>
+    uses io
+{
+    let start = unique(
+        &code,
+        b"#include <string.h>\n#if defined(__APPLE__)\n#include <dispatch/dispatch.h>",
+    )?;
+    let last = unique(&code, b"static inline void mk_parallel_apply(")?;
+    let end = find(&code, b"\n}", last);
+    if start >= last || last >= end || end >= code.len() || code.len() - end < 2 {
+        return None;
+    }
+    print_bytes(&code[start..end + 2]);
+    Some(())
+}
+
+fn run() -> Option<()>
+    uses env, fs, alloc, io
+{
+    let op = arg(1)?;
+    let code = input(2)?;
+    if equal(&op, b"runtime") {
+        return runtime_source(&code);
+    }
+    if equal(&op, b"plan") {
+        return plan(&code);
+    }
+    if equal(&op, b"observe") {
+        let pair = argument(3, 2)?;
+        let shift = argument(4, 1)?;
+        let grain = argument(5, 65536)?;
+        return observe(&code, pair == 2, shift == 1, grain as usize);
+    }
+    if equal(&op, b"stores") {
+        let runtime = argument(3, 1)?;
+        let shift = if runtime == 1 { 32u32 } else { 30u32 };
+        let first = mix(3, 5, shift);
+        return report(first, mix(first, 5, shift));
+    }
+    if equal(&op, b"scalar") {
+        let pair = argument(3, 2)?;
+        let shift = argument(4, 1)?;
+        let checked = argument(5, 1)?;
+        let monitor = argument(6, 104)?;
+        return scalar(&code, pair == 2, shift == 1, checked == 1, monitor as usize);
+    }
+    if equal(&op, b"group") {
+        let pair = argument(3, 2)?;
+        let shift = argument(4, 1)?;
+        let width = argument(5, 8)?;
+        return group(&code, pair == 2, shift == 1, width as usize);
+    }
+    if equal(&op, b"inspect") {
+        let pair = argument(3, 2)?;
+        let shift = argument(4, 1)?;
+        let checked = argument(5, 1)?;
+        let source = input(6)?;
+        return inspect(&code, pair == 2, shift == 1, checked == 1, &source);
+    }
+    if equal(&op, b"guard") {
+        let pair = argument(3, 2)?;
+        let label = arg(4)?;
+        wrapper(&code, pair == 2, &label)?;
+        return Some(());
+    }
+    if equal(&op, b"render") {
+        return render(&code);
+    }
+    if equal(&op, b"probe") {
+        let modelcode = input(3)?;
+        let arity = argument(4, 2)?;
+        let shift = argument(5, 1)?;
+        return probe(&code, &modelcode, arity == 2, shift == 1);
+    }
+    if equal(&op, b"dispatch") {
+        let emitter = input(3)?;
+        let model = input(4)?;
+        return dispatcher(&code, &emitter, &model);
+    }
+    if equal(&op, b"replace") {
+        let times = argument(3, 10000)?;
+        let before = arg(4)?;
+        let after = arg(5)?;
+        let data = change(&code, &before, &after, times as usize)?;
+        print_bytes(&data);
+    } else if equal(&op, b"region") {
+        let start = arg(3)?;
+        let end = arg(4)?;
+        let data = region(&code, &start, &end)?;
+        print_bytes(&data);
+    } else {
+        return None;
+    }
+    Some(())
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    match run() {
+        Some(_) => 0,
+        None => {
+            eprint_bytes(b"parallel audit rejected input\n");
+            1
+        },
+    }
+}

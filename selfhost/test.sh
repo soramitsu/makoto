@@ -169,7 +169,11 @@ reject scope 'fn main() -> u8 { if true { let x: u8 = 1; } return x; }'
 reject unknown-call 'fn main() { missing(); }'
 reject missing-io 'fn main() { println(); }'
 reject unsupported-assume 'fn main() { assume false; }'
-reject missing-alloc 'fn main() { let mut v: Vec<u8> = vec_new(); }'
+compile empty-vector <<'MKT'
+fn main() { let mut v: Vec<u8> = vec_new(); }
+MKT
+run '' ''
+reject missing-alloc 'fn main() { let mut v: Vec<u8> = vec_new(); let ok = vec_try_reserve(&mut v, 1); }'
 reject hex-empty 'fn main() { let x: u64 = 0x; }'
 reject hex-digit 'fn main() { let x: u64 = 0xFG; }'
 reject hex-overflow 'fn main() { let x: u64 = 0x10000000000000000; }'

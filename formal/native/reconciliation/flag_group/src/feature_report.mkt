@@ -1,0 +1,68 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn hashes(doc: &[u8], pos: usize, count: usize) -> Option<Vec<u8>> uses alloc {
+    let entries = member_offsets(&doc,pos)?;
+    if entries.len() != count { return None; }
+    let mut map: Vec<u8> = vec_new();
+    for j in 0usize..entries.len() {
+        if j >= entries.len() { return None; }
+        let key = string(&doc,entries[j].key)?;
+        let raw = string(&doc,entries[j].value)?;
+        let hash = hex(&raw);
+        add(&mut map,&key,&hash,true)?;
+    }
+    object(&map)
+}
+
+fn parent(doc: &[u8]) -> Option<()> uses alloc {
+    let at = field(&doc,0,b"flags");
+    let names = encoded(&doc,field(&doc,at,b"definitions"))?;
+    let direct = encoded(&doc,field(&doc,0,b"definitions"))?;
+    let actual = std::json_order::sorted_ascii(&names)?;
+    let expected = std::json_order::sorted_ascii(&direct)?;
+    if !equal(&actual,&expected) { return None; }
+    let modules = hashes(&doc,field(&doc,0,b"flag_modules"),2)?;
+    let file = encoded(&doc,field(&doc,at,b"modules"))?;
+    let ids = std::json_order::sorted_ascii(&file)?;
+    if !equal(&ids,&modules) { return None; }
+    let model = string(&doc,field(&doc,0,b"model"))?;
+    let flags = string(&doc,field(&doc,at,b"model"))?;
+    let dimensions = string(&doc,field(&doc,0,b"dimension_model"))?;
+    if !equal(&flags,&model) || !equal(&dimensions,&flags) { return None; }
+    Some(())
+}
+
+pub fn report(doc: &[u8], inventory: &[u8], bodies: &[u8]) -> Option<Vec<u8>> {
+    parent(&doc)?;
+    if unsigned(&doc,field(&doc,0,b"conclusions"))? != 21 { return None; }
+    let modules = hashes(&doc,field(&doc,0,b"modules"),3)?;
+    let fragments = hashes(&bodies,0,181)?;
+    let controls = bank_edits::validate(&inventory,&bodies,true)?;
+    let mut entries: Vec<u8> = vec_new();
+    add_value(&mut entries,b"parent",&doc,field(&doc,0,b"parent"))?;
+    add_value(&mut entries,b"dimensions",&doc,field(&doc,0,b"dimensions"))?;
+    add_value(&mut entries,b"model",&doc,field(&doc,0,b"model"))?;
+    add_value(&mut entries,b"features",&inventory,item(&inventory,0,0))?;
+    add_value(&mut entries,b"initial",&inventory,item(&inventory,0,1))?;
+    add_value(&mut entries,b"wrappers",&inventory,item(&inventory,0,2))?;
+    add_value(&mut entries,b"logs",&doc,field(&doc,0,b"logs"))?;
+    add(&mut entries,b"controls",&controls,false)?;
+    add(&mut entries,b"conclusions",b"21",false)?;
+    add(&mut entries,b"fragments",&fragments,false)?;
+    add(&mut entries,b"modules",&modules,false)?;
+    let raw = object(&entries)?;
+    let pretty = std::json_text::indented(&raw,2)?;
+    let report = std::bytes::concat(&pretty,b"\n")?;
+    if report.len() < 3 { return None; }
+    Some(report)
+}

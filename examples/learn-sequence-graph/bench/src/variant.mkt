@@ -1,0 +1,131 @@
+use std::bytes::find;
+
+fn reservation(src: &[u8], target: &[u8], initialize: bool) -> bool
+    uses io
+{
+    let at = find(&src, &target, 0);
+    if at == src.len() { return false; }
+    let next = at + target.len();
+    let second = find(&src, &target, next);
+    if initialize {
+        if second != src.len() { return false; }
+        print_bytes(&src[0..next]);
+        print_str("    let initialized = vec_try_reserve(&mut out, 8);\n");
+        print_str("    if !initialized {\n        return vec_new();\n    }\n");
+        print_bytes(&src[next..src.len()]);
+    } else {
+        let joined = find(&src, b"pub fn joined(", 0);
+        if joined <= at || second <= joined || second == src.len() { return false; }
+        if find(&src, &target, second + target.len()) != src.len() { return false; }
+        print_bytes(&src[0..at]);
+        print_str("    let extra = vec_try_reserve(&mut out, 1);\n");
+        print_str("    if !extra {\n        return vec_new();\n    }\n");
+        print_bytes(&src[at..src.len()]);
+    }
+    true
+}
+
+// In both functions read x only inside the inner loop. Only the split
+// implementation makes a second traversal of the entire rectangle.
+fn perfect(split: bool)
+    uses io
+{
+    print_str("    let mut i: usize = 0;\n    while i < x.len()\n");
+    print_str("        invariant i <= x.len()\n        decreases x.len() - i\n    {\n");
+    print_str("        let mut j: usize = 0;\n        while j < y.len()\n");
+    print_str("            invariant j <= y.len()\n            decreases y.len() - j\n        {\n");
+    print_str("            a = a +% (x[i] ^ y[j]);\n");
+    if !split { print_str("            b = b ^ (x[i] +% y[j]);\n"); }
+    print_str("            j = j + 1;\n        }\n        i = i + 1;\n    }\n");
+    if split {
+        print_str("    let mut k: usize = 0;\n    while k < x.len()\n");
+        print_str("        invariant k <= x.len()\n        decreases x.len() - k\n    {\n");
+        print_str("        let mut l: usize = 0;\n        while l < y.len()\n");
+        print_str("            invariant l <= y.len()\n            decreases y.len() - l\n        {\n");
+        print_str("            b = b ^ (x[k] +% y[l]);\n");
+        print_str("            l = l + 1;\n        }\n        k = k + 1;\n    }\n");
+    }
+}
+
+fn flatten(src: &[u8]) -> bool
+    uses io
+{
+    let mut line = find(&src, b"        let mut i:", 0);
+    let stop = find(&src, b"        k = k + 1;", line);
+    if stop == src.len() || line >= stop { return false; }
+    print_str("    let v = if y.len() == 0 { 0u8 } else { y[0] };\n");
+    while line < stop
+        decreases stop - line
+    {
+        let next = find(&src, b"\n", line);
+        if next >= stop || next - line < 4 { return false; }
+        print_bytes(&src[line + 4..next + 1]);
+        line = next + 1;
+    }
+    true
+}
+
+fn loops(src: &[u8], flat: bool) -> bool
+    uses io
+{
+    let mut start = 0usize;
+    for i in 0usize..2
+        invariant start <= src.len()
+    {
+        let at = if flat { find(&src, b"    let mut k:", start) }
+            else { find(&src, b"    let mut i:", start) };
+        let after = find(&src, b"    let mut out:", at);
+        if at < start || at >= after || after == src.len() { return false; }
+        print_bytes(&src[start..at]);
+        if flat {
+            if !flatten(&src[at..after]) { return false; }
+        } else {
+            perfect(i == 0);
+        }
+        start = after;
+    }
+    print_bytes(&src[start..src.len()]);
+    true
+}
+
+fn examples(src: &[u8]) -> bool
+    uses io
+{
+    let before = b"([0, 255], [1, 4, 9]) admits [249, 6]";
+    let mut start = 0usize;
+    for i in 0usize..2
+        invariant start <= src.len()
+    {
+        let at = find(&src, &before, start);
+        if at == src.len() { return false; }
+        print_bytes(&src[start..at]);
+        print_str("([0, 255], [1, 4, 9]) admits [89, 166]");
+        start = at + before.len();
+    }
+    print_bytes(&src[start..src.len()]);
+    true
+}
+
+pub fn rewrite(edit: u8, src: &[u8]) -> bool {
+    if src.len() == 0 { return false; }
+    if edit == 0 {
+        return reservation(&src, b"    let mut out: Vec<[u8; 2]> = vec_new();\n", true);
+    }
+    if edit == 1 { return loops(&src, false); }
+    if edit == 2 {
+        // Isolate the allocation proof by comparing identical traversals.
+        let head = b"pub fn joined(";
+        let joined = find(&src, &head, 0);
+        if joined == src.len() { return false; }
+        print_str("pub fn split(");
+        print_bytes(&src[joined + head.len()..src.len()]);
+        println();
+        print_bytes(&src[joined..src.len()]);
+        return true;
+    }
+    if edit == 3 { return loops(&src, true); }
+    if edit == 4 { return examples(&src); }
+    if edit == 5 { return reservation(&src, b"    vec_push(&mut out, a);", false); }
+    if edit == 6 { return reservation(&src, b"    vec_push(&mut out, acc);", false); }
+    false
+}

@@ -1,0 +1,161 @@
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::find;
+use std::fs::read;
+use std::fs::write_new;
+use std::path::join;
+
+// Keep the duration example as the source of the teacher's pooling loop,
+// recurrence and allocation protocol. Only the stopping rule changes.
+fn load(root: &[u8], name: &[u8]) -> Result<Vec<u8>, i64>
+    uses fs, alloc
+{
+    let path = join(&root, &name)?;
+    read(&path, 1048576)
+}
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Result<(), i64>
+    uses fs, alloc
+{
+    let path = join(&root, &name)?;
+    write_new(&path, &data)
+}
+
+fn put(dst: &mut Vec<u8>, data: &[u8]) -> Result<(), i64>
+    uses alloc
+{
+    let ok = append(&mut dst, &data);
+    if !ok {
+        return Err(-12);
+    }
+    Ok(())
+}
+
+fn replace_once(data: &[u8], before: &[u8], after: &[u8]) -> Result<Vec<u8>, i64>
+    uses alloc
+{
+    let first = find(&data, &before, 0);
+    if first == data.len() {
+        return Err(-22);
+    }
+    let end = first + before.len();
+    if find(&data, &before, end) != data.len() {
+        return Err(-22);
+    }
+    let mut changed: Vec<u8> = vec_new();
+    put(&mut changed, &data[0..first])?;
+    put(&mut changed, &after)?;
+    put(&mut changed, &data[end..data.len()])?;
+    Ok(changed)
+}
+
+fn specification(original: &[u8]) -> Result<Vec<u8>, i64>
+    uses alloc
+{
+    // Drop the duration-specific documentation line.
+    let newline = find(&original, b"\n", 0);
+    if newline == original.len() {
+        return Err(-22);
+    }
+    let mut contract: Vec<u8> = vec_new();
+    put(&mut contract, &original[newline + 1..original.len()])?;
+    put(&mut contract, b"example incoming([7], [0], [0], 4) admits [];\n")?;
+    put(&mut contract, b"example incoming([8], [0], [0], 3) admits [8, 8, 8];\n")?;
+    put(&mut contract, b"example amounts([7], [0], [0], 4) admits [];\n")?;
+    put(&mut contract, b"example amounts([8], [0], [0], 3) admits [8, 8, 8];\n")?;
+    Ok(contract)
+}
+
+fn training() -> Result<Vec<u8>, i64>
+    uses alloc
+{
+    let mut rows: Vec<u8> = vec_new();
+    put(&mut rows, b"[")?;
+    let mut i = 0u64;
+    while i < 256
+        decreases 256 - i
+    {
+        if i > 0 {
+            put(&mut rows, b", ")?;
+        }
+        put(&mut rows, b"{\"nodes\": [")?;
+        let ok = append_decimal(&mut rows, i);
+        if !ok {
+            return Err(-12);
+        }
+        put(&mut rows, b"], \"edges\": [[0, 0]], \"steps\": 2}")?;
+        i += 1;
+    }
+    put(&mut rows, b"]\n")?;
+    Ok(rows)
+}
+
+fn generate(dest: &[u8], source: &[u8]) -> Result<(), i64>
+    uses fs, alloc
+{
+    let manifest = load(&source, b"Kamotsu.toml")?;
+    let package = replace_once(&manifest, b"graphduration", b"graphtable")?;
+    let flow = load(&source, b"src/flow.mkt")?;
+    let teacher = replace_once(
+        &flow,
+        b"if a == 0u8 { true } else { k >= (total as usize) + 257usize }",
+        b"((a *% 73u8) % 17u8) == 0u8",
+    )?;
+    let original = load(&source, b"src/flow.spec.mkt")?;
+    let contract = specification(&original)?;
+    let rows = training()?;
+    // Validate the source before creating anything, then require a fresh tree.
+    let src = join(&dest, b"src")?;
+    let made = os_mkdir(&dest, dest.len());
+    if made < 0 {
+        return Err(made);
+    }
+    let subdir = os_mkdir(&src, src.len());
+    if subdir < 0 {
+        return Err(subdir);
+    }
+    save(&dest, b"Kamotsu.toml", &package)?;
+    save(&src, b"flow.mkt", &teacher)?;
+    save(&src, b"flow.spec.mkt", &contract)?;
+    save(&dest, b"inputs.json", &rows)?;
+    save(
+        &dest,
+        b"domain.json",
+        b"{\"kind\": \"graph\", \"max_nodes\": 2, \"max_edges\": 1, \"values\": [0, 7, 10, 255], \"steps\": [0, 1, 3, 257]}\n",
+    )
+}
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut dest = [0u8; 4096];
+    let mut source = [0u8; 4096];
+    let mut extra = [0u8; 1];
+    let n = os_arg(1, &mut dest);
+    let m = os_arg(2, &mut source);
+    let more = os_arg(3, &mut extra);
+    if n <= 0 || (m <= 0 && m != -2) || more != -2 {
+        eprint_bytes(b"usage: graph_fixture NEW_DIRECTORY [GRAPH_DURATION_PACKAGE]\n");
+        return 2;
+    }
+    let run = if m == -2 {
+        generate(&dest[0..n as usize], b"examples/learn-function-graph")
+    } else {
+        generate(&dest[0..n as usize], &source[0..m as usize])
+    };
+    match run {
+        Ok(_) => 0,
+        Err(e) => {
+            if e == -17 {
+                eprint_bytes(b"graph_fixture: destination already exists\n");
+            } else if e == -22 {
+                eprint_bytes(b"graph_fixture: expected a unique duration rule and package name\n");
+            } else if e == -27 {
+                eprint_bytes(b"graph_fixture: source file exceeds 1 MiB\n");
+            } else {
+                eprint_bytes(b"graph_fixture: cannot read the source or create the package\n");
+            }
+            1
+        }
+    }
+}

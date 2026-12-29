@@ -1,0 +1,154 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::template::render_one;
+use std::template::render_three;
+
+// Preserve C assignment order, including reads following writes.
+// Slots 0..3 represent N, Z, C, V and 4 represents the unit constant.
+struct State {
+    names: Pool,
+    unit: Vec<bool>,
+    expressions: Pool,
+    current: Vec<usize>,
+}
+
+fn declare(s: &mut State, name: &[u8], unit: bool, value: &[u8]) -> Option<()> uses alloc {
+    let id = intern(&mut s.names,&name)?;
+    if id != s.unit.len() || id != s.current.len() { return None; }
+    let index = if value.len() == 0 { usize::MAX } else { intern(&mut s.expressions,&value)? };
+    let ok = vec_try_reserve(&mut s.unit,1);
+    if !ok { return None; }
+    vec_push(&mut s.unit,unit);
+    let room = vec_try_reserve(&mut s.current,1);
+    if !room { return None; }
+    vec_push(&mut s.current,index);
+    Some(())
+}
+
+fn initial() -> Option<State> uses alloc {
+    let mut s = State { names:pool(), unit:vec_new(), expressions:pool(), current:vec_new() };
+    declare(&mut s,b"zPSTATE.zN",false,b"n")?;
+    declare(&mut s,b"zPSTATE.zZ",false,b"z")?;
+    declare(&mut s,b"zPSTATE.zC",false,b"c")?;
+    declare(&mut s,b"zPSTATE.zV",false,b"v")?;
+    declare(&mut s,b"UNIT",true,b"()")?;
+    Some(s)
+}
+
+fn lit(doc: &[u8], at: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    string(&doc,item(&doc,at,i))
+}
+
+fn value(s: &State, doc: &[u8], at: usize, unit: bool, fuel: usize) -> Option<Vec<u8>>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let op = lit(&doc,at,0)?;
+    if equal(&op,b"var") {
+        let name = lit(&doc,at,1)?;
+        let id = locate(&s.names,&name)?;
+        if id >= s.current.len() || id >= s.unit.len() || s.unit[id] != unit ||
+           s.current[id] == usize::MAX { return None; }
+        return entry(&s.expressions,s.current[id]);
+    }
+    if unit { return None; }
+    if equal(&op,b"|") || equal(&op,b"&") {
+        let symbol = if equal(&op,b"|") { copy(b"|||")? } else { copy(b"&&&")? };
+        let a = value(&s,&doc,item(&doc,at,1),false,fuel-1)?;
+        let b = value(&s,&doc,item(&doc,at,2),false,fuel-1)?;
+        return render_three(b"(@0@ @1@ @2@)",&a,&symbol,&b);
+    }
+    if !equal(&op,b"call") { return None; }
+    let call = lit(&doc,at,1)?;
+    let args = array_offsets(&doc,item(&doc,at,2))?;
+    if args.len() != 1 { return None; }
+    if equal(&call,b"flagNot") {
+        let x = value(&s,&doc,args[0],false,fuel-1)?;
+        return render_one(b"((~~~@0@) &&& 1)",&x);
+    }
+    let arg = encoded(&doc,args[0])?;
+    if equal(&call,b"UINT64_C") && equal(&arg,b"[\"lit\",\"0b0\"]") {
+        return copy(b"(0 : BitVec 64)");
+    }
+    None
+}
+
+fn stores(doc: &[u8], code: &[usize], carry: bool) -> Option<Vec<u8>> uses alloc {
+    let n = code.len();
+    if n < 4 { return None; }
+    let first = lit(&doc,code[n-4],0)?;
+    let ret = lit(&doc,code[n-3],0)?;
+    let second = lit(&doc,code[n-2],0)?;
+    let failed = encoded(&doc,code[n-1])?;
+    if !equal(&first,b"label") || !equal(&ret,b"return") || !equal(&second,b"label") ||
+       !equal(&failed,b"[\"return\",[\"var\",\"UNIT\"]]") { return None; }
+    let mut s = initial()?;
+    let mut writes = 0usize;
+    for j in 0usize..(n-4) {
+        if j >= code.len() { return None; }
+        let at = code[j];
+        let op = lit(&doc,at,0)?;
+        let name = lit(&doc,at,1)?;
+        if equal(&op,b"declare") {
+            let ty = lit(&doc,at,2)?;
+            let unit = equal(&ty,b"unit");
+            if !unit && !equal(&ty,b"uint64_t") { return None; }
+            declare(&mut s,&name,unit,b"")?;
+            continue;
+        }
+        if !equal(&op,b"assign") { return None; }
+        let id = locate(&s.names,&name)?;
+        if id == 4 || id >= s.unit.len() || id >= s.current.len() { return None; }
+        let v = value(&s,&doc,item(&doc,at,2),s.unit[id],64)?;
+        if v.len() > 1048576 { return None; }
+        let idx = intern(&mut s.expressions,&v)?;
+        s.current[id] = idx;
+        if id < 4 {
+            if writes >= 4 || (carry && id != 2) || (!carry && writes != id) { return None; }
+            writes += 1;
+        }
+    }
+    if (carry && writes != 1) || (!carry && writes != 4) { return None; }
+    let value_out = value(&s,&doc,item(&doc,code[n-3],1),true,64)?;
+    if !equal(&value_out,b"()") { return None; }
+    let mut out = writer();
+    for i in 0usize..4usize {
+        if i >= s.current.len() { return None; }
+        let x = entry(&s.expressions,s.current[i])?;
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,&x);
+    }
+    finish(out)
+}
+
+pub fn project(i: usize, doc: &[u8]) -> Option<Vec<u8>> {
+    let x = layout::op(i)?;
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 5 { return None; }
+    let ty = string(&doc,fields[0])?;
+    let symbol = string(&doc,fields[1])?;
+    let params = array_offsets(&doc,fields[2])?;
+    let code = array_offsets(&doc,fields[3])?;
+    let last = string(&doc,fields[4])?;
+    let expected = std::bytes::concat(b"z",&x.handler)?;
+    if !equal(&ty,b"unit") || !equal(&symbol,&expected) || params.len() != 1 ||
+       !equal(&last,b"<end>") { return None; }
+    let kind = lit(&doc,params[0],0)?;
+    if !equal(&kind,b"unit") { return None; }
+    let text = stores(&doc,&code,i == 1)?;
+    if text.len() == 0 || i >= 3 { return None; }
+    Some(text)
+}

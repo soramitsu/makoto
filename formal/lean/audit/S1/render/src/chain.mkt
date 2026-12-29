@@ -1,0 +1,515 @@
+use terms::shared_rows;
+use terms::projection_row;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::digits;
+use std::signed_decimal::parse_integer;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+use std::json::member;
+use std::json_object::index;
+use std::json_object::Index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::sha256::hex;
+use std::template::render;
+
+fn text(doc: &[u8], object: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,object,&name))
+}
+
+fn arg(values: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut values,1);
+    if !ok { return None; }
+    vec_push(&mut values,value);
+    Some(())
+}
+
+fn code(out: &mut Writer, doc: &[u8], name: &[u8], values: &[Vec<u8>]) -> Option<()> uses alloc {
+    let src = text(&doc,field(&doc,0,b"templates"),&name)?;
+    let rendered = render(&src,&values)?;
+    put(&mut out,&rendered);
+    Some(())
+}
+
+fn present(table: &Pool, key: &[u8]) -> bool {
+    match locate(&table,&key) { Some(_) => true, None => false, }
+}
+
+fn names(doc: &[u8], pos: usize) -> Option<Pool> uses alloc {
+    let list = array_offsets(&doc,pos)?;
+    let mut table = pool();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let key = string(&doc,list[i])?;
+        let id = intern(&mut table,&key)?;
+        if id != i { return None; }
+    }
+    Some(table)
+}
+
+// The independent compiler outputs identify every original Core byte.
+// Do not infer the byte width from its integer representation.
+fn evidence(out: &mut Writer, doc: &[u8], pos: usize, family: &[u8], rows: &[u8])
+    -> Option<()> uses alloc
+{
+    let raw = text(&doc,pos,b"raw")?;
+    let tagged = concat(b"makoto.core.v1\0",&raw)?;
+    let digest = hex(&tagged);
+    let tag = concat(b"sha256:",&digest)?;
+    let id = text(&doc,field(&doc,pos,b"info"),b"core")?;
+    if !equal(&tag,&id) { return None; }
+    let mut bytes = writer();
+    hex_bytes(&mut bytes,&raw,true);
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,copy(&family)?)?;
+    arg(&mut args,text(&doc,pos,b"tree")?)?;
+    arg(&mut args,digits(raw.len() as u64)?)?;
+    arg(&mut args,finish(bytes)?)?;
+    arg(&mut args,text(&doc,pos,b"shape")?)?;
+    arg(&mut args,copy(&rows)?)?;
+    code(&mut out,&doc,b"Evidence",&args)
+}
+
+fn header(out: &mut Writer, doc: &[u8], family: &[u8], signed: bool) -> Option<()> uses alloc {
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,copy(&family)?)?;
+    if equal(&family,b"Blend") { arg(&mut args,copy(b"BlendActualRelease")?)?; }
+    else { arg(&mut args,concat(&family,b"Release")?)?; }
+    if signed { arg(&mut args,copy(b" true")?)?; } else { arg(&mut args,copy(b"")?)?; }
+    code(&mut out,&doc,b"Header",&args)
+}
+
+fn accept(out: &mut Writer, doc: &[u8], family: &[u8], case_name: &[u8])
+    -> Option<()> uses alloc
+{
+    let mut args: Vec<Vec<u8>> = vec_new();
+    let guarded = names(&doc,field(&doc,0,b"guarded"))?;
+    if present(&guarded,&case_name) {
+        if !equal(&family,b"Blend") { return None; }
+        return code(&mut out,&doc,b"Guarded",&args);
+    }
+    if equal(&family,b"Blend") { return code(&mut out,&doc,b"Blend",&args); }
+    arg(&mut args,copy(&family)?)?;
+    let mut claim = writer();
+    if equal(&family,b"Weighted") {
+        put(&mut claim,b"Weighted.sufficient_release source matched");
+    } else if equal(&family,b"SignedTree") {
+        put(&mut claim,b"(SignedTree.matches_finite source matched).mpr");
+    } else {
+        put(&mut claim,b"(");
+        put(&mut claim,&family);
+        put(&mut claim,b".matches_iff source matched).mpr");
+    }
+    let precondition = finish(claim)?;
+    arg(&mut args,precondition)?;
+    let mut proof_body = writer();
+    if equal(&family,b"Forest") || equal(&family,b"Grid") || equal(&family,b"Nest") {
+        put(&mut proof_body,b"((");
+        put(&mut proof_body,&family);
+        put(&mut proof_body,b".Shape.interval_iff program).mpr (by decide +kernel))");
+    } else { put(&mut proof_body,b"(by decide +kernel)"); }
+    arg(&mut args,finish(proof_body)?)?;
+    code(&mut out,&doc,b"Valid",&args)
+}
+
+fn push(out: &mut Vec<u64>, n: u64) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    if !ok { return None; }
+    vec_push(&mut out,n);
+    Some(())
+}
+
+fn collect(doc: &[u8], obj: &Index, sizes: &mut Vec<u64>) -> Option<()> uses alloc {
+    for i in 0usize..obj.keys.len() {
+        if i >= obj.keys.len() { return None; }
+        push(&mut sizes,unsigned(&doc,obj.keys[i].value)?)?;
+    }
+    Some(())
+}
+
+// Generate a lemma for every distinct fill length across the family,
+// including sizes introduced by source edits in another module.
+fn proofs(doc: &[u8], roots: &Index, byte: u64, selective: bool) -> Option<Vec<u8>> uses alloc {
+    let mut sizes: Vec<u64> = vec_new();
+    collect(&doc,&roots,&mut sizes)?;
+    let edits = array_offsets(&doc,field(&doc,0,b"sizes"))?;
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let changes = index(&doc,edits[i])?;
+        collect(&doc,&changes,&mut sizes)?;
+    }
+    let mut out = writer();
+    let passes = if selective { 2usize } else { 1usize };
+    let mut first = true;
+    for pass in 0usize..passes {
+        let mut prev = 0u64;
+        for i in 0usize..sizes.len() {
+            let mut best = u64::MAX;
+            let mut found = false;
+            for j in 0usize..sizes.len() {
+                if j >= sizes.len() { return None; }
+                let n = sizes[j];
+                if (i == 0 || n > prev) && n <= best { best = n; found = true; }
+            }
+            if !found { break; }
+            if !first { put(&mut out,b"\n"); }
+            first = false;
+            if byte != 0 && pass == 0 { put(&mut out,b"      | exact probeBytes "); }
+            else { put(&mut out,b"      | exact zero_bytes "); }
+            number(&mut out,best);
+            prev = best;
+        }
+    }
+    finish(out)
+}
+
+struct Family {
+    family: Vec<u8>,
+    case_name: Vec<u8>,
+    signed: bool,
+    roots: Index,
+    byte: u64,
+    selective: bool,
+    selected: Pool,
+    lemmas: Vec<u8>,
+    arrays: Vec<usize>,
+}
+
+fn configuration(doc: &[u8]) -> Option<Family> uses alloc {
+    let family = text(&doc,0,b"family")?;
+    let case_name = text(&doc,0,b"case")?;
+    let signed = equal(&family,b"Blend") || equal(&family,b"DualMix") || equal(&family,b"SplitMix")
+        || equal(&family,b"SignedTree") || equal(&family,b"Woven");
+    let roots = index(&doc,field(&doc,0,b"roots"))?;
+    let byte = unsigned(&doc,field(&doc,0,b"byte"))?;
+    if byte > 255 { return None; }
+    let pos = field(&doc,0,b"byte_roots");
+    let selective = !is_value(&doc,pos,b"null");
+    let mut selected = pool();
+    if selective {
+        let keys = array_offsets(&doc,pos)?;
+        for i in 0usize..keys.len() {
+            if i >= keys.len() { return None; }
+            let key = string(&doc,keys[i])?;
+            get(&roots,&key)?;
+            intern(&mut selected,&key)?;
+        }
+    }
+    let lemmas = proofs(&doc,&roots,byte,selective)?;
+    let mut arrays: Vec<usize> = vec_new();
+    let entries = array_offsets(&doc,field(&doc,0,b"arrays"))?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let key = string(&doc,item(&doc,entries[i],0))?;
+        if equal(&key,&case_name) {
+            let ok = vec_try_reserve(&mut arrays,1);
+            if !ok { return None; }
+            vec_push(&mut arrays,entries[i]);
+        }
+    }
+    Some(Family { family: family, case_name: case_name, signed: signed, roots: roots,
+                  byte: byte, selective: selective, selected: selected, lemmas: lemmas, arrays: arrays })
+}
+
+fn subset(doc: &[u8], pos: usize, binders: &Pool) -> Option<Pool> uses alloc {
+    let items = array_offsets(&doc,pos)?;
+    let mut values = pool();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let name = string(&doc,items[i])?;
+        locate(&binders,&name)?;
+        intern(&mut values,&name)?;
+    }
+    Some(values)
+}
+
+// An assignment for an absent binder must fail even if its value
+// would be identical to the default for the corresponding sort.
+fn assignments(doc: &[u8], pos: usize, binders: &Pool) -> Option<Index> uses alloc {
+    let entries = index(&doc,pos)?;
+    for i in 0usize..entries.keys.len() {
+        if i >= entries.keys.len() { return None; }
+        let lo = entries.keys[i].start;
+        let hi = entries.keys[i].end;
+        if hi < lo || hi > entries.names.len() { return None; }
+        locate(&binders,&entries.names[lo..hi])?;
+    }
+    Some(entries)
+}
+
+fn cells(doc: &[u8], pos: usize, length: u64) -> Option<Vec<u8>> uses alloc {
+    let items = array_offsets(&doc,pos)?;
+    if items.len() as u64 != length { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let n = unsigned(&doc,items[i])?;
+        if n > 255 { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,n);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Later overrides wrap the earlier conditionals. Byte lemmas remain
+// in declaration order, so keep the source object's member order.
+fn overrides(doc: &[u8], pos: usize, binders: &Pool, lengths: &[u64],
+             base: &[u8], lemmas: &mut Writer) -> Option<Vec<u8>> uses alloc
+{
+    if pos >= doc.len() || doc[pos] != 123 { return None; }
+    let mut prefix = copy(&base)?;
+    let mut at = pos+1;
+    while at < doc.len()
+        decreases doc.len()-at
+    {
+        if doc[at] == 125 { return Some(prefix); }
+        let m = member(&doc,at)?;
+        let name = string(&doc,m.key)?;
+        let i = locate(&binders,&name)?;
+        if i >= lengths.len() { return None; }
+        let values = cells(&doc,m.value,lengths[i])?;
+        let mut out = writer();
+        put(&mut out,b"if i = ");
+        number(&mut out,i as u64);
+        put(&mut out,b" then ");
+        put(&mut out,&values);
+        put(&mut out,b" else ");
+        put(&mut out,&prefix);
+        let expression = finish(out)?;
+        prefix = expression;
+        put(&mut lemmas,b"\n      | exact sampleBytes (xs := ");
+        put(&mut lemmas,&values);
+        put(&mut lemmas,b") (by decide +kernel)");
+        at = m.next;
+    }
+    None
+}
+
+fn append_int(out: &mut Writer, doc: &[u8], values: &Index, name: &[u8]) -> Option<()> uses alloc {
+    match get(&values,&name) {
+        None => { put(&mut out,b"0"); },
+        Some(p) => {
+            let stop = end(&doc,p);
+            if p >= stop || stop > doc.len() { return None; }
+            parse_integer(&doc[p..stop])?;
+            put_json(&mut out,&doc,p)?;
+        },
+    }
+    Some(())
+}
+
+fn root(name: &[u8]) -> usize {
+    let mark = find(&name,b"_",0);
+    if mark >= name.len() { return name.len(); }
+    mark+1
+}
+
+fn length(doc: &[u8], changes: &Index, roots: &Index, key: &[u8], label: &[u8]) -> Option<u64> {
+    match get(&changes,&key) {
+        Some(pos) => unsigned(&doc,pos),
+        None => match get(&roots,&label) {
+            Some(pos) => unsigned(&doc,pos),
+            None => Some(0),
+        },
+    }
+}
+
+fn sample(doc: &[u8], cfg: &Family, pos: usize, goal: usize, ints: usize, edit: &[u8],
+          args: &mut Vec<Vec<u8>>) -> Option<()> uses alloc
+{
+    let names_pos = field(&doc,goal,b"binders");
+    let binders = names(&doc,names_pos)?;
+    let keys = array_offsets(&doc,names_pos)?;
+    let values = assignments(&doc,ints,&binders)?;
+    let sizes = assignments(&doc,item(&doc,pos,1),&binders)?;
+    let grants = subset(&doc,item(&doc,pos,2),&binders)?;
+    let flags_pos = item(&doc,pos,3);
+    let scalar = is_value(&doc,flags_pos,b"true") || is_value(&doc,flags_pos,b"false");
+    let flags = if scalar { pool() } else { subset(&doc,flags_pos,&binders)? };
+    let mut lengths: Vec<u64> = vec_new();
+    let mut numbers = writer();
+    let mut counts = writer();
+    let mut fills = writer();
+    let mut options = writer();
+    let mut bits = writer();
+    put(&mut numbers,b"[");
+    put(&mut counts,b"List.replicate (([");
+    put(&mut fills,b"(([");
+    put(&mut bits,b"fun i => ([");
+    put(&mut options,b"[");
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        if i > 0 {
+            put(&mut numbers,b", ");
+            put(&mut counts,b", ");
+            put(&mut fills,b", ");
+            put(&mut bits,b", ");
+            put(&mut options,b", ");
+        }
+        let key = string(&doc,keys[i])?;
+        let at = root(&key);
+        if at > key.len() { return None; }
+        let n = length(&doc,&sizes,&cfg.roots,&key,&key[at..key.len()])?;
+        push(&mut lengths,n)?;
+        number(&mut counts,n);
+        append_int(&mut numbers,&doc,&values,&key)?;
+        if present(&cfg.selected,&key[at..key.len()]) { number(&mut fills,cfg.byte); }
+        else { put(&mut fills,b"0"); }
+        if present(&flags,&key) { put(&mut bits,b"true"); } else { put(&mut bits,b"false"); }
+        if present(&grants,&key) { put(&mut options,b"some 0"); } else { put(&mut options,b"none"); }
+    }
+    put(&mut numbers,b"]");
+    put(&mut counts,b"] : List Nat)[i]?.getD 0) ");
+    put(&mut fills,b"] : List Int)[i]?.getD 0)");
+    put(&mut bits,b"] : List Bool)[i]?.getD false");
+    put(&mut options,b"]");
+    if cfg.selective {
+        let defaults = finish(fills)?;
+        put(&mut counts,&defaults);
+    } else { number(&mut counts,cfg.byte); }
+    let mut lists = finish(counts)?;
+    let mut lemmas = writer();
+    put(&mut lemmas,&cfg.lemmas);
+    for i in 0usize..cfg.arrays.len() {
+        if i >= cfg.arrays.len() { return None; }
+        let row = cfg.arrays[i];
+        let key = string(&doc,item(&doc,row,1))?;
+        if equal(&key,&edit) {
+            lists = overrides(&doc,item(&doc,row,2),&binders,&lengths,&lists,&mut lemmas)?;
+        }
+    }
+    arg(&mut args,finish(numbers)?)?;
+    arg(&mut args,lists)?;
+    if scalar {
+        let mut flag = writer();
+        put(&mut flag,b"fun _ => ");
+        put_json(&mut flag,&doc,flags_pos)?;
+        arg(&mut args,finish(flag)?)?;
+    } else { arg(&mut args,finish(bits)?)?; }
+    arg(&mut args,finish(options)?)?;
+    arg(&mut args,finish(lemmas)?)?;
+    Some(())
+}
+
+fn rejection(out: &mut Writer, doc: &[u8], cfg: &Family, pos: usize, goals: &[usize],
+             failed: usize, ints: usize, edit: &[u8]) -> Option<()> uses alloc
+{
+    let target = string(&doc,failed)?;
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let goal = goals[i];
+        let name = text(&doc,goal,b"id")?;
+        if equal(&name,&target) {
+            let mut args: Vec<Vec<u8>> = vec_new();
+            arg(&mut args,copy(&cfg.case_name)?)?;
+            arg(&mut args,copy(&cfg.family)?)?;
+            arg(&mut args,digits(i as u64)?)?;
+            arg(&mut args,name)?;
+            arg(&mut args,projection_row(&doc,goal,cfg.signed)?)?;
+            sample(&doc,&cfg,field(&doc,pos,b"sample"),goal,ints,&edit,&mut args)?;
+            return code(&mut out,&doc,b"Refused",&args);
+        }
+    }
+    None
+}
+
+// A single source change may reopen more than one obligation. Each
+// must have a distinct named proof and its own counterexample values.
+fn probes(out: &mut Writer, doc: &[u8], cfg: &Family, pos: usize, edit: &[u8]) -> Option<()> uses alloc {
+    let info = field(&doc,pos,b"info");
+    let goals = array_offsets(&doc,field(&doc,info,b"goals"))?;
+    let failed = field(&doc,pos,b"failed");
+    let assignments = item(&doc,field(&doc,pos,b"sample"),0);
+    if failed < doc.len() && doc[failed] == 34 {
+        return rejection(&mut out,&doc,&cfg,pos,&goals,failed,assignments,&edit);
+    }
+    let ids = array_offsets(&doc,failed)?;
+    let values = array_offsets(&doc,assignments)?;
+    if ids.len() == 0 || ids.len() != values.len() { return None; }
+    for i in 0usize..ids.len() {
+        if i >= ids.len() || i >= values.len() { return None; }
+        put(&mut out,b"\nnamespace Probe");
+        number(&mut out,(i+1) as u64);
+        put(&mut out,b"\n");
+        rejection(&mut out,&doc,&cfg,pos,&goals,ids[i],values[i],&edit)?;
+        put(&mut out,b"\nend Probe");
+        number(&mut out,(i+1) as u64);
+        put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+fn controls(out: &mut Writer, doc: &[u8], cfg: &Family) -> Option<()> uses alloc {
+    let mut args: Vec<Vec<u8>> = vec_new();
+    code(&mut out,&doc,b"OptionByte",&args)?;
+    let extra = text(&doc,0,b"decoded")?;
+    put(&mut out,&extra);
+    if cfg.arrays.len() > 0 { code(&mut out,&doc,b"Sample",&args)?; }
+    if cfg.byte > 0 {
+        arg(&mut args,digits(cfg.byte)?)?;
+        code(&mut out,&doc,b"Probe",&args)?;
+    }
+    Some(())
+}
+
+pub fn render_case(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let cfg = configuration(&doc)?;
+    let check = boolean(&doc,field(&doc,0,b"controls"))?;
+    let observations = array_offsets(&doc,field(&doc,0,b"observations"))?;
+    if observations.len() == 0 || (!check && observations.len() != 1) { return None; }
+    let table = shared_rows(&doc,&observations,cfg.signed)?;
+    let mut out = writer();
+    header(&mut out,&doc,&cfg.family,cfg.signed)?;
+    put(&mut out,b"\nnamespace ");
+    put(&mut out,&cfg.case_name);
+    put(&mut out,b"\n");
+    put(&mut out,&table.declarations);
+    put(&mut out,b"\n");
+    for i in 0usize..observations.len() {
+        if i >= observations.len() || i >= table.entries.len() { return None; }
+        let pos = observations[i];
+        if i == 0 {
+            evidence(&mut out,&doc,pos,&cfg.family,&table.entries[i])?;
+            accept(&mut out,&doc,&cfg.family,&cfg.case_name)?;
+            if check { controls(&mut out,&doc,&cfg)?; }
+        } else {
+            let edit = text(&doc,pos,b"edit")?;
+            put(&mut out,b"\nnamespace ");
+            put(&mut out,&edit);
+            put(&mut out,b"\n");
+            evidence(&mut out,&doc,pos,&cfg.family,&table.entries[i])?;
+            probes(&mut out,&doc,&cfg,pos,&edit)?;
+            put(&mut out,b"\nend ");
+            put(&mut out,&edit);
+            put(&mut out,b"\n");
+        }
+    }
+    put(&mut out,b"\nend ");
+    put(&mut out,&cfg.case_name);
+    put(&mut out,b"\n\nend Makoto.S1.");
+    put(&mut out,&cfg.family);
+    put(&mut out,b".Cases\n");
+    finish(out)
+}

@@ -1,0 +1,448 @@
+mod transfer;
+mod archive;
+use archive::mutate;
+use archive::rebind;
+use archive::receipt;
+mod progress;
+use progress::obligation;
+mod scalar;
+use scalar::project;
+use scalar::control;
+mod sites;
+use sites::arg;
+use sites::Coverage;
+use sites::coverage;
+use sites::record;
+use sites::observe;
+use sites::footprint;
+use term_bindings::bindings;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::little_endian::load32;
+use std::template::render;
+
+fn n(out: &mut Writer, text: &[u8], value: u64) uses alloc {
+    put(&mut out,&text);
+    number(&mut out,value);
+}
+
+fn words(out: &mut Writer, d: &[u8], offsets: &[usize]) -> Option<()> uses alloc {
+    put(&mut out,b"#[");
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,unsigned(&d,offsets[i])?);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn machine(d: &[u8], code: &[u8], base: u64, entries: &[usize]) -> Option<Vec<u8>> uses alloc {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 67108864 { return None; }
+    let mut out = writer();
+    n(&mut out,b"import LiteralWrite\nnamespace LiteralWrite\ndef start := ",base);
+    put(&mut out,b"\ndef raw : Array Nat := #[");
+    for i in 0usize..(code.len()/4) {
+        if i >= 16777216 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,load32(&code,4*i) as u64);
+    }
+    put(&mut out,b"]\ndef env : Norito.Native.Flow.Env := \xE2\x9F\xA8");
+    words(&mut out,&d,&entries)?;
+    put(&mut out,b",");
+    let foreign = array_offsets(&d,field(&d,0,b"foreign"))?;
+    words(&mut out,&d,&foreign)?;
+    put(&mut out,b",#[],#[]\xE2\x9F\xA9\nend LiteralWrite\n");
+    finish(out)
+}
+
+fn summary(out: &mut Writer, c: &Coverage) -> Option<()> uses alloc {
+    for i in 0usize..c.flags.len() {
+        if i >= c.flags.len() { return None; }
+        let flags = c.flags[i];
+        if ((flags & 3) == 3) != ((flags & 4) != 0) { return None; }
+    }
+    n(&mut out,b"{\"start\":",c.base);
+    put(&mut out,b",\"indirect_store_pcs\":");
+    let pcs = footprint(&c,1,1)?;
+    put(&mut out,&pcs);
+    put(&mut out,b",\"reached_indirect_stores\":");
+    let pcs = footprint(&c,4,4)?;
+    put(&mut out,&pcs);
+    put(&mut out,b",\"source_unreachable_stores\":");
+    let pcs = footprint(&c,3,1)?;
+    put(&mut out,&pcs);
+    put(&mut out,b",\"memcpy_pcs\":");
+    let pcs = footprint(&c,8,8)?;
+    put(&mut out,&pcs);
+    put(&mut out,b",\"source_paths\":36,\"mutation\":\"remove a reached output STRB\"}");
+    Some(())
+}
+
+fn decisions(d: &[u8], state: usize, route: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,field(&d,state,b"decisions"))?;
+    let mut actual = writer();
+    let mut fixed = writer();
+    put(&mut actual,b"[");
+    put(&mut fixed,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let pc = unsigned(&d,item(&d,row,0))?;
+        let name = string(&d,item(&d,row,1))?;
+        let flag = item(&d,row,2);
+        if i != 0 {
+            put(&mut actual,b",");
+            put(&mut fixed,b",");
+        }
+        n(&mut actual,b"(",pc);
+        put(&mut actual,b",");
+        put(&mut actual,&name);
+        put(&mut actual,b")");
+        n(&mut fixed,b"(",pc);
+        if is_value(&d,flag,b"true") { put(&mut fixed,b",true)"); }
+        else if is_value(&d,flag,b"false") { put(&mut fixed,b",false)"); }
+        else { return None; }
+    }
+    put(&mut actual,b"]");
+    put(&mut fixed,b"]");
+    let expected = string(&d,item(&d,route,1))?;
+    let observed = finish(fixed)?;
+    if !equal(&observed,&expected) { return None; }
+    finish(actual)
+}
+
+fn includes(d: &[u8], offsets: &[usize], pc: u64) -> Option<bool> {
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        if pc == unsigned(&d,offsets[i])? { return Some(true); }
+    }
+    Some(false)
+}
+
+struct Events { expr: Vec<u8>, pcs: Vec<u8>, output: bool, split: Vec<u8>, removed: usize }
+
+fn events(c: &mut Coverage, d: &[u8], state: usize) -> Option<Events> uses alloc {
+    let stores = array_offsets(&d,field(&d,state,b"stores"))?;
+    observe(&mut c,&d,&stores,4)?;
+    let rows = array_offsets(&d,field(&d,state,b"events"))?;
+    let mut expr = writer();
+    let mut pcs = writer();
+    let mut split = writer();
+    put(&mut expr,b"[");
+    put(&mut pcs,b"[");
+    let mut output = false;
+    let mut removed = c.flags.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let pc = unsigned(&d,item(&d,row,0))?;
+        let region = string(&d,item(&d,row,1))?;
+        let addr = string(&d,item(&d,row,2))?;
+        let size = string(&d,item(&d,row,3))?;
+        let store = includes(&d,&stores,pc)?;
+        if !store { record(&mut c,pc,8)?; }
+        if equal(&region,b"output") {
+            output = true;
+            if store && removed == c.flags.len() {
+                if pc < c.base || pc > 0xffffffff { return None; }
+                removed = ((pc-c.base)/4) as usize;
+            }
+        } else if !equal(&region,b"first") && !equal(&region,b"second") { return None; }
+        if i != 0 {
+            put(&mut expr,b",");
+            put(&mut pcs,b",");
+            put(&mut split,b" | ");
+        }
+        put(&mut split,b"rfl");
+        number(&mut pcs,pc);
+        n(&mut expr,b"\xE2\x9F\xA8",pc);
+        put(&mut expr,b",.");
+        put(&mut expr,&region);
+        put(&mut expr,b",");
+        put(&mut expr,&addr);
+        put(&mut expr,b",");
+        put(&mut expr,&size);
+        put(&mut expr,b"\xE2\x9F\xA9");
+    }
+    put(&mut pcs,b"]");
+    put(&mut expr,b"]");
+    Some(Events {expr:finish(expr)?,pcs:finish(pcs)?,split:finish(split)?,output:output,removed:removed})
+}
+
+struct Models {
+    route: Vec<u8>, window: Vec<u8>, output: Vec<u8>, split: Vec<u8>,
+    omit: Vec<u8>, constructor: Vec<u8>, complete: Vec<u8>, preserves: Vec<u8>,
+}
+
+struct Group {
+    bits: u64,
+    lines: Vec<usize>,
+    args: Vec<u8>,
+    binders: Vec<u8>,
+}
+
+struct Proof {
+    routes: Writer,
+    constructors: Writer,
+    complete: Writer,
+    preserves: Writer,
+}
+
+fn one(source: &[u8], value: Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,value)?;
+    render(&source,&args)
+}
+
+fn tail(e: &Events, model: &Models, bits: u64, j: u64, steps: u64, size: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if e.split.len() != 0 {
+        let split = one(&model.split,copy(&e.split)?)?;
+        put(&mut out,&split);
+    }
+    if bits == 0 && j == 0 {
+        if e.removed >= size { return None; }
+        let mut args: Vec<Vec<u8>> = vec_new();
+        arg(&mut args,digits(bits)?)?;
+        arg(&mut args,digits(e.removed as u64)?)?;
+        arg(&mut args,digits(steps)?)?;
+        arg(&mut args,copy(&e.pcs)?)?;
+        let check = render(&model.omit,&args)?;
+        put(&mut out,&check);
+    }
+    finish(out)
+}
+
+fn branch(body: &mut Proof, g: &Group, model: &Models,
+          j: u64, steps: u64, extra: bool) -> Option<()> uses alloc {
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,digits(j)?)?;
+    arg(&mut args,copy(&g.args)?)?;
+    let saved = render(&model.preserves,&args)?;
+    put(&mut body.preserves,&saved);
+    arg(&mut args,digits(steps)?)?;
+    let constructor = render(&model.constructor,&args)?;
+    put(&mut body.constructors,&constructor);
+    if args.len() != 3 { return None; }
+    if extra { args[2] = copy(b"2.1")?; } else { args[2] = copy(b"2")?; }
+    let complete = render(&model.complete,&args)?;
+    put(&mut body.complete,&complete);
+    Some(())
+}
+
+fn route(body: &mut Proof, coverage: &mut Coverage, d: &[u8], m: &Models, g: &Group,
+         state: usize, selected: usize, j: u64, extra_call: u64) -> Option<()> uses alloc {
+    if unsigned(&d,item(&d,selected,0))? != j { return None; }
+    let steps = unsigned(&d,item(&d,selected,2))?;
+    let visits = array_offsets(&d,field(&d,state,b"visits"))?;
+    if steps != visits.len() as u64 { return None; }
+    observe(&mut coverage,&d,&visits,2)?;
+    let actual = decisions(&d,state,selected)?;
+    let e = events(&mut coverage,&d,state)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,digits(j)?)?;
+    arg(&mut args,copy(&g.args)?)?;
+    arg(&mut args,copy(&g.binders)?)?;
+    arg(&mut args,digits(steps)?)?;
+    arg(&mut args,bindings(&d,&g.lines,&e.expr)?)?;
+    arg(&mut args,bindings(&d,&g.lines,&actual)?)?;
+    arg(&mut args,copy(&e.pcs)?)?;
+    if e.output { arg(&mut args,one(&m.output,digits(g.bits)?)?)?; }
+    else { arg(&mut args,vec_new())?; }
+    arg(&mut args,tail(&e,&m,g.bits,j,steps,coverage.flags.len())?)?;
+    let text = render(&m.route,&args)?;
+    put(&mut body.routes,&text);
+    let calls = array_offsets(&d,field(&d,state,b"calls"))?;
+    // Follow the premise shape selected by the existing partition theorem.
+    let mut extra = false;
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        if unsigned(&d,item(&d,calls[i],1))? == extra_call { extra = true; }
+    }
+    branch(&mut body,&g,&m,j,steps,extra)
+}
+
+fn window(coverage: &mut Coverage, d: &[u8], models: &Models, position: usize,
+          bits: u64, extra_call: u64) -> Option<Vec<u8>> uses alloc {
+    if unsigned(&d,field(&d,position,b"bits"))? != bits { return None; }
+    let name = string(&d,field(&d,position,b"namespace"))?;
+    let mut label = writer();
+    n(&mut label,b"FormatCases",bits);
+    let expected = finish(label)?;
+    if !equal(&name,&expected) { return None; }
+    let selection = array_offsets(&d,field(&d,position,b"routes"))?;
+    let states = array_offsets(&d,field(&d,position,b"rows"))?;
+    if selection.len() != 9 || states.len() != 9 { return None; }
+    let group = Group {bits:bits,
+        args:string(&d,field(&d,position,b"args"))?,
+        binders:string(&d,field(&d,position,b"binders"))?,
+        lines:array_offsets(&d,field(&d,position,b"lines"))?,
+    };
+    let mut body = Proof {routes:writer(),constructors:writer(),complete:writer(),preserves:writer()};
+    for j in 0usize..9usize {
+        if j >= states.len() || j >= selection.len() { return None; }
+        route(&mut body,&mut coverage,&d,&models,&group,states[j],selection[j],j as u64,extra_call)?;
+    }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,digits(bits)?)?;
+    arg(&mut args,copy(&group.args)?)?;
+    arg(&mut args,copy(&group.binders)?)?;
+    let routes = take(&mut body.routes)?;
+    arg(&mut args,routes)?;
+    let constructors = take(&mut body.constructors)?;
+    arg(&mut args,constructors)?;
+    let complete = take(&mut body.complete)?;
+    arg(&mut args,complete)?;
+    let preserves = take(&mut body.preserves)?;
+    arg(&mut args,preserves)?;
+    render(&models.window,&args)
+}
+
+fn generate(d: &[u8], code: &[u8], models: &Models) -> Option<Vec<u8>> uses alloc {
+    let base = unsigned(&d,field(&d,0,b"base"))?;
+    if base > 0xffffffff || base%4 != 0 { return None; }
+    let entries = array_offsets(&d,field(&d,0,b"entries"))?;
+    if entries.len() != 2 { return None; }
+    let extra_call = unsigned(&d,entries[1])?;
+    let source = machine(&d,&code,base,&entries)?;
+    let mut coverage = coverage(base,code.len())?;
+    let indirect = array_offsets(&d,field(&d,0,b"indirect"))?;
+    observe(&mut coverage,&d,&indirect,1)?;
+    let groups = array_offsets(&d,field(&d,0,b"groups"))?;
+    if groups.len() != 4 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let text = encode(&source)?;
+    put(&mut out,&text);
+    put(&mut out,b",[");
+    for i in 0usize..4usize {
+        if i >= groups.len() { return None; }
+        let raw = window(&mut coverage,&d,&models,groups[i],i as u64,extra_call)?;
+        if i != 0 { put(&mut out,b","); }
+        let source = encode(&raw)?;
+        put(&mut out,&source);
+    }
+    put(&mut out,b"],");
+    summary(&mut out,&coverage)?;
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    if equal(&mode,b"--pinned") || equal(&mode,b"--match") { return transfer::replay(&mode); }
+    if equal(&mode,b"--cache") {
+        let mut extra = [0u8;1];
+        let last = os_arg(4,&mut extra);
+        if last != -2 { return None; }
+        let raw = read_argument(2,67108864)?;
+        let doc = std::json_object::checked(&raw)?;
+        let code = read_argument(3,67108864)?;
+        return cache::project(&doc,&code);
+    }
+    if equal(&mode,b"--catalog") {
+        let mut extra = [0u8;1];
+        let last = os_arg(2,&mut extra); if last != -2 { return None; }
+        return receipt(&mode,b"",b"",b"");
+    }
+    if equal(&mode,b"--mutate") {
+        let mut extra = [0u8;1];
+        let last = os_arg(3,&mut extra); if last != -2 { return None; }
+        let code = read_argument(2,67108864)?;
+        return mutate(&code);
+    }
+    if equal(&mode,b"--report") || equal(&mode,b"--rebind") {
+        let mut extra = [0u8;1];
+        let last = os_arg(5,&mut extra);
+        if last != -2 { return None; }
+        let raw = read_argument(2,67108864)?;
+        let doc = std::json_object::checked(&raw)?;
+        let first = read_argument(3,67108864)?;
+        let second = read_argument(4,67108864)?;
+        if equal(&mode,b"--rebind") { return rebind(&doc,&first,&second); }
+        return receipt(&mode,&doc,&first,&second);
+    }
+    if equal(&mode,b"--finish") {
+        let mut extra = [0u8;1];
+        let last = os_arg(4,&mut extra);
+        if last != -2 { return None; }
+        let raw = read_argument(2,67108864)?;
+        let doc = compact(&raw)?;
+        let code = read_argument(3,67108864)?;
+        return obligation(&doc,&code);
+    }
+    if equal(&mode,b"--scalar") || equal(&mode,b"--control") {
+        let mut extra = [0u8;1];
+        let data = read_argument(2,67108864)?;
+        let d = compact(&data)?;
+        let code = read_argument(3,67108864)?;
+        let access = read_argument(4,1048576)?;
+        if equal(&mode,b"--control") {
+            let last = os_arg(5,&mut extra);
+            if last != -2 { return None; }
+            return control(&d,&code,&access);
+        }
+        let last = os_arg(8,&mut extra);
+        if last != -2 { return None; }
+        let bounds = read_argument(5,1048576)?;
+        let spill = read_argument(6,1048576)?;
+        let physical = read_argument(7,1048576)?;
+        return project(&d,&code,&access,&bounds,&spill,&physical);
+    }
+    let mut extra = [0u8;1];
+    let last = os_arg(6,&mut extra);
+    if last != -2 { return None; }
+    let input = read_argument(1,67108864)?;
+    let d = compact(&input)?;
+    let code = read_argument(2,67108864)?;
+    let route = read_argument(3,1048576)?;
+    let window = read_argument(4,1048576)?;
+    let raw = read_argument(5,1048576)?;
+    let snippets = compact(&raw)?;
+    let models = Models {route:route, window:window,
+        output:string(&snippets,field(&snippets,0,b"output"))?,
+        split:string(&snippets,field(&snippets,0,b"split"))?,
+        omit:string(&snippets,field(&snippets,0,b"omit"))?,
+        constructor:string(&snippets,field(&snippets,0,b"constructor"))?,
+        complete:string(&snippets,field(&snippets,0,b"complete"))?,
+        preserves:string(&snippets,field(&snippets,0,b"preserves"))?,
+    };
+    generate(&d,&code,&models)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode = [0u8;10];
+    let width = os_arg(1,&mut mode);
+    let mut n = 0usize;
+    if width == 7 || width == 8 || width == 9 { n = width as usize; }
+    if n > 10 { return 1; }
+    match run(&mode[0..n]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            if equal(&mode[0..n],b"--pinned") || equal(&mode[0..n],b"--match") {
+                eprint_bytes(b"unrecognized scalar proof archive, changed machine bytes or stale obligation\n");
+            } else if equal(&mode[0..n],b"--finish") || equal(&mode[0..n],b"--catalog") || equal(&mode[0..n],b"--report") {
+                eprint_bytes(b"invalid scalar progress observations\n");
+            } else if equal(&mode[0..n],b"--mutate") || equal(&mode[0..n],b"--rebind") || equal(&mode[0..n],b"--scalar") || equal(&mode[0..n],b"--control") {
+                eprint_bytes(b"invalid scalar store observations\n");
+            } else { eprint_bytes(b"invalid formatter observations\n"); }
+            1
+        },
+    }
+}

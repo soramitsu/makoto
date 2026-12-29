@@ -1,0 +1,403 @@
+// Additional checked list reasoning for the legacy byte-array profile.
+// Only the qualified path calls this module, on canonical obligations
+// freshly rendered from typed source. All arithmetic and equality leaves
+// are established by the same scalar statement checker.
+use examples::out_text;
+use examples::out_byte;
+use claim::establish_statement;
+use witness::witness_unsigned;
+use files::append_bytes;
+use files::bytes_equal;
+use files::put_decimal;
+
+fn buf_matches(s: &[u8], p: usize, word: &[u8]) -> bool
+    ensures result ==> p + word.len() <= s.len()
+{
+    return p <= s.len() && word.len() <= s.len() - p && bytes_equal(&s[p..p + word.len()], &word);
+}
+
+fn buf_find_text(s: &[u8], start: usize, word: &[u8]) -> usize
+    ensures result <= s.len()
+{
+    let mut p: usize = start;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if buf_matches(&s, p, &word) { return p; }
+        p += 1;
+    }
+    return s.len();
+}
+
+fn buf_q_digit(c: u8) -> bool { return c >= 48 && c <= 57; }
+
+fn buf_name_end(s: &[u8], start: usize) -> usize
+    ensures start <= result
+    ensures start <= s.len() ==> result <= s.len()
+{
+    if start >= s.len() { return start; }
+    let mut p: usize = start;
+    while p < s.len()
+        invariant start <= p && p <= s.len()
+        decreases s.len() - p
+    {
+        let c: u8 = s[p];
+        if !buf_q_digit(c) && c != 95 && (c < 65 || c > 90) && (c < 97 || c > 122) { return p; }
+        p += 1;
+    }
+    return p;
+}
+
+fn buf_atom_end(s: &[u8], start: usize) -> usize
+    ensures result <= s.len()
+{
+    if start >= s.len() { return 0; }
+    if s[start] != 40 { return buf_name_end(&s, start); }
+    let mut depth: usize = 1;
+    let mut p: usize = start + 1;
+    while p < s.len()
+        invariant 0 < depth && depth <= p
+        decreases s.len() - p
+    {
+        if s[p] == 40 { depth += 1; }
+        if s[p] == 41 {
+            depth -= 1;
+            if depth == 0 { return p + 1; }
+        }
+        p += 1;
+    }
+    return 0;
+}
+
+fn buf_replace(s: &[u8], local: &[u8], value: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut start: usize = 0;
+    let mut p: usize = 0;
+    while p < s.len()
+        invariant start <= p && p <= s.len()
+        decreases s.len() - p
+    {
+        let end: usize = buf_name_end(&s, p);
+        if end <= p { p += 1; }
+        else {
+            if bytes_equal(&s[p..end], &local) {
+                if !append_bytes(&mut dst, &s[start..p]) || !append_bytes(&mut dst, &value) { return false; }
+                start = end;
+            }
+            p = end;
+        }
+    }
+    return append_bytes(&mut dst, &s[start..s.len()]);
+}
+
+// Only conjunction and the consequent of implication are monotone in
+// the selected child. Specializing a premise in any other position can
+// strengthen an assumption, so reject it.
+fn buf_positive(s: &[u8], at: usize) -> usize
+    ensures result <= s.len()
+{
+    let and: [u8; 5] = [32, 226, 136, 167, 32];
+    let arrow: [u8; 5] = [32, 226, 134, 146, 32];
+    let mut p: usize = 0;
+    let mut stop: usize = s.len();
+    while p < at
+        invariant stop <= s.len()
+        decreases at - p
+    {
+        if p >= stop || s[p] != 40 { return 0; }
+        let close: usize = buf_atom_end(&s, p);
+        if close <= p || close >= stop || stop - close <= 5 || s[close + 5] != 40 || buf_atom_end(&s, close + 5) != stop { return 0; }
+        let conjunction: bool = buf_matches(&s, close, &and);
+        if !conjunction && !buf_matches(&s, close, &arrow) { return 0; }
+        if at < close {
+            if !conjunction { return 0; }
+            p += 1;
+            stop = close - 1;
+        } else {
+            if at < close + 6 { return 0; }
+            p = close + 6;
+            stop -= 1;
+        }
+    }
+    return stop;
+}
+
+// Replace a single positive universal premise by one arbitrary instance.
+// Proving a universal conclusion uses a fresh, unconstrained Int instead.
+fn buf_instance(s: &[u8], value: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    return buf_specialize(&s, &value, &mut dst, 98);
+}
+
+fn buf_specialize(s: &[u8], value: &[u8], dst: &mut Vec<u8>, prefix: u8) -> bool uses alloc {
+    let mut quant: [u8; 5] = [226, 136, 128, 32, 98];
+    quant[4] = prefix;
+    let universal: [u8; 3] = [226, 136, 128];
+    let i: usize = buf_find_text(&s, 0, &quant);
+    if i == s.len() { return append_bytes(&mut dst, &s); }
+    if s.len() - i <= 5 { return false; }
+    let stop: usize = buf_positive(&s, i);
+    let k: usize = buf_name_end(&s, i + 4);
+    if k <= i + 5 || k >= stop || stop - k <= 8 || !buf_matches(&s, k, b" : Int, ")
+        || buf_find_text(&s, k, &universal) != s.len() { return false; }
+    return append_bytes(&mut dst, &s[0..i]) && buf_replace(&s[k + 8..stop], &s[i + 4..k], &value, &mut dst)
+        && append_bytes(&mut dst, &s[stop..s.len()]);
+}
+
+fn buf_hyp(dst: &mut Vec<u8>, i: u64) -> bool uses alloc {
+    return append_bytes(&mut dst, b"(h") && put_decimal(&mut dst, i) && append_bytes(&mut dst, b" : ");
+}
+
+fn buf_get(dst: &mut Vec<u8>, name: &[u8], index: &[u8]) -> bool uses alloc {
+    return append_bytes(&mut dst, b"(Makoto.Seq.get ") && append_bytes(&mut dst, &name)
+        && out_byte(&mut dst, 32) && append_bytes(&mut dst, &index) && out_byte(&mut dst, 41);
+}
+
+// Instantiate read-after-write only for a complete, unconditional update
+// equality. A read at the written index requires an in-bounds update.
+// Reading elsewhere preserves the original element, including defaults.
+fn buf_update(dst: &mut Vec<u8>, i: u64, name: &[u8], src: &[u8], k: &[u8], v: &[u8], pos: &[u8]) -> bool uses alloc {
+    if i == 18446744073709551615 { return false; }
+    return buf_hyp(&mut dst, i) && out_text(&mut dst, b"(((0 : Int) $ ") && append_bytes(&mut dst, &k)
+        && out_text(&mut dst, b") & (") && append_bytes(&mut dst, &k) && append_bytes(&mut dst, b" < (Makoto.Seq.len ")
+        && append_bytes(&mut dst, &src) && out_text(&mut dst, b"))) ; ((") && append_bytes(&mut dst, &pos)
+        && append_bytes(&mut dst, b" = ") && append_bytes(&mut dst, &k) && out_text(&mut dst, b") ; (")
+        && buf_get(&mut dst, &name, &pos) && append_bytes(&mut dst, b" = ") && append_bytes(&mut dst, &v)
+        && out_text(&mut dst, b"))) ;\n  ")
+        && buf_hyp(&mut dst, i + 1) && out_text(&mut dst, b"((0 : Int) $ ") && append_bytes(&mut dst, &k)
+        && out_text(&mut dst, b") ; ((") && append_bytes(&mut dst, &pos) && out_text(&mut dst, b" ? ")
+        && append_bytes(&mut dst, &k) && out_text(&mut dst, b") ; (") && buf_get(&mut dst, &name, &pos)
+        && append_bytes(&mut dst, b" = ") && buf_get(&mut dst, &src, &pos) && out_text(&mut dst, b"))) ;\n  ");
+}
+
+fn buf_probe(dst: &mut Vec<u8>, i: u64, fact: &[u8], pos: &[u8]) -> u64 uses alloc {
+    if i > 18446744073709551613 { return 0; }
+    let end: usize = buf_name_end(&fact, 0);
+    if end == 0 || pos.len() == 0 { return i; }
+    if buf_matches(&fact, end, b" = (Makoto.Seq.update ") {
+        let src: usize = end + 22;
+        let a: usize = buf_name_end(&fact, src);
+        if a <= src || a >= fact.len() || fact[a] != 32 { return 0; }
+        let k: usize = buf_name_end(&fact, a + 1);
+        if k <= a + 1 || k >= fact.len() || fact.len() - k <= 2 || fact[k] != 32 || fact[fact.len() - 1] != 41
+            || buf_atom_end(&fact, k + 1) != fact.len() - 1
+            || !buf_update(&mut dst, i, &fact[0..end], &fact[src..a], &fact[a + 1..k], &fact[k + 1..fact.len() - 1], &pos) { return 0; }
+        return i + 2;
+    }
+    if buf_matches(&fact, end, b" = (List.replicate (") {
+        let mut count: [u64; 1] = [0; 1];
+        let n: usize = witness_unsigned(&fact, end + 20, &mut count);
+        if n >= fact.len() || fact.len() - n <= 9 || !buf_matches(&fact, n, b" : Nat) ") || fact[fact.len() - 1] != 41
+            || buf_atom_end(&fact, n + 8) != fact.len() - 1 { return 0; }
+        if !buf_hyp(&mut dst, i) || !out_text(&mut dst, b"(((0 : Int) $ ") || !append_bytes(&mut dst, &pos)
+            || !out_text(&mut dst, b") & (") || !append_bytes(&mut dst, &pos) || !append_bytes(&mut dst, b" < (")
+            || !put_decimal(&mut dst, count[0]) || !out_text(&mut dst, b" : Int))) ; (")
+            || !buf_get(&mut dst, &fact[0..end], &pos) || !append_bytes(&mut dst, b" = ")
+            || !append_bytes(&mut dst, &fact[n + 8..fact.len() - 1]) || !out_text(&mut dst, b")) ;\n  ") { return 0; }
+        return i + 1;
+    }
+    return i;
+}
+
+fn buf_context(s: &[u8], first: usize, arbitrary: bool, value: &[u8], pos: &[u8], shifted: &[u8],
+    dst: &mut Vec<u8>) -> u64 uses alloc {
+    let arrow: [u8; 7] = [32, 226, 134, 146, 10, 32, 32];
+    if first > s.len() || s.len() - first < 4 { return 0; }
+    if !append_bytes(&mut dst, &s[0..first]) || (arbitrary && !append_bytes(&mut dst, b" (x998 : Int)"))
+        || !append_bytes(&mut dst, b",\n  ") { return 0; }
+    let mut p: usize = first + 4;
+    let mut n: u64 = 1;
+    while p < s.len()
+        invariant n <= 256
+        decreases s.len() - p
+    {
+        let end: usize = buf_atom_end(&s, p);
+        let k: usize = buf_name_end(&s, p + 1);
+        if end <= k || end - k <= 4 || s.len() - end < 7 || !buf_matches(&s, p, b"(h") || !buf_matches(&s, k, b" : ")
+            || !buf_matches(&s, end, &arrow) || !buf_hyp(&mut dst, n)
+            || !buf_instance(&s[k + 3..end - 1], &value, &mut dst) || !out_text(&mut dst, b") ;\n  ") { return 0; }
+        n = buf_probe(&mut dst, n + 1, &s[k + 3..end - 1], &pos);
+        if n == 0 { return 0; }
+        n = buf_probe(&mut dst, n, &s[k + 3..end - 1], &shifted);
+        if n == 0 || n > 256 { return 0; }
+        p = end + 7;
+    }
+    return n;
+}
+
+// Constant offsets suggest candidate read positions and lengths. These
+// are search hints only. Every proposed length is proved before use.
+fn buf_stride(s: &[u8]) -> u64 {
+    let mut p: usize = 0;
+    let mut n: [u64; 1] = [0; 1];
+    while p < s.len()
+        decreases s.len() - p
+    {
+        if s[p] == 40 {
+            let k: usize = witness_unsigned(&s, p + 1, &mut n);
+            if n[0] > 0 && n[0] <= 64 && buf_matches(&s, k, b" : Int) + b") { return n[0]; }
+        }
+        p += 1;
+    }
+    return 0;
+}
+
+fn buf_int(dst: &mut Vec<u8>, n: u64) -> bool uses alloc {
+    return out_byte(&mut dst, 40) && put_decimal(&mut dst, n) && append_bytes(&mut dst, b" : Int)");
+}
+
+fn buf_branch(ctx: &[u8], n: u64, relation: &[u8], pivot: &[u8], goal: &[u8]) -> bool uses alloc {
+    let mut dst: Vec<u8> = vec_new();
+    return append_bytes(&mut dst, &ctx) && buf_hyp(&mut dst, n) && append_bytes(&mut dst, b"x998 ")
+        && append_bytes(&mut dst, &relation) && out_byte(&mut dst, 32) && append_bytes(&mut dst, &pivot)
+        && out_text(&mut dst, b") ;\n  ") && append_bytes(&mut dst, &goal) && establish_statement(&dst);
+}
+
+fn buf_arbitrary(s: &[u8], first: usize, goal: &[u8], stride: u64) -> bool uses alloc {
+    let mut shifted: Vec<u8> = vec_new();
+    let mut dst: Vec<u8> = vec_new();
+    let mut result_term: Vec<u8> = vec_new();
+    if !out_byte(&mut shifted, 40) || !buf_int(&mut shifted, stride) || !append_bytes(&mut shifted, b" + x998)")
+        || !buf_instance(&goal, b"x998", &mut result_term) { return false; }
+    let n: u64 = buf_context(&s, first, true, b"x998", b"x998", &shifted, &mut dst);
+    let start: usize = buf_find_text(&dst, 0, b"x998 < x");
+    if n == 0 || start >= dst.len() || dst.len() - start <= 7 { return false; }
+    let p: usize = start + 7;
+    let end: usize = buf_name_end(&dst, p);
+    return end > p && buf_branch(&dst, n, b"<", &dst[p..end], &result_term)
+        && buf_branch(&dst, n, b"=", &dst[p..end], &result_term)
+        && buf_branch(&dst, n, b">", &dst[p..end], &result_term);
+}
+
+fn buf_ground(s: &[u8], first: usize, goal: &[u8], stride: u64) -> bool uses alloc {
+    if stride > 64 { return false; }
+    let mut dst: Vec<u8> = vec_new();
+    let mut value: Vec<u8> = vec_new();
+    let mut pos: Vec<u8> = vec_new();
+    let mut shifted: Vec<u8> = vec_new();
+    if buf_matches(&goal, 0, b"(Makoto.Seq.get ") {
+        let a: usize = buf_name_end(&goal, 16);
+        if a >= goal.len() || goal.len() - a <= 2 || !buf_matches(&goal, a, b" (") { return false; }
+        let mut number: [u64; 1] = [0; 1];
+        let b: usize = witness_unsigned(&goal, a + 2, &mut number);
+        if !buf_matches(&goal, b, b" : Int))") || number[0] > 127 || !buf_int(&mut value, number[0])
+            || !buf_int(&mut pos, number[0]) || !buf_int(&mut shifted, number[0] + stride) { return false; }
+    } else if !buf_int(&mut value, 0) { return false; }
+    return buf_context(&s, first, false, &value, &pos, &shifted, &mut dst) > 0
+        && append_bytes(&mut dst, &goal) && establish_statement(&dst);
+}
+
+fn buf_len(dst: &mut Vec<u8>, key: &[u8], size: u64) -> bool uses alloc {
+    return append_bytes(&mut dst, b"((Makoto.Seq.len ") && append_bytes(&mut dst, &key)
+        && append_bytes(&mut dst, b") = ") && buf_int(&mut dst, size) && out_byte(&mut dst, 41);
+}
+
+fn buf_declared(s: &[u8], name: &[u8]) -> bool uses alloc {
+    let mut decl: Vec<u8> = vec_new();
+    return append_bytes(&mut decl, b" (") && append_bytes(&mut decl, &name) && append_bytes(&mut decl, b" : List Int)")
+        && buf_find_text(&s, 0, &decl) < s.len();
+}
+
+// List extensionality. Both lists must have the candidate length and
+// each position must match. Modulo selects a useful premise instance,
+// never a replacement for the actual index in the conclusion.
+fn buf_equal(s: &[u8], first: usize, x: &[u8], y: &[u8], size: u64, stride: u64) -> bool uses alloc {
+    let mut length: Vec<u8> = vec_new();
+    if first > s.len() || stride == 0 || size > 128 || !buf_declared(&s[0..first], &x) || !buf_declared(&s[0..first], &y)
+        || !buf_len(&mut length, &x, size) || !out_text(&mut length, b" & ") || !buf_len(&mut length, &y, size)
+        || !buf_ground(&s, first, &length, stride) { return false; }
+    let mut i: u64 = 0;
+    while i < size
+        decreases size - i
+    {
+        let mut dst: Vec<u8> = vec_new();
+        let mut pos: Vec<u8> = vec_new();
+        let mut value: Vec<u8> = vec_new();
+        if !buf_int(&mut pos, i) || !buf_int(&mut value, i % stride)
+            || buf_context(&s, first, false, &value, b"", b"", &mut dst) == 0 || !buf_get(&mut dst, &x, &pos)
+            || !append_bytes(&mut dst, b" = ") || !buf_get(&mut dst, &y, &pos) || !establish_statement(&dst) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn buf_prove(s: &[u8], first: usize, goal: &[u8], stride: u64, fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    let quant: [u8; 5] = [226, 136, 128, 32, 98];
+    let and: [u8; 5] = [32, 226, 136, 167, 32];
+    if fuel == 0 || goal.len() == 0 || stride > 64 { return false; }
+    if buf_matches(&goal, 0, &quant) { return buf_arbitrary(&s, first, &goal, stride); }
+    let end: usize = buf_atom_end(&goal, 0);
+    if end > 1 && goal[0] == 40 && goal.len() - end > 6 && buf_matches(&goal, end, &and) && goal[end + 5] == 40
+        && buf_atom_end(&goal, end + 5) == goal.len() {
+        return buf_prove(&s, first, &goal[1..end - 1], stride, fuel - 1)
+            && buf_prove(&s, first, &goal[end + 6..goal.len() - 1], stride, fuel - 1);
+    }
+    if buf_ground(&s, first, &goal, stride) { return true; }
+    if stride == 0 || end == 0 || goal[0] == 40 || goal.len() - end <= 3 || !buf_matches(&goal, end, b" = ")
+        || buf_name_end(&goal, end + 3) != goal.len() { return false; }
+    return buf_equal(&s, first, &goal[0..end], &goal[end + 3..goal.len()], stride, stride)
+        || buf_equal(&s, first, &goal[0..end], &goal[end + 3..goal.len()], stride * 2, stride);
+}
+
+pub fn prove_buffers(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    if s.len() > 262143 || buf_find_text(&s, 0, b"x998") < s.len() { return false; }
+    let first: usize = buf_find_text(&s, 0, b",\n  ");
+    if s.len() - first <= 4 { return false; }
+    let mut p: usize = first + 4;
+    while p < s.len() && buf_matches(&s, p, b"(h")
+        invariant p <= s.len()
+        decreases s.len() - p
+    {
+        let close: usize = buf_atom_end(&s, p);
+        if close <= p || s.len() - close <= 7 { return false; }
+        p = close + 7;
+    }
+    return buf_prove(&s[0..p], first, &s[p..s.len()], buf_stride(&s), 12);
+}
+
+// The scalar reader does not assign a meaning to 32-bit XOR or store
+// integer literals larger than u64. Forget only entire top-level defining
+// equalities involving these expressions. A proof without an assumption
+// establishes the original implication. Never rewrite either operation
+// as one with a different width.
+fn buf_opaque(fact: &[u8]) -> bool {
+    let end: usize = buf_name_end(&fact, 0);
+    if end == 0 || !buf_matches(&fact, end, b" = (") || buf_atom_end(&fact, end + 3) != fact.len() { return false; }
+    return buf_matches(&fact, end + 3, b"(Makoto.bxor (32 : Nat) false ")
+        || buf_find_text(&fact, end + 3, b" % (18446744073709551616 : Int)") < fact.len();
+}
+
+// Profile 4 is used only for freshly regenerated, typed source statements.
+// A word-array bound can be specialized at zero, even on an empty
+// interval, because the original implication keeps its index guards.
+// Every conclusion is passed to the checker unchanged.
+pub fn prove_word_arrays(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    if s.len() > 262143 { return false; }
+    let arrow: [u8; 7] = [32, 226, 134, 146, 10, 32, 32];
+    let first: usize = buf_find_text(&s, 0, b",\n  ");
+    let mut dst: Vec<u8> = vec_new();
+    if s.len() - first <= 4 || !append_bytes(&mut dst, &s[0..first + 4]) { return false; }
+    let mut p: usize = first + 4;
+    let mut n: u64 = 1;
+    while p < s.len() && buf_matches(&s, p, b"(h")
+        invariant n <= p as u64
+        invariant p <= s.len()
+        decreases s.len() - p
+    {
+        let close: usize = buf_atom_end(&s, p);
+        let k: usize = buf_name_end(&s, p + 1);
+        if close <= k || close - k <= 4 || s.len() - close <= 7 || !buf_matches(&s, k, b" : ") || !buf_matches(&s, close, &arrow) { return false; }
+        if !buf_opaque(&s[k + 3..close - 1]) {
+            if !buf_hyp(&mut dst, n) { return false; }
+            if buf_find_text(&s[k + 3..close - 1], 0, b"(4294967295 : Int)") < close - k - 4 {
+                if !buf_specialize(&s[k + 3..close - 1], b"(0 : Int)", &mut dst, 119) { return false; }
+            } else if !append_bytes(&mut dst, &s[k + 3..close - 1]) { return false; }
+            if !out_byte(&mut dst, 41) || !append_bytes(&mut dst, &arrow) { return false; }
+            n += 1;
+        }
+        p = close + 7;
+    }
+    return append_bytes(&mut dst, &s[p..s.len()]) && establish_statement(&dst);
+}

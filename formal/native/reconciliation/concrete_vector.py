@@ -1,14 +1,14 @@
 """Run or replay the A64 AdvSIMD and scalar FP whole-object comparisons."""
 import argparse
+import json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 import itertools
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 
-import concrete_vector_arm as hardware
-import concrete_vector_bind as bind
 import concrete_vector_cases as cases
 import concrete_vector_convert as conversion
 import concrete_vector_extra as extra
@@ -17,7 +17,7 @@ import integrated_build as build
 import integrated_float_trials as trial
 import integrated_policy as policy
 import operand_proofs as proof
-from open_operands import abi,check,read
+from open_operands import abi,check,dims,read
 
 REPORT = "db3ff2e7677878822d6232c110ac02334bb62774314a990b1aaf9bbaa703627c"
 HOST = "5e4f38a514226d44ab9dd1f4d4e47feff5cf91936937e5fd45c787634a3f3888"
@@ -128,6 +128,17 @@ def collect(valid,invalid,paths,forms,binaries=(),scheduler=map):
     return counters,index,bytes(inputs)
 
 
+def observe(folder, source_c, assembly, inputs):
+    (folder / "native.c").write_bytes(source_c)
+    (folder / "cases.s").write_bytes(assembly)
+    subprocess.run(["/usr/bin/clang", "-O0", "-Wl,-reproducible", "native.c", "cases.s", "-o", "native"],
+                   check=True, cwd=folder)
+    exe = folder.resolve() / "native"
+    run = subprocess.run([exe], cwd=folder, input=inputs, capture_output=True, timeout=120)
+    check(not run.returncode and not run.stderr, f"hardware comparison {run.returncode} {run.stderr[:200]!r}")
+    return run.stdout, proof.digest(exe.read_bytes())
+
+
 def execute(a,model,lib,changed,source,words,asm,c):
     if a.archive:
         return read(a.archive/"hardware.bin",2<<20,DATA),[]
@@ -136,8 +147,8 @@ def execute(a,model,lib,changed,source,words,asm,c):
     second = policy.verify_folder(a.policy_build,changed,lib)
     folder = a.temp/"host"
     folder.mkdir()
-    inputs = b"".join(hardware.FRAME.pack(*state) for state in cases.seeds())
-    raw,pin = hardware.run(folder,c,asm,inputs)
+    inputs = b"".join(cases.FRAME.pack(*state) for state in cases.seeds())
+    raw,pin = observe(folder,c,asm,inputs)
     check(pin==HOST,"wrong hardware observer")
     binaries = []
     for i,object_file in enumerate((obj,second)):
@@ -157,26 +168,71 @@ FALSE = ["start 4 true (fun _ => 3#16) 7 = 3#16",
          "(1504:Nat)%1024 ≠ 480","(5:Nat)%4 ≠ 1","(61:Nat)%4 ≠ 1"]
 
 
+ELEMENT_CHECKS = "reconciliation/vector_elements"
+
+
+def proof_plan(mode):
+    return json.loads(proof.run_checker(ELEMENT_CHECKS, ["plan", mode], []))
+
+
+def vector_proof(a, model, lib, changed, words, bindings, forms, rejected):
+    # The Makoto plan owns all pins, source names, templates and controls.
+    # Reuse the authenticated packet readers and the independent Lean replay.
+    plan = proof_plan("decoders" if a.bits else "elements")
+    metadata = dict(bindings=bindings, tags={str(w):r["tag"] for w,r in words.items()},
+                    forms=[asdict(f) for f in forms.values()], rejected=rejected,
+                    policy=proof.digest(changed),
+                    files={name:(proof.HERE/(name+".lean")).read_text() for name in plan["modules"]})
+    for name, pin in plan["parents"].items():
+        _, files = dims.pinned(getattr(a, name), pin)
+        metadata[name] = {key:files[key].decode() for key in plan["read"][name]}
+    if plan["loops"]:
+        metadata["roles"] = select.bind(a.packet, model, bindings)
+        metadata["policy_roles"] = select.bind(a.packet, changed, bindings)
+    names = set(plan["functions"]) | {r["inner"] for r in bindings if r["execute"] in plan["targets"]}
+    root = a.packet/"inputs/new/arm-v9.4-a"
+    pins = dict(abi.source.pin.arm(root, "new")[0]["inputs"])
+    sources = [read(root/"src"/key, 16<<20, pins["src/"+key]) for key in plan["sources"]]
+    templates = [(proof.HERE/"vector_elements"/key).read_bytes() for key in plan["templates"]]
+    requests = [proof.serialized(metadata)]
+    for code in (model, changed):
+        requests.append(select.definitions(code, abi.census.index(code), names))
+    mode = "decoder-proof" if a.bits else "packed-proof"
+    result = json.loads(proof.run_checker(ELEMENT_CHECKS, [mode], [
+        *requests, lib["sail.c"], *templates, *sources]))
+    proof.seal(a, plan["pin"], result["files"], result["tables"], plan["report"],
+               plan["imports"], plan["negative"])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("packet","arm","build","policy-build","gmp","lean-bin"):
         p.add_argument("--"+name,type=Path,required=name in ("packet","arm"))
+    p.add_argument("--vector",type=Path,help="check the packed-register proof against this vector packet")
+    p.add_argument("--bits",type=Path,help="also use this packed-register packet to check the decoder proof")
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument("--out",type=Path)
     group.add_argument("--archive",type=Path)
     a = p.parse_args()
-    check(all(bool(v)==bool(a.out) for v in (a.build,a.policy_build,a.lean_bin,a.gmp)),
+    if a.bits and not a.vector:
+        p.error("--bits requires --vector")
+    if a.vector and (a.build or a.policy_build or a.gmp):
+        p.error("--vector uses the existing model inputs")
+    check(bool(a.lean_bin)==bool(a.out),"use --lean-bin with --out")
+    check(a.vector is not None or all(bool(v)==bool(a.out) for v in (a.build,a.policy_build,a.lean_bin,a.gmp)),
           "use --build --policy-build --lean-bin --gmp with --out")
     model,lib,_ = build.inputs(a.packet,a.arm)
     sites,_ = policy.source(a.packet)
     changed,_ = policy.apply(model,policy.select(sites))
     check(proof.digest(changed)==policy.MODEL,"different constrained selection")
+    words,bindings = select.selected(a.packet,a.arm,model)
+    forms,rejected = conversion.forms(words)
+    if a.vector:
+        return vector_proof(a,model,lib,changed,words,bindings,forms,rejected)
     source = trial.driver(model)
     check(source==trial.driver(changed),"different observer ABI")
-    words,bindings = select.selected(a.packet,a.arm,model)
-    roles = bind.bind(a.packet,model,bindings)
-    asm,c = hardware.source(words)
-    forms,rejected = conversion.forms(words)
+    roles = select.bind(a.packet,model,bindings)
+    asm,c = cases.source(words)
     with TemporaryDirectory() as tmp:
         a.temp = Path(tmp).resolve()
         raw,binaries = execute(a,model,lib,changed,source,words,asm,c)

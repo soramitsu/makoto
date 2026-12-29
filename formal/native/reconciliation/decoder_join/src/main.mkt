@@ -1,0 +1,371 @@
+// Check the decoder intervals against the original site labels and the
+// multi-call selector witnesses. All offsets refer to one compact JSON tuple.
+use std::byte_fields::identifier;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_object::Index;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::source_text::replace_span;
+use std::source_text::replace_unique;
+
+struct Rows {
+    labels: Vec<usize>,
+    table: Vec<usize>,
+    paths: Index,
+    arms: Vec<usize>,
+    positions: Vec<usize>,
+}
+
+struct Cursor {
+    calls: usize,
+    selectors: usize,
+    multiple: usize,
+    gated: usize,
+    gated_calls: usize,
+    sail: usize,
+    emitted: usize,
+}
+
+struct Output {
+    pages: Writer,
+    names: Writer,
+    headers: Writer,
+}
+
+fn valid_name(key: &[u8]) -> Option<()> {
+    let span = identifier(&key, 0)?;
+    if span.start != 0 || span.end != key.len() { return None; }
+    Some(())
+}
+
+fn same(data: &[u8], pos: usize, other: usize) -> bool {
+    let b = end(&data, other);
+    if other >= b || b > data.len() { return false; }
+    is_value(&data, pos, &data[other..b])
+}
+
+fn check_key(data: &[u8], row: usize, key: &[u8], i: usize) -> Option<()> uses alloc {
+    let actual = string(&data, item(&data, row, 0))?;
+    if !equal(&key, &actual) || unsigned(&data, item(&data, row, 1))? != i as u64 { return None; }
+    Some(())
+}
+
+// The arm records retain the successful tests in their original order.
+// Failed alternatives still occupy positions in the selector trace.
+fn check_guards(data: &[u8], guards: usize, expected: usize) -> Option<()> uses alloc {
+    let all = array_offsets(&data, guards)?;
+    let live = array_offsets(&data, expected)?;
+    let mut n = 0usize;
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        let g = all[i];
+        if boolean(&data, item(&data, g, 2))? {
+            if n >= live.len() || count(&data, live[n])? != 2 { return None; }
+            for k in 0usize..2 {
+                if n >= live.len() || !same(&data, item(&data, g, k), item(&data, live[n], k)) {
+                    return None;
+                }
+            }
+            n = n + 1;
+        }
+    }
+    if n != live.len() { return None; }
+    Some(())
+}
+
+fn check_arm(data: &[u8], rows: &Rows, path: usize, key: &[u8], i: usize,
+             n: usize, j: usize) -> Option<()> uses alloc
+{
+    if j >= rows.positions.len() || j >= rows.arms.len() { return None; }
+    let pos = rows.positions[j];
+    let arm = rows.arms[j];
+    if count(&data, pos)? != 2 || count(&data, arm)? != 6 { return None; }
+    let ok = check_key(&data, pos, &key, i)?;
+    let mapped = check_key(&data, arm, &key, i)?;
+    let sail = item(&data, field(&data, path, b"source_calls"), i);
+    let c = item(&data, field(&data, path, b"c_calls"), i);
+    let guards = item(&data, field(&data, path, b"guards"), i);
+    if unsigned(&data, item(&data, arm, 2))? != n as u64 ||
+       !same(&data, sail, item(&data, arm, 3)) || !same(&data, c, item(&data, arm, 4)) {
+        return None;
+    }
+    check_guards(&data, guards, item(&data, arm, 5))
+}
+
+fn selector(data: &[u8], path: usize, cur: &Cursor, target: &[u8],
+            width: usize, gate: bool) -> Option<usize> uses alloc
+{
+    let name = string(&data, field(&data, path, b"target"))?;
+    if !equal(&name, &target) ||
+       unsigned(&data, field(&data, path, b"offset"))? != cur.calls as u64 ||
+       unsigned(&data, field(&data, path, b"count"))? != width as u64 ||
+       boolean(&data, field(&data, path, b"gated"))? != gate ||
+       unsigned(&data, field(&data, path, b"inventory_index"))? != cur.selectors as u64 {
+        return None;
+    }
+    let code = unsigned(&data, field(&data, path, b"program"))?;
+    if code >= 9 { return None; }
+    Some(code as usize)
+}
+
+fn flag(out: &mut Writer, gate: bool) uses alloc {
+    if gate { put(&mut out, b"true"); }
+    else { put(&mut out, b"false"); }
+}
+
+fn names(out: &mut Writer, key: &[u8], target: &[u8]) uses alloc {
+    put(&mut out, b"\"");
+    put(&mut out, &key);
+    put(&mut out, b"\",\"");
+    put(&mut out, &target);
+    put(&mut out, b"\",");
+}
+
+fn emit(out: &mut Output, k: usize, key: &[u8], target: &[u8], offset: usize,
+        width: usize, gate: bool, code: usize) uses alloc
+{
+    if k != 0 { put(&mut out.headers, b","); }
+    put(&mut out.headers, b"[");
+    names(&mut out.headers, &key, &target);
+    number(&mut out.headers, offset as u64);
+    put(&mut out.headers, b",");
+    number(&mut out.headers, width as u64);
+    put(&mut out.headers, b",");
+    flag(&mut out.headers, gate);
+    put(&mut out.headers, b",");
+    if k % 64 == 0 {
+        if k != 0 {
+            put(&mut out.pages, b"]\n");
+            put(&mut out.names, b",");
+        }
+        put(&mut out.names, b"p");
+        number(&mut out.names, k as u64);
+        put(&mut out.pages, b"def p");
+        number(&mut out.pages, k as u64);
+        put(&mut out.pages, b" : List Decoder := [\n");
+    } else {
+        put(&mut out.pages, b",\n");
+    }
+    put(&mut out.pages, b"  \xe2\x9f\xa8");
+    names(&mut out.pages, &key, &target);
+    if width == 1 {
+        put(&mut out.headers, b"null");
+        put(&mut out.pages, b".single \xe2\x9f\xa8");
+        number(&mut out.pages, offset as u64);
+        put(&mut out.pages, b",by decide\xe2\x9f\xa9 ");
+        flag(&mut out.pages, gate);
+    } else {
+        number(&mut out.headers, code as u64);
+        put(&mut out.pages, b".multiple (InnerLengths.proof");
+        number(&mut out.pages, code as u64);
+        put(&mut out.pages, b" ");
+        number(&mut out.pages, offset as u64);
+        put(&mut out.pages, b" (by decide))");
+    }
+    put(&mut out.headers, b"]");
+    put(&mut out.pages, b"\xe2\x9f\xa9");
+}
+
+fn interval(data: &[u8], rows: &Rows, key: &[u8], record: usize, k: usize,
+            cur: &mut Cursor, out: &mut Output) -> Option<()> uses alloc
+{
+    let target = string(&data, field(&data, record, b"target"))?;
+    let valid = valid_name(&key)?;
+    let target_ok = valid_name(&target)?;
+    let calls = array_offsets(&data, field(&data, record, b"calls"))?;
+    let width = calls.len();
+    let offset = cur.calls;
+    if width == 0 || offset >= rows.table.len() || width > rows.table.len() - offset {
+        return None;
+    }
+    let gate = boolean(&data, item(&data, rows.table[offset], 0))?;
+    let mut path = 0usize;
+    let mut code = 0usize;
+    if width == 1 {
+        match get(&rows.paths, &key) { Some(_) => { return None; }, None => {} }
+    } else {
+        path = get(&rows.paths, &key)?;
+        code = selector(&data, path, &cur, &target, width, gate)?;
+        if cur.selectors >= 1769 { return None; }
+        cur.selectors = cur.selectors + 1;
+    }
+    emit(&mut out, k, &key, &target, offset, width, gate, code);
+    if gate {
+        if cur.gated >= 3909 || cur.gated_calls > 11235 || width > 11235 - cur.gated_calls {
+            return None;
+        }
+        cur.gated = cur.gated + 1;
+        cur.gated_calls = cur.gated_calls + width;
+    }
+    for i in 0usize..width {
+        let n = cur.calls;
+        if n >= rows.labels.len() || n >= rows.table.len() || i >= calls.len() { return None; }
+        let label = rows.labels[n];
+        let ok = check_key(&data, label, &key, i)?;
+        let name = string(&data, item(&data, label, 2))?;
+        if count(&data, label)? != 3 || !equal(&target, &name) ||
+           boolean(&data, item(&data, rows.table[n], 0))? != gate { return None; }
+        if width > 1 {
+            let valid = check_arm(&data, &rows, path, &key, i, n, cur.multiple)?;
+            if cur.multiple >= 9095 { return None; }
+            cur.multiple = cur.multiple + 1;
+        }
+        let a = count(&data, item(&data, calls[i], 0))?;
+        let b = count(&data, item(&data, calls[i], 1))?;
+        if cur.sail > 74418 || a > 74418 - cur.sail ||
+            cur.emitted > 74449 || b > 74449 - cur.emitted { return None; }
+        cur.sail = cur.sail + a;
+        cur.emitted = cur.emitted + b;
+        cur.calls = n + 1;
+    }
+    Some(())
+}
+
+fn bind(data: &[u8], out: &mut Output) -> Option<Cursor> uses alloc {
+    let fields = array_offsets(&data, 0)?;
+    if fields.len() != 6 { return None; }
+    let expected = index(&data, fields[0])?;
+    let rows = Rows { labels: array_offsets(&data, fields[1])?,
+                      table: array_offsets(&data, fields[2])?,
+                      paths: index(&data, fields[3])?,
+                      arms: array_offsets(&data, fields[4])?,
+                      positions: array_offsets(&data, fields[5])? };
+    if expected.keys.len() != 3909 || rows.labels.len() != 11235 || rows.table.len() != 11235 ||
+       rows.paths.keys.len() != 1769 || rows.arms.len() != 9095 || rows.positions.len() != 9095 {
+        return None;
+    }
+    let mut cur = Cursor { calls: 0, selectors: 0, multiple: 0, gated: 0,
+                           gated_calls: 0, sail: 0, emitted: 0 };
+    for k in 0usize..expected.keys.len() {
+        if k >= expected.keys.len() { return None; }
+        let a = expected.keys[k].start;
+        let b = expected.keys[k].end;
+        if a >= b || b > expected.names.len() { return None; }
+        let ok = interval(&data, &rows, &expected.names[a..b], expected.keys[k].value,
+                          k, &mut cur, &mut out)?;
+    }
+    if cur.calls != 11235 || cur.selectors != 1769 || cur.multiple != 9095 ||
+       cur.sail != 74418 || cur.emitted != 74449 { return None; }
+    put(&mut out.pages, b"]");
+    Some(cur)
+}
+
+fn edited(data: &[u8], pos: usize, replacement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let limit = end(&data, pos);
+    if pos >= limit || limit > data.len() { return None; }
+    replace_span(&data, pos, limit, &replacement)
+}
+
+fn copy_token(data: &[u8], pos: usize, source: usize) -> Option<Vec<u8>> uses alloc {
+    let limit = end(&data, source);
+    if source >= limit || limit > data.len() { return None; }
+    edited(&data, pos, &data[source..limit])
+}
+
+// Rebuild the original twelve changed inputs from the supplied packet.
+// A no-op change is a failed control, even if the unmodified join succeeded.
+fn change(data: &[u8], fields: &[usize], path: usize, mode: usize) -> Option<Vec<u8>> uses alloc {
+    if fields.len() != 6 { return None; }
+    let label = item(&data, fields[1], 0);
+    if mode == 0 { return edited(&data, item(&data, label, 0), b"\"wrong\""); }
+    if mode == 1 { return copy_token(&data, label, item(&data, fields[1], 1)); }
+    if mode == 2 { return edited(&data, item(&data, label, 2), b"\"wrong\""); }
+    if mode == 3 || mode == 4 {
+        let flag = item(&data, item(&data, fields[2], mode-3), 0);
+        if boolean(&data, flag)? { return edited(&data, flag, b"false"); }
+        return edited(&data, flag, b"true");
+    }
+    if mode == 5 {
+        let last = item(&data, fields[1], 11234);
+        let stop = end(&data, last);
+        if last == 0 || last >= stop || stop > data.len() { return None; }
+        return replace_span(&data, stop, stop, &data[last-1..stop]);
+    }
+    if mode == 6 {
+        let last = item(&data, fields[2], 11234);
+        if last == 0 { return None; }
+        return replace_span(&data, last-1, end(&data, last), b"");
+    }
+    if mode == 7 { return edited(&data, field(&data, path, b"offset"), b"1"); }
+    if mode == 8 { return edited(&data, field(&data, path, b"program"), b"9"); }
+    if mode == 9 { return edited(&data, field(&data, path, b"count"), b"1"); }
+    if mode == 10 {
+        return copy_token(&data, item(&data, fields[5], 0), item(&data, fields[5], 1));
+    }
+    let a = item(&data, item(&data, fields[4], 0), 4);
+    let b = item(&data, item(&data, fields[4], 1), 4);
+    copy_token(&data, a, b)
+}
+
+fn output() -> Output uses alloc {
+    Output { pages: writer(), names: writer(), headers: writer() }
+}
+
+fn controls(data: &[u8]) -> Option<()> uses alloc {
+    let fields = array_offsets(&data, 0)?;
+    if fields.len() != 6 { return None; }
+    let key = string(&data, item(&data, item(&data, fields[1], 0), 0))?;
+    let paths = index(&data, fields[3])?;
+    let path = get(&paths, &key)?;
+    for i in 0usize..12 {
+        let changed = change(&data, &fields, path, i)?;
+        if equal(&changed, &data) { return None; }
+        let mut scratch = output();
+        let verdict = bind(&changed, &mut scratch);
+        match verdict { Some(_) => { return None; }, None => {} }
+    }
+    Some(())
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let raw = read_argument(1, 128*1024*1024)?;
+    let data = compact(&raw)?;
+    let template = read_argument(2, 1024*1024)?;
+    let mut out = output();
+    let stats = bind(&data, &mut out)?;
+    let ok = controls(&data)?;
+    let pages = take(&mut out.pages)?;
+    let names = take(&mut out.names)?;
+    let headers = take(&mut out.headers)?;
+    let body = replace_unique(&template, b"@PAGES@", &pages)?;
+    let lean = replace_unique(&body, b"@NAMES@", &names)?;
+    let mut text = writer();
+    put(&mut text, b"[[");
+    put(&mut text, &headers);
+    put(&mut text, b"],[\"decoder\",\"ordinal\",\"target\",\"gate\",\"mixed_gate\",\"duplicate\",");
+    put(&mut text, b"\"truncated\",\"offset\",\"program\",\"width\",\"position\",\"mapping\"],");
+    number(&mut text, stats.gated as u64);
+    put(&mut text, b",");
+    number(&mut text, stats.gated_calls as u64);
+    put(&mut text, b",");
+    number(&mut text, stats.sail as u64);
+    put(&mut text, b",");
+    number(&mut text, stats.emitted as u64);
+    put(&mut text, b"]\n");
+    put(&mut text, &lean);
+    finish(text)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid decoder join\n"); 1 },
+    }
+}

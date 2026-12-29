@@ -1,0 +1,156 @@
+use std::byte_fields::line;
+use std::byte_fields::contains_word;
+use std::byte_fields::digit_run;
+use std::byte_fields::word;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::json::field;
+use std::json::item;
+use std::json_edit::swap_values;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_text::compact;
+use std::json_order::sorted_utf8;
+use std::source_text::replace_unique;
+
+fn control(doc: &[u8], label: &[u8], rust: bool) -> Option<Vec<usize>> uses alloc {
+    let i = if rust { 1usize } else { 0usize };
+    let record = field(&doc,item(&doc,0,i),&label);
+    let fields = array_offsets(&doc,record)?;
+    if (rust && fields.len() != 4 && fields.len() != 3) || (!rust && fields.len() != 5) { return None; }
+    Some(fields)
+}
+
+pub fn change(text: &[u8], plan: &[u8], label: &[u8], rust: bool) -> Option<Vec<u8>> {
+    if label.len() == 0 { return None; }
+    let doc = compact(&plan)?;
+    let fields = control(&doc,&label,rust)?;
+    if fields.len() < 3 { return None; }
+    let first = if fields.len() == 3 { 0usize } else { 1usize };
+    if first > 1 || first+1 >= fields.len() { return None; }
+    let original = string(&doc,fields[first])?;
+    let new_text = string(&doc,fields[first+1])?;
+    replace_unique(&text,&original,&new_text)
+}
+
+pub fn swap(text: &[u8]) -> Option<Vec<u8>> {
+    if text.len() == 0 { return None; }
+    let core = sorted_utf8(&text)?;
+    let functions = array_offsets(&core,field(&core,0,b"fns"))?;
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let function = functions[i];
+        let name = string(&core,field(&core,field(&core,function,b"name"),b"name"))?;
+        if equal(&name,b"act") {
+            let stmt = item(&core,field(&core,function,b"body"),0);
+            let branch = field(&core,field(&core,stmt,b"kind"),b"Switch");
+            let arms = array_offsets(&core,field(&core,branch,b"arms"))?;
+            if arms.len() != 2 { return None; }
+            let a = field(&core,arms[0],b"body");
+            let b = field(&core,arms[1],b"body");
+            return swap_values(&core,a,b);
+        }
+    }
+    None
+}
+
+fn confined(log: &[u8], name: &[u8], first: usize, last: usize) -> Option<()> uses alloc {
+    let prefix = concat(&name,b".lean:")?;
+    let mut p = 0usize;
+    let mut seen = false;
+    while p < log.len() decreases log.len()-p {
+        let row = line(&log,p)?;
+        if find(&log[row.start..row.end],b": error",0) < row.end-row.start {
+            let k = find(&log[row.start..row.end],&prefix,0);
+            if k >= row.end-row.start || prefix.len() > row.end-row.start-k { return None; }
+            let number = digit_run(&log,row.start+k+prefix.len(),10)?;
+            if number.end >= row.end || log[number.end] != 58 { return None; }
+            let column = digit_run(&log,number.end+1,10)?;
+            if column.end >= row.end || !starts_with(&log[column.end..row.end],b": error") { return None; }
+            let n = canonical_u64(&log[number.start..number.end])?;
+            if n < first as u64 || n > last as u64 { return None; }
+            seen = true;
+        }
+        p = row.next;
+    }
+    if seen { Some(()) } else { None }
+}
+
+pub fn theorem(text: &[u8], plan: &[u8], label: &[u8], log: &[u8]) -> Option<Vec<u8>> {
+    if text.len() == 0 || label.len() == 0 { return None; }
+    let doc = compact(&plan)?;
+    let fields = control(&doc,&label,false)?;
+    if fields.len() != 5 { return None; }
+    let module = string(&doc,fields[3])?;
+    let key = string(&doc,fields[4])?;
+    let named = concat(b"\ntheorem ",&key)?;
+    let marker = concat(&named,b" ")?;
+    let a = find(&text,&marker,0);
+    if a >= text.len() { return None; }
+    let b = find(&text,b"\n\n",a+1);
+    if b <= a || b >= text.len() { return None; }
+    if log.len() == 0 {
+        if starts_with(&module,b"DataGoal") || starts_with(&module,b"DataCert") || equal(&module,b"DataBytes") {
+            return copy(&text[0..b+1]);
+        }
+        if equal(&module,b"DataStaticInstance") {
+            return concat(&text[0..b+1],b"end Makoto.S1.Raw.Full.Static.Example\n");
+        }
+        if starts_with(&module,b"DataStatic") {
+            return concat(&text[0..b+1],b"end Makoto.S1.Raw.Full.Static\n");
+        }
+        if equal(&module,b"DataFullInstance") {
+            return concat(&text[0..b+1],b"end Makoto.S1.Raw.Full.Example\n");
+        }
+        return concat(&text[0..b+1],b"end Makoto.S1.Raw.Full\n");
+    }
+    let start = occurrences(&text[0..a+1],b"\n");
+    let stop = occurrences(&text[0..b],b"\n");
+    if start == usize::MAX || stop == usize::MAX { return None; }
+    confined(&log,&module,start+1,stop+1)?;
+    let msg = concat(&key,b" rejected ")?;
+    let line_text = concat(&msg,&label)?;
+    concat(&line_text,b"\n")
+}
+
+pub fn compared(text: &[u8], label: &[u8], cases: &[u8]) -> Option<Vec<u8>> {
+    if cases.len() == 0 || label.len() == 0 { return None; }
+    let mut p = 0usize;
+    while p < text.len() decreases text.len()-p {
+        let row = line(&text,p)?;
+        let a = find(&text[row.start..row.end],b" function ",0);
+        if a < row.end-row.start {
+            let suffix = row.start+a;
+            if row.end-suffix < 10 { return None; }
+            let index = digit_run(&text,suffix+10,10)?;
+            if index.end >= row.end || !starts_with(&text[index.end..row.end],b": Rust ") { return None; }
+            let split = find(&text[index.end..row.end],b", Lean ",0);
+            if split <= 7 || split >= row.end-index.end || row.end-index.end-split <= 7 { return None; }
+            let mut k = row.start;
+            while k < suffix decreases suffix-k {
+                let token = word(&text,k)?;
+                if token.end == suffix && contains_word(&cases,&text[token.start..token.end]) {
+                    let mut out = writer();
+                    put(&mut out,b"Comparison rejected ");
+                    put(&mut out,&label);
+                    put(&mut out,b" in ");
+                    put(&mut out,&text[token.start..token.end]);
+                    put(&mut out,&text[index.end..row.end]);
+                    put(&mut out,b"\n");
+                    return finish(out);
+                }
+                k = token.next;
+            }
+        }
+        p = row.next;
+    }
+    None
+}

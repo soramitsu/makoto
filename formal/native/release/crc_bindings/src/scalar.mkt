@@ -1,0 +1,216 @@
+use std::bit_fields::column128;
+use std::byte_writer::number128;
+use std::byte_writer::put_json;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::template::render_one;
+
+// Lexicographic phase order gives the original register-table order.
+// Byte-write rows keep the independent observer's execution order.
+fn phase(d: &[u8], p: usize, r: u64) -> Option<usize> {
+    if r >= 16 { return None; }
+    let k = r as usize;
+    if k >= 16 { return None; }
+    if is_value(&d,p,b"\"long\"") { return Some(k); }
+    if is_value(&d,p,b"\"short\"") { return Some(16+k); }
+    if is_value(&d,p,b"\"tail\"") { return Some(32+k); }
+    None
+}
+
+fn tag(out: &mut Writer, id: usize) uses alloc {
+    if id < 16 { put(&mut out,b"  | .long, "); }
+    else if id < 32 { put(&mut out,b"  | .short, "); }
+    else { put(&mut out,b"  | .tail, "); }
+}
+
+fn stores(d: &[u8], size: usize, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let address = unsigned(&d,field(&d,0,b"start"))?;
+    let paths = array_offsets(&d,field(&d,0,b"paths"))?;
+    if address%4 != 0 || paths.len() != 96 { return None; }
+    let mut out = writer();
+    let mut seen = [false;96];
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        let path = paths[i];
+        let copy = boolean(&d,field(&d,path,b"copy"))?;
+        let r = unsigned(&d,field(&d,path,b"residue"))?;
+        let id = phase(&d,field(&d,path,b"phase"),r)?;
+        if id >= 48 || r >= 16 { return None; }
+        let key = id+(if copy { 48usize } else { 0usize });
+        if key >= 96 || seen[key] { return None; }
+        seen[key] = true;
+        tag(&mut out,id);
+        if copy { put(&mut out,b"true, "); } else { put(&mut out,b"false, "); }
+        number(&mut out,r);
+        put(&mut out,b" => some [");
+        let events = array_offsets(&d,field(&d,path,b"stores"))?;
+        if !copy && events.len() != 0 { return None; }
+        let limit = if !copy { 0u64 } else if id < 16 { 16u64 } else { r };
+        let mut covered = 0u64;
+        for j in 0usize..events.len() {
+            if j >= events.len() { return None; }
+            let e = events[j];
+            let site = unsigned(&d,item(&d,e,0))?;
+            let off = unsigned(&d,item(&d,e,1))?;
+            let width = unsigned(&d,item(&d,e,2))?;
+            if site < address || site-address >= size as u64 || site%4 != 0
+                || off >= 16 || width == 0 || width > 16 || off+width > limit { return None; }
+            if off > covered { return None; }
+            if off+width > covered { covered = off+width; }
+            if j > 0 { put(&mut out,b","); }
+            put(&mut out,b"(");
+            number(&mut out,(site-address)/4);
+            put(&mut out,b",");
+            number(&mut out,off);
+            put(&mut out,b",");
+            number(&mut out,width);
+            put(&mut out,b")");
+        }
+        if covered != limit { return None; }
+        put(&mut out,b"]\n");
+    }
+    let body = finish(out)?;
+    render_one(&template,&body)
+}
+
+fn registers(d: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let forms = array_offsets(&d,field(&d,0,b"forms"))?;
+    if forms.len() != 48 { return None; }
+    let mut slots = [0usize;48];
+    for i in 0usize..forms.len() {
+        if i >= forms.len() { return None; }
+        let row = forms[i];
+        let r = unsigned(&d,item(&d,row,1))?;
+        let id = phase(&d,item(&d,row,0),r)?;
+        if id >= 48 || slots[id] != 0 { return None; }
+        slots[id] = row;
+    }
+    let mut out = writer();
+    for id in 0usize..48usize {
+        if id >= 48 { return None; }
+        let row = array_offsets(&d,slots[id])?;
+        let r = id%16;
+        let size = if id < 8 { 16usize } else { r };
+        let columns = size+(if id >= 32 { 1usize } else { 0usize });
+        if size > 16 || columns > 17 || row.len() != 3+columns || row.len() < 3 { return None; }
+        tag(&mut out,id);
+        number(&mut out,r as u64);
+        put(&mut out,b" => ⟨");
+        number(&mut out,unsigned(&d,row[2])?);
+        put(&mut out,b",[");
+        for j in 0usize..columns {
+            if j >= 17 || 3+j >= row.len() { return None; }
+            let group = array_offsets(&d,row[3+j])?;
+            let expected = if j == size { 64usize } else { 8usize };
+            if group.len() != expected { return None; }
+            if j > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            for k in 0usize..group.len() {
+                if k >= group.len() { return None; }
+                if k > 0 { put(&mut out,b","); }
+                put(&mut out,b"0x");
+                hexadecimal(&mut out,unsigned(&d,group[k])?,0);
+            }
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"]⟩\n");
+    }
+    let rows = finish(out)?;
+    render_one(&template,&rows)
+}
+
+pub fn scalar_maps(d: &[u8], code_len: usize, byte_template: &[u8], reg_template: &[u8])
+    -> Option<[Vec<u8>;2]>
+{
+    if code_len < 4 || code_len > 65536 || code_len%4 != 0 { return None; }
+    Some([stores(&d,code_len,&byte_template)?,registers(&d,&reg_template)?])
+}
+
+// The constant occupies bit zero. The next 64 bits denote a free
+// accumulator, which is allowed only on a tail. Every remaining column
+// must fit within the observed physical prefix.
+fn columns(out: &mut Writer, data: &[u8], id: usize) -> Option<()> uses alloc {
+    if data.len() != 1600 || id >= 48 { return None; }
+    let length = if id < 8 { 16usize } else { id%16 };
+    if length > 16 { return None; }
+    for i in 0usize..64 {
+        for j in 0usize..25 {
+            let byte = data[i*25+j];
+            if id < 32 && ((j == 0 && byte > 1) || (j > 0 && j < 8 && byte != 0) ||
+                          (j == 8 && byte&1 != 0)) { return None; }
+            if (j == 8+length && byte > 1) || (j > 8+length && byte != 0) { return None; }
+        }
+    }
+    number128(&mut out,column128(&data,25,0)?);
+    let groups = length+if id >= 32 { 1usize } else { 0usize };
+    for i in 0usize..groups {
+        let seed = i == length;
+        if !seed && i >= length { return None; }
+        let start = if seed { 1usize } else { 65+8*(length-1-i) };
+        let width = if seed { 64usize } else { 8usize };
+        put(&mut out,b",[");
+        for j in 0usize..width {
+            if j > 0 { put(&mut out,b","); }
+            number128(&mut out,column128(&data,25,start+j)?);
+        }
+        put(&mut out,b"]");
+    }
+    Some(())
+}
+
+pub fn column_rows(paths: &[u8], bits: &[u8]) -> Option<Vec<u8>> {
+    if bits.len() != 153600 { return None; }
+    let order = array_offsets(&paths,0)?;
+    if order.len() != 96 { return None; }
+    let mut index = [96usize;96];
+    for i in 0usize..96 {
+        if i >= order.len() { return None; }
+        let row = order[i];
+        let r = unsigned(&paths,field(&paths,row,b"residue"))?;
+        let id = phase(&paths,field(&paths,row,b"phase"),r)?;
+        if id >= 48 { return None; }
+        let copy = boolean(&paths,field(&paths,row,b"copy"))?;
+        let key = id+if copy { 48usize } else { 0usize };
+        if key >= 96 || index[key] != 96 { return None; }
+        index[key] = i;
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..96 {
+        if i >= order.len() { return None; }
+        let row = order[i];
+        if !boolean(&paths,field(&paths,row,b"copy"))? { continue; }
+        let tag = field(&paths,row,b"phase");
+        let r = unsigned(&paths,field(&paths,row,b"residue"))?;
+        let id = phase(&paths,tag,r)?;
+        if id >= 48 || index[id] >= 96 { return None; }
+        let read = index[id];
+        if read >= 96 { return None; }
+        let first = read*1600;
+        let second = i*1600;
+        if !equal(&bits[first..first+1600],&bits[second..second+1600]) { return None; }
+        if comma { put(&mut out,b","); }
+        comma = true;
+        put(&mut out,b"[");
+        put_json(&mut out,&paths,tag)?;
+        put(&mut out,b",");
+        number(&mut out,r);
+        put(&mut out,b",");
+        columns(&mut out,&bits[second..second+1600],id)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

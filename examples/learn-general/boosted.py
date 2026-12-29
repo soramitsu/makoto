@@ -19,7 +19,7 @@ from random import Random
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
-from benchmark import U8, timed
+from batch_abi import U8, timed
 
 
 CASES = {"three": 3, "six": 6, "even": 6, "pairs": 4, "distance": 2}

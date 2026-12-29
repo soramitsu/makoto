@@ -1,0 +1,412 @@
+// Recover typed Sail calls from direct C observations. The second
+// execution bank must use exactly the arguments from the first bank.
+use std::big_bits::to_binary;
+use std::hex::parse_uint;
+use std::utf8::valid;
+use std::signed_decimal::parse_integer;
+use std::signed_decimal::format_integer;
+use std::decimal::parse_u64;
+use std::byte_fields::Span;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_fields::identifier;
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::bytes::append;
+use std::bytes::starts_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_text::compact;
+use std::file_args::read_argument;
+use std::source_text::replace_unique;
+
+struct Sources {
+    names: Pool,
+    files: Vec<Vec<u8>>,
+    prelude: usize,
+}
+
+fn sources(d: &[u8], pos: usize) -> Option<Sources> uses env, fs, alloc {
+    let paths = array_offsets(&d,pos)?;
+    let mut files: Vec<Vec<u8>> = vec_new();
+    let mut names = pool();
+    for i in 0usize..paths.len() {
+        if i >= paths.len() || i > usize::MAX-4 { return None; }
+        let name = string(&d,paths[i])?;
+        let id = intern(&mut names,&name)?;
+        if id != i { return None; }
+        let data = read_argument(i+4,12*1024*1024)?;
+        if !valid(&data) { return None; }
+        let ok = vec_try_reserve(&mut files,1);
+        if !ok { return None; }
+        vec_push(&mut files,data);
+    }
+    let prelude = locate(&names,b"src/prelude.sail")?;
+    Some(Sources { names: names, files: files, prelude: prelude })
+}
+
+struct Counts {
+    kinds: Pool,
+    values: Vec<u64>,
+}
+
+fn add(counts: &mut Counts, kind: &[u8]) -> Option<()> uses alloc {
+    let key = identifier(&kind,0)?;
+    if key.start != 0 || key.end != kind.len() { return None; }
+    let id = intern(&mut counts.kinds,&kind)?;
+    if id == counts.values.len() {
+        let ok = vec_try_reserve(&mut counts.values,1);
+        if !ok { return None; }
+        vec_push(&mut counts.values,0);
+    }
+    if id >= counts.values.len() || counts.values[id] == u64::MAX { return None; }
+    counts.values[id] += 1;
+    Some(())
+}
+
+fn summary(out: &mut Writer, targets: usize, enums: usize, counts: &Counts) -> Option<()> uses alloc {
+    put(&mut out,b"{\"signatures\":");
+    number(&mut out,targets as u64);
+    put(&mut out,b",\"enums\":");
+    number(&mut out,enums as u64);
+    put(&mut out,b",\"positions\":{");
+    for i in 0usize..counts.values.len() {
+        if i >= counts.values.len() { return None; }
+        let key = entry(&counts.kinds,i)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&key);
+        put(&mut out,b"\":");
+        number(&mut out,counts.values[i]);
+    }
+    put(&mut out,b"}}\n");
+    Some(())
+}
+
+struct Generated {
+    decls: Writer,
+    body: Writer,
+    enums: Pool,
+    used: Pool,
+    counts: Counts,
+}
+
+fn actual(g: &mut Generated, d: &[u8], param: usize, token: &[u8]) -> Option<()> uses alloc {
+    if token.len() == 0 { return None; }
+    let ty = string(&d,item(&d,param,2))?;
+    let abi = string(&d,item(&d,param,3))?;
+    let key = word(&abi,0)?;
+    add(&mut g.counts,&abi[key.start..key.end])?;
+    if starts_with(&abi,b"enum ") {
+        if token.len() < 2 || token[0] != 101 { return None; }
+        let id = identifier(&token,1)?;
+        if id.start != 1 || id.end != token.len() { return None; }
+        let k = intern(&mut g.enums,&ty)?;
+        put(&mut g.body,&token[1..token.len()]);
+    } else if equal(&abi,b"int64_t") || equal(&abi,b"sail_int") {
+        if token[0] != 105 { return None; }
+        let n = parse_integer(&token[1..token.len()])?;
+        let text = format_integer(n)?;
+        put(&mut g.body,&text);
+    } else if equal(&abi,b"bool") {
+        if equal(&token,b"f") { put(&mut g.body,b"false"); }
+        else if equal(&token,b"t") { put(&mut g.body,b"true"); }
+        else { return None; }
+    } else {
+        let colon = find(&token,b":",1);
+        if token[0] != 98 || colon < 2 || colon >= token.len() { return None; }
+        let width = parse_u64(&token[1..colon])?;
+        if width < 1 || width > 2048 { return None; }
+        let n = parse_uint(&token[colon+1..token.len()])?;
+        let text = to_binary(n,width as usize)?;
+        put(&mut g.body,b"0b");
+        put(&mut g.body,&text);
+    }
+    Some(())
+}
+
+fn declaration(out: &mut Writer, d: &[u8], sig: usize, name: &[u8], src: &Sources) -> Option<()> uses alloc {
+    let file = string(&d,field(&d,sig,b"file"))?;
+    let id = locate(&src.names,&file)?;
+    if id >= src.files.len() { return None; }
+    let val = string(&d,field(&d,sig,b"val"))?;
+    let mut row = writer();
+    put(&mut row,b"val ");
+    put(&mut row,&name);
+    put(&mut row,b" : ");
+    put(&mut row,&val);
+    put(&mut row,b"\n");
+    let text = finish(row)?;
+    if find(&src.files[id],&text,0) >= src.files[id].len() { return None; }
+    put(&mut out,&text);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn trial(g: &mut Generated, d: &[u8], sigs: &Index, src: &Sources, args: &[u8], i: usize)
+    -> Option<()> uses alloc
+{
+    let idx = word(&args,0)?;
+    let rep = word(&args,idx.next)?;
+    let name = word(&args,rep.next)?;
+    let arity = word(&args,name.next)?;
+    if parse_u64(&args[idx.start..idx.end])? != i as u64 ||
+       !equal(&args[rep.start..rep.end],b"0") { return None; }
+    let n = parse_u64(&args[arity.start..arity.end])?;
+    let seen = intern(&mut g.used,&args[name.start..name.end])?;
+    if seen != i { return None; }
+    let sig = get(&sigs,&args[name.start..name.end])?;
+    declaration(&mut g.decls,&d,sig,&args[name.start..name.end],&src)?;
+    if i != 0 { put(&mut g.body,b"\n"); }
+    put(&mut g.body,b"val trial_");
+    number(&mut g.body,i as u64);
+    put(&mut g.body,b" : unit -> unit\n\nfunction trial_");
+    number(&mut g.body,i as u64);
+    put(&mut g.body,b" () = ");
+    put(&mut g.body,&args[name.start..name.end]);
+    put(&mut g.body,b"(");
+    let params = array_offsets(&d,field(&d,sig,b"parameters"))?;
+    let mut at = arity.next;
+    if boolean(&d,field(&d,sig,b"unit_formal"))? {
+        let token = word(&args,at)?;
+        if n != 1 || params.len() != 0 || !equal(&args[token.start..token.end],b"u") { return None; }
+        at = token.next;
+        add(&mut g.counts,b"unit")?;
+    } else {
+        if n != params.len() as u64 { return None; }
+        for j in 0usize..params.len() {
+            if j >= params.len() { return None; }
+            if j > 0 { put(&mut g.body,b", "); }
+            let token = word(&args,at)?;
+            actual(&mut g,&d,params[j],&args[token.start..token.end])?;
+            at = token.next;
+        }
+    }
+    match word(&args,at) { Some(extra) => { return None; }, None => (), }
+    put(&mut g.body,b")\n");
+    Some(())
+}
+
+fn definition(out: &mut Writer, src: &Sources, ty: &[u8]) -> Option<()> uses alloc {
+    let mut pattern = writer();
+    put(&mut pattern,b"enum ");
+    put(&mut pattern,&ty);
+    put(&mut pattern,b" = {");
+    let prefix = finish(pattern)?;
+    if src.prelude >= src.files.len() { return None; }
+    let mut seen = false;
+    for i in 0usize..src.files.len() {
+        if i >= src.files.len() { return None; }
+        let mut pos = 0usize;
+        while pos < src.files[i].len()
+            decreases src.files[i].len()-pos
+        {
+            if i >= src.files.len() { return None; }
+            let a = find(&src.files[i],&prefix,pos);
+            if a >= src.files[i].len() { break; }
+            if pos > a || prefix.len() == 0 || prefix.len() > src.files[i].len()-a { return None; }
+            pos = a+prefix.len();
+            if a != 0 && src.files[i][a-1] != 10 { continue; }
+            let b = find(&src.files[i],b"}",pos);
+            if b >= src.files[i].len() || b <= pos || seen { return None; }
+            seen = true;
+            if src.prelude >= src.files.len() || b < a { return None; }
+            let at = find(&src.files[src.prelude],&src.files[i][a..b+1],0);
+            if at >= src.files[src.prelude].len() {
+                put(&mut out,&src.files[i][a..b+1]);
+                put(&mut out,b"\n\n");
+            }
+        }
+    }
+    if !seen { return None; }
+    Some(())
+}
+
+fn enums(out: &mut Writer, src: &Sources, types: &Pool) -> Option<()> uses alloc {
+    let mut keys: Vec<Key> = vec_new();
+    let mut names: Vec<u8> = vec_new();
+    for i in 0usize..size(&types) {
+        let name = entry(&types,i)?;
+        let start = names.len();
+        let ok = append(&mut names,&name);
+        if !ok { return None; }
+        let room = vec_try_reserve(&mut keys,1);
+        if !room { return None; }
+        vec_push(&mut keys,Key { start: start, end: names.len(), value: i });
+    }
+    let sorted = sort_unique(&names,&mut keys);
+    if !sorted { return None; }
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let a = keys[i].start;
+        let b = keys[i].end;
+        if a >= b || b > names.len() { return None; }
+        definition(&mut out,&src,&names[a..b])?;
+    }
+    Some(())
+}
+
+// Each entry runs twice. Keep the first probe of each pair.
+fn observations(plain: &[u8]) -> Option<Vec<Span>> uses alloc {
+    let mut rows: Vec<Span> = vec_new();
+    let mut at = 0usize;
+    let mut keep = true;
+    while at < plain.len()
+        decreases plain.len()-at
+    {
+        let row = line(&plain,at)?;
+        at = row.next;
+        if keep {
+            let room = vec_try_reserve(&mut rows,1);
+            if !room { return None; }
+            vec_push(&mut rows,row);
+        }
+        keep = !keep;
+    }
+    Some(rows)
+}
+
+fn pair(g: &mut Generated, d: &[u8], sigs: &Index, src: &Sources, first: &[u8], second: &[u8], i: usize)
+    -> Option<()> uses alloc
+{
+    let regs = find(&first,b" reg ",0);
+    let stop = find(&first,b" . ",0);
+    let n = if regs < stop { regs } else { stop };
+    if n > first.len() || n >= second.len() || second[n] != 32 ||
+       !equal(&first[0..n],&second[0..n]) { return None; }
+    let ok = trial(&mut g,&d,&sigs,&src,&first[0..n],i)?;
+    Some(())
+}
+
+fn generate(doc: &[u8], plain: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let targets = unsigned(&doc,item(&doc,0,0))? as usize;
+    let sigs = index(&doc,item(&doc,0,1))?;
+    let src = sources(&doc,item(&doc,0,2))?;
+    if !valid(&plain) { return None; }
+    let rows = observations(&plain)?;
+    if targets == 0 || targets > 2573 || rows.len() != 2*targets { return None; }
+    let mut generated = Generated { decls: writer(), body: writer(), enums: pool(), used: pool(),
+        counts: Counts { kinds: pool(), values: vec_new() } };
+    for i in 0usize..targets {
+        if i >= rows.len() || i+targets >= rows.len() { return None; }
+        let a = rows[i].start;
+        let b = rows[i].end;
+        let c = rows[i+targets].start;
+        let e = rows[i+targets].end;
+        if a >= b || b > plain.len() || c >= e || e > plain.len() { return None; }
+        pair(&mut generated,&doc,&sigs,&src,&plain[a..b],&plain[c..e],i)?;
+    }
+    let mut out = writer();
+    summary(&mut out,targets,size(&generated.enums),&generated.counts)?;
+    enums(&mut out,&src,&generated.enums)?;
+    let declarations = take(&mut generated.decls)?;
+    let trials = take(&mut generated.body)?;
+    put(&mut out,&declarations);
+    put(&mut out,&trials);
+    finish(out)
+}
+
+// Each rejected test must fail on its own edit, not on an earlier line.
+fn check_diagnostic(name: &[u8], original: &[u8], changed: &[u8], message: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut at = 0usize;
+    let mut next = 0usize;
+    let mut n = 0u64;
+    let mut found = 0u64;
+    while at < original.len()
+        decreases original.len()-at
+    {
+        let a = line(&original,at)?;
+        let b = line(&changed,next)?;
+        if n == u64::MAX { return None; }
+        n += 1;
+        if !equal(&original[a.start..a.end],&changed[b.start..b.end]) {
+            if found != 0 { return None; }
+            found = n;
+        }
+        at = a.next;
+        next = b.next;
+    }
+    if next != changed.len() || found == 0 { return None; }
+    let mut location = writer();
+    put(&mut location,&name);
+    put(&mut location,b":");
+    number(&mut location,found);
+    put(&mut location,b".");
+    let marker = finish(location)?;
+    if find(&message,b"Type error",0) >= message.len() ||
+       find(&message,&marker,0) >= message.len() { return None; }
+    let mut out = writer();
+    number(&mut out,found);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    if equal(&mode,b"diagnostic") {
+        let name = read_argument(2,1024)?;
+        let original = read_argument(3,2*1024*1024)?;
+        let changed = read_argument(4,2*1024*1024)?;
+        let message = read_argument(5,16*1024*1024)?;
+        return check_diagnostic(&name,&original,&changed,&message);
+    }
+    if equal(&mode,b"calls") {
+        let raw = read_argument(2,32*1024*1024)?;
+        let doc = compact(&raw)?;
+        let plain = read_argument(3,64*1024*1024)?;
+        return generate(&doc,&plain);
+    }
+    // Each negative file differs from the known-good one at a unique site.
+    let text = read_argument(2,2*1024*1024)?;
+    if equal(&mode,b"vector-length") {
+        return replace_unique(&text,b"ADCLB_Z_ZZZ__(128,",b"ADCLB_Z_ZZZ__(192,");
+    }
+    if equal(&mode,b"register") {
+        return replace_unique(&text,b"ADCLB_Z_ZZZ__(128, 0,",b"ADCLB_Z_ZZZ__(128, 32,");
+    }
+    if equal(&mode,b"lane") {
+        return replace_unique(&text,b"ADCLB_Z_ZZZ__(128, 0, 32,",b"ADCLB_Z_ZZZ__(128, 0, 16,");
+    }
+    if equal(&mode,b"matrix") {
+        return replace_unique(&text,b"ADDHA_ZA_PP_Z_32(128, 512,",b"ADDHA_ZA_PP_Z_32(128, 511,");
+    }
+    if equal(&mode,b"width") {
+        return replace_unique(&text,b"AND_Z_ZI__(128, 0, 0b000",b"AND_Z_ZI__(128, 0, 0b00");
+    }
+    if equal(&mode,b"supplement") {
+        return replace_unique(&text,b"execute_ABS_Z_P_Z__(128,",b"execute_ABS_Z_P_Z__(192,");
+    }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode = [0u8;24];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid typed argument, declaration or control\n"); 1 },
+    }
+}

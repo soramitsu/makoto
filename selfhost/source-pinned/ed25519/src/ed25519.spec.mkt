@@ -1,0 +1,45 @@
+/// Encoded Ed25519 components. The type preserves every bit, including
+/// encodings a cryptographic verifier must subsequently reject.
+#[derive(Copy)]
+pub struct Signature {
+    pub r: [u8; 32],
+    pub s: [u8; 32],
+}
+
+/// Join the compressed nonce and little-endian scalar without changing them.
+pub fn from_components(r: &[u8; 32], s: &[u8; 32]) -> Signature
+    ensures result.r == r && result.s == s;
+
+/// Split a fixed-size signature into two 32-byte components.
+pub fn from_bytes(bytes: &[u8; 64]) -> Signature
+    ensures forall |i in 0..32| result.r[i] == bytes[i] && result.s[i] == bytes[32 + i];
+
+/// Require exactly 64 bytes. A longer input must be delimited by its caller.
+pub fn from_slice(bytes: &[u8]) -> Option<Signature>
+    ensures match result {
+        Some(sig) => bytes.len() == 64
+            && (forall |i in 0..32| sig.r[i] == bytes[i] && sig.s[i] == bytes[32 + i]),
+        None => bytes.len() != 64,
+    };
+
+/// Reconstruct the exact unframed signature bytes.
+pub fn to_bytes(signature: &Signature) -> [u8; 64]
+    ensures forall |i in 0..32| result[i] == signature.r[i] && result[32 + i] == signature.s[i];
+
+const SIGNATURE: Signature = Signature { r: [128; 32], s: [255; 32] };
+const REVERSED: Signature = Signature { r: [255; 32], s: [128; 32] };
+const WIRE: [u8; 64] = [
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+];
+
+example from_components([128; 32], [255; 32]) == SIGNATURE;
+example from_components([128; 32], [255; 32]) != REVERSED;
+example from_bytes(WIRE) == SIGNATURE;
+example from_bytes(WIRE) != REVERSED;
+example from_slice(WIRE) == Some(SIGNATURE);
+example from_slice([128u8; 65]) != Some(SIGNATURE);
+example to_bytes(SIGNATURE) == WIRE;
+example to_bytes(REVERSED) != WIRE;

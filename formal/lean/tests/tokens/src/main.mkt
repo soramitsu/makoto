@@ -1,0 +1,440 @@
+// Policy applies to all authored bytes, including documentation, strings
+// and comments. Exceptions are identified by a path and an exact position.
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::fs::read;
+use std::decimal::parse_u64;
+use std::utf8::valid;
+
+struct Span {
+    low: usize,
+    high: usize,
+}
+
+fn at(data: &[u8], pos: usize, word: &[u8]) -> bool {
+    pos <= data.len() && word.len() <= data.len() - pos && equal(&data[pos..pos + word.len()], &word)
+}
+
+fn ranges(text: &[u8]) -> Option<Vec<Span>>
+    uses alloc
+{
+    let mut spans: Vec<Span> = vec_new();
+    let mut start = 0usize;
+    let mut previous = 127usize;
+    for i in 0usize..text.len()
+        invariant start <= i
+    {
+        if text[i] == 10 {
+            let middle = find(&text, b" ", start);
+            if start >= middle || middle >= i { return None; }
+            let low = parse_u64(&text[start..middle])?;
+            let high = parse_u64(&text[middle + 1..i])?;
+            if high > 1114112 || low >= high || low <= previous as u64 { return None; }
+            let ok = vec_try_reserve(&mut spans, 1);
+            if !ok { return None; }
+            vec_push(&mut spans, Span { low: low as usize, high: high as usize });
+            start = i + 1;
+            previous = high as usize;
+        }
+    }
+    if start != text.len() || spans.len() != 775 { return None; }
+    Some(spans)
+}
+
+fn alnum(code: usize, spans: &[Span]) -> bool {
+    let mut lo = 0usize;
+    let mut hi = spans.len();
+    while lo < hi
+        invariant lo <= hi && hi <= spans.len()
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if mid < lo || mid >= hi || mid >= spans.len() { return false; }
+        if code < spans[mid].low {
+            hi = mid;
+        } else if code >= spans[mid].high {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+// UTF-8 validity is checked before scanning. Decode only the non-ASCII
+// neighbors of a potential match. A word is L*, N* or underscore.
+fn unicode_word(data: &[u8], pos: usize, spans: &[Span]) -> bool {
+    if pos >= data.len() || data[pos] < 128 { return false; }
+    let mut start = pos;
+    while start > 0 && start < data.len() && data[start] < 192
+        decreases start
+    {
+        start -= 1;
+    }
+    if start >= data.len() { return false; }
+    let lead = data[start];
+    let n = if lead < 224 { 2usize } else if lead < 240 { 3usize } else { 4usize };
+    if n > data.len() - start { return false; }
+    let mask = if n == 2 { 31u8 } else if n == 3 { 15u8 } else { 7u8 };
+    let mut code = (lead & mask) as usize;
+    for i in start + 1..start + n {
+        if code > 1114112 { return false; }
+        code = code * 64 + (data[i] & 63) as usize;
+    }
+    alnum(code, &spans)
+}
+
+fn word(c: u8) -> bool {
+    c == 95 || (48 <= c && c <= 57) || (65 <= c && c <= 90) || (97 <= c && c <= 122)
+}
+
+fn masked(word: &[u8], entry: &[u8]) -> bool {
+    entry.len() >= 2 && equal(&word, &entry[2..entry.len()])
+}
+
+fn banned(word: &[u8]) -> bool {
+    if word.len() < 5 || word.len() > 14 { return false; }
+    masked(&word, b"k_sorry") || masked(&word, b"k_axiom") || masked(&word, b"k_native_decide")
+        || masked(&word, b"k_bv_decide") || masked(&word, b"k_unsafe") || masked(&word, b"k_partial")
+        || masked(&word, b"k_implemented_by") || masked(&word, b"k_extern") || masked(&word, b"k_opaque")
+}
+
+// Each signature may have a single preceding documentation block. Match the
+// entire suffix including the final LF, so a body cannot start on a new line.
+fn host_positions(source: &[u8], signatures: &[u8]) -> Option<[usize; 9]> {
+    let marker = b"\nend Makoto.V2\n";
+    let first = find(&source, &marker, 0);
+    if first >= source.len() || marker.len() > source.len() - first { return None; }
+    let mut next = first + marker.len();
+    let mut begin = 0usize;
+    let mut positions = [0usize; 9];
+    for i in 0usize..9usize {
+        if next >= source.len() || source[next] != 10 { return None; }
+        next += 1;
+        if at(&source, next, b"/--") {
+            if next >= source.len() || source.len() - next < 3 { return None; }
+            let end = find(&source, b"-/", next + 3);
+            if end >= source.len() || source.len() - end < 3 || !at(&source, end, b"-/\n")
+                || find(&source, b"/-", next + 3) < end { return None; }
+            next = end + 3;
+        }
+        let end = find(&signatures, b"\n", begin);
+        if begin >= end || end >= signatures.len() || end - begin <= 2 || !at(&signatures, begin, b"k_opaque ")
+            || !at(&source, next, &signatures[begin + 2..end + 1]) { return None; }
+        let size = end - begin - 1;
+        if next >= source.len() || size > source.len() - next { return None; }
+        positions[i] = next;
+        next += size;
+        begin = end + 1;
+    }
+    if next != source.len() || begin != signatures.len() { return None; }
+    Some(positions)
+}
+
+fn space(c: u8) -> bool {
+    c == 32 || (9 <= c && c <= 13)
+}
+
+fn exact_line(source: &[u8], pos: usize, review: &[u8]) -> bool {
+    let cut = find(&review, b"k_", 0);
+    if cut >= review.len() || review.len() - cut < 2 || pos < cut || pos >= source.len() { return false; }
+    let start = pos - cut;
+    let rest = review.len() - cut - 2;
+    if rest > source.len() - pos || !at(&source, start, &review[0..cut])
+        || !at(&source, pos, &review[cut + 2..review.len()]) { return false; }
+    let mut i = start;
+    while i > 0 && i <= source.len() && source[i - 1] != 10
+        decreases i
+    {
+        if !space(source[i - 1]) { return false; }
+        i -= 1;
+    }
+    for j in pos + rest..source.len() {
+        if source[j] == 10 { break; }
+        if !space(source[j]) { return false; }
+    }
+    true
+}
+
+// An exact standalone compiler argument cannot occur inside a comment,
+// another string, a prefixed literal or a multiline string. Track delimiters
+// in the legacy host scripts only when a reviewed spelling is encountered.
+fn standalone(source: &[u8], start: usize) -> bool {
+    if start >= source.len() || source[start] != 34 || (start > 0 && word(source[start - 1])) {
+        return false;
+    }
+    let mut quote = 0u8;
+    let mut triple = false;
+    let mut comment = false;
+    let mut escaped = false;
+    let mut skip = 0usize;
+    for i in 0usize..start {
+        let c = source[i];
+        if skip > 0 {
+            skip -= 1;
+        } else if comment {
+            if c == 10 { comment = false; }
+        } else if escaped {
+            escaped = false;
+        } else if quote != 0 && c == 92 {
+            escaped = true;
+        } else if quote == 0 && c == 35 {
+            comment = true;
+        } else if c == 34 || c == 39 {
+            let three = source.len() - i >= 3 && c == source[i + 1] && c == source[i + 2];
+            if quote == 0 {
+                quote = c;
+                triple = three;
+                if three { skip = 2; }
+            } else if quote == c && (!triple || three) {
+                quote = 0;
+                if triple { skip = 2; }
+            }
+        }
+    }
+    quote == 0 && !comment && skip == 0
+}
+
+fn foreign(path: &[u8], source: &[u8], pos: usize) -> bool {
+    if equal(&path, b"audit/NativeProof/runner/src/listing.mkt") {
+        return exact_line(&source, pos, b"let constructor = b\"k_opaque\";");
+    }
+    if equal(&path, b"audit/NativeProof/runner/src/prefix.mkt") {
+        return exact_line(&source, pos, b"if equal(&s[a..i], b\"k_unsafe\") {");
+    }
+    if equal(&path, b"audit/NativeProof/interpreter_driver.sh") {
+        return exact_line(&source, pos, b"set -- \"$@\" --k_extern \"$lib=$file\"");
+    }
+    if equal(&path, b"audit/NativeProof/probe.sh") {
+        return exact_line(&source, pos, b"rustc --edition=2021 -Dwarnings \"$work/observe.rs\" --k_extern \"ukehi=$ukehi\" \\");
+    }
+    if equal(&path, b"audit/NativeProof/countdown_projection.rs") {
+        return exact_line(&source, pos, b"if !matches!(&t,Term::App(h,args) if **h==Term::Const(\"core-k_opaque\") && args.len()==arity) {");
+    }
+    if equal(&path, b"audit/S1/raw_data.rs") {
+        return exact_line(&source, pos, b"f.k_partial().public();");
+    }
+    if equal(&path, b"audit/S1/raw_observe.rs") {
+        return exact_line(&source, pos, b"f.k_partial();");
+    }
+    if equal(&path, b"audit/S1/render/test.sh") {
+        return exact_line(&source, pos, b"'.cases[0].info.goals[2].statement=\"1 = 1; k_sorry\"' \\");
+    }
+    if equal(&path, b"audit/S1/loan_cases/check.sh") {
+        return exact_line(&source, pos, b"set -- \"$@\" --k_extern \"$name=$file\"");
+    }
+    if equal(&path, b"audit/NativeProof/wide_division.sh") {
+        return exact_line(&source, pos, b"-L \"dependency=${cgen%/*}/deps\" --k_extern \"makoto_front=$front\" \\")
+            || exact_line(&source, pos, b"--k_extern \"makoto_cgen=$cgen\" -o \"$work/observe\"");
+    }
+    if equal(&path, b"audit/NativeProof/text_contracts.sh") {
+        return exact_line(&source, pos, b"-L \"dependency=$(dirname \"$validate\")\" --k_extern \"makoto_front=$front\" \\")
+            || exact_line(&source, pos, b"--k_extern \"makoto_validate=$validate\" \\")
+            || exact_line(&source, pos, b"--k_extern \"ukehi=$ukehi\"");
+    }
+    if equal(&path, b"audit/NativeProof/statement_operands/src/spelling.mkt") {
+        return exact_line(&source, pos, b"if top && contains_word(b\"# ! trait k_extern macro macro_rules ) ] }\",&name) { return None; }");
+    }
+    if equal(&path, b"audit/NativeProof/serde_certificate.sh") {
+        return exact_line(&source, pos, b"deps+=(--k_extern \"$name=$library\" -L \"dependency=${library%/*}\")");
+    }
+    if equal(&path, b"audit/NativeProof/rust_sources/src/screen.spec.mkt") {
+        return exact_line(&source, pos, b"example file(b\"k_extern crate other;\",[]) == false;");
+    }
+    if equal(&path, b"audit/NativeProof/rust_sources/src/screen.mkt") {
+        return exact_line(&source, pos, b"if n >= 2 && at(&t,i,b\"k_extern\") && at(&t,i+1,b\"crate\") { return false; }")
+            || exact_line(&source, pos, b"} else if contains_word(b\"trait k_extern macro_rules macro\",&t[i]) || contains_word(&forbidden,&t[i]) {");
+    }
+    if equal(&path, b"audit/NativeProof/rust_sources/selector/controls.json") {
+        return exact_line(&source, pos, b"\"k_extern crate shadow as std;\\n\",");
+    }
+    if equal(&path, b"audit/NativeProof/rust_sources/printer/controls.json") {
+        return exact_line(&source, pos, b"\"k_extern crate shadow as std;\\n\",");
+    }
+    if equal(&path, b"audit/NativeProof/execution/replay.sh") {
+        return exact_line(&source, pos, b"libraries+=(--k_extern \"$name=$lib\")");
+    }
+    if equal(&path, b"audit/NativeProof/assumption_cases/program.mkt.in") {
+        return exact_line(&source, pos, b"k_axiom premise(n: int) ensures n == n;");
+    }
+    if equal(&path, b"audit/NativeProof/assumption_cases/linked.json") {
+        return exact_line(&source, pos, b"\"pub k_axiom premise(n: int) ensures n == n;\\nfn main() { /* 試験 assume false; */ let assumed = true; assume assumed; assume assumed; }\\n\"");
+    }
+    // This key is part of an archived canonical Ofuda. Its complete
+    // byte digest is pinned by the source check.
+    if equal(&path, b"audit/NativeProof/selected_sources/fixture/manifest.json") {
+        let key = b"k_partial\":[],\"sources\":{";
+        return pos == 3291 && source.len() == 4400 && at(&source, pos, &key[2..key.len()]);
+    }
+    let prefix = b"audit/NativeProof/";
+    if path.len() <= prefix.len() || path.len() < 3 || !at(&path, 0, &prefix) || !at(&path, path.len() - 3, b".py")
+        || find(&path, b"/", prefix.len()) < path.len() { return false; }
+    let flag = b"k_extern\"";
+    if pos >= 3 && pos < source.len() && at(&source, pos - 3, b"\"--") && at(&source, pos, &flag[2..9]) {
+        return standalone(&source, pos - 3);
+    }
+    false
+}
+fn reviewed(path: &[u8], data: &[u8], pos: usize, host: bool, positions: &[usize; 9]) -> bool {
+    if host {
+        for i in 0usize..9usize {
+            if positions[i] == pos { return true; }
+        }
+        return false;
+    }
+    foreign(&path, &data, pos)
+}
+
+fn violation(path: &[u8], line: usize, token: &[u8])
+    uses io, alloc
+{
+    let mut number: Vec<u8> = vec_new();
+    let ok = append_decimal(&mut number, line as u64);
+    eprint_bytes(&path);
+    eprint_bytes(b":");
+    if ok { eprint_bytes(&number); }
+    eprint_bytes(b": forbidden token ");
+    eprint_bytes(&token);
+    eprint_bytes(b"\n");
+}
+
+fn check(path: &[u8], data: &[u8], words: &[Span], signatures: &[u8]) -> bool
+    uses alloc, io
+{
+    if !valid(&data) || data.len() > 67108864 {
+        eprint_bytes(b"invalid UTF-8 or oversized source: ");
+        eprint_bytes(&path);
+        eprint_bytes(b"\n");
+        return false;
+    }
+    let host = equal(&path, b"Makoto/V2.lean");
+    let mut permitted = [0usize; 9];
+    if host {
+        match host_positions(&data, &signatures) {
+            Some(values) => { permitted = values; },
+            None => {
+                eprint_bytes(b"Makoto/V2.lean: expected all bodyless host observations at the end of the prelude\n");
+                return false;
+            },
+        }
+    }
+    let mut ok = true;
+    let mut start = 0usize;
+    let mut line = 1usize;
+    for i in 0usize..data.len()
+        invariant start <= i && line <= i + 1
+    {
+        if word(data[i]) {
+            if (i + 1 == data.len() || !word(data[i + 1])) && banned(&data[start..i + 1])
+                && (start == 0 || !unicode_word(&data, start - 1, &words))
+                && !unicode_word(&data, i + 1, &words) && !reviewed(&path, &data, start, host, &permitted) {
+                violation(&path, line, &data[start..i + 1]);
+                ok = false;
+            }
+        } else {
+            start = i + 1;
+            if data[i] == 10 { line += 1; }
+        }
+    }
+    ok
+}
+
+fn inspect(path: &[u8], actual: &[u8], words: &[Span], signatures: &[u8]) -> bool
+    uses fs, alloc, io
+{
+    let source = match read(&actual, 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            eprint_bytes(b"cannot read input: ");
+            eprint_bytes(&actual);
+            eprint_bytes(b"\n");
+            return false;
+        },
+    };
+    if find(&source, b"\r", 0) == source.len() {
+        return check(&path, &source, &words, &signatures);
+    }
+    let mut normalized: Vec<u8> = vec_new();
+    for i in 0usize..source.len() {
+        let room = vec_try_reserve(&mut normalized, 1);
+        if !room { return false; }
+        if i >= source.len() { return false; }
+        if source[i] == 13 {
+            if i + 1 == source.len() || source[i + 1] != 10 { vec_push(&mut normalized, 10); }
+        } else {
+            vec_push(&mut normalized, source[i]);
+        }
+    }
+    check(&path, &normalized, &words, &signatures)
+}
+
+fn scan(paths: &[u8], words: &[Span], signatures: &[u8]) -> bool
+    uses io, fs, alloc
+{
+    let mut start = 0usize;
+    let mut success = true;
+    let mut prelude = false;
+    for i in 0usize..paths.len()
+        invariant start <= i
+    {
+        if paths[i] == 0 {
+            if i - start < 3 || paths[start] != 46 || paths[start + 1] != 47 { return false; }
+            let name = start + 2;
+            if equal(&paths[name..i], b"Makoto/V2.lean") { prelude = true; }
+            if !inspect(&paths[name..i], &paths[name..i], &words, &signatures) { success = false; }
+            start = i + 1;
+        }
+    }
+    if !prelude { eprint_bytes(b"missing rules 2 prelude: Makoto/V2.lean\n"); }
+    success && prelude && start == paths.len()
+}
+
+fn arg(index: usize) -> Option<Vec<u8>>
+    uses env, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(index, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    let mut data: Vec<u8> = vec_new();
+    let ok = append(&mut data, &path[0..n as usize]);
+    if !ok { return None; }
+    Some(data)
+}
+
+fn file(index: usize) -> Option<Vec<u8>>
+    uses env, alloc, fs
+{
+    let path = arg(index)?;
+    match read(&path, 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn run() -> Option<bool>
+    uses io, env, fs, alloc
+{
+    let table = file(1)?;
+    let words = ranges(&table)?;
+    let signatures = file(2)?;
+    let mode = arg(3)?;
+    if equal(&mode, b"scan") {
+        let paths = file(4)?;
+        return Some(scan(&paths, &words, &signatures));
+    }
+    let actual = arg(4)?;
+    Some(inspect(&mode, &actual, &words, &signatures))
+}
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    match run() {
+        Some(ok) => if ok { 0 } else { 1 },
+        None => 2,
+    }
+}

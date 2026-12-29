@@ -1,0 +1,132 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+// The model consumes all two-byte inputs, then all one-byte inputs,
+// followed by the empty stream. Keep their order in every partition.
+const COUNT: usize = 65536 + 256 + 1;
+
+fn ranges(jobs: u64) -> Option<Vec<u8>> uses alloc {
+    if jobs == 0 { return None; }
+    let floor = 65792u64/jobs;
+    if floor > 65792 { return None; }
+    let chunk = floor+1;
+    if chunk < 1 || chunk > 65793 { return None; }
+    let mut out = writer();
+    let mut at = 0usize;
+    put(&mut out, b"[");
+    while at < COUNT
+        invariant at <= COUNT
+        decreases COUNT - at
+    {
+        let n = chunk as usize;
+        if n == 0 || n > COUNT { return None; }
+        let stop = if n > COUNT-at { COUNT } else { at+n };
+        if at > 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        number(&mut out, at as u64);
+        put(&mut out, b",");
+        number(&mut out, stop as u64);
+        put(&mut out, b"]");
+        at = stop;
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+// Preserve the domain-separated artifact digest and supply Lean with the
+// full file in its little-endian literal, including trailing zero bytes.
+fn model(arm: bool, binary: &[u8], prelude: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut payload = writer();
+    let zero = [0u8; 1];
+    put(&mut payload, b"makoto.artifact.v1");
+    put(&mut payload, &zero);
+    put(&mut payload, &binary);
+    let bytes = finish(payload)?;
+    let id = hex(&bytes);
+    let mut out = writer();
+    put(&mut out, b"sha256:");
+    put(&mut out, &id);
+    put(&mut out, b"\nimport PE\nimport PairSweep\n");
+    put(&mut out, &prelude);
+    put(&mut out, b"def program := loadPE ");
+    if arm { put(&mut out, b"true "); } else { put(&mut out, b"false "); }
+    number(&mut out, binary.len() as u64);
+    put(&mut out, b" 0x");
+    hex_bytes(&mut out, &binary, true);
+    put(&mut out, b"\n\ndef main (args : List String) : IO Unit := do\n");
+    put(&mut out, b"  let [start, stop] := args | throw (IO.userError \"expected two input indices\")\n");
+    put(&mut out, b"  checkPair program start.toNat! stop.toNat!\n");
+    finish(out)
+}
+
+fn mismatch(i: usize, reference: u8, actual: u8) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"pair input ");
+    if i < 65536 { hexadecimal(&mut out, i as u64, 4); }
+    else if i < 65792 { hexadecimal(&mut out, (i % 256) as u64, 2); }
+    else { put(&mut out, b"EOF"); }
+    put(&mut out, b": Core ");
+    number(&mut out, reference as u64);
+    put(&mut out, b", PE ");
+    number(&mut out, actual as u64);
+    put(&mut out, b"\n");
+    finish(out)
+}
+
+fn compare(reference: &[u8], actual: &[u8]) -> u8 uses io, alloc {
+    if reference.len() != COUNT || actual.len() != COUNT {
+        eprint_bytes(b"incomplete pair sweep\n");
+        return 1;
+    }
+    for i in 0usize..COUNT {
+        if i >= reference.len() || i >= actual.len() { return 1; }
+        if reference[i] != actual[i] {
+            match mismatch(i, reference[i], actual[i]) {
+                Some(text) => { eprint_bytes(&text); },
+                None => { eprint_bytes(b"cannot report pair mismatch\n"); },
+            }
+            return 1;
+        }
+    }
+    let digest = hex(&actual);
+    print_bytes(&digest);
+    0
+}
+
+fn run() -> Option<u8> uses env, fs, io, alloc {
+    let mode = read_argument(1, 32)?;
+    let second = read_argument(2, 67108864)?;
+    let mut extra = [0u8; 1];
+    if equal(&mode, b"ranges") {
+        let last = os_arg(3, &mut extra);
+        if last != -2 { return None; }
+        let jobs = unsigned(&second, 0)?;
+        let bounds = ranges(jobs)?;
+        print_bytes(&bounds);
+        return Some(0);
+    }
+    let third = read_argument(3, 67108864)?;
+    let last = os_arg(4, &mut extra);
+    if last != -2 { return None; }
+    if equal(&mode, b"compare") { return Some(compare(&second, &third)); }
+    let arm = equal(&mode, b"aarch64");
+    if !arm && !equal(&mode, b"x86_64") { return None; }
+    let data = model(arm, &second, &third)?;
+    print_bytes(&data);
+    Some(0)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(status) => status,
+        None => { eprint_bytes(b"invalid pair sweep arguments\n"); 1 },
+    }
+}

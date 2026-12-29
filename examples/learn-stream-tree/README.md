@@ -16,7 +16,7 @@ see the [weighted clock](../learn-stream-count/README.md).
 
 ## Fit the swap and check its proof
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and `jq`.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -72,21 +72,22 @@ proof only covers the enumerated inputs.
 ## Native benchmarks
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree.json"
-python3 -B "$pkg/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree-all.json"
 ```
 
-The [driver](benchmark.py) checks three steps for all 65,536 possible
+The [driver](benchmark.sh) checks three steps for all 65,536 possible
 leaves, exercising the swap and the return to the starting pair. Eight
 timed workloads include 172 trees, from single leaves producing 131,073
 pairs to zigzag chains of depth 262,144 producing 65,536 pairs. Both
 functions also run on a 64 KiB worker stack. The independent calculation
 uses full-precision totals and emits each pair according to row parity.
 
-The [shared checks](../learn-stream-graph/stream.py) verify native
-selection and replay the proof. Reports preserve 16 randomized timing
-pairs per workload, including allocation, length checks, copying and
-freeing the result. Ratios above one favor the fitted implementation.
+The [Makoto validator](../learn-fold/bench/src/validation.mkt) checks
+the row count, swap rule and proof scope. The launcher also verifies
+native selection and replays the proof. Reports preserve 16 randomized
+timing pairs per workload, including allocation, length checks, copying
+and freeing the result. Ratios above one favor the fitted implementation.
 See also the [graph stream](../learn-stream-graph/README.md).

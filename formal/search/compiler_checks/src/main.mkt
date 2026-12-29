@@ -1,0 +1,517 @@
+mod driver;
+mod programs;
+use programs::expand;
+mod names;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::json::member;
+use std::json::end;
+use names::named;
+use names::refusal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::take;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::fs::read;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+// The independent Rust driver writes one file per mode. Compare in
+// program order, keeping only the current pair of files in memory.
+struct Members { out: Writer, any: bool }
+
+fn members() -> Members uses alloc {
+    Members { out: writer(), any: false }
+}
+
+struct Summary {
+    texts: [u64; 5],
+    same: [u64; 5],
+    refused: [u64; 5],
+    tested: [bool; 5],
+    heap: u64,
+    rejected: u64,
+    stricter: u64,
+    internal: u64,
+    ok: bool,
+    changed: Members,
+    renamed: Members,
+    programs: Members,
+    controls: Members,
+}
+
+fn mode(i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if i == 0 { put(&mut out, b"checked"); }
+    else if i == 1 { put(&mut out, b"release"); }
+    else if i == 2 { put(&mut out, b"arm64"); }
+    else if i == 3 { put(&mut out, b"library"); }
+    else if i == 4 { put(&mut out, b"header"); }
+    else { return None; }
+    finish(out)
+}
+
+fn comma(out: &mut Members) uses alloc {
+    if out.any { put(&mut out.out, b","); }
+    out.any = true;
+}
+
+fn key(out: &mut Members, name: &[u8], suffix: &[u8]) -> Option<bool> uses alloc {
+    let mut label = writer();
+    put(&mut label, &name);
+    put(&mut label, &suffix);
+    let raw = finish(label)?;
+    let text = encode(&raw)?;
+    comma(&mut out);
+    put(&mut out.out, &text);
+    put(&mut out.out, b":");
+    Some(true)
+}
+
+fn sum(x: u64, y: u64) -> Option<u64> {
+    if x > u64::MAX - y { return None; }
+    Some(x + y)
+}
+
+fn count(out: &mut Members, name: &[u8], suffix: &[u8], value: u64) -> Option<bool> uses alloc {
+    key(&mut out, &name, &suffix)?;
+    number(&mut out.out, value);
+    Some(true)
+}
+
+fn flag(out: &mut Writer, yes: bool) uses alloc {
+    if yes { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+}
+
+fn control(s: &mut Summary, name: &[u8], found: bool) -> Option<bool> uses alloc {
+    key(&mut s.controls, &name, b"")?;
+    flag(&mut s.controls.out, found);
+    if !found { s.ok = false; }
+    Some(true)
+}
+
+fn prefix(data: &[u8], chars: usize) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..data.len() {
+        if i >= data.len() { return data.len(); }
+        if data[i] < 128 || data[i] >= 192 {
+            if n >= chars { return i; }
+            n += 1;
+        }
+    }
+    data.len()
+}
+
+fn diagnostic(out: &mut Writer, text: &[u8], rejected: bool) -> Option<bool> uses alloc {
+    if rejected && text.len() == 0 {
+        put(&mut out, b"\"accepted\"");
+    } else {
+        let limit = if rejected { text.len() } else { prefix(&text, 200) };
+        if limit > text.len() { return None; }
+        let quoted = encode(&text[0..limit])?;
+        put(&mut out, &quoted);
+    }
+    Some(true)
+}
+
+fn differences(s: &mut Summary, name: &[u8], a: &[u8], b: &[u8], rejected: bool) -> Option<bool> uses alloc {
+    s.ok = false;
+    key(&mut s.changed, &name, b"")?;
+    put(&mut s.changed.out, b"[");
+    diagnostic(&mut s.changed.out, &a, rejected)?;
+    put(&mut s.changed.out, b",");
+    diagnostic(&mut s.changed.out, &b, rejected)?;
+    put(&mut s.changed.out, b"]");
+    Some(true)
+}
+
+fn value(d: &[u8], at: usize) -> Option<Vec<u8>> uses alloc {
+    if at == d.len() { return Some(vec_new()); }
+    string(&d, at)
+}
+
+fn rejected(s: &mut Summary, d: &[u8], name: &[u8], x: usize, y: usize) -> Option<bool> uses alloc {
+    let a = value(&d, x)?;
+    let b = value(&d, y)?;
+    s.rejected = sum(s.rejected, 1)?;
+    if x < d.len() && y < d.len() && equal(&a, &b) { return Some(true); }
+    let rule = refusal(&a, x == d.len(), &b);
+    if rule == 1 {
+        s.stricter = sum(s.stricter, 1)?;
+        let quoted = encode(&name)?;
+        comma(&mut s.programs);
+        put(&mut s.programs.out, &quoted);
+    } else if rule == 2 {
+        s.internal = sum(s.internal, 1)?;
+    } else {
+        differences(&mut s, &name, &a, &b, true)?;
+    }
+    Some(true)
+}
+
+fn load(path: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    match read(&path, 268435456) { Ok(v) => Some(v), Err(e) => None, }
+}
+
+fn chars(text: &[u8]) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..text.len() {
+        if i < text.len() && (text[i] < 128 || text[i] >= 192) && n < text.len() { n += 1; }
+    }
+    n
+}
+
+// Check that changing a digit survives neither direct nor renamed comparison.
+fn changed(before: &[u8], after: &mut [u8], n: usize) -> Option<bool> uses alloc {
+    let offset = prefix(&after, n/2);
+    if offset > after.len() { return None; }
+    for i in offset..after.len() {
+        if i >= after.len() { return None; }
+        if after[i] >= 48 && after[i] <= 57 {
+            after[i] = if after[i] == 57 { 48 } else { after[i]+1 };
+            let again = named(&before)?;
+            return Some(!equal(&before, &after) && !equal(&again.text, &after));
+        }
+    }
+    None
+}
+
+fn compare(s: &mut Summary, d: &[u8], name: &[u8], x: usize, y: usize, controls: bool) -> Option<bool> uses fs, alloc {
+    let a = field(&d, x, b"refused");
+    let b = field(&d, y, b"refused");
+    if a < d.len() || b < d.len() { return rejected(&mut s, &d, &name, a, b); }
+    for i in 0usize..5 {
+        if i >= 5 { return None; }
+        let which = mode(i)?;
+        let earlier = field(&d, x, &which);
+        let later = field(&d, y, &which);
+        if earlier == d.len() && later == d.len() { continue; }
+        let mut label = writer();
+        put(&mut label, &name);
+        put(&mut label, b" ");
+        put(&mut label, &which);
+        let id = finish(label)?;
+        let left = value(&d, earlier)?;
+        let right = value(&d, later)?;
+        if starts_with(&left, b"refused") || starts_with(&right, b"refused") {
+            s.refused[i] = sum(s.refused[i], 1)?;
+            if !equal(&left, &right) { differences(&mut s, &id, &left, &right, false)?; }
+            continue;
+        }
+        let first = load(&left)?;
+        let mut second = load(&right)?;
+        s.texts[i] = sum(s.texts[i], 1)?;
+        if i == 0 && find(&second, b"mk_heap_free(", 0) < find(&second, b"int main(", 0) { s.heap = sum(s.heap, 1)?; }
+        let n = if controls && !s.tested[i] { chars(&second) } else { 0usize };
+        let same = equal(&first, &second);
+        if same { s.same[i] = sum(s.same[i], 1)?; }
+        if !same || n > 2000 {
+            let c = named(&first)?;
+            if !same {
+                if equal(&c.text, &second) {
+                    count(&mut s.renamed, &id, b"", c.names as u64)?;
+                } else {
+                    s.ok = false;
+                    key(&mut s.changed, &id, b"")?;
+                    put(&mut s.changed.out, b"[\"the texts differ\"]");
+                }
+            }
+            if n > 2000 {
+                s.tested[i] = true;
+                let found = changed(&c.text, &mut second, n)?;
+                control(&mut s, &which, found)?;
+            }
+        }
+    }
+    Some(true)
+}
+
+fn totals(s: &Summary, programs: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = members();
+    count(&mut out, b"programs", b"", programs)?;
+    let mut any = false;
+    for i in 0usize..5 {
+        if i >= 5 { return None; }
+        let which = mode(i)?;
+        if s.texts[i] > 0 {
+            count(&mut out, &which, b": texts", s.texts[i])?;
+            any = true;
+        }
+        if s.same[i] > 0 { count(&mut out, &which, b": equal", s.same[i])?; }
+        if s.refused[i] > 0 { count(&mut out, &which, b": not emitted", s.refused[i])?; }
+    }
+    if any { count(&mut out, b"heap types", b"", s.heap)?; }
+    if s.rejected > 0 { count(&mut out, b"not accepted by the front end", b"", s.rejected)?; }
+    if s.stricter > 0 { count(&mut out, b"accepted by the other version, refused as a lapsed check", b"", s.stricter)?; }
+    if s.internal > 0 { count(&mut out, b"internal error of the other version, now a lapsed check", b"", s.internal)?; }
+    take(&mut out.out)
+}
+
+fn report(s: &mut Summary, programs: u64, controls: bool) -> Option<Vec<u8>> uses alloc {
+    let counts = totals(&s, programs)?;
+    let mut out = writer();
+    put(&mut out, b"{\"counts\":{");
+    put(&mut out, &counts);
+    put(&mut out, b"},\"renamed\":{");
+    let renamed_data = take(&mut s.renamed.out)?;
+    put(&mut out, &renamed_data);
+    put(&mut out, b"},\"different\":{");
+    let changed_data = take(&mut s.changed.out)?;
+    put(&mut out, &changed_data);
+    put(&mut out, b"},\"stricter\":[");
+    let programs_data = take(&mut s.programs.out)?;
+    put(&mut out, &programs_data);
+    put(&mut out, b"]");
+    if controls {
+        for i in 0usize..5 {
+            if i >= 5 || !s.tested[i] { s.ok = false; }
+        }
+        control(&mut s, b"accepted now", refusal(b"\"E0890\" (E0916)", false, b"") == 0)?;
+        control(&mut s, b"another new code", refusal(b"", true, b"\"E0308\"") == 0)?;
+        control(&mut s, b"another old code", refusal(b"\"E0308\"", false, b"\"E0668\"") == 0)?;
+        control(&mut s, b"two new codes", refusal(b"", true, b"\"E0668\" \"E0308\"") == 0)?;
+        put(&mut out, b",\"controls\":{");
+        let controls_data = take(&mut s.controls.out)?;
+        put(&mut out, &controls_data);
+        put(&mut out, b"}");
+    }
+    put(&mut out, b",\"ok\":");
+    flag(&mut out, s.ok);
+    put(&mut out, b"}\n");
+    finish(out)
+}
+
+fn emitted(d: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let controls = boolean(&d, field(&d, 0, b"controls"))?;
+    let programs = unsigned(&d, field(&d, 0, b"programs"))?;
+    let rows = array_offsets(&d, field(&d, 0, b"emitted"))?;
+    let mut s = Summary {
+        texts: [0u64; 5], same: [0u64; 5], refused: [0u64; 5], tested: [false; 5],
+        heap: 0, rejected: 0, stricter: 0, internal: 0, ok: true,
+        changed: members(), renamed: members(), programs: members(), controls: members(),
+    };
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        let row = rows[j];
+        let name = string(&d, item(&d, row, 0))?;
+        let x = item(&d, row, 1);
+        let y = item(&d, row, 2);
+        if x >= d.len() || y >= d.len() || d[x] != 123 || d[y] != 123 { return None; }
+        compare(&mut s, &d, &name, x, y, controls)?;
+    }
+    report(&mut s, programs, controls)
+}
+
+// The Rust driver already compares calls independently. Count each rewrite
+// only once per program, retaining the first four call mismatches as evidence.
+struct Calls {
+    programs: u64,
+    unaccepted: u64,
+    functions: u64,
+    heap: u64,
+    returned: u64,
+    faults: u64,
+    limited: u64,
+    host: u64,
+    names: Pool,
+    occurrences: Vec<u64>,
+    errors: Members,
+    skipped: Members,
+}
+
+fn rewrites(c: &mut Calls, d: &[u8], at: usize) -> Option<bool> uses alloc {
+    if at >= d.len() || d[at] != 123 { return None; }
+    let mut cursor = at + 1;
+    while cursor < d.len()
+        invariant cursor <= d.len()
+        decreases d.len() - cursor
+    {
+        if d[cursor] == 125 { return Some(true); }
+        let m = member(&d, cursor)?;
+        if m.next <= cursor || m.next >= d.len() { return None; }
+        let name = string(&d, m.key)?;
+        let idx = intern(&mut c.names, &name)?;
+        if idx == c.occurrences.len() {
+            let ok = vec_try_reserve(&mut c.occurrences, 1);
+            if !ok || c.occurrences.len() >= vec_capacity(&c.occurrences) { return None; }
+            vec_push(&mut c.occurrences, 1);
+        } else {
+            if idx >= c.occurrences.len() { return None; }
+            c.occurrences[idx] = sum(c.occurrences[idx], 1)?;
+        }
+        cursor = m.next;
+    }
+    None
+}
+
+fn reasons(out: &mut Writer, d: &[u8], positions: &[usize], limit: usize) -> Option<bool> uses alloc {
+    put(&mut out, b"[");
+    for i in 0usize..positions.len() {
+        if i >= limit { break; }
+        if i >= positions.len() { return None; }
+        let start = positions[i];
+        let stop = end(&d, start);
+        if start >= stop || stop > d.len() || d[start] != 34 { return None; }
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, &d[start..stop]);
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn collect(c: &mut Calls, d: &[u8], at: usize) -> Option<bool> uses alloc {
+    let name = string(&d, field(&d, at, b"program"))?;
+    let skip = field(&d, at, b"skipped");
+    if skip < d.len() {
+        c.unaccepted = sum(c.unaccepted, 1)?;
+        if find(&name, b"~", 0) == name.len() {
+            let why = string(&d, skip)?;
+            key(&mut c.skipped, &name, b"")?;
+            diagnostic(&mut c.skipped.out, &why, false)?;
+        }
+        return Some(true);
+    }
+    let host = array_offsets(&d, field(&d, at, b"not_run"))?;
+    c.programs = sum(c.programs, 1)?;
+    c.functions = sum(c.functions, unsigned(&d, field(&d, at, b"functions"))?)?;
+    c.heap = sum(c.heap, unsigned(&d, field(&d, at, b"with_heap_values"))?)?;
+    c.returned = sum(c.returned, unsigned(&d, field(&d, at, b"returned"))?)?;
+    c.faults = sum(c.faults, unsigned(&d, field(&d, at, b"faults"))?)?;
+    c.limited = sum(c.limited, unsigned(&d, field(&d, at, b"without_result"))?)?;
+    c.host = sum(c.host, host.len() as u64)?;
+    rewrites(&mut c, &d, field(&d, at, b"rewrites"))?;
+    let diffs = array_offsets(&d, field(&d, at, b"different"))?;
+    if diffs.len() > 0 {
+        key(&mut c.errors, &name, b"")?;
+        reasons(&mut c.errors.out, &d, &diffs, 4)?;
+    }
+    Some(true)
+}
+
+fn call_counts(c: &Calls) -> Option<Vec<u8>> uses alloc {
+    let mut totals = members();
+    if c.programs != 0 {
+        count(&mut totals, b"programs", b"", c.programs)?;
+        count(&mut totals, b"functions", b"", c.functions)?;
+        count(&mut totals, b"with_heap_values", b"", c.heap)?;
+        count(&mut totals, b"returned", b"", c.returned)?;
+        count(&mut totals, b"faults", b"", c.faults)?;
+        count(&mut totals, b"without_result", b"", c.limited)?;
+        count(&mut totals, b"functions that need the host", b"", c.host)?;
+    }
+    if c.unaccepted != 0 {
+        count(&mut totals, b"not accepted by the compiler", b"", c.unaccepted)?;
+    }
+    take(&mut totals.out)
+}
+
+fn planted(out: &mut Members, d: &[u8], row: usize) -> Option<bool> uses alloc {
+    let name = string(&d, item(&d, row, 0))?;
+    let check = item(&d, row, 1);
+    if check >= d.len() || d[check] != 123 { return None; }
+    let amount = field(&d, check, b"planted");
+    let n = if amount == d.len() { 0u64 } else { unsigned(&d, amount)? };
+    let differences = field(&d, check, b"different");
+    let diffs = if differences == d.len() { vec_new() } else { array_offsets(&d, differences)? };
+    let found = diffs.len() > 0;
+    key(&mut out, &name, b"")?;
+    put(&mut out.out, b"{\"planted\":");
+    number(&mut out.out, n);
+    put(&mut out.out, b",\"found\":");
+    flag(&mut out.out, found);
+    put(&mut out.out, b",\"first\":");
+    reasons(&mut out.out, &d, &diffs, 1)?;
+    put(&mut out.out, b"}");
+    Some(found)
+}
+
+fn calls(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d, field(&d, 0, b"calls"))?;
+    let mut c = Calls {
+        programs: 0, unaccepted: 0, functions: 0, heap: 0, returned: 0, faults: 0, limited: 0, host: 0,
+        names: pool(), occurrences: vec_new(), errors: members(), skipped: members(),
+    };
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        collect(&mut c, &d, rows[i])?;
+    }
+    let mut counts = members();
+    for j in 0usize..c.occurrences.len() {
+        if j >= c.occurrences.len() { return None; }
+        let name = entry(&c.names, j)?;
+        count(&mut counts, &name, b"", c.occurrences[j])?;
+    }
+    let mut ok = !c.errors.any;
+    let totals = call_counts(&c)?;
+    let rewrite_counts = take(&mut counts.out)?;
+    let different = take(&mut c.errors.out)?;
+    let skipped = take(&mut c.skipped.out)?;
+    let mut out = writer();
+    put(&mut out, b"{\"counts\":{");
+    put(&mut out, &totals);
+    put(&mut out, b"},\"programs_with_rewrite\":{");
+    put(&mut out, &rewrite_counts);
+    put(&mut out, b"},\"different\":{");
+    put(&mut out, &different);
+    put(&mut out, b"},\"skipped\":{");
+    put(&mut out, &skipped);
+    put(&mut out, b"}");
+    let pos = field(&d, 0, b"controls");
+    if pos < d.len() {
+        let checks = array_offsets(&d, pos)?;
+        let mut results = members();
+        for i in 0usize..checks.len() {
+            if i >= checks.len() { return None; }
+            let found = planted(&mut results, &d, checks[i])?;
+            if !found { ok = false; }
+        }
+        let controls = take(&mut results.out)?;
+        put(&mut out, b",\"controls\":{");
+        put(&mut out, &controls);
+        put(&mut out, b"}");
+    }
+    put(&mut out, b",\"ok\":");
+    flag(&mut out, ok);
+    put(&mut out, b"}\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut extra = [0u8; 1];
+    let length = os_arg(2, &mut extra);
+    if length != -2 { return None; }
+    let raw = read_argument(1, 134217728)?;
+    let doc = compact(&raw)?;
+    if field(&doc, 0, b"rust") < doc.len() { return expand(&doc); }
+    if field(&doc, 0, b"calls") < doc.len() { return calls(&doc); }
+    emitted(&doc)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    let mut extra = [0u8; 1];
+    let length = os_arg(2, &mut extra);
+    if length != -2 {
+        match std::file_args::path_argument(1) {
+            Some(cmd) => { return driver::dispatch(&cmd); },
+            None => { return 2; },
+        }
+    }
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid compiler comparison inputs\n"); 2 },
+    }
+}

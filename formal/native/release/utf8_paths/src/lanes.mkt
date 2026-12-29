@@ -1,0 +1,216 @@
+// Independent lane semantics for the signed Core UTF-8 word primitive.
+// Keep the shared Core evaluator's ordering when the same typed expression
+// appears in several lanes. Every new value is a literal Lean assignment.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+struct Terms { pool: Pool, text: Writer }
+
+fn define(t: &mut Terms, width: u64, rhs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut pair = writer();
+    if width == 0 { put(&mut pair,b"Bool"); }
+    else {
+        put(&mut pair,b"BitVec ");
+        number(&mut pair,width);
+    }
+    put(&mut pair,b" := ");
+    put(&mut pair,&rhs);
+    let key = finish(pair)?;
+    let count = size(&t.pool);
+    let id = intern(&mut t.pool,&key)?;
+    let decimal = digits(id as u64)?;
+    let name = concat(b"v",&decimal)?;
+    if id == count {
+        put(&mut t.text,b"  let ");
+        put(&mut t.text,&name);
+        put(&mut t.text,b" : ");
+        put(&mut t.text,&key);
+        put(&mut t.text,b"\n");
+    }
+    Some(name)
+}
+
+fn extract(t: &mut Terms, register: &[u8], offset: u64) -> Option<Vec<u8>> uses alloc {
+    let mut expr = writer();
+    put(&mut expr,b"BitVec.extractLsb' ");
+    number(&mut expr,offset);
+    put(&mut expr,b" 8 ");
+    put(&mut expr,&register);
+    let value = finish(expr)?;
+    define(&mut t,8,&value)
+}
+
+fn compare(t: &mut Terms, x: &[u8], op: &[u8], n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut expr = writer();
+    let decide = !equal(&op,b" == ");
+    if decide { put(&mut expr,b"decide ("); }
+    put(&mut expr,&x);
+    put(&mut expr,&op);
+    put(&mut expr,b"(");
+    number(&mut expr,n);
+    put(&mut expr,b" : BitVec 8)");
+    if decide { put(&mut expr,b")"); }
+    let value = finish(expr)?;
+    define(&mut t,0,&value)
+}
+
+fn negate(t: &mut Terms, x: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&x,b"true") { return copy(b"false"); }
+    if equal(&x,b"false") { return copy(b"true"); }
+    let rhs = concat(b"!",&x)?;
+    define(&mut t,0,&rhs)
+}
+
+fn join(t: &mut Terms, a: &[u8], op: &[u8], b: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let both = equal(&op,b" && ");
+    let either = equal(&op,b" || ");
+    if both || either {
+        if equal(&a,&b) { return copy(&a); }
+        if equal(&a,b"true") || equal(&a,b"false") {
+            if equal(&a,b"true") == both { return copy(&b); }
+            return copy(&a);
+        }
+        if equal(&b,b"true") || equal(&b,b"false") {
+            if equal(&b,b"true") == both { return copy(&a); }
+            return copy(&b);
+        }
+    }
+    let left = concat(&a,&op)?;
+    let rhs = concat(&left,&b)?;
+    define(&mut t,0,&rhs)
+}
+
+fn implication(t: &mut Terms, premise: &[u8], conclusion: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let no = negate(&mut t,&premise)?;
+    join(&mut t,&no,b" || ",&conclusion)
+}
+
+// A continuation is required by a lead one, two or three positions
+// back. The first three lanes of a block can refer to its predecessor.
+fn required(t: &mut Terms, three: &[u8], two: &[u8], prev: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let oneBack = compare(&mut t,&prev,b" >= ",0xc0)?;
+    let twoBack = compare(&mut t,&two,b" >= ",0xe0)?;
+    let threeBack = compare(&mut t,&three,b" >= ",0xf0)?;
+    let earlier = join(&mut t,&twoBack,b" || ",&threeBack)?;
+    join(&mut t,&oneBack,b" || ",&earlier)
+}
+
+// Exclude overlong encodings, surrogate code points and values above
+// U+10FFFF, including split code points at the boundary of the word.
+fn special(t: &mut Terms, valid: &[u8], prev: &[u8], current: &[u8], lead: u64, op: &[u8], limit: u64)
+    -> Option<Vec<u8>> uses alloc {
+    let premise = compare(&mut t,&prev,b" == ",lead)?;
+    let conclusion = compare(&mut t,&current,&op,limit)?;
+    let accepted = implication(&mut t,&premise,&conclusion)?;
+    join(&mut t,&valid,b" && ",&accepted)
+}
+
+fn lane(t: &mut Terms, three: &[u8], two: &[u8], prev: &[u8], x: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let needed = required(&mut t,&three,&two,&prev)?;
+    let high = compare(&mut t,&x,b" >= ",0x80)?;
+    let low = compare(&mut t,&x,b" < ",0xc0)?;
+    let continuation = join(&mut t,&high,b" && ",&low)?;
+    let aligned = join(&mut t,&needed,b" == ",&continuation)?;
+    let lead = compare(&mut t,&x,b" >= ",0xc2)?;
+    let allowed = join(&mut t,&low,b" || ",&lead)?;
+    let upper = compare(&mut t,&x,b" <= ",0xf4)?;
+    let legal = join(&mut t,&allowed,b" && ",&upper)?;
+    let general = join(&mut t,&aligned,b" && ",&legal)?;
+    let e0 = special(&mut t,&general,&prev,&x,0xe0,b" >= ",0xa0)?;
+    let ed = special(&mut t,&e0,&prev,&x,0xed,b" < ",0xa0)?;
+    let f0 = special(&mut t,&ed,&prev,&x,0xf0,b" >= ",0x90)?;
+    special(&mut t,&f0,&prev,&x,0xf4,b" < ",0x90)
+}
+
+fn root(doc: &[u8], rows: &[usize], fieldName: &[u8], width: u64) -> Option<Vec<u8>> uses alloc {
+    let name = string(&doc,field(&doc,0,&fieldName))?;
+    if width == 0 && (equal(&name,b"false") || equal(&name,b"true")) { return Some(name); }
+    if width == 1 && (equal(&name,b"(0 : BitVec 1)") || equal(&name,b"(1 : BitVec 1)")) { return Some(name); }
+    if name.len() < 2 || name[0] != 118 { return None; }
+    let index = canonical_u64(&name[1..name.len()])?;
+    if index >= rows.len() as u64 { return None; }
+    let i = index as usize;
+    if i >= rows.len() || unsigned(&doc,item(&doc,rows[i],1))? != width { return None; }
+    Some(name)
+}
+
+fn truth(t: &mut Terms, value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&value,b"(0 : BitVec 1)") { return copy(b"false"); }
+    if equal(&value,b"(1 : BitVec 1)") { return copy(b"true"); }
+    join(&mut t,&value,b" != ",b"(0 : BitVec 1)")
+}
+
+fn claim(t: &mut Terms, unfinished: &[u8], returns: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut three = extract(&mut t,b"a1",40)?;
+    let mut two = extract(&mut t,b"a1",48)?;
+    let mut prev = extract(&mut t,b"a1",56)?;
+    // Stream entry uses a zero word. A previous block with a final byte
+    // above F4 has already been rejected before this block is processed.
+    let prior = compare(&mut t,&prev,b" <= ",0xf4)?;
+    let mut valid = copy(b"true")?;
+    for i in 0u64..8u64 {
+        let x = extract(&mut t,b"a0",8*i)?;
+        let check = lane(&mut t,&three,&two,&prev,&x)?;
+        valid = join(&mut t,&valid,b" && ",&check)?;
+        three = two;
+        two = prev;
+        prev = x;
+    }
+    let complete = negate(&mut t,&unfinished)?;
+    let output = truth(&mut t,&value)?;
+    let agrees = join(&mut t,&output,b" == ",&valid)?;
+    let compatible = implication(&mut t,&prior,&agrees)?;
+    let returned = join(&mut t,&returns,b" && ",&compatible)?;
+    join(&mut t,&complete,b" && ",&returned)
+}
+
+pub fn theorem(doc: &[u8], audit: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || audit.len() == 0 { return None; }
+    let binders = string(&doc,field(&doc,0,b"binders"))?;
+    if !equal(&binders,b"(a0 : BitVec 64) (a1 : BitVec 64)") { return None; }
+    let first = string(&doc,field(&doc,0,b"current"))?;
+    let second = string(&doc,field(&doc,0,b"previous"))?;
+    if !equal(&first,b"a0") || !equal(&second,b"a1") { return None; }
+    let rows = array_offsets(&doc,field(&doc,0,b"lines"))?;
+    let unfinished = root(&doc,&rows,b"unfinished",0)?;
+    let returns = root(&doc,&rows,b"returns",0)?;
+    let value = root(&doc,&rows,b"result",1)?;
+    let mut t = Terms {pool:pool(),text:writer()};
+    put(&mut t.text,b"import Std.Tactic.BVDecide\nimport Lean\nset_option maxRecDepth 65536\nset_option maxHeartbeats 400000\nset_option linter.unusedVariables false\ntheorem sourceBlockLanes ");
+    put(&mut t.text,&binders);
+    put(&mut t.text,b" :\n");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let observed = string(&doc,item(&doc,row,0))?;
+        let width = unsigned(&doc,item(&doc,row,1))?;
+        let expr = string(&doc,item(&doc,row,2))?;
+        let actual = define(&mut t,width,&expr)?;
+        if !equal(&actual,&observed) || size(&t.pool) != i+1 { return None; }
+    }
+    let proposition = claim(&mut t,&unfinished,&returns,&value)?;
+    put(&mut t.text,b"  ");
+    put(&mut t.text,&proposition);
+    put(&mut t.text,b" = true := by\n  bv_decide (config := { binaryProofs := false, trimProofs := false, timeout := 120 })\n");
+    put(&mut t.text,&audit);
+    put(&mut t.text,b"\nrun_cmd checkCoreAxioms \x60sourceBlockLanes true\n");
+    take(&mut t.text)
+}

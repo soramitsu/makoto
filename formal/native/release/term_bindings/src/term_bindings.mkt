@@ -1,0 +1,76 @@
+use std::byte_fields::identifier;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::canonical_u64;
+use std::json::item;
+use std::json_value::string;
+
+fn mark(live: &mut [bool], before: usize, expression: &[u8]) -> Option<()> {
+    let mut at = 0usize;
+    while at < expression.len()
+        decreases expression.len()-at
+    {
+        let id = match identifier(&expression,at) {
+            Some(x) => x,
+            None => { break; },
+        };
+        if id.start >= id.end || id.end > expression.len() || id.next <= at { return None; }
+        if expression[id.start] == 118 && id.end-id.start > 1 {
+            match canonical_u64(&expression[id.start+1..id.end]) {
+                Some(index) => {
+                    if index >= before as u64 || index >= live.len() as u64 { return None; }
+                    let i = index as usize;
+                    if i >= live.len() { return None; }
+                    live[i] = true;
+                },
+                None => {},
+            }
+        }
+        at = id.next;
+    }
+    Some(())
+}
+
+pub fn bindings(d: &[u8], lines: &[usize], expr: &[u8]) -> Option<Vec<u8>> {
+    if expr.len() == 0 { return None; }
+    let mut live: Vec<bool> = vec_new();
+    for i in 0usize..(lines.len()) {
+        let room = vec_try_reserve(&mut live,1);
+        if !room { return None; }
+        vec_push(&mut live,false);
+    }
+    mark(&mut live,lines.len(),&expr)?;
+    let mut at = lines.len();
+    while at > 0
+        decreases at
+    {
+        at -= 1;
+        if at >= live.len() || at >= lines.len() { return None; }
+        if live[at] {
+            let rhs = string(&d,item(&d,lines[at],2))?;
+            mark(&mut live,at,&rhs)?;
+        }
+    }
+    let mut out = writer();
+    for i in 0usize..lines.len() {
+        if i >= lines.len() || i >= live.len() { return None; }
+        if live[i] {
+            let row = lines[i];
+            let name = string(&d,item(&d,row,0))?;
+            if name.len() < 2 || name[0] != 118 || canonical_u64(&name[1..name.len()])? != i as u64 { return None; }
+            let ty = string(&d,item(&d,row,1))?;
+            let rhs = string(&d,item(&d,row,2))?;
+            put(&mut out,b"  let ");
+            put(&mut out,&name);
+            put(&mut out,b" : ");
+            put(&mut out,&ty);
+            put(&mut out,b" := ");
+            put(&mut out,&rhs);
+            put(&mut out,b"\n");
+        }
+    }
+    put(&mut out,b"  ");
+    put(&mut out,&expr);
+    finish(out)
+}

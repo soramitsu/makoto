@@ -1,0 +1,271 @@
+mod widths;
+use widths::input_widths;
+// Direct ABI cases for both the projection and its complement. Each target
+// sees two probes in each primary mode, then both again in the second bank.
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::bytes::equal;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::parse_u64;
+use std::signed_decimal::parse_integer;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::file_args::read_argument;
+use std::little_endian::store64;
+use std::source_text::replace_all;
+
+fn default_fixed(k: &[u8]) -> BigInt {
+    if equal(&k,b"VL") { return 128; }
+    if equal(&k,b"esize") { return 32; }
+    if equal(&k,b"datasize") || equal(&k,b"regsize") { return 64; }
+    if equal(&k,b"n") || equal(&k,b"regs") { return 1; }
+    if equal(&k,b"m") || equal(&k,b"nreg") { return 2; }
+    if equal(&k,b"a") { return 3; }
+    if equal(&k,b"t") { return 4; }
+    if equal(&k,b"t2") { return 5; }
+    0
+}
+
+fn default_integer(k: &[u8]) -> BigInt {
+    if equal(&k,b"esize") { return 32; }
+    if equal(&k,b"datasize") { return 64; }
+    if equal(&k,b"msbit") { return 7; }
+    if equal(&k,b"d4") { return 3; }
+    if equal(&k,b"m") || equal(&k,b"d3") || equal(&k,b"s2") { return 2; }
+    if equal(&k,b"shift_amount") || equal(&k,b"shift_n") || equal(&k,b"shift") ||
+       equal(&k,b"regs") || equal(&k,b"d2") || equal(&k,b"pairs") ||
+       equal(&k,b"elements_per_container") || equal(&k,b"containers") { return 1; }
+    0
+}
+
+fn fixed(d: &[u8], domain: usize, key: &[u8], want: BigInt, strict: bool) -> Option<BigInt> uses alloc {
+    let mut stop = key.len();
+    if ends_with(&key,b"__arg") {
+        if stop < 5 { return None; }
+        stop -= 5;
+    }
+    let ds = array_offsets(&d,field(&d,domain,&key[0..stop]))?;
+    if ds.len() == 0 { return None; }
+    let desired = if strict { want } else { default_fixed(&key[0..stop]) };
+    let mut least: BigInt = 0;
+    for i in 0usize..ds.len() {
+        if i >= ds.len() { return None; }
+        let a = ds[i];
+        let b = end(&d,a);
+        if a >= b || b > d.len() { return None; }
+        let n = parse_integer(&d[a..b])?;
+        if n == desired { return Some(n); }
+        if i == 0 || n < least { least = n; }
+    }
+    if strict { return None; }
+    Some(least)
+}
+
+// A call may occur under a nested operand, branch or statement list.
+fn streaming(d: &[u8], pos: usize, depth: usize) -> Option<bool> uses alloc decreases depth {
+    if pos >= d.len() || depth == 0 { return None; }
+    if d[pos] != 91 { return Some(false); }
+    let children = array_offsets(&d,pos)?;
+    if children.len() == 0 { return Some(false); }
+    let head = children[0];
+    if head >= d.len() { return None; }
+    if d[head] == 34 {
+        let tag = string(&d,head)?;
+        if equal(&tag,b"call") {
+            if children.len() < 3 { return None; }
+            let name = string(&d,children[2])?;
+            if starts_with(&name,b"zCheckStreaming") { return Some(true); }
+        }
+    }
+    for i in 0usize..children.len() {
+        if i >= children.len() { return None; }
+        if streaming(&d,children[i],depth-1)? { return Some(true); }
+    }
+    Some(false)
+}
+
+fn large_vector(name: &[u8]) -> bool {
+    starts_with(&name,b"execute_LD1RO") || starts_with(&name,b"execute_FMMLA_Z_ZZZ_D") ||
+    starts_with(&name,b"execute_MOVAZ_MZ4_ZA_D1") || starts_with(&name,b"execute_MOVA_MZ4_ZA_D1") ||
+    starts_with(&name,b"execute_MOVA_ZA4_Z_D1") || starts_with(&name,b"execute_TRN1_Z_ZZ_Q") ||
+    starts_with(&name,b"execute_TRN2_Z_ZZ_Q") || starts_with(&name,b"execute_UZP1_Z_ZZ_Q") ||
+    starts_with(&name,b"execute_UZP2_Z_ZZ_Q") || starts_with(&name,b"execute_UZP_MZ_ZZ_2Q") ||
+    starts_with(&name,b"execute_UZP_MZ_Z_4Q") || starts_with(&name,b"execute_ZIP1_Z_ZZ_Q") ||
+    starts_with(&name,b"execute_ZIP2_Z_ZZ_Q") || starts_with(&name,b"execute_ZIP_MZ_ZZ_2Q") ||
+    starts_with(&name,b"execute_ZIP_MZ_Z_4Q")
+}
+
+struct Sample {
+    args: [BigInt;32],
+    n: usize,
+    mode: u64,
+}
+
+fn check_value(d: &[u8], domain: usize, param: usize, value: BigInt) -> Option<()> uses alloc {
+    let ty = string(&d,item(&d,param,2))?;
+    let carrier = string(&d,item(&d,param,3))?;
+    if equal(&carrier,b"int64_t") {
+        let key = string(&d,item(&d,param,0))?;
+        let checked = fixed(&d,domain,&key,value,true)?;
+    }
+    if starts_with(&ty,b"bits(") && find(&ty,b"'",0) == ty.len() {
+        if ty.len() < 7 || !ends_with(&ty,b")") { return None; }
+        let bits = parse_u64(&ty[5..ty.len()-1])?;
+        if bits > 64 || value < 0 || value >= 1BigInt << (bits as u32) { return None; }
+    }
+    Some(())
+}
+
+fn assign(keys: &mut Pool, args: &mut [BigInt;32], k: &[u8], value: BigInt) -> Option<()> uses alloc {
+    let at = intern(&mut keys,&k)?;
+    if at >= 32 { return None; }
+    args[at] = value;
+    Some(())
+}
+
+fn get(keys: &Pool, args: &[BigInt;32], k: &[u8]) -> Option<BigInt> {
+    let at = locate(&keys,&k)?;
+    if at >= 32 { return None; }
+    Some(args[at])
+}
+
+fn sample(d: &[u8], row: usize, validate: bool) -> Option<Sample> uses alloc {
+    let sig = item(&d,row,1);
+    let name = string(&d,field(&d,sig,b"name"))?;
+    let file = string(&d,field(&d,sig,b"file"))?;
+    if validate {
+        let target = string(&d,item(&d,row,0))?;
+        if target.len() == 0 || target[0] != 122 { return None; }
+        let sail = replace_all(&target[1..target.len()],b"zz",b"z")?;
+        if !equal(&sail,&name) { return None; }
+    }
+    let params = array_offsets(&d,field(&d,sig,b"parameters"))?;
+    if params.len() > 32 { return None; }
+    let domain = field(&d,sig,b"finite");
+    let mut args = [0BigInt;32];
+    let mut keys = pool();
+    let mut elements = false;
+    for i in 0usize..params.len() {
+        if i >= params.len() || i >= 32 || count(&d,params[i])? != 4 { return None; }
+        let key = string(&d,item(&d,params[i],0))?;
+        let carrier = string(&d,item(&d,params[i],3))?;
+        let mut value: BigInt = 0;
+        if equal(&carrier,b"int64_t") {
+            value = fixed(&d,domain,&key,0,false)?;
+        } else if equal(&carrier,b"enum zInstrSet") {
+            value = 1;
+        } else if equal(&carrier,b"sail_int") {
+            value = default_integer(&key);
+            if equal(&key,b"elements") { elements = true; }
+        }
+        assign(&mut keys,&mut args,&key,value)?;
+    }
+    // Compute the count before applying the VFMAL data-size override.
+    if elements {
+        let data = match get(&keys,&args,b"datasize") { Some(n) => n, None => 64BigInt, };
+        let bits = match get(&keys,&args,b"esize") { Some(n) => n, None => 32BigInt, };
+        let unit_size = if bits > 0 { bits } else { 1BigInt };
+        if unit_size <= 0 { return None; }
+        let n = data/unit_size;
+        assign(&mut keys,&mut args,b"elements",if n > 0 { n } else { 1BigInt })?;
+    }
+    if find(&name,b"_VFMAL_",0) < name.len() {
+        assign(&mut keys,&mut args,b"datasize",32)?;
+    }
+    if ends_with(&name,b"vector_arithmetic_unary_add_pairwise") {
+        let data = get(&keys,&args,b"datasize")?;
+        let bits = get(&keys,&args,b"esize")?;
+        if bits <= 0 || data < 0 { return None; }
+        assign(&mut keys,&mut args,b"elements",data/(2*bits))?;
+    }
+    if ends_with(&name,b"DSB_Op_A_txt") { assign(&mut keys,&mut args,b"option_name",15)?; }
+    if ends_with(&name,b"system_exceptions_debug_exception") {
+        assign(&mut keys,&mut args,b"target_level",1)?;
+    }
+    let mut mode = if streaming(&d,item(&d,row,2),256)? { 1u64 } else { 0u64 };
+    if ends_with(&file,b"instrs32.sail") { mode = 2; }
+    if large_vector(&name) {
+        assign(&mut keys,&mut args,b"VL",512)?;
+        mode = mode | 8;
+    }
+    let n = size(&keys);
+    if validate {
+        if n != params.len() { return None; }
+        for i in 0usize..n {
+            if i >= params.len() || i >= 32 { return None; }
+            check_value(&d,domain,params[i],args[i])?;
+        }
+    }
+    Some(Sample { args: args, n: n, mode: mode })
+}
+
+fn records(out: &mut Writer, s: &Sample, index: usize, bank: u64) -> Option<()> uses alloc {
+    let mut data = [0u8;280];
+    let a = store64(&mut data,0,index as u64);
+    let b = store64(&mut data,8,s.mode | bank);
+    if !a || !b { return None; }
+    for i in 0usize..s.n {
+        if i >= 32 { return None; }
+        let x = s.args[i];
+        if x < -9223372036854775808BigInt || x > 9223372036854775807 { return None; }
+        let word = x & 18446744073709551615BigInt;
+        if word < 0 || word > 18446744073709551615 { return None; }
+        let ok = store64(&mut data,24+i*8,word as u64);
+        if !ok { return None; }
+    }
+    put(&mut out,&data);
+    data[16] = 1;
+    put(&mut out,&data);
+    Some(())
+}
+
+fn requests(d: &[u8], validate: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let mut primary = writer();
+    let mut second = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let s = sample(&d,rows[i],validate)?;
+        records(&mut primary,&s,i,0)?;
+        records(&mut second,&s,i,4)?;
+    }
+    let last = finish(second)?;
+    put(&mut primary,&last);
+    finish(primary)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
+    let data = read_argument(2,128*1024*1024)?;
+    let doc = compact(&data)?;
+    if equal(&mode,b"widths") {
+        let source = read_argument(3,128*1024*1024)?;
+        return input_widths(&doc,&source);
+    }
+    if equal(&mode,b"projection") { return requests(&doc,true); }
+    if equal(&mode,b"supplement") { return requests(&doc,false); }
+    None
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid execution ABI or case\n"); 1 },
+    }
+}

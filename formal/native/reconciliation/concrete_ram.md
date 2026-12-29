@@ -1,19 +1,22 @@
 # External RAM on the concrete execution corpus
 
-The [byte recorder](concrete_memory.py) and [Lean replay](concrete_ram.py)
+The [byte recorder](ram_trials/src/runtime.mkt) and [Lean replay](ram_trials/src/main.mkt)
 cover external byte RAM in the repaired policy build. This evidence
 covers the accessed addresses, the order of accesses and their byte
 values. It does not cover tag storage or the full memory subsystem.
 
 ## Reproduce
 
-From the repository root with the concrete packet unpacked, run
+The [offline fixtures](ram_trials/README.md) need only the paired Makoto
+tools and `jq`. To check the complete archive, set `KAMOTSU` to an absolute
+path to Kamotsu built from this checkout, unpack the concrete packet
+and run from the repository root
 
 ```sh
 d=formal/native/reconciliation
 q=target/services-02/qualification-concrete-20261222
 ram="$q/ram"
-python3.12 -OBS "$d/concrete_ram.py" --memory "$ram/memory.txt" --archive "$ram"
+python3.12 -OBS "$d/concrete_replay.py" --run-ram --memory "$ram/memory.txt" --archive "$ram"
 ```
 
 The [full execution replay](concrete_replay.py) checks the native
@@ -28,7 +31,7 @@ lists, then compare all files against the report. To rerun Lean and
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$d/concrete_ram.py" --memory "$ram/memory.txt" \
+python3.12 -OBS "$d/concrete_replay.py" --run-ram --memory "$ram/memory.txt" \
   --lean-bin "$leanbin" --out "$work/ram"
 ```
 

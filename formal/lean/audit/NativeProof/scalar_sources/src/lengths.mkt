@@ -1,0 +1,116 @@
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::frequency::Entry;
+use std::frequency::record;
+
+
+fn add(group: &mut Vec<Site>, site: Site) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut group,1);
+    if !room { return None; }
+    vec_push(&mut group,site);
+    Some(())
+}
+
+pub fn collect(archive: &[u8], d: &[u8], directory: &[u8]) -> Option<Batch> {
+    let definitions = string(&archive,field(&archive,0,b"definitions"))?;
+    let obligations = array_offsets(&archive,field(&archive,0,b"obligations"))?;
+    let rows = array_offsets(&d,field(&d,0,b"statements"))?;
+    if rows.len() != obligations.len() { return None; }
+    let table = std::json_object::index(&d,field(&d,0,b"selections"))?;
+    let mut targets: Vec<Entry> = vec_new();
+    let mut exact: Vec<Site> = vec_new();
+    let mut minimum: Vec<Site> = vec_new();
+    for i in 0usize..obligations.len() {
+        if i >= obligations.len() || i >= rows.len() { return None; }
+        let ob = obligations[i];
+        let cert = signed::read(&archive,ob,&directory)?;
+        if cert.bounds {
+            let name = string(&archive,field(&archive,ob,b"id"))?;
+            let frequency = record(&mut targets,&name)?;
+            if frequency != 1 { return None; }
+            let source = std::json_object::get(&table,&name)?;
+            let statement = string(&d,item(&d,rows[i],1))?;
+            match length_claim::select(&d,source,&statement)? {
+                None => {},
+                Some(c) => {
+                    if !cert.unit_weight || !is_value(&d,field(&d,source,b"matrices"),b"[[[\"-1\"]]]")
+                        || !length_sites::includes(&definitions,&name,c.minimum) { return None; }
+                    let receipt = signed::receipt(&archive,ob,&d,rows[i],source,&cert.data)?;
+                    let lower = c.minimum;
+                    let site = Site { name:name, receipt:receipt, evidence:c };
+                    if lower { add(&mut minimum,site)?; } else { add(&mut exact,site)?; }
+                },
+            }
+        }
+    }
+    let total = targets.len();
+    if total == 0 || total != table.keys.len() || !length_sites::complete(&definitions,exact.len(),minimum.len()) {
+        return None;
+    }
+    Some(Batch { exact:exact, minimum:minimum, total:total })
+}
+
+fn families(out: &mut Writer, group: &[Site]) -> Option<()> uses alloc {
+    let mut entries: Vec<Entry> = vec_new();
+    for i in 0usize..group.len() {
+        if i >= group.len() { return None; }
+        let mark = find(&group[i].name,b"#",0);
+        if mark > group[i].name.len() { return None; }
+        let n = record(&mut entries,&group[i].name[0..mark])?;
+        if n == 0 { return None; }
+    }
+    let mut names: Vec<u8> = vec_new();
+    let mut keys: Vec<std::byte_index::Key> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let start = names.len();
+        let appended = std::bytes::append(&mut names,&entries[i].key);
+        if !appended { return None; }
+        let room = vec_try_reserve(&mut keys,1);
+        if !room { return None; }
+        let key = std::byte_index::Key { start:start, end:names.len(), value:i };
+        vec_push(&mut keys,key);
+    }
+    let sorted = std::byte_index::sort_unique(&names,&mut keys);
+    if !sorted { return None; }
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let p = keys[i].value;
+        if p >= entries.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"'");
+        put(&mut out,&entries[p].key);
+        put(&mut out,b"': ");
+        number(&mut out,entries[p].count);
+    }
+    Some(())
+}
+
+fn summary(out: &mut Writer, sites: &[Site], total: usize, kind: &[u8]) -> Option<()> uses alloc {
+    put(&mut out,b"Checked ");
+    number(&mut out,sites.len() as u64);
+    put(&mut out,&kind);
+    put(&mut out,b" length receipts among ");
+    number(&mut out,total as u64);
+    put(&mut out,b" bounds: {");
+    families(&mut out,&sites)?;
+    put(&mut out,b"}.\n");
+    Some(())
+}
+
+pub fn report(batch: &Batch) -> Option<Vec<u8>> {
+    if batch.total == 0 { return None; }
+    let mut out = writer();
+    summary(&mut out,&batch.exact,batch.total,b" exact")?;
+    summary(&mut out,&batch.minimum,batch.total,b" minimum")?;
+    finish(out)
+}

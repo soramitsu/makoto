@@ -1,0 +1,138 @@
+use std::bit_fields::sign_extend;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+
+use std::template::render;
+use std::decimal::digits;
+
+fn operand(out: &mut Writer, n: u32) uses alloc {
+    put(&mut out, b",");
+    number(&mut out, n as u64);
+}
+
+// Expand an instruction to operations on the shared symbolic frame
+// state. Registers occupy slots 0, 1 and (optionally) 3. Slot 2 can
+// also be a signed byte displacement. 32 omits the fourth slot.
+fn actions(out: &mut Writer, source: &[u8], a: u32, b: u32, c: i64, d: u32) -> Option<()> uses alloc {
+    let mut value = writer();
+    integer(&mut value, c);
+    let first = digits(a as u64)?;
+    let second = digits(b as u64)?;
+    let third = finish(value)?;
+    let values = if d < 32 {
+        let args = [first, second, third, digits(d as u64)?];
+        render(&source, &args)?
+    } else {
+        let args = [first, second, third];
+        render(&source, &args)?
+    };
+    put(&mut out, &values);
+    Some(())
+}
+
+// Null delegates to the ordinary release frame machine. A pair load
+// also falls through when its base is not a public descriptor.
+fn instruction(out: &mut Writer, w: u32) -> Option<()> uses alloc {
+    let dest = w & 31;
+    let base = (w >> 5) & 31;
+    let other = (w >> 10) & 31;
+    let index = (w >> 16) & 31;
+    let pair = w & 0xffc00000;
+    if pair == 0xa9800000 || pair == 0xa8c00000 || pair == 0xa9400000 {
+        let delta = sign_extend(((w >> 15) & 127) as u64, 7)?;
+        if delta < -64 || delta > 63 { return None; }
+        if pair == 0xa9400000 {
+            // Capture the base before overwriting either register.
+            return actions(&mut out,
+                b"[[\"descriptor\",@3@],[\"set\",\"ptr\",[\"+\",[\"get\",@3@,true],@2@]],[\"put\",@0@,[\"read\",\"ptr\",8]],[\"put\",@1@,[\"read\",[\"+\",\"ptr\",8],8]]]",
+                dest, other, 8*delta, base);
+        }
+        if base != 31 {
+            // Unsupported if reached, unrelated code can use other bases.
+            put(&mut out, b"[[\"unsupported\"]]");
+            return Some(());
+        }
+        if pair == 0xa9800000 {
+            return actions(&mut out,
+                b"[[\"set\",\"sp\",[\"stack\",@2@]],[\"write\",\"sp\",8,[\"reg\",@0@]],[\"write\",[\"stack\",8],8,[\"reg\",@1@]]]",
+                dest, other, 8*delta, 32);
+        }
+        return actions(&mut out,
+            b"[[\"put\",@0@,[\"read\",\"sp\",8]],[\"put\",@1@,[\"read\",[\"stack\",8],8]],[\"set\",\"sp\",[\"stack\",@2@]]]",
+            dest, other, 8*delta, 32);
+    }
+    if w & 0xffe0fc00 == 0xf8606800 {
+        return actions(&mut out,
+            b"[[\"put\",@0@,[\"read\",[\"+\",[\"get\",@1@],[\"get\",@2@]],8]]]",
+            dest, base, index as i64, 32);
+    }
+    if w & 0x7fe0fc00 == 0x1ac00800 {
+        // The independent branch observer emits the strict inequality
+        // into the Lean goal before substituting a zero quotient.
+        if w >> 31 == 0 {
+            return actions(&mut out,
+                b"[[\"branch\",[\"<\",[\"resize\",[\"get\",@1@],32],[\"resize\",[\"get\",@2@],32]]],[\"put\",@0@,0]]",
+                dest, base, index as i64, 32);
+        }
+        return actions(&mut out, b"[[\"branch\",[\"<\",[\"get\",@1@],[\"get\",@2@]]],[\"put\",@0@,0]]",
+            dest, base, index as i64, 32);
+    }
+    if w & 0x7fe08000 == 0x1b008000 {
+        // MSUB leaves its accumulator only if a multiplicand is
+        // identically zero, regardless of the path's numeric sample.
+        if w >> 31 == 0 {
+            return actions(&mut out,
+                b"[[\"zero\",@1@,@2@],[\"put\",@0@,[\"resize\",[\"resize\",[\"get\",@3@],32],64]]]",
+                dest, base, index as i64, other);
+        }
+        return actions(&mut out, b"[[\"zero\",@1@,@2@],[\"put\",@0@,[\"get\",@3@]]]",
+            dest, base, index as i64, other);
+    }
+    put(&mut out, b"null");
+    Some(())
+}
+
+pub fn decode(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 || data.len() % 4 != 0 { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    for pc in 0usize..data.len()/4 {
+        if pc > usize::MAX / 4 { return None; }
+        if pc > 0 { put(&mut out, b","); }
+        instruction(&mut out, load32(&data, pc * 4))?;
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn edit(out: &mut Writer, data: &[u8], pc: usize, before: u32, after: u32, name: &[u8], model: &[u8]) -> Option<()> uses alloc {
+    if pc > 154 || load32(&data, pc*4) != before || before == after { return None; }
+    if pc != 21 { put(&mut out, b","); }
+    put(&mut out, b"[\"");
+    put(&mut out, &name);
+    put(&mut out, b"\",");
+    number(&mut out, pc as u64);
+    operand(&mut out, after);
+    put(&mut out, b",\"");
+    put(&mut out, &model);
+    put(&mut out, b"\"]");
+    Some(())
+}
+
+pub fn controls(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 620 || data.len() % 4 != 0 { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    edit(&mut out, &data, 21, 0xf8686855, 0xf8686875, b"stored-length-base", b"preflight")?;
+    edit(&mut out, &data, 33, 0xf9400413, 0xf9400433, b"output-capacity-base", b"preflight")?;
+    edit(&mut out, &data, 77, 0x38286a8a, 0x38286a9f, b"compact-prefix-store-source", b"admitted")?;
+    edit(&mut out, &data, 147, 0xf10042ff, 0xf10046ff, b"schema-length", b"admitted")?;
+    edit(&mut out, &data, 154, 0xaa1603e2, 0xaa1503e2, b"refusal-copy-count", b"refused")?;
+    put(&mut out, b"]");
+    finish(out)
+}

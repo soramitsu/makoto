@@ -1,0 +1,51 @@
+mod terms;
+mod publication;
+mod controls;
+
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+
+fn run() -> Option<()> uses env,alloc,fs,io {
+    let mode = path_argument(1)?;
+    let name = path_argument(2)?;
+    let raw = read_argument(3,16777216)?;
+    if equal(&mode,b"change") {
+        let changed = controls::change(&name,&raw)?;
+        print_bytes(&changed);
+    } else if equal(&mode,b"counter") {
+        let claim = controls::counter(&name,&raw)?;
+        print_bytes(&claim);
+    } else if equal(&mode,b"rejected") {
+        if !controls::rejected(&raw) { return None; }
+        let witness = controls::witness(&name)?;
+        print_bytes(&witness);
+    } else {
+        let guarded = equal(&name,b"guarded");
+        if !guarded && !equal(&name,b"scalar") && !equal(&name,b"pair") { return None; }
+        if equal(&mode,b"model") {
+            let doc = std::json_text::compact(&raw)?;
+            let model = terms::read(&doc,guarded)?;
+            let header = read_argument(4,65536)?;
+            let body = publication::generate(&model,&header,guarded)?;
+            print_bytes(&body);
+        } else if equal(&mode,b"summary") {
+            let hash = std::sha256::hex(&raw);
+            print_bytes(&name);
+            print_bytes(b" checked all-input equations for ");
+            if guarded { print_bytes(b"['guarded']"); }
+            else { print_bytes(b"['mix_round', 'mix_word']"); }
+            print_bytes(b" definitions SHA-256 ");
+            print_bytes(&hash);
+            println();
+        } else { return None; }
+    }
+    Some(())
+}
+
+fn main() -> u8 uses env,alloc,fs,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"Invalid map observation, mutation site or publication failure\n"); 1 },
+    }
+}

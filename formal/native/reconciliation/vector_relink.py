@@ -13,12 +13,12 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import vector_studies as studies, path_evidence
+    from . import qualify_collected as studies, path_evidence
 else:
-    import vector_studies as studies
+    import qualify_collected as studies
     import path_evidence
 
-require, blocked, verify = studies.require, studies.blocked, studies.q.verify
+require, blocked, verify = studies.require, studies.blocked, studies.verify
 
 
 def rebuild(evidence, kind):

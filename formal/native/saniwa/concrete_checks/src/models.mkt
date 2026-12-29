@@ -1,0 +1,135 @@
+// The import base contains definitions only. The two proofs and their
+// private helpers are compiled separately, one wrapper per exported object.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::source_text::section;
+use std::source_text::unique;
+use std::source_text::unique_section;
+
+struct Models {
+    basis: Vec<u8>,
+    goals: Vec<u8>,
+    one: Vec<u8>,
+    two: Vec<u8>,
+}
+
+fn crc_claim(out: &mut Writer, progress: bool) uses alloc {
+    put(&mut out,b"∀ (orig : Mem) (src : Word) (n : Nat) (sp : Int) (lr : Word)\n    (d : Nat → Word) (regs : Regs)");
+    if progress { put(&mut out,b", "); }
+    else { put(&mut out,b" (ret : Word), Execution orig src n sp lr d regs ret → "); }
+    put(&mut out,b"src.toNat + n < 2^64 → ((src.toNat : Int) + n ≤ sp - 32 ∨ sp ≤ (src.toNat : Int)) →\n    ");
+    if progress { put(&mut out,b"∃ ret, Execution orig src n sp lr d regs ret ∧ "); }
+    put(&mut out,b"CrcCopyResult.Run orig src.toNat none n (sp-32) 32 ret (CrcReadEntry.save orig sp d) ∧ ");
+    put(&mut out,b"ret = CrcCopyResult.checksum (readBytes orig src n)");
+}
+
+fn crc_goals() -> Option<Vec<u8>> uses alloc {
+    let mut goals = writer();
+    put(&mut goals,b"import HardwareCrcBasis\nnamespace MakotoPkg.Goals\n");
+    put(&mut goals,b"open Norito.Release Norito.Release.CrcFullRead Makoto.Crc64\n");
+    put(&mut goals,b"open Norito.Release.CrcCopy (Mem)\nopen Norito.Release.CrcReadLaneTail (Regs)\n");
+    put(&mut goals,b"def G1 : Prop := ");
+    crc_claim(&mut goals,true);
+    put(&mut goals,b"\n\ndef G2 : Prop := ");
+    crc_claim(&mut goals,false);
+    put(&mut goals,b"\nend MakotoPkg.Goals\n");
+    finish(goals)
+}
+
+fn crc(source: &[u8]) -> Option<Models> uses alloc {
+    let start = find(&source,b"private theorem originalBytes",0);
+    if start >= source.len() { return None; }
+    if !unique(&source[start..source.len()],b"#print axioms fromCall") { return None; }
+    let end_namespace = b"\nend Norito.Release.CrcFullRead\n";
+    let basis = concat(&source[0..start],&end_namespace)?;
+    let heading = section(&source,b"namespace Norito.Release.CrcFullRead",b"abbrev Byte")?;
+    let proofs = section(&source,b"private theorem originalBytes",b"#print axioms fromCall")?;
+    let mut wrapper = writer();
+    put(&mut wrapper,b"import MakotoPkg.Goals\n");
+    put(&mut wrapper,&heading);
+    put(&mut wrapper,&proofs);
+    put(&mut wrapper,&end_namespace);
+    put(&mut wrapper,b"theorem MakotoEvidence.ev : MakotoPkg.Goals.G");
+    let common = finish(wrapper)?;
+    let one = concat(&common,b"1 := by\n  exact @Norito.Release.CrcFullRead.fromCall\n")?;
+    let two = concat(&common,b"2 := by\n  intro m s n sp lr bank regs ret run bound privateStack\n  exact ⟨Norito.Release.CrcFullRead.refines run bound privateStack, Norito.Release.CrcFullRead.value run bound privateStack⟩\n")?;
+    let goals = crc_goals()?;
+    Some(Models { basis:basis, goals:goals, one:one, two:two })
+}
+
+fn span_wrapper(source: &[u8], callee: &[u8], field: bool, goals: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let name = if field { b"field" } else { b"bytes" };
+    let n = if field { b"1" } else { b"2" };
+    let start = if field { b"theorem fieldConcrete" } else { b"theorem bytesConcrete" };
+    let stop = if field { std::bytes::copy(b"def bytesNative")? } else { std::bytes::copy(b"/-- A zero-length slice")? };
+    let portable = if field { b"theorem fieldPortable" } else { b"theorem bytesPortable" };
+    let declaration = unique_section(&source,&start,&stop)?;
+    let supporting = unique_section(&source,&portable,&start)?;
+    let prefix = concat(&start,b" ")?;
+    let end_sig = find(&declaration,b" := by\n",0);
+    if !starts_with(&declaration,&prefix) || prefix.len() > end_sig || end_sig >= declaration.len() { return None; }
+    let split = find(&declaration,b" :\n    let compact :=",prefix.len());
+    if split < prefix.len() || split >= end_sig || end_sig-split < 2 { return None; }
+    put(&mut goals,b"\ndef G");
+    put(&mut goals,&n);
+    put(&mut goals,b" : Prop := ∀ ");
+    put(&mut goals,&declaration[prefix.len()..split]);
+    put(&mut goals,b",");
+    put(&mut goals,&declaration[split+2..end_sig]);
+    put(&mut goals,b"\n");
+    let mut out = writer();
+    put(&mut out,b"import MakotoPkg.Goals\nnamespace Norito.Release.SpanTransfer\nopen SpanHeap\n");
+    put(&mut out,&callee);
+    put(&mut out,&supporting);
+    put(&mut out,&declaration);
+    put(&mut out,b"\nend Norito.Release.SpanTransfer\ntheorem MakotoEvidence.ev : MakotoPkg.Goals.G");
+    put(&mut out,&n);
+    put(&mut out,b" := @Norito.Release.SpanTransfer.");
+    put(&mut out,&name);
+    put(&mut out,b"Concrete\n");
+    finish(out)
+}
+
+fn spans(source: &[u8]) -> Option<Models> uses alloc {
+    let header = unique_section(&source,b"import SpanWriter",b"theorem calleeBytes")?;
+    let callee = unique_section(&source,b"theorem calleeBytes",b"def fieldNative")?;
+    let field = unique_section(&source,b"def fieldNative",b"theorem fieldPortable")?;
+    let bytes = unique_section(&source,b"def bytesNative",b"theorem bytesPortable")?;
+    let mut body = writer();
+    put(&mut body,&header);
+    put(&mut body,&field);
+    put(&mut body,&bytes);
+    put(&mut body,b"end Norito.Release.SpanTransfer\n");
+    let mut claims = writer();
+    put(&mut claims,b"import SpanConcreteBasis\nnamespace MakotoPkg.Goals\nopen Norito.Release Norito.Release.SpanHeap Norito.Release.SpanTransfer\n");
+    let one = span_wrapper(&source,&callee,true,&mut claims)?;
+    let two = span_wrapper(&source,&callee,false,&mut claims)?;
+    put(&mut claims,b"\nend MakotoPkg.Goals\n");
+    let basis = finish(body)?;
+    let goals = finish(claims)?;
+    Some(Models { basis:basis, goals:goals, one:one, two:two })
+}
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses fs,alloc {
+    let file = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    let written = std::fs::write_new(&file,&data);
+    match written { Ok(_) => Some(()), Err(_) => None, }
+}
+
+pub fn project(kind: &[u8], source: &[u8], root: &[u8]) -> Option<()> {
+    if (kind.len() != 3 && kind.len() != 4) || source.len() == 0 || root.len() == 0 { return None; }
+    if !std::utf8::valid(&source) { return None; }
+    let models = if equal(&kind,b"crc") { crc(&source)? }
+                 else if equal(&kind,b"span") { spans(&source)? }
+                 else { return None; };
+    save(&root,b"basis",&models.basis)?;
+    save(&root,b"goals",&models.goals)?;
+    save(&root,b"one",&models.one)?;
+    save(&root,b"two",&models.two)
+}

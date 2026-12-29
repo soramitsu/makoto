@@ -1,0 +1,183 @@
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::sha256::hex;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::member;
+use std::json::end;
+use std::json::is_value;
+use std::json_edit::remove_member;
+use std::json_edit::remove_item;
+use std::json_edit::replace_value;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use std::json_text::indented;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn pinned(sorted: &[u8], push: bool) -> Option<bool> uses alloc {
+    let text = indented(&sorted,2)?;
+    let raw = concat(&text,b"\n")?;
+    let sum = hex(&raw);
+    if push { return Some(equal(&sum,b"287e5aa027d710ffacdb3569a3ba3348ff8e436ec15486fc76efd0b338e9b849")); }
+    Some(equal(&sum,b"ef43201b512127f336b57f5087b202b3de2a4c65c85ef0bb0a79e4ddba18b474"))
+}
+
+// Remove the first member, last item or last character, or change a
+// counter. The only string fields here are lowercase ASCII digests.
+fn altered(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    if pos >= doc.len() { return None; }
+    if doc[pos] == 123 {
+        let first = member(&doc,pos+1)?;
+        let key = string(&doc,first.key)?;
+        return remove_member(&doc,pos,&key);
+    }
+    if doc[pos] == 91 {
+        let n = count(&doc,pos)?;
+        if n == 0 { return None; }
+        return remove_item(&doc,pos,n-1);
+    }
+    if doc[pos] == 34 {
+        let value = string(&doc,pos)?;
+        if value.len() == 0 { return None; }
+        let shorter = encode(&value[0..value.len()-1])?;
+        return replace_value(&doc,pos,&shorter);
+    }
+    let n = unsigned(&doc,pos)?;
+    if n == u64::MAX { return None; }
+    let text = digits(n+1)?;
+    replace_value(&doc,pos,&text)
+}
+
+fn rejected(doc: &[u8], push: bool) -> Option<Vec<u8>> uses alloc {
+    let n = if push { 22usize } else { 18usize };
+    if count(&doc,0)? != n { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut pos = 1usize;
+    for i in 0usize..n {
+        let m = member(&doc,pos)?;
+        let candidate = altered(&doc,m.value)?;
+        if pinned(&candidate,push)? { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,m.key)?;
+        pos = m.next;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn validate(data: &[u8], controls: bool, push: bool) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let doc = sorted_ascii(&data)?;
+    if !pinned(&doc,push)? {
+        if push { eprint_bytes(b"changed push observations\n"); return None; }
+        eprint_bytes(b"changed generator observations\n");
+        return None;
+    }
+    if controls { return rejected(&doc,push); }
+    copy(b"true")
+}
+
+fn key(i: usize) -> Option<Vec<u8>> uses alloc {
+    match i {
+        0 => copy(b"rows"),
+        1 => copy(b"seed"),
+        2 => copy(b"states_sha256"),
+        3 => copy(b"final_state"),
+        4 => copy(b"decisions"),
+        5 => copy(b"draws"),
+        6 => copy(b"sums"),
+        7 => copy(b"chunks"),
+        8 => copy(b"live_bytes"),
+        9 => copy(b"column_sha256"),
+        10 => copy(b"sums"),
+        _ => None,
+    }
+}
+
+fn agrees(doc: &[u8], other: &[u8], name: &[u8]) -> bool {
+    let pos = field(&doc,0,&name);
+    let stop = end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return false; }
+    is_value(&other,field(&other,0,&name),&doc[pos..stop])
+}
+
+// Returns the first differing field, or 11 when both independent
+// observations agree. Mutations must reach their own comparison.
+fn mismatch(doc: &[u8], seeds: &[u8], columns: &[u8]) -> Option<usize> uses alloc {
+    for i in 0usize..11usize {
+        let name = key(i)?;
+        if i < 7 {
+            if !agrees(&doc,&seeds,&name) { return Some(i); }
+        } else {
+            if !agrees(&doc,&columns,&name) { return Some(i); }
+        }
+    }
+    Some(11)
+}
+
+fn cross_edits(doc: &[u8], seeds: &[u8], columns: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut n = 0u64;
+    for i in 0usize..11usize {
+        let name = key(i)?;
+        if i < 7 {
+            let candidate = altered(&seeds,field(&seeds,0,&name))?;
+            if mismatch(&doc,&candidate,&columns)? != i { return None; }
+        } else {
+            let candidate = altered(&columns,field(&columns,0,&name))?;
+            if mismatch(&doc,&seeds,&candidate)? != i { return None; }
+        }
+        if n >= 11 { return None; }
+        n += 1;
+    }
+    digits(n)
+}
+
+fn coverage(doc: &[u8]) -> bool {
+    let visits = field(&doc,0,b"visits");
+    if count(&doc,visits) != Some(113) { return false; }
+    let mut total = 0u64;
+    for i in 0usize..113usize {
+        let n = match unsigned(&doc,item(&doc,visits,i)) {
+            Some(n) => n, None => { return false; },
+        };
+        if n == 0 || n > u64::MAX-total { return false; }
+        total += n;
+    }
+    total == 42340245 && unsigned(&doc,field(&doc,0,b"instructions")) == Some(total) &&
+    unsigned(&doc,field(&doc,0,b"rows")) == Some(1000000) &&
+    unsigned(&doc,field(&doc,0,b"live_bytes")) == Some(50000000) &&
+    count(&doc,field(&doc,0,b"chunks")) == Some(16) &&
+    count(&doc,field(&doc,0,b"execution_edits")) == Some(25)
+}
+
+pub fn compare(report: &[u8], seeded: &[u8], bounded: &[u8], controls: bool) -> Option<Vec<u8>> {
+    if report.len() == 0 { return None; }
+    let doc = sorted_ascii(&report)?;
+    if !pinned(&doc,false)? {
+        eprint_bytes(b"changed generator observations\n");
+        return None;
+    }
+    let seeds = sorted_ascii(&seeded)?;
+    let columns = sorted_ascii(&bounded)?;
+    let i = mismatch(&doc,&seeds,&columns)?;
+    if i < 11 {
+        let name = key(i)?;
+        if i < 7 { eprint_bytes(b"reconciliation seeded "); }
+        else { eprint_bytes(b"reconciliation bounded "); }
+        eprint_bytes(&name);
+        eprint_bytes(b" changed\n");
+        return None;
+    }
+    if !coverage(&doc) { eprint_bytes(b"reconciliation generator coverage changed\n"); return None; }
+    if controls { return cross_edits(&doc,&seeds,&columns); }
+    rejected(&doc,false)
+}

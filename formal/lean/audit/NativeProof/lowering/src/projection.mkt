@@ -1,0 +1,783 @@
+// Read source choices from bounded Rust fragments. A pattern alternates
+// fixed text with named fields. A field can yield only its reviewed Lean
+// spelling or a decimal integer. Arbitrary Rust text never becomes Lean.
+use interval::interval_ops;
+use interval::descent_ops;
+use limits::bounds;
+use printer::printer;
+use limits::product;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_string::decode;
+use std::source_text::compact;
+use std::source_text::words;
+use std::source_text::replace_unique;
+
+fn string(s: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let stop = end(&s, p);
+    if p >= stop || stop > s.len() {
+        return None;
+    }
+    let text = decode(&s[p..stop])?;
+    if find(&text, b"\x00", 0) < text.len() {
+        return None;
+    }
+    Some(text)
+}
+
+fn digits(text: &[u8], signed: bool) -> bool {
+    let mut i = 0usize;
+    if signed && text.len() > 0 && text[0] == 45 {
+        i = 1;
+    }
+    if i >= text.len() {
+        return false;
+    }
+    while i < text.len()
+        decreases text.len() - i
+    {
+        if text[i] < 48 || text[i] > 57 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn add(bindings: &mut Vec<u8>, key: &[u8], value: &[u8]) -> bool
+    uses alloc
+{
+    if key.len() == 0 {
+        return false;
+    }
+    let a = append(&mut bindings, &key);
+    let b = append(&mut bindings, b"\x00");
+    let c = append(&mut bindings, &value);
+    let d = append(&mut bindings, b"\x00");
+    a && b && c && d
+}
+
+fn lookup(bindings: &[u8], key: &[u8]) -> Option<[usize; 2]> {
+    let mut i = 0usize;
+    while i < bindings.len()
+        decreases bindings.len() - i
+    {
+        let a = find(&bindings, b"\x00", i);
+        if a <= i || a >= bindings.len() {
+            return None;
+        }
+        let b = find(&bindings, b"\x00", a + 1);
+        if b <= a || b >= bindings.len() {
+            return None;
+        }
+        if equal(&bindings[i..a], &key) {
+            return Some([a + 1, b]);
+        }
+        i = b + 1;
+    }
+    None
+}
+
+// Read the recursive classifier's restricted term builders. Earlier let
+// bindings are visible only under the current classifier's prefix.
+fn leaf(term: &[u8], group: &[u8], env: &[u8], out: &mut Vec<u8>) -> bool
+    uses alloc
+{
+    if equal(&term, b"Op::Add") {
+        return append(&mut out, b".add");
+    }
+    if equal(&term, b"Op::Sub") {
+        return append(&mut out, b".sub");
+    }
+    if equal(&term, b"Op::Mul") {
+        return append(&mut out, b".mul");
+    }
+    if equal(&term, b"Op::Div") {
+        return append(&mut out, b".div");
+    }
+    if equal(&term, b"Op::Mod") {
+        return append(&mut out, b".mod");
+    }
+    if equal(&term, b"Op::Ge") {
+        return append(&mut out, b".ge");
+    }
+    if equal(&term, b"Op::Gt") {
+        return append(&mut out, b".gt");
+    }
+    if equal(&term, b"Op::Le") {
+        return append(&mut out, b".le");
+    }
+    if equal(&term, b"Op::Lt") {
+        return append(&mut out, b".lt");
+    }
+    if equal(&term, b"Op::Eq") {
+        return append(&mut out, b".eq");
+    }
+    if equal(&term, b"Term::True") {
+        return append(&mut out, b".yes");
+    }
+    if equal(&term, b"Term::False") {
+        return append(&mut out, b".no");
+    }
+    if equal(&term, b"zero") {
+        return append(&mut out, b"(.num 0)");
+    }
+    if equal(&term, b"one") {
+        return append(&mut out, b"(.num 1)");
+    }
+    if equal(&term, b"length") && !equal(&group, b"codec") {
+        return append(&mut out, b"(.len s)");
+    }
+    if equal(&group, b"power") && (equal(&term, b"base") || equal(&term, b"n")) {
+        return append(&mut out, &term);
+    }
+    if equal(&group, b"width") && (equal(&term, b"v") || equal(&term, b"bound")) {
+        return append(&mut out, &term);
+    }
+    if equal(&group, b"marked") && (equal(&term, b"m") || equal(&term, b"n")) {
+        return append(&mut out, &term);
+    }
+    if (equal(&group, b"marked") || equal(&group, b"short")) && equal(&term, b"b") {
+        return append(&mut out, b"b");
+    }
+    if equal(&group, b"codec") && equal(&term, b"r") {
+        return append(&mut out, b"r");
+    }
+    if equal(&group, b"marked") || equal(&group, b"short") || equal(&group, b"codec") {
+        if equal(&term, b"s") || equal(&term, b"v") {
+            return append(&mut out, &term);
+        }
+        if equal(&term, b"at") {
+            return append(&mut out, b"at_");
+        }
+    }
+    let mut name: Vec<u8> = vec_new();
+    let a = append(&mut name, &group);
+    let b = append(&mut name, b"_");
+    let c = append(&mut name, &term);
+    if !a || !b || !c || equal(&group, b"codec") {
+        return false;
+    }
+    match lookup(&env, &name) {
+        Some(r) => {
+            if r[0] >= r[1] || r[1] > env.len() {
+                return false;
+            }
+            append(&mut out, &env[r[0]..r[1]])
+        },
+        None => false,
+    }
+}
+
+fn split_args(s: &[u8], ranges: &mut [[usize; 2]; 8]) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut first = 0usize;
+    let mut n = 0usize;
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if c == 40 || c == 91 {
+            if depth == usize::MAX {
+                return None;
+            }
+            depth += 1;
+        } else if c == 41 || c == 93 {
+            if depth == 0 {
+                return None;
+            }
+            depth -= 1;
+        } else if c == 44 && depth == 0 {
+            if first >= i || n >= 8 {
+                return None;
+            }
+            ranges[n] = [first, i];
+            n += 1;
+            first = i + 1;
+        }
+    }
+    if first < s.len() {
+        if n >= 8 {
+            return None;
+        }
+        ranges[n] = [first, s.len()];
+        n += 1;
+    }
+    if n == 0 || depth != 0 {
+        return None;
+    }
+    Some(n)
+}
+
+fn emit_head(head: &[u8], count: usize, call: bool, out: &mut Vec<u8>) -> bool
+    uses alloc
+{
+    if call && count <= 8 {
+        let digits = [48u8 + count as u8];
+        let a = append(&mut out, b"(.call");
+        let b = append(&mut out, &digits);
+        let c = append(&mut out, b" f");
+        return a && b && c;
+    }
+    if count == 3 && (equal(&head, b"bin") || equal(&head, b"infix")) {
+        return append(&mut out, b"(.bin");
+    }
+    if count == 3 && equal(&head, b"ite") {
+        return append(&mut out, b"(.ite");
+    }
+    if count != 2 {
+        return false;
+    }
+    if equal(&head, b"eq") {
+        return append(&mut out, b"(.bin .eq");
+    }
+    if equal(&head, b"le") {
+        return append(&mut out, b"(.bin .le");
+    }
+    if equal(&head, b"lt") {
+        return append(&mut out, b"(.bin .lt");
+    }
+    if equal(&head, b"seq_get") {
+        return append(&mut out, b"(.bin .get");
+    }
+    if equal(&head, b"ukehi::term::and") {
+        return append(&mut out, b"(.bin .conj");
+    }
+    false
+}
+
+fn term(s: &[u8], group: &[u8], env: &[u8], out: &mut Vec<u8>, fuel: usize) -> bool
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 || s.len() == 0 {
+        return false;
+    }
+    let a = find(&s, b"(", 0);
+    if a == s.len() {
+        return leaf(&s, &group, &env, &mut out);
+    }
+    if a >= s.len() || s[s.len() - 1] != 41 {
+        return false;
+    }
+    if equal(&group, b"codec") {
+        if equal(&s, b"int(1)") {
+            return append(&mut out, b"(.num 1)");
+        }
+        if equal(&s, b"int(r)") {
+            return append(&mut out, b"r");
+        }
+    } else if equal(&s[0..a], b"infix") {
+        return false;
+    }
+    let call = equal(&s[0..a], b"call");
+    let mut begin = a + 1;
+    let mut stop = s.len() - 1;
+    if call {
+        if s.len() < 13 || !equal(&s[0..10], b"call(vec![") || s[s.len() - 2] != 93 {
+            return false;
+        }
+        begin = 10;
+        stop = s.len() - 2;
+    }
+    if begin >= stop || stop > s.len() {
+        return false;
+    }
+    let mut ranges = [[0usize; 2]; 8];
+    let parsed = split_args(&s[begin..stop], &mut ranges);
+    let n = match parsed {
+        Some(count) => count,
+        None => {
+            return false;
+        },
+    };
+    let head = emit_head(&s[0..a], n, call, &mut out);
+    if !head || n > 8 {
+        return false;
+    }
+    for i in 0usize..n {
+        if i >= 8 {
+            return false;
+        }
+        let r = ranges[i];
+        if r[0] >= r[1] || r[1] > stop - begin {
+            return false;
+        }
+        let gap = append(&mut out, b" ");
+        if !gap {
+            return false;
+        }
+        let child = term(&s[begin + r[0]..begin + r[1]], &group, &env, &mut out, fuel - 1);
+        if !child {
+            return false;
+        }
+    }
+    append(&mut out, b")")
+}
+
+fn build_term(raw: &[u8], group: &[u8], env: &[u8], child: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut s: Vec<u8> = vec_new();
+    if child {
+        let op = append(&mut s, b"call(vec![");
+        if !op {
+            return None;
+        }
+    }
+    let mut i = 0usize;
+    while i < raw.len()
+        decreases raw.len() - i
+    {
+        if raw.len() - i >= 8 && equal(&raw[i..i + 8], b".clone()") {
+            i += 8;
+            continue;
+        }
+        if raw[i] != 38 {
+            let b = append(&mut s, &raw[i..i + 1]);
+            if !b {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    if child {
+        let end = append(&mut s, b"])");
+        if !end {
+            return None;
+        }
+    }
+    let mut out: Vec<u8> = vec_new();
+    let ok = term(&s, &group, &env, &mut out, 64);
+    if !ok {
+        return None;
+    }
+    Some(out)
+}
+
+fn capture(s: &[u8], part: usize, raw: &[u8], prior: &[u8], bindings: &mut Vec<u8>) -> Option<bool>
+    uses alloc
+{
+    let key = string(&s, field(&s, part, b"name"))?;
+    match lookup(&prior, &key) {
+        Some(_) => {
+            return None;
+        },
+        None => {},
+    };
+    match lookup(&bindings, &key) {
+        Some(_) => {
+            return None;
+        },
+        None => {},
+    };
+    if field(&s, part, b"printer") < s.len() {
+        let kind = string(&s, field(&s, part, b"printer"))?;
+        let value = printer(&kind, &raw)?;
+        let ok = add(&mut bindings, &key, &value);
+        if !ok {
+            return None;
+        }
+        return Some(true);
+    }
+    if field(&s, part, b"builder") < s.len() {
+        let group = string(&s, field(&s, part, b"builder"))?;
+        let child = is_value(&s, field(&s, part, b"child"), b"true");
+        let value = build_term(&raw, &group, &prior, child)?;
+        let ok = add(&mut bindings, &key, &value);
+        if !ok {
+            return None;
+        }
+        return Some(true);
+    }
+    if field(&s, part, b"same") < s.len() {
+        let name = string(&s, field(&s, part, b"same"))?;
+        let span = lookup(&prior, &name)?;
+        if span[0] >= span[1] || span[1] > prior.len() || !equal(&raw, &prior[span[0]..span[1]]) {
+            return None;
+        }
+    }
+    let descent = field(&s, part, b"descent");
+    if descent < s.len() {
+        let kind = string(&s, descent)?;
+        let value = descent_ops(&raw, &kind)?;
+        let ok = add(&mut bindings, &key, &value);
+        if !ok {
+            return None;
+        }
+        return Some(true);
+    }
+    let interval = field(&s, part, b"interval");
+    if interval < s.len() {
+        let facts = is_value(&s, interval, b"\"facts\"");
+        if !facts && !is_value(&s, interval, b"\"reflexive\"") {
+            return None;
+        }
+        let value = interval_ops(&raw, facts)?;
+        let ok = add(&mut bindings, &key, &value);
+        if !ok {
+            return None;
+        }
+        return Some(true);
+    }
+    let kind = field(&s, part, b"number");
+    if kind < s.len() {
+        if is_value(&s, kind, b"\"product\"") {
+            let value = product(&raw)?;
+            let ok = add(&mut bindings, &key, &value);
+            if !ok {
+                return None;
+            }
+            return Some(true);
+        }
+        let signed = is_value(&s, kind, b"\"int\"");
+        if (!signed && !is_value(&s, kind, b"\"nat\"")) || !digits(&raw, signed) {
+            return None;
+        }
+        let ok = add(&mut bindings, &key, &raw);
+        if !ok {
+            return None;
+        }
+        return Some(true);
+    }
+    let options = field(&s, part, b"values");
+    for i in 0usize..32 {
+        let pair = item(&s, options, i);
+        if pair >= s.len() {
+            break;
+        }
+        let rust = string(&s, item(&s, pair, 0))?;
+        if equal(&raw, &rust) {
+            let lean = string(&s, item(&s, pair, 1))?;
+            // An operation may invoke a helper inspected earlier in the
+            // same source. Resolve only names already in the binding list.
+            let mut value: Vec<u8> = vec_new();
+            let expanded = render(&lean, &prior, &mut value);
+            expanded?;
+            let ok = add(&mut bindings, &key, &value);
+            if !ok {
+                return None;
+            }
+            return Some(true);
+        }
+    }
+    None
+}
+
+// Each candidate has its own scratch bindings. Ambiguous matches are
+// rejected even if they would emit identical Lean text.
+fn attempt(
+    s: &[u8],
+    parts: usize,
+    text: &[u8],
+    start: usize,
+    prior: &[u8],
+    ends: &mut [usize; 2],
+) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut found: Vec<u8> = vec_new();
+    let mut p = start;
+    for j in 0usize..32 {
+        let part = item(&s, parts, 2 * j + 1);
+        if part >= s.len() {
+            if j == 0 {
+                ends[0] = start;
+            }
+            ends[1] = p;
+            return Some(found);
+        }
+        let tail = string(&s, item(&s, parts, 2 * j + 2))?;
+        let stop = find(&text, &tail, p);
+        if stop < p || stop >= text.len() || tail.len() > text.len() - stop {
+            return None;
+        }
+        let captured = capture(&s, part, &text[p..stop], &prior, &mut found);
+        captured?;
+        if j == 0 {
+            ends[0] = stop;
+        }
+        p = stop + tail.len();
+    }
+    None
+}
+
+fn recognize(s: &[u8], check: usize, text: &[u8], bindings: &mut Vec<u8>) -> Option<[usize; 4]>
+    uses alloc
+{
+    let parts = field(&s, check, b"parts");
+    let head = string(&s, item(&s, parts, 0))?;
+    if head.len() == 0 {
+        return None;
+    }
+    let whole = is_value(&s, field(&s, check, b"whole"), b"true");
+    let mut hit = false;
+    let mut spans = [0usize; 4];
+    let mut p = 0usize;
+    while p < text.len()
+        decreases text.len() - p
+    {
+        let a = find(&text, &head, p);
+        if a >= text.len() {
+            break;
+        }
+        if a < p || head.len() > text.len() - a {
+            return None;
+        }
+        p = a + 1;
+        let mut ends = [0usize; 2];
+        let matched = attempt(&s, parts, &text, a + head.len(), &bindings, &mut ends);
+        match matched {
+            Some(fields) => {
+                if whole && (a != 0 || ends[1] != text.len()) {
+                    continue;
+                }
+                if hit {
+                    return None;
+                }
+                let ok = append(&mut bindings, &fields);
+                if !ok {
+                    return None;
+                }
+                spans = [a, a + head.len(), ends[0], ends[1]];
+                hit = true;
+            },
+            None => {},
+        };
+    }
+    if !hit {
+        return None;
+    }
+    Some(spans)
+}
+
+// A pinned field contributes its original spelling to the shape digest,
+// including when the observed value is a different supported integer.
+fn restore(s: &[u8], part: usize, text: &[u8], span: [usize; 4]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let value = string(&s, part)?;
+    if span[0] > span[1] || span[1] > span[2] || span[2] > span[3] || span[3] > text.len() {
+        return None;
+    }
+    let mut replacement: Vec<u8> = vec_new();
+    let a = append(&mut replacement, &text[span[0]..span[1]]);
+    let b = append(&mut replacement, &value);
+    let c = append(&mut replacement, &text[span[2]..span[3]]);
+    if !a || !b || !c {
+        return None;
+    }
+    replace_unique(&text, &text[span[0]..span[3]], &replacement)
+}
+
+// Omit unused pattern variables in the implication model just as in
+// the checked reference. Lean treats unused binders as a warning.
+fn names(bindings: &mut Vec<u8>) -> Option<bool>
+    uses alloc
+{
+    let mut left = false;
+    let mut right = false;
+    for i in 0usize..3 {
+        let r = if i == 0 {
+            lookup(&bindings, b"guard")?
+        } else if i == 1 {
+            lookup(&bindings, b"remember")?
+        } else {
+            lookup(&bindings, b"append")?
+        };
+        if r[0] >= r[1] || r[1] > bindings.len() {
+            return None;
+        }
+        if bindings[r[0]] == 97 {
+            left = true;
+        } else {
+            right = true;
+        }
+    }
+    let mut a = [95u8];
+    let mut b = [95u8];
+    if left {
+        a[0] = 97;
+    }
+    if right {
+        b[0] = 98;
+    }
+    let x = add(&mut bindings, b"first", &a);
+    let y = add(&mut bindings, b"second", &b);
+    if !x || !y {
+        return None;
+    }
+    Some(true)
+}
+
+fn render(text: &[u8], bindings: &[u8], out: &mut Vec<u8>) -> Option<bool>
+    uses alloc
+{
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len() - i
+    {
+        let a = find(&text, b"@", i);
+        if a < i || a > text.len() {
+            return None;
+        }
+        let raw = append(&mut out, &text[i..a]);
+        if !raw {
+            return None;
+        }
+        if a == text.len() {
+            return Some(true);
+        }
+        if a + 1 < text.len() && text[a + 1] == 64 {
+            let literal = append(&mut out, b"@");
+            if !literal {
+                return None;
+            }
+            i = a + 2;
+            continue;
+        }
+        let b = find(&text, b"@", a + 1);
+        if b <= a || b >= text.len() {
+            return None;
+        }
+        let r = lookup(&bindings, &text[a + 1..b])?;
+        if r[0] > r[1] || r[1] > bindings.len() {
+            return None;
+        }
+        let value = append(&mut out, &bindings[r[0]..r[1]]);
+        if !value {
+            return None;
+        }
+        i = b + 1;
+    }
+    Some(true)
+}
+
+// Whitespace inside Ukehi's constant head strings is significant.
+fn quoted(text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let room = vec_try_reserve(&mut out, text.len());
+    if !room {
+        return None;
+    }
+    let mut string = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < text.len()
+        invariant i <= text.len()
+        invariant out.len() <= i
+        invariant capacity(out) >= text.len()
+        decreases text.len() - i
+    {
+        let c = text[i];
+        if !string && c == 47 && text.len() - i >= 2 && text[i + 1] == 47 {
+            let end = find(&text, b"\n", i + 2);
+            if end <= i || end > text.len() {
+                return None;
+            }
+            i = end;
+            continue;
+        }
+        if string || (c != 32 && (c < 9 || c > 13)) {
+            vec_push(&mut out, c);
+        }
+        if escaped {
+            escaped = false;
+        } else if string && c == 92 {
+            escaped = true;
+        } else if c == 34 {
+            string = !string;
+        }
+        i += 1;
+        if out.len() > i {
+            return None;
+        }
+    }
+    if string {
+        return None;
+    }
+    Some(out)
+}
+
+fn normalized(s: &[u8], text: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mode = field(&s, 0, b"normalize");
+    if is_value(&s, mode, b"\"quoted\"") {
+        return quoted(&text);
+    }
+    if is_value(&s, mode, b"\"compact\"") {
+        return compact(&text);
+    }
+    if is_value(&s, mode, b"\"words\"") {
+        return words(&text);
+    }
+    if mode < s.len() {
+        return None;
+    }
+    let mut copy: Vec<u8> = vec_new();
+    let ok = append(&mut copy, &text);
+    if !ok {
+        return None;
+    }
+    Some(copy)
+}
+
+pub fn project(s: &[u8], input: &[u8], template: &[u8], out: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if s.len() == 0 || input.len() == 0 {
+        return None;
+    }
+    let mut text = normalized(&s, &input)?;
+    let mut bindings: Vec<u8> = vec_new();
+    if is_value(&s, field(&s, 0, b"core_types"), b"true") {
+        let rows = bounds(&text)?;
+        let ok = add(&mut bindings, b"bounds", &rows);
+        if !ok {
+            return None;
+        }
+    }
+    let checks = field(&s, 0, b"patterns");
+    for i in 0usize..65 {
+        let check = item(&s, checks, i);
+        if i == 64 {
+            return None;
+        }
+        if check >= s.len() {
+            if i == 0 {
+                return None;
+            }
+            break;
+        }
+        let matched = recognize(&s, check, &text, &mut bindings);
+        let span = matched?;
+        let mask = field(&s, check, b"mask");
+        if mask < s.len() {
+            let replacement = string(&s, mask)?;
+            if span[0] >= span[3] || span[3] > text.len() {
+                return None;
+            }
+            text = replace_unique(&text, &text[span[0]..span[3]], &replacement)?;
+        }
+        let part = field(&s, check, b"restore");
+        if part < s.len() {
+            text = restore(&s, part, &text, span)?;
+        }
+    }
+    if is_value(&s, field(&s, 0, b"implication"), b"true") {
+        let ok = names(&mut bindings);
+        ok?;
+    }
+    if template.len() == 0 {
+        return None;
+    }
+    let emitted = render(&template, &bindings, &mut out);
+    emitted?;
+    Some(text)
+}

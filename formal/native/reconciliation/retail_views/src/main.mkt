@@ -1,0 +1,363 @@
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::encoded;
+use std::json_value::member_offsets;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn json(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,8388608)?;
+    sorted_ascii(&raw)
+}
+
+fn label(i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,i as u64);
+    finish(out)
+}
+
+fn pretty(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let ordered = sorted_ascii(&data)?;
+    let text = std::json_text::indented(&ordered,2)?;
+    concat(&text,b"\n")
+}
+
+fn filename(name: &[u8], policy: bool) -> Option<Vec<u8>> uses alloc {
+    if policy { return concat(b"constraint-policy-",&name); }
+    concat(b"integrated-",&name)
+}
+
+fn parameters(profiles: &[u8], policy: bool) -> Option<Vec<u8>> uses alloc {
+    let name = if policy { copy(b"constraint-policy")? } else { copy(b"integrated")? };
+    let row = field(&profiles,0,&name);
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"profile",&name,true)?;
+    add_value(&mut out,b"model_sha256",&profiles,field(&profiles,row,b"model"))?;
+    add_value(&mut out,b"object_sha256",&profiles,field(&profiles,row,b"object"))?;
+    add_value(&mut out,b"runtime_sources",&profiles,field(&profiles,0,b"runtime"))?;
+    object(&out)
+}
+
+fn rebuild(profiles: &[u8], original: &[u8], policy: bool) -> Option<Vec<u8>> uses alloc {
+    let profile = if policy { field(&profiles,0,b"constraint-policy") } else { field(&profiles,0,b"integrated") };
+    let runtime = field(&profiles,0,b"runtime");
+    let mut changes: Vec<u8> = vec_new();
+    add_value(&mut changes,b"armv9.o",&profiles,field(&profiles,profile,b"object"))?;
+    add_value(&mut changes,b"sail.c",&profiles,field(&profiles,runtime,b"sail.c"))?;
+    let patch = object(&changes)?;
+    let files = overlay(&original,&patch)?;
+    let mut report: Vec<u8> = vec_new();
+    add(&mut report,b"inputs",&files,false)?;
+    add_value(&mut report,b"exe",&profiles,field(&profiles,profile,b"recorder"))?;
+    add_value(&mut report,b"model",&profiles,field(&profiles,profile,b"model"))?;
+    object(&report)
+}
+
+fn count(doc: &[u8], row: usize, name: &[u8]) -> Option<u64> uses alloc {
+    unsigned(&doc,field(&doc,row,&name))
+}
+
+fn stream(files: &mut Vec<u8>, name: &[u8], doc: &[u8], row: usize, key: &[u8]) -> Option<()> uses alloc {
+    let pin = string(&doc,field(&doc,row,&key))?;
+    if pin.len() != 64 { return None; }
+    add(&mut files,&name,&pin,true)
+}
+
+// Derive all 105 stream names from the ordered visible states and the
+// single uninterrupted run. Independently reconstruct packet extents.
+fn streams(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let observed = array_offsets(&doc,field(&doc,0,b"observations"))?;
+    let parts = array_offsets(&doc,field(&doc,0,b"matched_packets"))?;
+    let visible = array_offsets(&doc,field(&doc,0,b"visible"))?;
+    if observed.len() != 1 || parts.len() != 33 || visible.len() != 33 { return None; }
+    let end = string(&doc,field(&doc,observed[0],b"final"))?;
+    if !equal(&end,b"RET") || !boolean(&doc,field(&doc,0,b"full_schedule"))? ||
+        !boolean(&doc,field(&doc,0,b"uninterrupted"))? ||
+        count(&doc,0,b"final_pc")? != 13958643712 { return None; }
+    let mut files: Vec<u8> = vec_new();
+    stream(&mut files,b"instructions.bin",&doc,0,b"packet_reference_sha256")?;
+    add(&mut files,b"opening.bin",b"4b6c0303b5f1e3f0e0487684b387a72c472fcf3412ec682460bc686c6cf6204a",true)?;
+    add(&mut files,b"steps.log",b"0e762837b309b360e864b3a5e7e928724d720657b01e0a852b78882ccf6c3f52",true)?;
+    stream(&mut files,b"bank.bin",&doc,observed[0],b"bank_sha256")?;
+    stream(&mut files,b"control.bin",&doc,observed[0],b"control_sha256")?;
+    stream(&mut files,b"branches.bin",&doc,observed[0],b"branch_sha256")?;
+    let mut steps = 0u64;
+    let mut offset = 0u64;
+    for i in 0usize..33 {
+        if i >= parts.len() || i >= visible.len() { return None; }
+        let packet = parts[i];
+        let row = visible[i];
+        let size = count(&doc,packet,b"size")?;
+        let n = count(&doc,packet,b"steps")?;
+        if count(&doc,packet,b"index")? != i as u64 || count(&doc,packet,b"offset")? != offset ||
+            count(&doc,row,b"index")? != i as u64 || offset > 1303714456 || steps > 20069979 ||
+            size > 1303714456 || n > 20069979 { return None; }
+        offset += size;
+        steps += n;
+        let prefix = label(i)?;
+        let state = concat(&prefix,b"/out")?;
+        let pc = concat(&prefix,b"/pc.bin")?;
+        let memory = concat(&prefix,b"/memory.bin")?;
+        stream(&mut files,&state,&doc,row,b"response")?;
+        stream(&mut files,&pc,&doc,row,b"pc")?;
+        stream(&mut files,&memory,&doc,row,b"memory")?;
+    }
+    if steps != 20069979 || offset != 1303714456 || count(&doc,0,b"steps")? != steps ||
+        count(&doc,0,b"samples")? != 20069980 || count(&doc,0,b"packet_bytes")? != offset { return None; }
+    let manifest = object(&files)?;
+    concat(&manifest,b"\n")
+}
+
+struct Bundle { texts: Vec<u8>, hashes: Vec<u8> }
+
+fn record(bundle: &mut Bundle, name: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let pin = hex(&data);
+    add(&mut bundle.texts,&name,&data,true)?;
+    add(&mut bundle.hashes,&name,&pin,true)
+}
+
+fn expected(profiles: &[u8], raw: &[u8], build: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = sorted_ascii(&raw)?;
+    let files = encoded(&build,field(&build,0,b"inputs"))?;
+    if field(&files,0,b"armv9.c") >= files.len() { return None; }
+    let original = std::json_edit::remove_member(&files,0,b"armv9.c")?;
+    let mut bundle = Bundle { texts: vec_new(), hashes: vec_new() };
+    for i in 0usize..2 {
+        let info = rebuild(&profiles,&original,i == 1)?;
+        let build_name = filename(b"build.json",i == 1)?;
+        let generated = pretty(&info)?;
+        record(&mut bundle,&build_name,&generated)?;
+        let params = parameters(&profiles,i == 1)?;
+        let report = overlay(&doc,&params)?;
+        let report_name = filename(b"report.json",i == 1)?;
+        let text = pretty(&report)?;
+        record(&mut bundle,&report_name,&text)?;
+    }
+    let listing = streams(&doc)?;
+    record(&mut bundle,b"streams.json",&listing)?;
+    let hashes = object(&bundle.hashes)?;
+    let primary = field(&profiles,0,b"integrated");
+    let selected = field(&profiles,0,b"constraint-policy");
+    let first = encoded(&profiles,field(&profiles,primary,b"report"))?;
+    let second = encoded(&profiles,field(&profiles,selected,b"report"))?;
+    let pins = std::template::render_two(b"[@0@,@1@]",&first,&second)?;
+    let pin = hex(&raw);
+    let mut report: Vec<u8> = vec_new();
+    add(&mut report,b"files",&hashes,false)?;
+    add(&mut report,b"reference",&pin,true)?;
+    add(&mut report,b"profiles",&pins,false)?;
+    add(&mut report,b"streams",b"105",false)?;
+    add(&mut report,b"perRun",b"20069979",false)?;
+    add(&mut report,b"packetBytes",b"1303714456",false)?;
+    let summary = object(&report)?;
+    let last = concat(&summary,b"\n")?;
+    add(&mut bundle.texts,b"report.json",&last,true)?;
+    let texts = object(&bundle.texts)?;
+    concat(&texts,b"\n")
+}
+
+// A fresh recording is bound to the same selected object and repaired
+// runtime as the derived report. The host authenticates the whole build
+// file and retrieves the actual observations from the execution driver.
+fn observed(profiles: &[u8], build: &[u8], versions: &[u8], stats: &[u8], policy: bool)
+    -> Option<Vec<u8>> uses alloc {
+    let key = if policy { field(&profiles,0,b"constraint-policy") } else { field(&profiles,0,b"integrated") };
+    let runtime = field(&profiles,0,b"runtime");
+    let inputs = field(&build,0,b"inputs");
+    if !same_encoded(&build,field(&build,0,b"exe"),&profiles,field(&profiles,key,b"recorder")) ||
+       !same_encoded(&build,field(&build,0,b"model"),&profiles,field(&profiles,key,b"model")) ||
+       !same_encoded(&build,field(&build,inputs,b"armv9.o"),&profiles,field(&profiles,key,b"object")) ||
+       !same_encoded(&build,field(&build,inputs,b"sail.c"),&profiles,field(&profiles,runtime,b"sail.c")) {
+        return None;
+    }
+    let params = parameters(&profiles,policy)?;
+    let base = overlay(&versions,&params)?;
+    let measured = std::json_edit::union(&base,&stats)?;
+    let checks = streams(&measured)?;
+    pretty(&measured)
+}
+
+fn path(parent: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&parent,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(parent: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&parent,&name)?;
+    match std::file_snapshot::read(&file,limit) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+// Traverse the private directory first. Only names supplied by the
+// filesystem are ever joined to a recording or archive path.
+fn verify_files(folder: &[u8], wanted: &[u8], recording: bool) -> Option<()> uses alloc,fs {
+    let names = if recording { std::file_tree::files(&folder,138,1)? }
+                else { std::file_tree::files(&folder,6,0)? };
+    let lookup = index(&wanted,0)?;
+    if lookup.keys.len() != names.len() || (recording && names.len() != 105) ||
+        (!recording && names.len() != 6) { return None; }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let expected = string(&wanted,get(&lookup,&names[i])?)?;
+        if recording {
+            let file = path(&folder,&names[i])?;
+            let digest = match std::file_snapshot::digest(&file,1303714456) {
+                Ok(d) => d, Err(_) => { return None; },
+            };
+            if !equal(&expected,&digest.hash) { return None; }
+        } else {
+            let data = read(&folder,&names[i],1048576)?;
+            if !equal(&expected,&data) { return None; }
+        }
+    }
+    Some(())
+}
+
+fn check_file(folder: &[u8], package: &[u8], name: &[u8], policy: bool) -> Option<()> uses alloc,fs {
+    let file = filename(&name,policy)?;
+    let required = string(&package,field(&package,0,&file))?;
+    let actual = read(&folder,&name,1048576)?;
+    if !equal(&actual,&required) { return None; }
+    Some(())
+}
+
+fn checked_recording(folder: &[u8], package: &[u8], policy: bool) -> Option<Vec<u8>> uses alloc,fs {
+    check_file(&folder,&package,b"build.json",policy)?;
+    check_file(&folder,&package,b"report.json",policy)?;
+    let raw = string(&package,field(&package,0,b"streams.json"))?;
+    let expected = sorted_ascii(&raw)?;
+    let run = path(&folder,b"run")?;
+    verify_files(&run,&expected,true)?;
+    copy(b"105")
+}
+
+// Rebuild the input from each original boundary file, independently of
+// step_controls' transport. The caller compares this exact byte string
+// with the runner's schedule and with the issued digest.
+fn schedule(folder: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut out = writer();
+    for i in 0usize..33 {
+        let name = label(i)?;
+        let root = path(&folder,&name)?;
+        let state = read(&root,b"out",67108864)?;
+        let pc = read(&root,b"pc.bin",8388608)?;
+        if state.len() < 4992 || pc.len()%4 != 0 || std::little_endian::load64(&state,8) != (pc.len()/4) as u64 {
+            return None;
+        }
+        std::byte_writer::put(&mut out,&state[8..16]);
+        std::byte_writer::put(&mut out,&pc);
+        std::byte_writer::put(&mut out,&state[16..4992]);
+        if std::byte_writer::length(&out)? > 80444388 { return None; }
+    }
+    if std::byte_writer::length(&out)? != 80444388 { return None; }
+    finish(out)
+}
+
+fn runner(ref: &[u8], sources: &[u8], request: &[u8], runs: &[u8], observations: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let boot = hex(&request);
+    let pin = string(&ref,field(&ref,0,b"boot_sha256"))?;
+    let result_text = string(&ref,field(&ref,0,b"result"))?;
+    let result_bytes = std::hex::decode(&result_text)?;
+    if !equal(&pin,&boot) || result_bytes.len() != 96 { return None; }
+    let entries = member_offsets(&runs,0)?;
+    let row = field(&runs,0,b"retail");
+    if entries.len() != 2 || !same_encoded(&runs,row,&runs,field(&runs,0,b"policy-retail")) { return None; }
+    let controls = member_offsets(&runs,field(&runs,row,b"controls"))?;
+    if controls.len() != 20 { return None; }
+    let exec = field(&runs,row,b"execution");
+    let fields = member_offsets(&runs,exec)?;
+    let history = string(&runs,field(&runs,exec,b"schedule_sha256"))?;
+    if fields.len() != 10 || !equal(&history,b"82f0dd9c97d11adbd4190adeb2efcf926b1ddab62d2d1fbebe24f59bc74e8866") ||
+        count(&runs,exec,b"reads")? != 50923864 || count(&runs,exec,b"writes")? != 418392 ||
+        count(&runs,exec,b"fetches")? != 80279916 || count(&runs,exec,b"table_bytes")? != 217952040 ||
+        count(&runs,exec,b"changed_slots")? != 18993364 || count(&runs,exec,b"pc")? != count(&ref,0,b"final_pc")? ||
+        count(&runs,exec,b"steps")? != count(&ref,0,b"steps")? ||
+        count(&runs,exec,b"instruction_bytes")? != count(&ref,0,b"packet_bytes")? ||
+        !same_encoded(&runs,field(&runs,exec,b"result"),&ref,field(&ref,0,b"result")) { return None; }
+    let modules = member_offsets(&sources,0)?;
+    if modules.len() != 5 { return None; }
+    let mut hashes: Vec<u8> = vec_new();
+    let names = b"RetailDecode RetailDelta RetailBytes RetailBackend RetailRunner";
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let name = string(&sources,modules[i].key)?;
+        if !std::byte_fields::contains_word(&names,&name) { return None; }
+        let raw = string(&sources,modules[i].value)?;
+        let digest = hex(&raw);
+        add(&mut hashes,&name,&digest,true)?;
+    }
+    let source_hashes = object(&hashes)?;
+    let mut report: Vec<u8> = vec_new();
+    let origin = hex(&observations);
+    add(&mut report,b"observations",&origin,true)?;
+    add(&mut report,b"request",&boot,true)?;
+    add(&mut report,b"sources",&source_hashes,false)?;
+    add(&mut report,b"runs",&runs,false)?;
+    let doc = object(&report)?;
+    concat(&doc,b"\n")
+}
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"expected") {
+        let profiles = json(2)?;
+        let reference = read_argument(3,1048576)?;
+        let build = json(4)?;
+        return expected(&profiles,&reference,&build);
+    }
+    if equal(&mode,b"archive") {
+        let bundle = json(2)?;
+        let root = path_argument(3)?;
+        verify_files(&root,&bundle,false)?;
+        return copy(b"checked");
+    }
+    if equal(&mode,b"schedule") {
+        let folder = path_argument(2)?;
+        return schedule(&folder);
+    }
+    if equal(&mode,b"runner") {
+        let prior = json(2)?;
+        let sources = json(3)?;
+        let request = read_argument(4,53477376)?;
+        let results = json(5)?;
+        let observations = read_argument(6,1048576)?;
+        return runner(&prior,&sources,&request,&results,&observations);
+    }
+    if equal(&mode,b"recording") || equal(&mode,b"observed") {
+        let name = path_argument(2)?;
+        let policy = equal(&name,b"constraint-policy");
+        if !policy && !equal(&name,b"integrated") { return None; }
+        let data = json(3)?;
+        if equal(&mode,b"recording") {
+            let root = path_argument(4)?;
+            return checked_recording(&root,&data,policy);
+        }
+        let build = json(4)?;
+        let versions = json(5)?;
+        let stats = json(6)?;
+        return observed(&data,&build,&versions,&stats,policy);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid retail evidence\n"); 1 },
+    }
+}

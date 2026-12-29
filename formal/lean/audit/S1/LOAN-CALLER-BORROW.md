@@ -96,14 +96,14 @@ parser and elaborator. Neither receipt is promoted beyond S0.
 
 ## Reproduction
 
-Use Python 3.12 from the repository root. Set `evidence` to the
+Use Bash and Kamotsu from this checkout. Set `evidence` to the
 directory containing the `caller` and `borrower` report directories.
 
 ```sh
 root=target/services-02
 prior="$root/qualification-retry-20261221"
 check_borrower() {
-  python3.12 -OBS formal/lean/audit/S1/loan_caller_borrow.py \
+  bash formal/lean/audit/S1/loan_loops_receipt.sh --stage borrower \
     --bundle "$root/qualification-sail-20261221/s1" \
     --dispatch "$root/qualification-dispatch-20261221/s1" \
     --loops "$prior/recognized-loops" --release "$prior/recognized-release" \

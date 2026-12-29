@@ -55,13 +55,16 @@ the [sealed contracts](src/flow.spec.mkt).
 
 ## Benchmark
 
+The [Makoto workload](../learn-graph/bench/src/main.mkt) generates the input graphs and
+reference outputs. The launcher requires a POSIX shell, Clang and `jq`.
+
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+"$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/outputs.json"
 cargo run --locked --release -p makoto-learn --example structured_outputs
 ```
 
-The [driver](benchmark.py) fits all three models, runs native tests,
+The [driver](benchmark.sh) fits all three models, runs native tests,
 checks 23 fallback cases and compares every byte against an independent
 calculation on 640 held-out graphs. The 20 workloads vary graph size
 and density, including empty edge lists and 4,096 edges. The report

@@ -1,0 +1,102 @@
+mod audit;
+mod comparison;
+mod inputs;
+mod push;
+mod replay;
+mod observations;
+mod trace;
+use audit::validate;
+use audit::compare;
+use comparison::compare_push;
+use comparison::image_changes;
+use inputs::pack;
+use inputs::execution_edits;
+use push::synthetic;
+use push::push_report;
+use push::visit_controls;
+use trace::decode;
+use std::file_snapshot::read;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_text::compact;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    // Large fresh Rust traces are already private temporary files.
+    // Use one immutable snapshot per trace and hash its column slices.
+    if equal(&mode,b"trace") {
+        let path = path_argument(2)?;
+        let data = match read(&path,536870912) { Ok(bytes) => bytes, Err(_) => { return None; }, };
+        return decode(&data,false);
+    }
+    let raw = read_argument(2,1048576)?;
+    if equal(&mode,b"archive") || equal(&mode,b"push-archive") ||
+       equal(&mode,b"archive-fresh") || equal(&mode,b"push-archive-fresh") {
+        let prior = read_argument(3,67108864)?;
+        let other = read_argument(4,67108864)?;
+        let fresh = std::bytes::ends_with(&mode,b"-fresh");
+        if fresh {
+            let replayed = read_argument(5,1048576)?;
+            if !equal(&raw,&replayed) { return None; }
+        }
+        return observations::project(&raw,&prior,&other,std::bytes::starts_with(&mode,b"push-"),fresh);
+    }
+    if equal(&mode,b"stage-edits") || equal(&mode,b"push-stage-edits") {
+        let dir = path_argument(3)?;
+        return replay::stage(&raw,&dir,equal(&mode,b"push-stage-edits"));
+    }
+    if equal(&mode,b"diagnostic") || equal(&mode,b"push-diagnostic") {
+        let expected = read_argument(3,4096)?;
+        if !replay::rejected(&raw,&expected,equal(&mode,b"push-diagnostic")) { return None; }
+        return std::bytes::copy(b"true");
+    }
+    if equal(&mode,b"summary") || equal(&mode,b"push-summary") ||
+       equal(&mode,b"summary-controls") || equal(&mode,b"push-summary-controls") {
+        return replay::summary(&raw,std::bytes::starts_with(&mode,b"push-"),
+            std::bytes::ends_with(&mode,b"-controls"));
+    }
+    if equal(&mode,b"push-trace") {
+        let path = path_argument(3)?;
+        let data = match read(&path,67108864) { Ok(bytes) => bytes, Err(_) => { return None; }, };
+        return push_report(&data,&raw);
+    }
+    if equal(&mode,b"check") || equal(&mode,b"controls") {
+        return validate(&raw,equal(&mode,b"controls"),false);
+    }
+    if equal(&mode,b"push-check") || equal(&mode,b"push-controls") {
+        return validate(&raw,equal(&mode,b"push-controls"),true);
+    }
+    if equal(&mode,b"cross") || equal(&mode,b"cross-controls") {
+        let seeds = read_argument(3,67108864)?;
+        let columns = read_argument(4,67108864)?;
+        return compare(&raw,&seeds,&columns,equal(&mode,b"cross-controls"));
+    }
+    if equal(&mode,b"push-compare") || equal(&mode,b"push-compare-controls") {
+        let prior = read_argument(3,1048576)?;
+        return compare_push(&raw,&prior,equal(&mode,b"push-compare-controls"));
+    }
+    if equal(&mode,b"push-images") {
+        let machine = compact(&raw)?;
+        return image_changes(&machine);
+    }
+    if equal(&mode,b"push-sample") { return synthetic(&raw); }
+    if equal(&mode,b"push-visits") {
+        let input = read_argument(3,1048576)?;
+        let paths = compact(&input)?;
+        return visit_controls(&raw,&paths);
+    }
+    if equal(&mode,b"sample") { return decode(&raw,true); }
+    if equal(&mode,b"edits") { return execution_edits(&raw,false); }
+    if equal(&mode,b"push-edits") { return execution_edits(&raw,true); }
+    if equal(&mode,b"inputs") || equal(&mode,b"push-inputs") {
+        let source = read_argument(3,1048576)?;
+        let machine = compact(&raw)?;
+        return pack(&machine,&source,equal(&mode,b"push-inputs"));
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

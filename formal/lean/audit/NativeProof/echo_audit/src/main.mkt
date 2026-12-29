@@ -1,0 +1,836 @@
+mod shape;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::decimal_bytes;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::only_member;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+fn bind(d: &[u8], receipt: &[u8], artifact: bool) -> Option<()> uses alloc,env,fs {
+    let manifest = std::json_order::sorted_utf8(&receipt)?;
+    let expected = string(&manifest,field(&manifest,0,b"core"))?;
+    let digest = std::makoto_digest::v1(b"core",&d)?;
+    if !equal(&expected,&digest) { return None; }
+    if artifact {
+        let bytes = read_argument(4,1073741824)?;
+        let id = std::makoto_digest::v1(b"artifact",&bytes)?;
+        let entry = field(&manifest,0,b"artifact");
+        let wanted = string(&manifest,field(&manifest,entry,b"digest"))?;
+        if !equal(&id,&wanted) { return None; }
+    }
+    Some(())
+}
+
+// Values of the checked fragment are scalar words or references to the
+// connection's sole buffer, counters and current send progress. Reference
+// tags sit above every U64. A moved local is unavailable until reassigned.
+const MAX: i128 = 18446744073709551615;
+const EMPTY: i128 = 18446744073709551616;
+const BUFFER: i128 = 18446744073709551617;
+const STATS: i128 = 18446744073709551618;
+const SERVED: i128 = 18446744073709551619;
+const PROGRESS: i128 = 18446744073709551620;
+const WINDOW: i128 = 18446744073709551621;
+const MUTEX: i128 = 18446744073709551622;
+
+struct Frame {
+    slots: [i128;64],
+    returning: bool,
+    breaking: bool,
+    answer: i128,
+}
+
+struct Connection {
+    budget: usize,
+    handle: i64,
+    closed: bool,
+    served: bool,
+    woken: bool,
+    stats: [i128;2],
+    progress: [i128;3],
+    buf: Vec<u8>,
+    window: Vec<u8>,
+    live: bool,
+    log: std::byte_writer::Writer,
+    // In scripted runs packets is the concatenation of the positive reads.
+    // The peer model tracks its own pending bytes across shift operations.
+    packets: Vec<u8>,
+    reads: [i64;3],
+    nreads: usize,
+    read: usize,
+    received: usize,
+    consumed: usize,
+    offset: usize,
+    replies: [i64;8],
+    count: usize,
+    sent: usize,
+    output: Vec<u8>,
+    record: bool,
+}
+
+fn fresh(h: i64, live: bool) -> Connection uses alloc {
+    Connection { budget:if live { 50000 } else { 500000 }, handle:h, closed:false, served:false,
+        woken:false, stats:[0i128;2], progress:[0i128;3], buf:vec_new(), window:vec_new(),
+        live:live, log:writer(), packets:vec_new(), reads:[0i64;3], nreads:0, read:0, received:0,
+        consumed:0, offset:0, replies:[0i64;8], count:0, sent:0, output:vec_new(), record:false }
+}
+
+fn index(d: &[u8], p: usize) -> Option<usize> {
+    let n = unsigned(&d,p)?;
+    Some(n as usize)
+}
+
+fn local(f: &Frame, n: usize) -> Option<i128> {
+    if n >= 64 || f.slots[n] == EMPTY { return None; }
+    Some(f.slots[n])
+}
+
+fn store(f: &mut Frame, n: usize, x: i128) -> Option<()> {
+    if n >= 64 { return None; }
+    f.slots[n] = x;
+    Some(())
+}
+
+fn operand(d: &[u8], p: usize, f: &mut Frame) -> Option<i128> uses alloc {
+    let tag = only_member(&d,p)?;
+    if is_value(&d,tag.key,b"\"Const\"") {
+        let literal = only_member(&d,tag.value)?;
+        if is_value(&d,literal.key,b"\"Bool\"") {
+            let x = std::json_value::boolean(&d,literal.value)?;
+            return Some(if x { 1 } else { 0 });
+        }
+        if !is_value(&d,literal.key,b"\"Int\"") { return None; }
+        let raw = string(&d,field(&d,literal.value,b"value"))?;
+        let value = std::decimal::canonical_i128(&raw)?;
+        if value < -9223372036854775807-1 || value > MAX { return None; }
+        return Some(value);
+    }
+    let n = index(&d,tag.value)?;
+    let v = local(&f,n)?;
+    if is_value(&d,tag.key,b"\"Move\"") { store(&mut f,n,EMPTY)?; }
+    else if !is_value(&d,tag.key,b"\"Copy\"") { return None; }
+    Some(v)
+}
+
+fn length(c: &Connection, value: i128) -> Option<usize> {
+    if value == WINDOW { return Some(c.window.len()); }
+    if value == BUFFER { return Some(c.buf.len()); }
+    None
+}
+
+fn position(x: i128) -> Option<usize> {
+    if x < 0 || x > MAX { return None; }
+    Some(x as usize)
+}
+
+fn get(d: &[u8], p: usize, f: &Frame, c: &mut Connection) -> Option<i128> uses alloc {
+    let value = local(&f,index(&d,field(&d,p,b"local"))?)?;
+    let proj = field(&d,p,b"proj");
+    if is_value(&d,proj,b"[]") { return Some(value); }
+    if std::json::count(&d,proj)? != 1 { return None; }
+    let what = item(&d,proj,0);
+    if is_value(&d,what,b"\"Deref\"") && (value == SERVED || value == MUTEX) { return Some(value); }
+    let tag = only_member(&d,what)?;
+    if is_value(&d,tag.key,b"\"Index\"") {
+        let i = position(local(&f,index(&d,tag.value)?)?)?;
+        if value == BUFFER && i < c.buf.len() { return Some(c.buf[i] as i128); }
+        if value == WINDOW && i < c.window.len() { return Some(c.window[i] as i128); }
+    } else if is_value(&d,tag.key,b"\"Field\"") {
+        let i = index(&d,tag.value)?;
+        if value == STATS && i < 2 { return Some(c.stats[i]); }
+        if value == PROGRESS && i < 3 { return Some(c.progress[i]); }
+    } else if is_value(&d,tag.key,b"\"Range\"") && value == BUFFER {
+        if std::json::count(&d,tag.value)? != 2 { return None; }
+        let a = position(local(&f,index(&d,item(&d,tag.value,0))?)?)?;
+        let b = position(local(&f,index(&d,item(&d,tag.value,1))?)?)?;
+        if a > b || b > c.buf.len() { return None; }
+        c.window = copy(&c.buf[a..b])?;
+        return Some(WINDOW);
+    }
+    None
+}
+
+fn assign(d: &[u8], p: usize, f: &mut Frame, c: &mut Connection, v: i128) -> Option<()> {
+    let n = index(&d,field(&d,p,b"local"))?;
+    let proj = field(&d,p,b"proj");
+    if is_value(&d,proj,b"[]") { return store(&mut f,n,v); }
+    if std::json::count(&d,proj)? != 1 { return None; }
+    let value = local(&f,n)?;
+    let tag = only_member(&d,item(&d,proj,0))?;
+    if is_value(&d,tag.key,b"\"Field\"") {
+        let i = index(&d,tag.value)?;
+        if value == STATS && i < 2 { c.stats[i] = v; return Some(()); }
+        if value == PROGRESS && i < 3 { c.progress[i] = v; return Some(()); }
+    } else if is_value(&d,tag.key,b"\"Index\"") && value == BUFFER {
+        let i = position(local(&f,index(&d,tag.value)?)?)?;
+        if i >= c.buf.len() || v < 0 || v > 255 { return None; }
+        c.buf[i] = v as u8;
+        return Some(());
+    }
+    None
+}
+
+fn binary(d: &[u8], op: usize, a: i128, b: i128) -> Option<i128> {
+    if a < -9223372036854775807-1 || b < -9223372036854775807-1 || a > MAX || b > MAX { return None; }
+    if is_value(&d,op,b"\"Add\"") || is_value(&d,op,b"\"Sub\"") {
+        let v = if is_value(&d,op,b"\"Add\"") { a+b } else { a-b };
+        if v < 0 || v > MAX { return None; }
+        return Some(v);
+    }
+    let mut answer = false;
+    if is_value(&d,op,b"\"Eq\"") { answer = a == b; }
+    else if is_value(&d,op,b"\"Ne\"") { answer = a != b; }
+    else if is_value(&d,op,b"\"Lt\"") { answer = a < b; }
+    else if is_value(&d,op,b"\"Le\"") { answer = a <= b; }
+    else if is_value(&d,op,b"\"Gt\"") { answer = a > b; }
+    else { return None; }
+    Some(if answer { 1 } else { 0 })
+}
+
+fn expression(d: &[u8], p: usize, f: &mut Frame, c: &mut Connection) -> Option<i128> uses alloc {
+    let tag = only_member(&d,p)?;
+    let x = tag.value;
+    if is_value(&d,tag.key,b"\"Use\"") || is_value(&d,tag.key,b"\"Coerce\"") { return operand(&d,x,&mut f); }
+    if is_value(&d,tag.key,b"\"Load\"") { return get(&d,x,&f,&mut c); }
+    if is_value(&d,tag.key,b"\"Len\"") {
+        let base = get(&d,x,&f,&mut c)?;
+        return Some(length(&c,base)? as i128);
+    }
+    if is_value(&d,tag.key,b"\"Struct\"") {
+        let fields = array_offsets(&d,field(&d,x,b"fields"))?;
+        if fields.len() != 2 && fields.len() != 3 { return None; }
+        let a = operand(&d,fields[0],&mut f)?;
+        let b = operand(&d,fields[1],&mut f)?;
+        if fields.len() == 2 {
+            c.stats = [a,b];
+            return Some(STATS);
+        }
+        let last = operand(&d,fields[2],&mut f)?;
+        c.progress = [a,b,last];
+        return Some(PROGRESS);
+    }
+    if is_value(&d,tag.key,b"\"Repeat\"") {
+        let elem = operand(&d,field(&d,x,b"elem"),&mut f)?;
+        if elem < 0 || elem > 255 || index(&d,field(&d,x,b"len"))? != 4096 { return None; }
+        c.buf = std::bytes::repeat(elem as u8,4096)?;
+        return Some(BUFFER);
+    }
+    if is_value(&d,tag.key,b"\"Cast\"") {
+        let to = field(&d,x,b"to");
+        if !is_value(&d,field(&d,x,b"wrapping"),b"false") ||
+            !(is_value(&d,to,b"\"Usize\"") || is_value(&d,to,b"\"U64\"")) { return None; }
+        let v = operand(&d,field(&d,x,b"arg"),&mut f)?;
+        if v < 0 || v > MAX { return None; }
+        return Some(v);
+    }
+    if is_value(&d,tag.key,b"\"Binary\"") {
+        let a = operand(&d,field(&d,x,b"lhs"),&mut f)?;
+        let b = operand(&d,field(&d,x,b"rhs"),&mut f)?;
+        return binary(&d,field(&d,x,b"op"),a,b);
+    }
+    None
+}
+
+// Return the peer's pending line ending or the first unavailable byte.
+fn newline(c: &Connection) -> Option<usize> {
+    if c.received > c.packets.len() || c.consumed > c.received { return None; }
+    let i = std::bytes::find(&c.packets[0..c.received],b"\n",c.consumed);
+    if i < c.consumed || i > c.received { return None; }
+    Some(i)
+}
+
+fn scripted_read(c: &mut Connection, start: usize, size: usize) -> Option<i128> {
+    let line = newline(&c)?;
+    if c.read >= c.nreads || c.read >= 3 || c.offset != 0 || line != c.received ||
+        c.consumed > c.received || c.received > c.packets.len() || start > c.buf.len() ||
+        start > 4096 || size != 4096-start ||
+        !equal(&c.buf[0..start],&c.packets[c.consumed..c.received]) { return None; }
+    let n = c.reads[c.read];
+    c.read += 1;
+    if n <= 0 { return Some(n as i128); }
+    let amount = n as usize;
+    if amount > size || amount > c.packets.len()-c.received { return None; }
+    let at = c.received;
+    for i in 0usize..amount {
+        if start > c.buf.len() || i >= c.buf.len()-start ||
+            at > c.packets.len() || i >= c.packets.len()-at { return None; }
+        c.buf[start+i] = c.packets[at+i];
+    }
+    if at > c.packets.len() || amount > c.packets.len()-at { return None; }
+    c.received = at+amount;
+    Some(n as i128)
+}
+
+// This transcript is built at the actual send, before updating any
+// counters. The Lean comparison therefore covers every call argument.
+fn capture(c: &mut Connection, start: usize, size: usize, n: i64) uses alloc {
+    if c.sent > 0 { put(&mut c.log,b", "); }
+    put(&mut c.log,b"\xe2\x9f\xa8");
+    integer(&mut c.log,c.handle);
+    put(&mut c.log,b", ");
+    decimal_bytes(&mut c.log,&c.buf,true);
+    put(&mut c.log,b", ");
+    number(&mut c.log,start as u64);
+    put(&mut c.log,b", ");
+    number(&mut c.log,size as u64);
+    put(&mut c.log,b", 18446744073709551615, ");
+    integer(&mut c.log,n);
+    put(&mut c.log,b"\xe2\x9f\xa9");
+}
+
+fn scripted_send(c: &mut Connection, start: usize, size: usize) -> Option<i128> uses alloc {
+    let line = newline(&c)?;
+    if line >= c.received || c.received > c.packets.len() || c.consumed > line { return None; }
+    let end = line+1;
+    let frame = end-c.consumed;
+    if start != c.offset || start >= frame || size != frame-start || frame > c.buf.len() ||
+        c.sent >= c.count || c.sent >= 8 || !equal(&c.buf[0..frame],&c.packets[c.consumed..end]) { return None; }
+    let reply = c.replies[c.sent];
+    if reply < -4095 || (reply as i128) > (size as i128) { return None; }
+    if c.record { capture(&mut c,start,size,reply); }
+    if c.sent >= 8 { return None; }
+    c.sent += 1;
+    if reply > 0 {
+        let n = reply as usize;
+        if start > frame || n > frame-start || frame > c.buf.len() { return None; }
+        let ok = std::bytes::append(&mut c.output,&c.buf[start..start+n]);
+        if !ok { return None; }
+        c.offset = start+n;
+        if c.offset == frame { c.consumed = end; c.offset = 0; }
+    }
+    Some(reply as i128)
+}
+
+fn record(out: &mut std::byte_writer::Writer, kind: &[u8], h: i64, start: usize,
+    request: usize, returned: i64, data: &[u8]) uses alloc {
+    put(&mut out,&kind);
+    put(&mut out,b" ");
+    integer(&mut out,h);
+    put(&mut out,b" ");
+    number(&mut out,start as u64);
+    put(&mut out,b" ");
+    number(&mut out,request as u64);
+    put(&mut out,b" ");
+    integer(&mut out,returned);
+    put(&mut out,b" ");
+    std::byte_writer::hex_bytes(&mut out,&data,false);
+    put(&mut out,b"\n");
+}
+
+fn transfer(c: &mut Connection, args: &[i128], sending: bool) -> Option<i128> uses alloc,net {
+    if args.len() != 5 || c.closed || args[0] != (c.handle as i128) ||
+        args[1] != BUFFER || args[4] != MAX { return None; }
+    let start = position(args[2])?;
+    let size = position(args[3])?;
+    if size == 0 || start > c.buf.len() || size > c.buf.len()-start { return None; }
+    if !c.live {
+        if sending { return scripted_send(&mut c,start,size); }
+        return scripted_read(&mut c,start,size);
+    }
+    let before = copy(&c.buf)?;
+    let h = c.handle;
+    if sending {
+        let n = os_send(h,&c.buf,start,size,u64::MAX);
+        if n <= 0 || (n as usize) > size || !equal(&before,&c.buf) { return None; }
+        record(&mut c.log,b"S",h,start,size,n,&before);
+        return Some(n as i128);
+    }
+    let n = os_recv(h,&mut c.buf,start,size,u64::MAX);
+    if n < 0 || (n as usize) > size || start > before.len() || size > before.len()-start ||
+        c.buf.len() != before.len() { return None; }
+    let stop = start+(n as usize);
+    if !equal(&before[0..start],&c.buf[0..start]) ||
+        !equal(&before[stop..before.len()],&c.buf[stop..c.buf.len()]) { return None; }
+    record(&mut c.log,b"R",h,start,size,n,&c.buf);
+    Some(n as i128)
+}
+
+fn intrinsic(d: &[u8], at: usize, args: &[i128], c: &mut Connection) -> Option<i128> uses alloc,net {
+    if is_value(&d,at,b"{\"Host\":\"Send\"}") { return transfer(&mut c,&args,true); }
+    if is_value(&d,at,b"{\"Host\":\"Recv\"}") { return transfer(&mut c,&args,false); }
+    if is_value(&d,at,b"{\"Host\":\"NetClose\"}") {
+        if args.len() != 1 || args[0] != (c.handle as i128) || c.closed { return None; }
+        c.closed = true;
+        if c.live {
+            if os_net_close(c.handle) != 0 { return None; }
+            record(&mut c.log,b"C",c.handle,0,0,0,b"");
+        }
+        return Some(0);
+    }
+    if is_value(&d,at,b"{\"Sync\":\"AtomicFetchAddWrap\"}") {
+        if args.len() != 2 || args[0] != SERVED || args[1] != 1 || !c.closed || c.served { return None; }
+        c.served = true;
+        return Some(0);
+    }
+    if is_value(&d,at,b"{\"Sync\":\"TaskUnpark\"}") {
+        if args.len() != 1 || args[0] != 1 || !c.served || c.woken { return None; }
+        c.woken = true;
+        return Some(EMPTY);
+    }
+    None
+}
+
+struct Program {
+    fns: Vec<usize>,
+    init: usize,
+    handler: usize,
+    send: usize,
+}
+
+fn program(d: &[u8]) -> Option<Program> uses alloc {
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let mut init = d.len();
+    let mut handler = d.len();
+    let mut send = d.len();
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let f = fns[i];
+        let name = field(&d,f,b"name");
+        if is_value(&d,name,b"{\"module\":\"echo\",\"name\":\"empty_stats\"}") {
+            if init != d.len() { return None; }
+            init = f;
+        } else if is_value(&d,name,b"{\"module\":\"main\",\"name\":\"serve_connection\"}") {
+            if handler != d.len() { return None; }
+            handler = f;
+        } else if is_value(&d,name,b"{\"module\":\"main\",\"name\":\"send_all\"}") {
+            if send != d.len() { return None; }
+            send = f;
+        }
+    }
+    if init == d.len() || handler == d.len() || send == d.len() { return None; }
+    Some(Program { fns:fns, init:init, handler:handler, send:send })
+}
+
+fn callback(d: &[u8], fn_pos: usize) -> bool {
+    is_value(&d,field(&d,fn_pos,b"name"),b"{\"module\":\"main\",\"name\":\"serve_connection::{closure#0}\"}")
+}
+
+fn frame(d: &[u8], p: &Program, at: usize, args: &[i128]) -> Option<Frame> uses alloc {
+    let name = field(&d,at,b"name");
+    if at != p.init && at != p.handler && at != p.send && !callback(&d,at) &&
+        !is_value(&d,name,b"{\"module\":\"main\",\"name\":\"shift\"}") &&
+        !is_value(&d,name,b"{\"module\":\"echo\",\"name\":\"record\"}") &&
+        !is_value(&d,name,b"{\"module\":\"lines\",\"name\":\"frame\"}") { return None; }
+    if !is_value(&d,field(&d,at,b"intrinsic"),b"null") { return None; }
+    let params = array_offsets(&d,field(&d,at,b"params"))?;
+    if params.len() != args.len() { return None; }
+    let mut f = Frame { slots:[EMPTY;64], returning:false, breaking:false, answer:EMPTY };
+    for i in 0usize..args.len() {
+        if i >= params.len() || i >= args.len() { return None; }
+        store(&mut f,index(&d,field(&d,params[i],b"local"))?,args[i])?;
+    }
+    Some(f)
+}
+
+fn arguments(d: &[u8], x: usize, locked: bool, f: &mut Frame, c: &mut Connection) -> Option<Vec<i128>> uses alloc {
+    let raw = array_offsets(&d,field(&d,x,b"args"))?;
+    if raw.len() > 5 { return None; }
+    let mut args: Vec<i128> = vec_new();
+    if locked {
+        let lock = get(&d,field(&d,x,b"mutex"),&f,&mut c)?;
+        if raw.len() != 2 || !is_value(&d,field(&d,x,b"dst"),b"null") || lock != MUTEX { return None; }
+        let room = vec_try_reserve(&mut args,1); if !room { return None; }
+        vec_push(&mut args,STATS);
+    }
+    for i in 0usize..raw.len() {
+        if i >= raw.len() { return None; }
+        let arg = only_member(&d,raw[i])?;
+        let mut v = EMPTY;
+        if is_value(&d,arg.key,b"\"Value\"") { v = operand(&d,arg.value,&mut f)?; }
+        else if is_value(&d,arg.key,b"\"Shared\"") || is_value(&d,arg.key,b"\"Mut\"") {
+            v = get(&d,arg.value,&f,&mut c)?;
+        } else { return None; }
+        if locked && (v < 0 || v > MAX) { return None; }
+        let room = vec_try_reserve(&mut args,1); if !room { return None; }
+        vec_push(&mut args,v);
+    }
+    Some(args)
+}
+
+fn instruction(d: &[u8], kind: usize, x: usize, f: &mut Frame, c: &mut Connection) -> Option<()> uses alloc {
+    if is_value(&d,kind,b"\"Let\"") {
+        let v = expression(&d,field(&d,x,b"rv"),&mut f,&mut c)?;
+        store(&mut f,index(&d,field(&d,x,b"dst"))?,v)?;
+    } else if is_value(&d,kind,b"\"Assign\"") {
+        let v = operand(&d,field(&d,x,b"src"),&mut f)?;
+        assign(&d,field(&d,x,b"place"),&mut f,&mut c,v)?;
+    } else if is_value(&d,kind,b"\"Break\"") {
+        if index(&d,field(&d,x,b"depth"))? != 0 { return None; }
+        f.breaking = true;
+    } else if is_value(&d,kind,b"\"Return\"") {
+        let value = field(&d,x,b"value");
+        if !is_value(&d,value,b"null") {
+            let v = operand(&d,value,&mut f)?;
+            f.answer = v;
+        }
+        f.returning = true;
+    } else if is_value(&d,kind,b"\"BoundsCheck\"") {
+        let n = operand(&d,field(&d,x,b"index"),&mut f)?;
+        let base = get(&d,field(&d,x,b"place"),&f,&mut c)?;
+        if position(n)? >= length(&c,base)? { return None; }
+        store(&mut f,index(&d,field(&d,x,b"dst"))?,n)?;
+    } else if is_value(&d,kind,b"\"RangeCheck\"") {
+        let lo = operand(&d,field(&d,x,b"lo"),&mut f)?;
+        let hi = operand(&d,field(&d,x,b"hi"),&mut f)?;
+        let base = get(&d,field(&d,x,b"place"),&f,&mut c)?;
+        if lo < 0 || lo > hi || position(hi)? > length(&c,base)? { return None; }
+        store(&mut f,index(&d,field(&d,x,b"lo_dst"))?,lo)?;
+        store(&mut f,index(&d,field(&d,x,b"hi_dst"))?,hi)?;
+    } else if is_value(&d,kind,b"\"Drop\"") {
+        let place = field(&d,x,b"place");
+        let v = get(&d,place,&f,&mut c)?;
+        if v != SERVED && v != MUTEX { return None; }
+        store(&mut f,index(&d,field(&d,place,b"local"))?,EMPTY)?;
+    } else { return None; }
+    Some(())
+}
+
+// Evaluate only the reached instructions. Each activation has private
+// locals. The accepted stream, buffer, counters and budget are shared.
+// A break unwinds intervening If blocks up to the innermost While.
+fn block(d: &[u8], p: &Program, pos: usize, f: &mut Frame, c: &mut Connection, depth: usize)
+    -> Option<()> uses alloc,net decreases depth
+{
+    if depth == 0 { return None; }
+    let rows = array_offsets(&d,pos)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || c.budget <= 1 { return None; }
+        c.budget -= 1;
+        let stmt = only_member(&d,field(&d,rows[i],b"kind"))?;
+        let kind = stmt.key;
+        let x = stmt.value;
+        if is_value(&d,kind,b"\"If\"") {
+            let cond = operand(&d,field(&d,x,b"cond"),&mut f)?;
+            let next = if cond != 0 { field(&d,x,b"then_block") } else { field(&d,x,b"else_block") };
+            block(&d,&p,next,&mut f,&mut c,depth-1)?;
+        } else if is_value(&d,kind,b"\"While\"") {
+            let head = field(&d,x,b"head");
+            let cond = field(&d,x,b"cond");
+            let body = field(&d,x,b"body");
+            let limit = c.budget;
+            for j in 0usize..limit {
+                block(&d,&p,head,&mut f,&mut c,depth-1)?;
+                if f.returning || f.breaking { break; }
+                let test = operand(&d,cond,&mut f)?;
+                if test == 0 { break; }
+                if is_value(&d,body,b"[]") { return None; }
+                block(&d,&p,body,&mut f,&mut c,depth-1)?;
+                if f.returning { break; }
+                if f.breaking { f.breaking = false; break; }
+            }
+        } else if is_value(&d,kind,b"\"Call\"") || is_value(&d,kind,b"\"WithLock\"") {
+            let locked = is_value(&d,kind,b"\"WithLock\"");
+            let callee = field(&d,x,b"callee");
+            let id = index(&d,if locked { callee } else { field(&d,callee,b"Fn") })?;
+            if id >= p.fns.len() { return None; }
+            let target = p.fns[id];
+            if locked && !callback(&d,target) { return None; }
+            let args = arguments(&d,x,locked,&mut f,&mut c)?;
+            let code = field(&d,target,b"intrinsic");
+            let mut answer = EMPTY;
+            if is_value(&d,code,b"null") {
+                let mut child = frame(&d,&p,target,&args)?;
+                block(&d,&p,field(&d,target,b"body"),&mut child,&mut c,depth-1)?;
+                if !child.returning || child.breaking { return None; }
+                answer = child.answer;
+            } else { answer = intrinsic(&d,code,&args,&mut c)?; }
+            let dst = field(&d,x,b"dst");
+            if !is_value(&d,dst,b"null") { store(&mut f,index(&d,dst)?,answer)?; }
+        } else { instruction(&d,kind,x,&mut f,&mut c)?; }
+        if f.returning || f.breaking { break; }
+    }
+    Some(())
+}
+
+fn run(d: &[u8], p: &Program, fn_pos: usize, args: &[i128], c: &mut Connection) -> Option<i128> uses alloc,net {
+    let mut f = frame(&d,&p,fn_pos,&args)?;
+    block(&d,&p,field(&d,fn_pos,b"body"),&mut f,&mut c,32)?;
+    if !f.returning || f.breaking { return None; }
+    Some(f.answer)
+}
+
+fn init(d: &[u8], p: &Program, c: &mut Connection) -> Option<()> uses alloc,net {
+    let empty: Vec<i128> = vec_new();
+    let initial = run(&d,&p,p.init,&empty,&mut c)?;
+    if initial != STATS { return None; }
+    Some(())
+}
+
+fn handler(d: &[u8], p: &Program, c: &mut Connection) -> Option<()> uses alloc,net {
+    init(&d,&p,&mut c)?;
+    let args = [c.handle as i128,MUTEX,SERVED,1];
+    run(&d,&p,p.handler,&args,&mut c)?;
+    if !c.served || !c.woken || !c.closed { return None; }
+    Some(())
+}
+
+struct Cases {
+    total: usize,
+    lean: bool,
+    text: std::byte_writer::Writer,
+}
+
+fn example_text(out: &mut std::byte_writer::Writer, c: &mut Connection, k: usize, sent: usize) -> Option<()> uses alloc {
+    put(&mut out,b"example : sendAll 37 ");
+    decimal_bytes(&mut out,&c.buf,true);
+    put(&mut out,b" ");
+    number(&mut out,k as u64);
+    put(&mut out,b" [");
+    for i in 0usize..c.count {
+        if i >= 8 { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        integer(&mut out,c.replies[i]);
+    }
+    put(&mut out,b"] = some \xe2\x9f\xa8.");
+    if sent == k { put(&mut out,b"drained"); }
+    else { put(&mut out,b"stopped"); }
+    put(&mut out,b", ");
+    number(&mut out,sent as u64);
+    put(&mut out,b", [");
+    let calls = std::byte_writer::take(&mut c.log)?;
+    put(&mut out,&calls);
+    put(&mut out,b"], []\xe2\x9f\xa9 := by decide\n");
+    Some(())
+}
+
+fn send_case(d: &[u8], p: &Program, data: &[u8], k: usize, replies: &[i64],
+    cases: &mut Cases, fabricated: bool) -> Option<()> uses alloc,net {
+    if k > data.len() || replies.len() > 8 { return None; }
+    let mut c = fresh(37,false);
+    init(&d,&p,&mut c)?;
+    c.buf = copy(&data)?;
+    c.packets = copy(&data[0..k])?;
+    c.received = k;
+    c.count = replies.len();
+    c.record = cases.lean && k <= 3;
+    let mut sent = 0usize;
+    let mut last = 0i64;
+    for i in 0usize..replies.len() {
+        if i >= 8 || i >= replies.len() { return None; }
+        last = replies[i];
+        c.replies[i] = last;
+        if last > 0 {
+            if sent > k || (last as usize) > k-sent { return None; }
+            sent += last as usize;
+        }
+    }
+    let args = [37i128,BUFFER,k as i128,PROGRESS];
+    let n = run(&d,&p,p.send,&args,&mut c)?;
+    if sent > k || sent > data.len() || n != (sent as i128) || !equal(&c.buf,&data) ||
+        !equal(&c.output,&data[0..sent]) || c.progress[0] != (replies.len() as i128) ||
+        c.progress[1] != (sent as i128) || c.progress[2] != (last as i128) { return None; }
+    // In the negative control the lowerer's public counters still agree
+    // with the zero reply. Refuse it specifically because the send is absent.
+    if fabricated {
+        if replies.len() != 1 || c.sent != 0 { return None; }
+        return Some(());
+    }
+    if c.sent != replies.len() || cases.total == usize::MAX { return None; }
+    cases.total += 1;
+    if c.record { example_text(&mut cases.text,&mut c,k,sent)?; }
+    Some(())
+}
+
+// Enumerate positive compositions in ascending order. At every proper
+// prefix also stop with zero, a short error or the lowest allowed error.
+fn schedules(d: &[u8], p: &Program, data: &[u8], k: usize, left: usize,
+    replies: &mut [i64], at: usize, cases: &mut Cases) -> Option<()> uses alloc,net decreases left
+{
+    if at > replies.len() { return None; }
+    if left == 0 { return send_case(&d,&p,&data,k,&replies[0..at],&mut cases,false); }
+    if at >= replies.len() || left > 8 { return None; }
+    let stops = [0i64,-1,-4095];
+    for i in 0usize..3usize {
+        if at >= replies.len() || i >= 3 { return None; }
+        replies[at] = stops[i];
+        send_case(&d,&p,&data,k,&replies[0..at+1],&mut cases,false)?;
+    }
+    for n in 1usize..left+1 {
+        if n < 1 || n > left || at >= replies.len() { return None; }
+        replies[at] = n as i64;
+        schedules(&d,&p,&data,k,left-n,&mut replies,at+1,&mut cases)?;
+    }
+    Some(())
+}
+
+fn handler_case(d: &[u8], p: &Program, packets: &[u8], reads: &[i64], replies: &[i64], expected: &[u8])
+    -> Option<()> uses alloc,net
+{
+    let mut c = fresh(37,false);
+    c.packets = copy(&packets)?;
+    c.nreads = reads.len();
+    c.count = replies.len();
+    for i in 0usize..reads.len() {
+        if i >= 3 || i >= reads.len() { return None; }
+        c.reads[i] = reads[i];
+    }
+    for i in 0usize..replies.len() {
+        if i >= 8 || i >= replies.len() { return None; }
+        c.replies[i] = replies[i];
+    }
+    handler(&d,&p,&mut c)?;
+    if c.read != reads.len() || c.received != packets.len() || c.sent != replies.len() ||
+        !equal(&c.output,&expected) || c.stats[0] != (packets.len() as i128) ||
+        c.stats[1] != (expected.len() as i128) { return None; }
+    Some(())
+}
+
+fn handlers(d: &[u8], p: &Program) -> Option<()> uses alloc,net {
+    let empty: Vec<i64> = vec_new();
+    let reads = [0i64];
+    handler_case(&d,&p,b"",&reads,&empty,b"")?;
+    let reads = [1i64,5,-1];
+    let sends = [1i64,1,1,2];
+    handler_case(&d,&p,b"x\n\x00\xff\nz",&reads,&sends,b"x\n\x00\xff\n")?;
+    let reads = [13i64];
+    let sends = [1i64,2,0];
+    handler_case(&d,&p,b"\nabc\nignored\n",&reads,&sends,b"\nab")?;
+    let reads = [3i64,3];
+    let sends = [3i64,-4095];
+    handler_case(&d,&p,b"ab\ncd\n",&reads,&sends,b"ab\n")?;
+    let mut full = std::bytes::repeat(122,4096)?;
+    let reads = [4096i64];
+    handler_case(&d,&p,&full,&reads,&empty,b"")?;
+    if full.len() != 4096 { return None; }
+    full[4095] = 10;
+    let reads = [4095i64,1,0];
+    let sends = [4095i64,1];
+    handler_case(&d,&p,&full,&reads,&sends,&full)
+}
+
+fn reject_fabrication(d: &[u8], at: usize) -> Option<()> uses alloc,net {
+    let end = std::json::end(&d,at);
+    if at >= end || end > d.len() { return None; }
+    let mut out = writer();
+    put(&mut out,&d[0..at]);
+    put(&mut out,b"{\"Let\":{\"dst\":7,\"rv\":{\"Use\":{\"Const\":{\"Int\":{\"ty\":\"I64\",\"value\":\"0\"}}}}}}");
+    put(&mut out,&d[end..d.len()]);
+    let altered = finish(out)?;
+    match shape::send_loop(&altered) { Some(_) => { return None; }, None => (), }
+    let p = program(&altered)?;
+    let mut cases = Cases { total:0, lean:false, text:writer() };
+    let replies = [0i64];
+    send_case(&altered,&p,b"\n!\n",1,&replies,&mut cases,true)
+}
+
+fn delivery(d: &[u8], lean: bool) -> Option<Vec<u8>> uses alloc,net {
+    let at = shape::send_loop(&d)?;
+    let p = program(&d)?;
+    let mut cases = Cases { total:0, lean:lean, text:writer() };
+    if lean { put(&mut cases.text,b"import audit.NativeProof.EchoDelivery\nopen NativeProof.EchoTrace.Delivery\n"); }
+    let prefix = b"\x00\xffx\rabc";
+    for k in 0usize..9usize {
+        let mut replies = [0i64;8];
+        let mut data = copy(b"!\n")?;
+        if k > 0 {
+            if k-1 > prefix.len() { return None; }
+            data = std::bytes::concat(&prefix[0..k-1],b"\n!\n")?;
+        }
+        schedules(&d,&p,&data,k,k,&mut replies,0,&mut cases)?;
+    }
+    if cases.total != 1021 { return None; }
+    handlers(&d,&p)?;
+    reject_fabrication(&d,at)?;
+    if !lean {
+        put(&mut cases.text,b"Echo delivery passed ");
+        number(&mut cases.text,cases.total as u64);
+        put(&mut cases.text,b" send schedules and 6 handler cases.\n");
+    }
+    std::byte_writer::take(&mut cases.text)
+}
+
+fn observed(d: &[u8], p: &Program, c: &mut Connection, peer: &std::net::TcpStream,
+    input: &[u8], until: u64) -> Option<Vec<u8>> uses alloc,net {
+    if peer.send_all(&input,until) != 0 || peer.shutdown_write() != 0 { return None; }
+    handler(&d,&p,&mut c)?;
+    let mut output: Vec<u8> = vec_new();
+    let mut bytes = [0u8;128];
+    for i in 0usize..6usize {
+        let read = peer.recv(&mut bytes,until);
+        let n = match read { Ok(count) => count, Err(_) => { return None; }, };
+        if n == 0 {
+            if c.stats[0] != (input.len() as i128) || c.stats[1] != (output.len() as i128) { return None; }
+            put(&mut c.log,b"P ");
+            std::byte_writer::hex_bytes(&mut c.log,&input,false);
+            put(&mut c.log,b" ");
+            std::byte_writer::hex_bytes(&mut c.log,&output,false);
+            put(&mut c.log,b"\n");
+            return std::byte_writer::take(&mut c.log);
+        }
+        if n > bytes.len() { return None; }
+        let ok = std::bytes::append(&mut output,&bytes[0..n]);
+        if !ok || output.len() > input.len() { return None; }
+    }
+    None
+}
+
+fn accepted(d: &[u8], p: &Program, listener: i64, peer: &std::net::TcpStream,
+    input: &[u8], until: u64) -> Option<Vec<u8>> uses alloc,net {
+    let h = os_accept(listener,until);
+    let rc = os_net_close(listener);
+    if h < 0 { return None; }
+    if rc != 0 { os_net_close(h); return None; }
+    let mut c = fresh(h,true);
+    record(&mut c.log,b"A",listener,0,0,h,b"");
+    record(&mut c.log,b"C",listener,0,0,rc,b"");
+    let trace = observed(&d,&p,&mut c,&peer,&input,until);
+    if !c.closed { os_net_close(h); return None; }
+    trace
+}
+
+fn observe(d: &[u8], input: &[u8]) -> Option<Vec<u8>> uses alloc,net,time {
+    let p = program(&d)?;
+    let now = os_steady_ms();
+    if now < 0 { return None; }
+    let until = (now as u64)+15000;
+    let listener = os_listen(b"127.0.0.1",9,0,1);
+    if listener < 0 { return None; }
+    let port = os_local_port(listener);
+    if port <= 0 || port > 65535 { os_net_close(listener); return None; }
+    match std::net::connect(b"127.0.0.1",port as u16,10000) {
+        Ok(peer) => {
+            let trace = accepted(&d,&p,listener,&peer,&input,until);
+            if peer.close() != 0 { return None; }
+            trace
+        },
+        Err(_) => { os_net_close(listener); None },
+    }
+}
+
+fn audit() -> Option<Vec<u8>> uses alloc,env,fs,net,time {
+    let action = path_argument(1)?;
+    let raw = read_argument(2,1073741824)?;
+    let d = std::json_order::sorted_utf8(&raw)?;
+    if equal(&action,b"delivery") || equal(&action,b"lean") {
+        let receipt = read_argument(3,1073741824)?;
+        bind(&d,&receipt,false)?;
+        return delivery(&d,equal(&action,b"lean"));
+    }
+    let archive = path_argument(3)?;
+    if !equal(&archive,b"--standalone") {
+        let receipt = read_argument(3,1073741824)?;
+        bind(&d,&receipt,true)?;
+    }
+    if equal(&action,b"text") { return observe(&d,b"a\nb\nz"); }
+    if equal(&action,b"binary") { return observe(&d,b"\n\x00\xff\n!"); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io,net,time {
+    match audit() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => { eprint_bytes(b"Echo release, observed instruction or transfer mismatch\n"); 1 },
+    }
+}
+

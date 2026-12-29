@@ -1,7 +1,8 @@
 # S1 goal comparison on release programs
 
-[real_goals.py](real_goals.py) observes the same canonical Core with
-[DataGoalGen](DataGoalGen.lean) and production Ukehi. It extends the
+[real_goals.sh](real_goals.sh) observes the same canonical Core with
+[DataGoalGen](DataGoalGen.lean) and production Ukehi. The
+[Makoto checker](../../../native/s1_goals/README.md) extends the
 [generated comparison](data_goal.md) to existing packages. The report
 counts a body only when Lean returns a complete list equal to Ukehi's,
 including the empty list. A refusal is recorded separately. A difference
@@ -9,17 +10,30 @@ on any generated list stops the run.
 
 ## Reproduce
 
-Use a frozen checkout on Linux or WSL with Python 3.12, Lean 4.30.0,
+Use a frozen checkout on macOS, Linux or WSL with Lean 4.30.0,
 `leanchecker`, Rust and the locked Cargo dependencies available offline.
 Run from the repository root. Each `--work` directory must be new.
 
 ```sh
-cargo build --release --locked --offline -p makotoc
+cargo build --release --locked --offline -p kamotsu -p makotoc --bins
+export KAMOTSU="$PWD/target/release/kamotsu"
 audit=formal/lean/audit/S1
-python3 -B "$audit/real_goals_tests.py"
-python3 -B "$audit/real_goals.py" --work /tmp/s1-acceptance \
+pkg=$(mktemp -d)
+cp -R formal/native/s1_goals/src formal/native/s1_goals/Kamotsu.toml "$pkg/"
+"$KAMOTSU" --package "$pkg" build
+"$pkg/target/debug/s1_goals" --controls formal/native/s1_goals/controls.json
+sh "$audit/real_goals.sh" --work /tmp/s1-acceptance \
   --suite acceptance --makotoc target/release/makotoc --print-controls --declarations --require-all
 ```
+
+The standalone controls check six accepted reports or release verdicts
+and 38 refusals. They need neither observer. The full command builds
+the [native comparison driver](../../../native/s1_comparison/README.md)
+and its checkers in a temporary directory. The shell runs Cargo and Lean.
+Makoto binds their source bytes, compares transcripts and constructs the
+combined report. The separate library export command below and the
+remaining host-call audit use Python 3.12. Set
+`KAMOTSU` to the compiler from this checkout for all commands below.
 
 To compare the nine programs from the earlier archive, export the pinned
 Norito release closure from local Git objects, including the SHA-2 release
@@ -28,7 +42,7 @@ Core emission. This uses the library package, never `examples/norito`.
 
 ```sh
 python3 -B libraries/checkout.py --export-release norito /tmp/s1-pins
-python3 -B "$audit/real_goals.py" --work /tmp/s1-archive \
+sh "$audit/real_goals.sh" --work /tmp/s1-archive \
   --suite archive --makotoc target/release/makotoc --libraries /tmp/s1-pins \
   --print-controls --declarations --require-all
 ```
@@ -41,7 +55,7 @@ containing `<package>.ofuda` for the ten console packages and for `escape`.
 Omit both input options to run without a release packet.
 
 ```sh
-python3 -B "$audit/real_goals.py" --work /tmp/s1-windows \
+sh "$audit/real_goals.sh" --work /tmp/s1-windows \
   --suite windows-reader --makotoc target/release/makotoc --print-controls --declarations --require-all \
   --windows-inputs "$CONSOLE_INPUTS" --reader-inputs "$READER_INPUTS"
 ```
@@ -55,7 +69,7 @@ measurement and currently reports refusals. Add `--require-all` to
 make those refusals fail the command.
 
 ```sh
-python3 -B "$audit/real_goals.py" --work /tmp/s1-releases \
+sh "$audit/real_goals.sh" --work /tmp/s1-releases \
   --suite windows-release --makotoc target/release/makotoc --print-controls --declarations \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
@@ -84,7 +98,8 @@ trusts the cached objects and skips independent kernel replay.
   empty assumption ledgers. It uses V2 for services and providers. For
   V1 packages it also checks identical ordered statement IDs and text
   under V1 and V2. It uses the same V2 term printer as the generated
-  comparison. The Python driver checks the body inventory in Core order
+  comparison. The [native comparison](../../../native/s1_goals/src/audit.mkt)
+  checks the original Core digest and the body inventory in Core order
   and compares obligation IDs, binder spellings and carriers, hypotheses
   and claims in each function's enumeration order.
 * The optional Windows comparison checks a common target and compiler
@@ -178,7 +193,7 @@ constants. Ghost assertions are erased during execution. Their comparison
 is a separate check.
 
 Run the input controls using the proof directory produced by
-[data_package.py](data_package.md). These include all byte values,
+[data_package.sh](data_package.md). These include all byte values,
 end of file and checks of the next unread response. The
 [scratch controls](scratch.md) also exercise invalid call shapes.
 
@@ -199,17 +214,20 @@ refuses. They remain outside the 648 matches in the table.
 
 ```sh
 audit=formal/lean/audit/S1
-python3 -B "$audit/gate.py" --inputs /tmp/s1-releases/inputs \
+sh "$audit/gate.sh" --inputs /tmp/s1-releases/inputs \
   --gate "$REVIEWED/gate.zip" --work /tmp/s1-gate
 LEAN_PATH=/tmp/s1-package lean -j1 -s131072 -DwarningAsError=true \
   --run "$audit/GateInputs.lean" /tmp/s1-releases/inputs/gate.json
 ```
 
-[The driver](gate.py) checks the Core and prelude digests, empty assumptions,
+[The driver](gate.sh) checks the Core and prelude digests, empty assumptions,
 rules number and ordered inventory against the archive. It recomputes both
 goal digests from the exact theorem statements in [GateReleased](GateReleased.lean)
 using the release definitions digest. It refuses seven changes to this
-binding. The Python extraction and hashing are part of this comparison.
+binding. The [archive reader](../../../native/s1_contracts) extracts the
+single `gate.ofuda` member. The [Makoto checker](../../../native/s1_goals/src/draw.mkt)
+hashes the exact types before replay and again from the compiled source
+tree. Use a Kamotsu built from this checkout.
 Lean checks all 18 hypotheses at site 6 and all 34 at site 13 as part of
 the propositions. The proofs use only the length, assignment and exit
 facts isolated in [GateBounds](GateBounds.lean). [Nine counterexamples](GateControls.lean)
@@ -239,21 +257,24 @@ theorem for rules v2 remain open.
 
 ## Windows host call sites
 
-Run this comparison after `data_package.py` and `real_goals.py --suite
+Run this comparison after `data_package.sh` and `real_goals.sh --suite
 windows-release`. Use the same reviewed releases, provider archives and
 compiler build throughout.
 
 ```sh
 audit=formal/lean/audit/S1
-python3 -B "$audit/windows_host.py" --work /tmp/s1-host \
+export KAMOTSU="$PWD/target/release/kamotsu"
+sh "$audit/windows_host.sh" --work /tmp/s1-host \
   --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
 
-The [driver](windows_host.py) observes the 51 host records in a disposable
-Rust build. It compares the table with the standard declarations and the
-built-in wipe rule. The generated Lean theorems check every route, name,
-parameter mode and type, result, effect list, status shape and write
+The [driver](windows_host.sh) observes the 52 host records in a disposable
+Rust build. Use Kamotsu built from this checkout for the
+[Makoto generator](inventory/hosts/src/main.mkt). It compares the records
+with the standard declarations and the built-in wipe rule and supplies
+the bounds for the call-site trials. The generated Lean theorems check
+every route, name, parameter mode and type, result, effect list, status shape and write
 window against [HostSignatures](HostSignatures.lean) and
 [HostDispatch](HostDispatch.lean). Lean checks the new proof modules
 from source. The Core observer reuses the trusted decoder objects from
@@ -261,7 +282,7 @@ from source. The Core observer reuses the trusted decoder objects from
 
 The regular S1 run also builds the generated host table, signature checks
 and gate proofs. From the repository root, run
-`python3 -B formal/lean/audit/S1/check.py --release --controls --jobs 2`.
+`bash formal/lean/audit/S1/check.sh --release --controls --jobs 2`.
 The released goal digests and exact Windows call inventory require the
 separate archive commands above.
 
@@ -271,8 +292,8 @@ returns a signed status and changes the effect history by exactly the
 declared effects. An error result can also incur this charge. The caller
 supplies the initial buffer, start, count and observation arguments.
 
-[HostInputs](HostInputs.lean) checks the five decoded programs. The Python
-and Lean visitors compare the same ordered declaration and call inventory
+[HostInputs](HostInputs.lean) checks the five decoded programs. The [Makoto visitor](../../../native/s1_sites/src/main.mkt)
+and Lean visitor compare the same ordered declaration and call inventory
 in `sites.txt`. Each statement occurs once, including the insides of
 branches, loop heads and bodies. This counts sites independently of how
 often they execute.
@@ -367,13 +388,14 @@ generation, arbitrary caller reachability and provider behavior remain open.
 ## Released file and counter statements
 
 Use the reviewed archives and the complete Windows release run above.
-Pass fresh work directories to these commands.
+Pass fresh work directories to these commands. Put `kamotsu` and
+`makotoc` on the path to build the [Makoto claim planner](claims/README.md).
 
 ```sh
 audit=formal/lean/audit/S1
-python3 -B "$audit/files_released.py" --work /tmp/s1-files \
+sh "$audit/files.sh" --work /tmp/s1-files \
   --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED"
-python3 -B "$audit/echo_stats.py" --work /tmp/s1-stats \
+sh "$audit/windows_claims.sh" --part stats --work /tmp/s1-stats \
   --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package --reviewed "$REVIEWED"
 ```
 
@@ -382,16 +404,21 @@ in the reviewed `files` package. [FilesKernel](FilesKernel.lean)
 characterizes the one-byte read at offset one. For input `[7,7,7]`
 the model permits exactly `[7,b,7]` for a byte `b` and a signed status
 from −4095 to 1. In particular an error can change the middle byte.
-The [driver](files_released.py) checks the exact ordered identities and
-evidence, then rechecks each proof at the statement used for hashing.
+The [planner](claims/src/main.mkt) extracts each exact statement and
+checks the ordered identities. The [Files driver](files.sh) passes the
+literal statements and the original evidence bytes to the independent
+[receipt checker](../NativeProof/receipt_identity/README.md). It then
+replays each proof at the exact statement used for hashing.
 It audited 41 theorem declarations and refused 25 changes.
 
 For `echo`, the disposable Rust observer can also save the actual emitted
 definitions and original statements alongside its comparison rows.
-[The release check](released_claims.py) regenerates the ordered base,
-checks all 233 goal and evidence identities and compiles the emitted
+[The statement checker](../../../native/s1_goals/src/service.mkt)
+regenerates the ordered base. The
+[receipt checker](../NativeProof/receipt_identity/README.md)
+checks all 233 goal and evidence identities. The [driver](windows_claims.sh) compiles the emitted
 definitions. It checks the source of each reused Lean dependency
-against the trusted package audit. [The Stats driver](echo_stats.py)
+against the trusted package audit. [The Stats planner](claims/src/main.mkt)
 uses the original types to prove all 21 obligations in `empty_stats`,
 `record` and `records_keep_sent_below_received`. The audit covered 140
 theorem declarations and refused 21 altered claims and six context
@@ -415,8 +442,8 @@ still require proofs.
 
 ## Direct proofs of every Windows rules v2 question
 
-Run the [combined audit](windows_claims.py) with the output of
-`real_goals.py --suite windows-release --declarations`. It requires the
+Run the [combined audit](windows_claims.sh) with the output of
+`real_goals.sh --suite windows-release --declarations`. It requires the
 five `.json` and `.json.lean-observation` pairs, the corresponding reviewed
 releases, and a trusted package audit directory. It builds the Rust
 observer once, checks the ordered release identities and evidence,
@@ -425,11 +452,17 @@ replayed by `leanchecker` and checked for unexpected dependencies.
 
 ```sh
 audit=formal/lean/audit/S1
-python3 -B "$audit/windows_claims.py" --work /tmp/s1-claims \
+sh "$audit/windows_claims.sh" --work /tmp/s1-claims \
   --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
-python3 -B "$audit/windows_claims_tests.py"
+sh "$audit/claims/check.sh" --observed /tmp/s1-claims
 ```
+
+The last command compares the Makoto planner's declarations and audit
+targets with the original output hashes. Run it without `--observed` to exercise
+the coverage and refusal controls without the Windows archives. To
+replay the TLS proof alone, supply `--part tls` and a fresh work path
+to `windows_claims.sh` with the same inputs.
 
 | Program | Questions | General matches | Direct proofs | Direct only |
 | --- | ---: | ---: | ---: | ---: |
@@ -451,13 +484,14 @@ The audit records both flags for each ID and goal digest in
 questions. The `general` flag describes the supplied comparison. The
 top-level `host_questions` flag identifies its mode after checking the
 Core, matched IDs, refused bodies and static verdict against the report.
-Missing or older reports without a mode give `null`. Duplicate, missing
-and additional IDs fail the check.
+If a report is supplied, it must include a Boolean `host_questions` and
+enable `declarations`. Without a report, the mode is `null`. Duplicate,
+missing and additional IDs fail the check.
 
 The runs passed 19 Gate, 25 Files, 251 Echo, 49 Crypto and 125 TLS
 rejection checks. Separate proof modules repeat some context checks.
 
-[The value proofs](windows_values.py) cover six Gate statements and
+[The value proofs](claims/src/main.mkt) cover six Gate statements and
 159 Echo statements, including 40 Echo package examples. For each
 of the 20 distinct literal inputs, the proof checks the option result
 against the declared digit, length and decimal conditions. The buffer
@@ -490,11 +524,11 @@ Use the checked package directory and regenerated statement directory
 from the direct Windows proofs.
 
 ```sh
-python3 -B "$audit/echo_model.py" --work /tmp/s1-echo-model \
+sh "$audit/host_call_audit.sh" echo-model --work /tmp/s1-echo-model \
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED" --checked /tmp/s1-countdown
 ```
 
-The [driver](echo_model.py) binds the canonical Core, definitions,
+The [driver](host_call_audit.sh) binds the canonical Core, definitions,
 prelude and all 233 statements to the reviewed Echo archive. It
 replays the emitted definitions and the proof modules, then runs
 the decision procedure on the actual bytes. The kernel checks the
@@ -535,12 +569,12 @@ from the count or from agreement of the printed statements.
 ## Discharging the parser obligations
 
 ```sh
-python3 -B "$audit/echo_rows.py" --work /tmp/s1-echo-rows \
+sh "$audit/host_call_audit.sh" echo-rows --work /tmp/s1-echo-rows \
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED" --checked /tmp/s1-countdown
-python3 -B "$audit/echo_rows_tests.py"
+sh formal/native/s1_echo_rows/test.sh
 ```
 
-The [driver](echo_rows.py) takes the 40 original parser propositions
+The [driver](../../../native/s1_echo_rows/) takes the 40 original parser propositions
 from the checked 233-statement packet and builds their direct proofs.
 [Candidate syntax](EchoRowSyntax.lean) comes from the parser in slot
 17. Lean checks each implication on the actual carriers, including
@@ -583,7 +617,7 @@ relates validity of the three questions to the actual three-step
 shape from false questions.
 
 ```sh
-python3 -B formal/lean/audit/S1/stats_constructor.py --work /tmp/s1-constructors \
+sh formal/lean/audit/S1/service.sh stats_constructor --work /tmp/s1-constructors \
   --inputs /tmp/s1-releases/inputs --archive /tmp/s1-archive/inputs \
   --checked /tmp/s1-package --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
@@ -599,7 +633,7 @@ unchanged. Applications through arbitrary calls still require a proof.
 
 ### Constructor and ordinary proof rows in one package
 
-Run `python3 -B formal/lean/audit/S1/stats_composed.py --work /tmp/s1-composed --checked /tmp/s1-package`
+Run `sh formal/lean/audit/S1/service.sh stats_composed --work /tmp/s1-composed --checked /tmp/s1-package`
 after the trusted data package audit. The [mixed checker](StatsConstructorPackage.lean)
 accepts either the ordinary proof list or the exact ordered constructor
 labels for each function. Ordinary rows use the existing replay and
@@ -618,14 +652,51 @@ It assumes successful decoding for its byte-level example. Fourteen altered
 labels, claims and rows were refused. The existing ordinary rule still
 refuses the separate example of a caller directly using a refined return.
 
+## Shared service replay driver
+
+The [Makoto replay planner](service/src/main.mkt) follows the Lean imports
+from each [audit root](service/plans.json), checks the reviewed Windows
+release against Core and the ordered Ukehi goals, and generates the
+theorem audit. The [shell host](service.sh) extracts each unique Ofuda,
+checks parent source bytes, links trusted parent objects and runs Lean
+and `leanchecker` in dependency order. It uses `unzip`, `shasum`, `jq`
+and the Lean version in `formal/lean/lean-toolchain`. The worker audit
+also builds [the Rust observer](production.rs) with Cargo offline.
+
+For the Gate and constructor audits, the [corpus runner](service/corpus.sh)
+checks the library export table and release patch digests. The Makoto
+planner compares the archive pins, Core, body inventory, ordered questions
+and verdicts. It records an empty question list separately from a refusal.
+The consumer audit reads the saved constructor inventory in its original
+order and checks the five changed Echo programs against the same observer.
+
+With current `kamotsu` and `makotoc` on the tool path, the host builds
+the planner in a temporary directory. To share one build across the
+following commands, run
+
+```sh
+audit=formal/lean/audit/S1
+planner="$(mktemp -d)"
+sh "$audit/service/build.sh" "$planner"
+export S1_SERVICE_DRIVER="$planner/target/debug/s1_service"
+sh "$audit/service/check.sh"
+```
+
+The last command compares all 19 source closures and generated theorem
+audits against earlier independent hashes. It checks generated worker
+edits and sample manifests, then exercises synthetic identity, prefix
+and question comparisons as well as missing-parent refusals. Replaying the
+published services still requires the reviewed archives and the matching
+trusted proof directories described below.
+
 ## Echo mutex callback
 
 ```sh
-python3 -B formal/lean/audit/S1/echo_lock.py --work /tmp/s1-echo-lock \
+sh formal/lean/audit/S1/service.sh echo_lock --work /tmp/s1-echo-lock \
   --inputs /tmp/s1-releases/inputs --checked /tmp/s1-package --reviewed "$REVIEWED"
 ```
 
-The [driver](echo_lock.py) compares Echo Core with the reviewed Ofuda
+The [driver](service.sh) compares Echo Core with the reviewed Ofuda
 and checks the ordered release inventory. [EchoLock](EchoLock.lean)
 locates site 47 and captures the two counters from slots 16 and 17.
 An external mapping associates the shared handle in slot 1 with a mutex.
@@ -665,7 +736,7 @@ mutable loan. This read rule accepts no complete released consumer.
 ## Echo exclusive counter updates
 
 ```sh
-python3 -B formal/lean/audit/S1/echo_record.py --work /tmp/s1-echo-record \
+sh formal/lean/audit/S1/service.sh echo_record --work /tmp/s1-echo-record \
   --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
   --lock /tmp/s1-echo-lock/proof --consumer /tmp/s1-consumer/proof
 ```
@@ -706,7 +777,7 @@ reachability, or the full rules v2 generator.
 
 ## Echo callback execution and unlock
 
-The same `echo_record.py` command also checks the closure at index 13,
+The same `service.sh echo_record` command also checks the closure at index 13,
 the helper at index 16 and the lock at site 47. The expanded run
 audited 451 theorem declarations. It used 256 additional executions
 at depth two with 26 steps and 26 units of driver fuel, including
@@ -735,7 +806,7 @@ captures. Reachability from service startup and fairness remain open.
 ## Returning from a host call tree
 
 ```sh
-python3 -B formal/lean/audit/S1/host_parent.py --checked /tmp/s1-package \
+sh formal/lean/audit/S1/service.sh host_parent --checked /tmp/s1-package \
   --host /tmp/s1-host-machine/proof --work /tmp/s1-parent
 ```
 
@@ -758,13 +829,13 @@ declarations in six modules.
 ## Gate from the released entry
 
 ```sh
-python3 -B formal/lean/audit/S1/gate_entry.py --work /tmp/s1-gate-entry \
+sh formal/lean/audit/S1/service.sh gate_entry --work /tmp/s1-gate-entry \
   --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
   --checked /tmp/s1-package --host /tmp/s1-host-machine/proof \
   --parent /tmp/s1-parent/proof
 ```
 
-The [driver](gate_entry.py) checks the reviewed Ofuda and ordered
+The [driver](service.sh) checks the reviewed Ofuda and ordered
 obligation inventory against the Core it gives to Lean.
 [GateEntryShape](GateEntryShape.lean) recognizes the declared entry
 at index 6, both console builtins, the call to draw and the conditional
@@ -823,11 +894,11 @@ when either budget was reduced by one.
 ## Combining Gate execution and contract examples
 
 ```sh
-python3 -B formal/lean/audit/S1/gate_bundle.py --work /tmp/s1-gate-bundle \
+sh formal/lean/audit/S1/service.sh gate_bundle --work /tmp/s1-gate-bundle \
   --entry /tmp/s1-gate-entry/proof --checked /tmp/s1-package \
   --inputs /tmp/s1-releases/inputs --archive /tmp/s1-archive/inputs \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
-python3 -B formal/lean/audit/S1/gate_bundle_tests.py
+sh formal/lean/audit/S1/service/check.sh
 ```
 
 [GateBundle](GateBundle.lean) binds the entry and draw results to
@@ -857,7 +928,7 @@ a general host rule in the ordinary package generator.
 ## Mixed host verification conditions
 
 ```sh
-python3 -B formal/lean/audit/S1/host_conditions.py --work /tmp/s1-conditions \
+sh formal/lean/audit/S1/service.sh host_conditions --work /tmp/s1-conditions \
   --entry /tmp/s1-gate-entry/proof --host /tmp/s1-host-machine/proof \
   --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
@@ -896,7 +967,7 @@ ordinary finite Ukehi questions for general host code remains open.
 ## Echo shared handles and worker launch
 
 ```sh
-python3 -B formal/lean/audit/S1/echo_shared.py --work /tmp/s1-echo-shared \
+sh formal/lean/audit/S1/service.sh echo_shared --work /tmp/s1-echo-shared \
   --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
   --lock /tmp/s1-echo-lock/proof --checked /tmp/s1-package
 ```
@@ -954,7 +1025,7 @@ remain open.
 ## Echo value moves and frame preservation
 
 ```sh
-python3 -B formal/lean/audit/S1/echo_frames.py --work /tmp/s1-echo-frames \
+sh formal/lean/audit/S1/service.sh echo_frames --work /tmp/s1-echo-frames \
   --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
   --shared /tmp/s1-echo-loop/proof --host /tmp/s1-host-machine/proof
 ```
@@ -991,8 +1062,13 @@ and reclamation of the final reference remain open.
 
 ## Finite tables in the mixed interpreter
 
+Use the [service planner](#shared-service-replay-driver). The planner
+checks the same toolchain build across 15 releases, compares Escape and
+Octet with the Lean literals, and lays out the Transfer receipt rows
+in declaration order for [the mixed probe](HostFiniteProbe.lean).
+
 ```sh
-python3 -B formal/lean/audit/S1/host_finite.py --work /tmp/s1-host-finite \
+sh formal/lean/audit/S1/service.sh host_finite --work /tmp/s1-host-finite \
   --conditions /tmp/s1-conditions/proof --heap /tmp/s1-heap-conditions/proof \
   --checked /tmp/s1-package --inputs /tmp/s1-releases/inputs \
   --reviewed "$REVIEWED" --provider "$PROVIDER" \
@@ -1041,7 +1117,7 @@ correctness nor coverage of additional host or allocator calls.
 ## Echo atomic operations and shutdown
 
 ```sh
-python3 -B formal/lean/audit/S1/echo_atomic.py --work /tmp/s1-echo-atomic \
+sh formal/lean/audit/S1/service.sh echo_atomic --work /tmp/s1-echo-atomic \
   --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
   --shared /tmp/s1-echo-loop/proof
 ```
@@ -1106,7 +1182,7 @@ After the [bundle](#combining-gate-execution-and-contract-examples)
 and [finite replay](#finite-tables-in-the-mixed-interpreter), run
 
 ```sh
-python3 -B "$audit/gate_depth.py" --work /tmp/s1-gate-depth \
+sh "$audit/service.sh" gate_depth --work /tmp/s1-gate-depth \
   --bundle /tmp/s1-gate-bundle/proof --finite /tmp/s1-host-finite/proof \
   --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED"
 ```
@@ -1146,7 +1222,7 @@ After the [depth replay](#gate-at-arbitrary-depth) and
 [atomic replay](#echo-atomic-operations-and-shutdown), run
 
 ```sh
-python3 -B "$audit/host_tasks.py" --work /tmp/s1-host-tasks \
+sh "$audit/service.sh" host_tasks --work /tmp/s1-host-tasks \
   --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
   --depth /tmp/s1-gate-depth/proof --atomic /tmp/s1-echo-atomic/proof
 ```
@@ -1210,7 +1286,7 @@ about Windows or the host.
 ## Echo completion under scheduling
 
 ```sh
-python3 -B formal/lean/audit/S1/echo_pending.py --work /tmp/s1-echo-pending \
+sh formal/lean/audit/S1/service.sh echo_pending --work /tmp/s1-echo-pending \
   --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
   --atomic /tmp/s1-echo-atomic/proof
 ```
@@ -1254,7 +1330,7 @@ instructions or declarations and a trailing byte.
 ## Echo wait loop and cooperative wakeups
 
 ```sh
-python3 -B formal/lean/audit/S1/echo_wake.py --work /tmp/s1-echo-wake \
+sh formal/lean/audit/S1/host_call_audit.sh echo-wake --work /tmp/s1-echo-wake \
   --inputs /tmp/s1-releases/inputs --reviewed "$REVIEWED" \
   --pending /tmp/s1-echo-pending/proof
 ```
@@ -1303,14 +1379,14 @@ old caches after changes to the term or binder types.
 
 ```sh
 audit=formal/lean/audit/S1
-python3 -B "$audit/real_goals.py" --work /tmp/s1-window-questions \
+sh "$audit/real_goals.sh" --work /tmp/s1-window-questions \
   --cores /tmp/s1-releases/inputs --suite windows-release \
   --host-questions --print-controls --declarations --require-all \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 LEAN_PATH=/tmp/s1-window-questions/lean lean -s131072 -M6800 \
   -DwarningAsError=true --run "$audit/HostQuestionProbe.lean" \
   /tmp/s1-releases/inputs/gate.json /tmp/s1-releases/inputs/files.json /tmp/s1-releases/inputs/echo.json /tmp/s1-releases/inputs/crypto.json
-python3 -B "$audit/real_goals.py" --work /tmp/s1-window-archive \
+sh "$audit/real_goals.sh" --work /tmp/s1-window-archive \
   --cores /tmp/s1-archive/inputs --suite archive \
   --host-questions --print-controls --declarations --require-all
 ```
@@ -1538,15 +1614,15 @@ and 70 out-of-table references failed, including unreachable ones.
 
 ## Selected bodies in the original Core
 
-Use the full Windows `real_goals.py` comparison with `--host-questions`
+Use the full Windows `real_goals.sh` comparison with `--host-questions`
 and `--declarations`. Keep the Core, Ukehi transcript and Lean observation
-side by side. Use a trusted `data_package.py` build from the same sources.
+side by side. Use a trusted `data_package.sh` build from the same sources.
 
 ```sh
-python3 -B "$audit/data_subset.py" --work /tmp/s1-subsets \
+sh "$audit/host_call_audit.sh" subset --work /tmp/s1-subsets \
   --checked /tmp/s1-countdown --inputs /tmp/s1-task/inputs \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
-python3 -B "$audit/data_subset_tests.py"
+sh formal/native/s1_goals/test.sh
 ```
 
 [The selection check](DataSubsetCheck.lean) keeps the chosen functions
@@ -1571,7 +1647,7 @@ It checks the complete syntax of individual rows. Enumeration comes from
 the original generator. The executable evaluates the acceptance test on
 the release bytes outside the kernel.
 
-[The driver](data_subset.py) checks each reviewed archive against the
+[The driver](../../../native/s1_goals/src/subset.mkt) checks each reviewed archive against the
 transcripts and saves the selected slots and ordered obligation IDs in
 `subsets.json`. Shrinking the selection is an untrusted search. Reinstating
 any one omitted body fails, which does not establish maximality. The empty
@@ -1604,7 +1680,7 @@ for Gate, Files and TLS.
 Use the selection build above and the same fifteen Windows inputs.
 
 ```sh
-python3 -B "$audit/call_obligations.py" --work /tmp/s1-call-obligations \
+sh "$audit/host_call_audit.sh" call-obligations --work /tmp/s1-call-obligations \
   --checked /tmp/s1-subsets --inputs /tmp/s1-task/inputs \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 python3 -B "$audit/validator_bridge.py" --checked /tmp/s1-call-obligations \
@@ -1709,13 +1785,13 @@ side conditions on types, index values, ownership and initialization.
 
 ## Static preparation of Windows host calls
 
-Use a trusted Windows `real_goals.py` comparison with `--host-questions`
-and `--declarations` from the same sources. The [driver](host_static.py)
+Use a trusted Windows `real_goals.sh` comparison with `--host-questions`
+and `--declarations` from the same sources. The [driver](host_call_audit.sh)
 checks the five reviewed archives, reruns the transcript comparisons,
 and checks each imported source before reusing its compiled dependency.
 
 ```sh
-python3 -B "$audit/host_static.py" --work /tmp/s1-host-static \
+sh "$audit/host_call_audit.sh" host-static --work /tmp/s1-host-static \
   --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
 
@@ -1885,7 +1961,7 @@ callee and nine to declarations or clauses.
 ## Echo worker handles
 
 After the Windows comparison with host questions, run
-`python3 -B "$audit/echo_transfer.py" --jobs 4 --work /tmp/s1-workers --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+`sh "$audit/host_call_audit.sh" echo-transfer --jobs 4 --work /tmp/s1-workers --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
 The replay rechecks the Core bytes, the ordered questions and their
 identities in the reviewed release after running the probes.
 
@@ -1972,7 +2048,7 @@ correctness remain separate proof obligations.
 ## Six Echo functions in one program
 
 Repeat the Echo row audit with the reviewed Echo archive, its complete
-claims and a clean proof directory. The [driver](echo_rows.py) checks
+claims and a clean proof directory. The [driver](../../../native/s1_echo_rows/) checks
 233 release statements, regenerates candidate syntax and calls the
 [combined checker](EchoSelection.lean). Passing this byte check implies
 a unique program, a model of its definitions, validity of all 115
@@ -1995,7 +2071,7 @@ The shift caller instantiates a quantified read at each retained index
 and uses the returned slice length and copy facts for array bounds.
 The second shift uses the first assertion as a hypothesis.
 
-[The joint probe](EchoSelectionProbe.lean) rejects an unclosed call,
+[The joint probe](EchoSubsetProbe.lean) rejects an unclosed call,
 two changed offsets with the same question count, nine false claims
 and 27 missing premises. Separate probes exercise [the frame delimiter](EchoFrameProbe.lean),
 [shift offsets](EchoShiftProbe.lean), [port boundaries](EchoPortAssertionsProbe.lean)
@@ -2173,7 +2249,7 @@ early defaults, one-short steps, fuel, depth and invalid host replies.
 
 ## Total execution of the Echo readers
 
-[The reader audit](host_ports.py) checks the same Echo Core from the
+[The reader audit](host_call_audit.sh) checks the same Echo Core from the
 Windows statement and host audits. It rebuilds the released definitions
 and all 40 parser row proofs against the same data semantics as the
 host caller. [One byte check](HostPortRows.lean) establishes the two
@@ -2238,7 +2314,7 @@ other tasks remain separate.
 
 ## Total execution of the Files entry
 
-[The Files audit](host_files.py) reads the Core checked against the
+[The Files audit](host_call_audit.sh) reads the Core checked against the
 release and matches all eight questions from `files` and the single
 comparison in `expected`. [The row proof](HostFilesRules.lean) uses
 the actual status, byte window and preserved values. A changed read
@@ -2265,7 +2341,7 @@ file. Entry 7 and its console effects remain separate.
 ### Total execution of the TLS credential reader
 
 After the Windows host comparison and sender audit run
-`python3 -B "$audit/host_tls.py" --jobs 4 --work /tmp/s1-host-tls --static /tmp/s1-host-send --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+`sh "$audit/host_call_audit.sh" tls --jobs 4 --work /tmp/s1-host-tls --static /tmp/s1-host-send --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
 
 [The byte theorem](HostCredentialRun.lean) decodes the reviewed program
 and verifies the declaration, contract and budget of `credential`.
@@ -2296,9 +2372,9 @@ upgrade handshake, server loop and TLS entry point open.
 After the Windows host question comparison run
 
 ```sh
-python3 -B "$audit/host_static.py" --jobs 4 --work /tmp/s1-files-static \
+sh "$audit/host_call_audit.sh" host-static --jobs 4 --work /tmp/s1-files-static \
   --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"
-python3 -B "$audit/host_files.py" --jobs 4 --work /tmp/s1-files-all \
+sh "$audit/host_call_audit.sh" files --jobs 4 --work /tmp/s1-files-all \
   --static /tmp/s1-files-static --questions /tmp/s1-task \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
@@ -2344,7 +2420,7 @@ does not exercise the physical Windows file system.
 ## Two exclusive calls in Windows Crypto sign
 
 After the Windows comparison and static replay, run
-`python3 -B "$audit/host_sign.py" --jobs 4 --work /tmp/s1-host-sign --static /tmp/s1-files-static --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
+`sh "$audit/host_call_audit.sh" sign --jobs 4 --work /tmp/s1-host-sign --static /tmp/s1-files-static --questions /tmp/s1-task --reviewed "$REVIEWED" --provider "$PROVIDER"`.
 
 [The program check](HostSignRun.lean) proves the source contract and
 the precise alternatives 0 or 3 for `sign`. This is a U8 result under
@@ -2514,7 +2590,7 @@ including before and after refinements. A negative example still needs
 valid arguments and preconditions. Its proposed outcome must fail the
 conjunction of the postconditions.
 
-The [driver](echo_program.py) binds all original statement identities,
+The [driver](host_call_audit.sh) binds all original statement identities,
 checks the ordered transcript, rebuilds the generated proof tables and
 checks the shared imports of earlier replays. The theorem concerns
 the questions produced by the independent generator. It also retains
@@ -2945,7 +3021,7 @@ The correspondence of every possible host path remains open.
 
 ### Echo first accept and worker dispatch
 
-[The replay driver](echo_dispatch.py) checks the same reviewed Echo Core
+[The replay driver](../../../native/s1_host/scheduler.sh) checks the same reviewed Echo Core
 and its ordered source claims. With both wrappers granted, the parent
 runs ten setup transitions and sixteen more through its first successful
 accept. The admitted host replies give capacity zero, no wake target
@@ -3173,7 +3249,7 @@ cursor or reaches shift or lock. [The callback proof](HostCellPostCountTrace.lea
 computes the remaining depth and steps at the lock and recovers the
 absolute unlock tick. The 64-tick examples expire earlier.
 
-[The worker clock audit](echo_worker_clock.py) proves a lower bound
+[The worker clock audit](../../../native/s1_host/scheduler.sh) proves a lower bound
 for the reviewed first line, checks the shift and guard, and replays
 [worker turns](HostCellContinuousSteps.lean) on a chosen allowance.
 Each accepted trace uses actual scheduler actions, preserves the
@@ -3203,6 +3279,9 @@ checks a unary `u32` function with a Boolean result. It proves a true
 return or a resource limit for every input, with a sufficient budget
 for the return. [The probe](DataErasedRuntimeProbe.lean) also tests
 75 inputs to `digit_count`, whose general validity remains open.
+[The interleaved proof](DataErasedMatchCalls.lean) carries the same
+execution through arbitrary outer-block proof sites while keeping
+the original callee bodies and failure locations.
 
 [The entry theorem](HostCellJoinedProgram.lean) connects that
 scheduler to the real ordinary entry at slot 10. It uses the
@@ -3212,6 +3291,9 @@ refusal or stuck intermediate state on every path and checks every
 return against the entry's postconditions. [The release](HostCellJoinedRelease.lean)
 retains the separate failure of the ordinary package predicate.
 The entry theorem still fixes the parent tape, clock and depth.
+[The timed proof](HostCellJoinedSchedule.lean) fixes the switch at
+32 transitions, bounds every path by 45 and checks the resources
+released on both allocation failures.
 [The probe](HostCellJoinedProbe.lean) replays the switch on each
 allocation combination and rejects changed entry points, signatures,
 parser code and clock readings.
@@ -3228,7 +3310,7 @@ stock. A safety check that permits exhaustion cannot by itself
 establish a sufficient bound.
 
 [Entry safety](HostEntrySafety.lean) requires a nonempty closed
-set of bodies. [The driver](entry_safety.py) checks 42 ordinary and
+set of bodies. [The driver](../../../native/s1_host/subset.sh) checks 42 ordinary and
 29 host entries on the reviewed Windows inputs. A whole-program
 claim requires every body. The accepted Echo selection omits slots
 7, 10 and 14. This result allows named faults and limits.
@@ -3237,19 +3319,19 @@ claim requires every body. The accepted Echo selection omits slots
 between the ordinary package contracts and a three-statement
 wrapper. [The execution proof](HostHeapSharedDrive.lean) covers
 both allocation replies, the optional drop and unit return.
-[The driver](host_heap_shared.py) checks the source fixture with
+[The driver](../../../native/s1_host/heap.sh) checks the source fixture with
 a compiler from the same checkout. It requires empty postconditions
 on the wrapper. Both routes quantify over all initial allocation
 positions and prohibit calls from one route into the other.
 
-[The alias driver](host_heap_alias.py) adds one private allocation
+[The alias driver](../../../native/s1_host/heap.sh) adds one private allocation
 and a checked optional match. [The execution theorem](HostHeapAliasDrive.lean)
 tracks the live slots through clones, moves and drops in the success
 arm. [The history check](HostHeapAliasContract.lean) binds each
 published clone record to the source and destination slots. The
 alias route requires all handles to be released before returning.
 
-[Direct calls](host_heap_handoff.py) let the suspended caller
+[Direct calls](../../../native/s1_host/heap.sh) let the suspended caller
 retain aliases. A recipient can clone, move and release the
 transferred handle. [The entry proof](HostHeapHandoffEntry.lean)
 tracks both allocation answers and conserves the owner inventory
@@ -3258,7 +3340,7 @@ through each return. The probe includes three transfers in a row.
 [The package proof](HostHeapDelegatedPackage.lean) requires its
 own entry proof for every public, main and test body. A private
 recipient can be covered through an exposed wrapper's checked
-transfer. [The replay](host_heap_delegated.py) tests changes that
+transfer. [The replay](../../../native/s1_host/heap.sh) tests changes that
 would leave a recipient without a qualifying call.
 
 [The nested package check](HostHeapAcrossPackage.lean) applies the
@@ -3394,7 +3476,7 @@ obligations and the source contracts. Its scheduling theorem uses the
 independent pair driver above, including the sufficient resources
 result for terminating functions.
 
-[The replay](windows_contracts.py) binds each input to the reviewed
+[The replay](host_call_audit.sh) binds each input to the reviewed
 x64 Windows transcript and Core from one compiler build. It requires
 the names of accepted and refused programs to match its inventory.
 It can reuse the service imports of an earlier trusted run via
@@ -3436,5 +3518,5 @@ from the regenerated body table.
 loop and callers as well as the declarations. [Ledger](HostLedgerProof.lean)
 checks its transfer and sum laws and the claims at the call sites.
 The driver checks the original body count for every accepted table.
-[The staging tests](windows_contracts_tests.py) exercise receipt
+[The staging tests](../../../native/s1_contracts/test.sh) exercise receipt
 ownership, ordering, file identity and mixed-build refusals.

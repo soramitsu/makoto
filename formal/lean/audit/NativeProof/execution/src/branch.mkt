@@ -1,0 +1,112 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json::is_value;
+use std::json_pointer::resolve;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn slot(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let i = unsigned(&d,pos)?;
+    if i > 1 { return None; }
+    digits(i)
+}
+
+fn expression(d: &[u8], pos: usize, fuel: usize) -> Option<Vec<u8>> uses alloc decreases fuel {
+    if fuel == 0 || !is_value(&d,field(&d,pos,b"ty"),b"\"MathInt\"") { return None; }
+    let kind = field(&d,pos,b"kind");
+    if count(&d,kind)? != 1 { return None; }
+    let literal = field(&d,kind,b"Int");
+    if literal < d.len() {
+        let n = string(&d,literal)?;
+        if !std::decimal::is_canonical_integer(&n) { return None; }
+        return render_one(b"(.lit (@0@))",&n);
+    }
+    let lift = field(&d,kind,b"Lift");
+    if lift < d.len() {
+        if !is_value(&d,field(&d,lift,b"ty"),b"{\"Int\":\"I32\"}") { return None; }
+        let i = slot(&d,resolve(&d,lift,b"/kind/Local")?)?;
+        return render_one(b"(.lift @0@)",&i);
+    }
+    let pair = field(&d,kind,b"Binary");
+    if count(&d,pair)? != 3 { return None; }
+    let op = string(&d,item(&d,pair,0))?;
+    if !equal(&op,b"Add") && !equal(&op,b"Sub") && !equal(&op,b"Mul") { return None; }
+    let name = std::bytes::ascii_lowercase(&op)?;
+    let left = expression(&d,item(&d,pair,1),fuel-1)?;
+    let right = expression(&d,item(&d,pair,2),fuel-1)?;
+    render_three(b"(.binary .@0@ @1@ @2@)",&name,&left,&right)
+}
+
+fn assertion(d: &[u8], stmt: usize, id: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let actual = projection::site(&d,stmt,b"compare",b"assert")?;
+    if !equal(&actual,&id) { return None; }
+    let entry = resolve(&d,stmt,b"/kind/Ghost/Assert")?;
+    let predicate = field(&d,entry,b"prop");
+    if !is_value(&d,field(&d,entry,b"hint"),b"\"Auto\"")
+        || !is_value(&d,field(&d,predicate,b"ty"),b"\"Bool\"") { return None; }
+    let pair = resolve(&d,predicate,b"/kind/Binary")?;
+    if count(&d,pair)? != 3 || !is_value(&d,item(&d,pair,0),b"\"Ge\"") { return None; }
+    let a = expression(&d,item(&d,pair,1),d.len())?;
+    let b = expression(&d,item(&d,pair,2),d.len())?;
+    render_two(b"\xe2\x9f\xa8@0@,@1@\xe2\x9f\xa9",&a,&b)
+}
+
+fn binder(t: &[u8], binders: usize, i: usize, ty: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pair = item(&t,binders,i);
+    if count(&t,pair)? != 2 { return None; }
+    let actual = string(&t,item(&t,pair,1))?;
+    if !equal(&actual,&ty) { return None; }
+    digits(unsigned(&t,item(&t,pair,0))?)
+}
+
+pub fn module(d: &[u8], trace: &[u8], id: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    let actual = string(&trace,field(&trace,0,b"id"))?;
+    if !equal(&actual,&id) { return None; }
+    let binders = resolve(&trace,0,b"/mixedSource/binders")?;
+    if count(&trace,binders)? != 3 { return None; }
+    let body = projection::body(&d,false)?;
+    let assign = resolve(&d,body,b"/0/kind/Let")?;
+    let test = resolve(&d,assign,b"/rv/Binary")?;
+    let branch = resolve(&d,body,b"/1/kind/If")?;
+    if unsigned(&d,field(&d,assign,b"dst"))? != 2 || !is_value(&d,field(&d,test,b"op"),b"\"Ge\"")
+        || !is_value(&d,field(&d,branch,b"cond"),b"{\"Copy\":2}") { return None; }
+    let left = slot(&d,resolve(&d,test,b"/lhs/Copy")?)?;
+    let right = slot(&d,resolve(&d,test,b"/rhs/Copy")?)?;
+    let yes = field(&d,branch,b"then_block");
+    let no = field(&d,branch,b"else_block");
+    let taken = count(&d,yes)? == 1;
+    let block = if taken { yes } else { no };
+    if (taken && count(&d,no)? != 0) || (!taken && (count(&d,yes)? != 0 || count(&d,no)? != 1)) { return None; }
+    let code = assertion(&d,item(&d,block,0),&id)?;
+    let arm = if taken { copy(b"true")? } else { copy(b"false")? };
+    let keys = [copy(b"X")?,copy(b"Y")?,copy(b"SSA")?,copy(b"ASSERTION")?,copy(b"LEFT")?,copy(b"RIGHT")?,copy(b"ARM")?];
+    let values = [binder(&trace,binders,0,b"Int")?,binder(&trace,binders,1,b"Int")?,
+        binder(&trace,binders,2,b"Bool")?,code,left,right,arm];
+    let source = std::template::render_named(&template,&keys,&values)?;
+    if source.len() == 0 { return None; }
+    Some(source)
+}
+
+pub fn mutate(d: &[u8], change: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let body = projection::body(&d,false)?;
+    if equal(&change,b"BranchOperands") {
+        let test = resolve(&d,body,b"/0/kind/Let/rv/Binary")?;
+        return std::json_edit::swap_values(&d,field(&d,test,b"lhs"),field(&d,test,b"rhs"));
+    }
+    let branch = resolve(&d,body,b"/1/kind/If")?;
+    if equal(&change,b"BranchArm") {
+        return std::json_edit::swap_values(&d,field(&d,branch,b"then_block"),field(&d,branch,b"else_block"));
+    }
+    if !equal(&change,b"BranchConstant") { return None; }
+    let k = resolve(&d,branch,b"/then_block/0/kind/Ghost/Assert/prop/kind/Binary/1/kind/Binary/2/kind/Int")?;
+    if !is_value(&d,k,b"\"1\"") { return None; }
+    std::json_edit::replace_value(&d,k,b"\"-1\"")
+}

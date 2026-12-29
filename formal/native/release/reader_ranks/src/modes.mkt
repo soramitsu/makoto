@@ -1,0 +1,220 @@
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+
+fn addresses(d: &[u8], key: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,&key))?;
+    let mut values: Vec<u64> = vec_new();
+    let mut previous = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let value = unsigned(&d,rows[i])?;
+        if (i > 0 && value <= previous) || value%4 != 0 { return None; }
+        let room = vec_try_reserve(&mut values,1);
+        if !room { return None; }
+        vec_push(&mut values,value);
+        previous = value;
+    }
+    Some(values)
+}
+
+pub fn member(values: &[u64], pc: u64) -> bool {
+    for i in 0usize..values.len() {
+        if i >= values.len() || values[i] > pc { return false; }
+        if values[i] == pc { return true; }
+    }
+    false
+}
+
+pub fn environment(d: &[u8]) -> Option<Environment> {
+    if d.len() == 0 { return None; }
+    Some(Environment {starts:addresses(&d,b"starts")?,imports:addresses(&d,b"imports")?,
+                      stops:addresses(&d,b"stops")?,probes:addresses(&d,b"probes")?})
+}
+
+fn index(start: u64, count: usize, pc: u64) -> usize {
+    if pc < start || (pc-start)/4 >= count as u64 { return count; }
+    ((pc-start)/4) as usize
+}
+
+// Decode local successors. A returning external call falls through, an
+// imported stop has no successor, and a tail call exits the current body.
+fn edges(env: &Environment, start: u64, count: usize, i: usize, w: u64) -> Option<[usize;2]> {
+    if start > 0xffffffff || i >= count || count > 16777216 { return None; }
+    let pc = start+4*(i as u64);
+    if w == 0xd65f03c0 { return Some([count,count]); }
+    if member(&env.probes,pc) {
+        if w != 0xd63f0200 { return None; }
+        return Some([i+1,count]);
+    }
+    if (w & 0x7c000000) == 0x14000000 {
+        let target = relative(pc,w & 0x3ffffff,26,2)?;
+        if w >> 31 == 0 { return Some([index(start,count,target),count]); }
+        if member(&env.imports,target) {
+            if member(&env.stops,target) { return Some([count,count]); }
+        } else if !member(&env.starts,target) { return None; }
+        return Some([i+1,count]);
+    }
+    let op = w & 0x7e000000;
+    if op == 0x36000000 {
+        let target = relative(pc,(w >> 5) & 0x3fff,14,2)?;
+        return Some([i+1,index(start,count,target)]);
+    }
+    if op == 0x34000000 || (w & 0xff000010) == 0x54000000 {
+        let target = relative(pc,(w >> 5) & 0x7ffff,19,2)?;
+        return Some([i+1,index(start,count,target)]);
+    }
+    Some([i+1,count])
+}
+
+// Bit r denotes a requirement on the value of register r. A canonical
+// producer discharges the demand. A move redirects it to its input.
+pub fn demand(word: u64, reg: u64) -> Option<u64> {
+    if reg >= 32 { return None; }
+    let dest = word%32;
+    let source = (word >> 16)%32;
+    let op = word & 0xffc00000;
+    let arith = word & 0xffe0fc00;
+    if (word & 0xffe00fe0) == 0x1a8007e0 && source == 31 {
+        if dest == reg { return Some(0); }
+    } else if (word & 0xffe00000) == 0x52800000 {
+        if dest == reg {
+            if (word >> 5)%65536 >= 2 { return None; }
+            return Some(0);
+        }
+    } else if (word & 0xffe0ffe0) == 0xaa0003e0 {
+        if dest == reg { return Some(1u64 <<% (source as u32)); }
+    } else if word >> 26 == 37 {
+        if reg < 19 || reg > 29 { return None; }
+    } else if op == 0xa9400000 {
+        if reg == dest || reg == (word >> 10)%32 { return None; }
+    } else if op == 0x91000000 || op == 0xd1000000 || op == 0x39400000 ||
+              arith == 0x8b000000 || arith == 0xcb000000 || arith == 0xeb000000 {
+        if reg == dest { return None; }
+    } else if op != 0xa9000000 && (word & 0xff000010) != 0x54000000 && (word & 0x7e000000) != 0x34000000 {
+        return None;
+    }
+    Some(1u64 <<% (reg as u32))
+}
+
+// Compute the least backward closure, seeded at W3 on each prefix call.
+// A changing pass adds at least one of the 32 possible facts per word.
+fn required(env: &Environment, start: u64, code: &[u8], sites: &[u64]) -> Option<Vec<u64>> uses alloc {
+    let count = code.len()/4;
+    if count == 0 || count > 16777216 || start > 0xffffffff { return None; }
+    let mut links: Vec<[usize;2]> = vec_new();
+    let mut facts: Vec<u64> = vec_new();
+    for i in 0usize..count {
+        if i >= 16777216 { return None; }
+        let successors = edges(&env,start,count,i,load32(&code,4*i) as u64)?;
+        let room = vec_try_reserve(&mut links,1);
+        let space = vec_try_reserve(&mut facts,1);
+        if !room || !space { return None; }
+        vec_push(&mut links,successors);
+        let initial = if member(&sites,start+4*(i as u64)) { 8u64 } else { 0u64 };
+        vec_push(&mut facts,initial);
+    }
+    for pass in 0usize..(32*count+1) {
+        let mut changed = false;
+        for j in 0usize..count {
+            if j >= count { return None; }
+            let i = count-1-j;
+            if i >= links.len() || i >= facts.len() || i >= 16777216 { return None; }
+            let a = links[i][0];
+            let b = links[i][1];
+            let mut mask = 0u64;
+            if a < facts.len() { mask = mask | facts[a]; }
+            if b < facts.len() { mask = mask | facts[b]; }
+            if mask != 0 {
+                let w = load32(&code,4*i) as u64;
+                let initial = facts[i];
+                let mut desired = initial;
+                for reg in 0usize..32usize {
+                    if (mask & (1u64 <<% (reg as u32))) != 0 {
+                        desired = desired | demand(w,reg as u64)?;
+                    }
+                }
+                if desired != initial {
+                    if i >= facts.len() { return None; }
+                    changed = true;
+                    facts[i] = desired;
+                }
+            }
+        }
+        if !changed { return Some(facts); }
+    }
+    None
+}
+
+fn registers(out: &mut Writer, mask: u64) uses alloc {
+    put(&mut out,b"[");
+    let mut first = true;
+    for reg in 0usize..32usize {
+        if (mask & (1u64 <<% (reg as u32))) != 0 {
+            if !first { put(&mut out,b","); }
+            number(&mut out,reg as u64);
+            first = false;
+        }
+    }
+    put(&mut out,b"]");
+}
+
+pub fn body(env: &Environment, code: &[u8], start: u64, fid: u64, sites: &[u64],
+            name: &[u8], typed: bool) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len() > 67108864 || code.len()%4 != 0 || start > 0xffffffff { return None; }
+    let facts = required(&env,start,&code,&sites)?;
+    if facts.len() == 0 { return None; }
+    let incoming = facts[0];
+    if equal(&name,b"payload::get_span") {
+        if !typed || incoming != 8 { return None; }
+    } else if incoming != 0 { return None; }
+    let mut src = writer();
+    put(&mut src,b"private def needs");
+    number(&mut src,fid);
+    put(&mut src,b" : Nat → List Nat\n");
+    for i in 0usize..facts.len() {
+        if i >= facts.len() || i >= 16777216 { return None; }
+        if facts[i] != 0 {
+            put(&mut src,b"  | ");
+            number(&mut src,start+4*(i as u64));
+            put(&mut src,b" => ");
+            registers(&mut src,facts[i]);
+            put(&mut src,b"\n");
+        }
+    }
+    put(&mut src,b"  | _ => []\ndef body");
+    number(&mut src,fid);
+    put(&mut src,b" : Body := ⟨");
+    number(&mut src,start);
+    put(&mut src,b",");
+    number(&mut src,start+code.len() as u64);
+    put(&mut src,b",[");
+    for i in 0usize..(code.len()/4) {
+        if i >= 16777216 { return None; }
+        if i > 0 { put(&mut src,b","); }
+        put(&mut src,b"(");
+        number(&mut src,start+4*(i as u64));
+        put(&mut src,b",0x");
+        hexadecimal(&mut src,load32(&code,4*i) as u64,0);
+        put(&mut src,b")");
+    }
+    put(&mut src,b"],needs");
+    number(&mut src,fid);
+    put(&mut src,b",");
+    registers(&mut src,incoming);
+    put(&mut src,b"⟩\ntheorem checked");
+    number(&mut src,fid);
+    put(&mut src,b" : valid env body");
+    number(&mut src,fid);
+    put(&mut src,b" = true := by decide +kernel\n");
+    finish(src)
+}

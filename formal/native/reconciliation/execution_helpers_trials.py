@@ -2,7 +2,7 @@
 import re
 import struct
 
-import feature_trials as driver
+import terminal_boot as driver
 from execution_helpers_paths import ENUMS, check
 
 NAMES = ("DecodeRegShift","DecodeShift","DecodeRegExtend","FPDecodeRM","FPDecodeRounding")

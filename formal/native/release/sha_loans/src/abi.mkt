@@ -1,0 +1,88 @@
+use std::bytes::copy;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::json_value::unsigned;
+use std::template::render;
+
+fn locate(d: &[u8], rows: &[usize], kind: &[u8], name: &[u8]) -> Option<[usize;2]> {
+    let mut index = rows.len();
+    let mut pos = d.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let addr = field(&d,rows[i],&kind);
+        if is_value(&d,field(&d,addr,b"name"),&name) {
+            if index != rows.len() { return None; }
+            index = i;
+            pos = addr;
+        }
+    }
+    if index >= rows.len() { return None; }
+    Some([index,pos])
+}
+
+fn fields(d: &[u8], addr: usize, e: &[u8], key: &[u8]) -> Option<()> uses alloc {
+    let actual = array_offsets(&d,field(&d,addr,b"fields"))?;
+    let expected = array_offsets(&e,field(&e,0,&key))?;
+    if actual.len() != expected.len() { return None; }
+    for j in 0usize..actual.len() {
+        if j >= actual.len() || j >= expected.len() { return None; }
+        if !same_encoded(&d,field(&d,actual[j],b"ty"),&e,expected[j]) { return None; }
+    }
+    Some(())
+}
+
+fn signature(d: &[u8], f: usize, e: &[u8], row: usize) -> Option<()> uses alloc {
+    if !is_value(&d,field(&d,f,b"requires"),b"[]") || !is_value(&d,field(&d,f,b"effects"),b"[]")
+        || !same_encoded(&d,field(&d,f,b"ret"),&e,item(&e,row,2)) { return None; }
+    let params = array_offsets(&d,field(&d,f,b"params"))?;
+    let expected = array_offsets(&e,item(&e,row,1))?;
+    let locals = field(&d,f,b"locals");
+    if params.len() != expected.len() { return None; }
+    for i in 0usize..params.len() {
+        if i >= params.len() || i >= expected.len() { return None; }
+        let index = unsigned(&d,field(&d,params[i],b"local"))?;
+        let ty = field(&d,item(&d,locals,index as usize),b"ty");
+        if !same_encoded(&d,field(&d,params[i],b"mode"),&e,item(&e,expected[i],0))
+            || !same_encoded(&d,ty,&e,item(&e,expected[i],1)) { return None; }
+    }
+    Some(())
+}
+
+pub fn abi(d: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    let types = array_offsets(&d,field(&d,0,b"types"))?;
+    let tag = locate(&d,&types,b"Enum",b"{\"module\":\"sha512\",\"name\":\"Algorithm\"}")?;
+    let small = locate(&d,&types,b"Struct",b"{\"module\":\"sha2\",\"name\":\"Sha256\"}")?;
+    let big = locate(&d,&types,b"Struct",b"{\"module\":\"sha512\",\"name\":\"Hasher\"}")?;
+    let args = [digits(tag[0] as u64)?,digits(small[0] as u64)?,digits(big[0] as u64)?];
+    let shape = render(&template,&args)?;
+    let expected = compact(&shape)?;
+    if !same_encoded(&d,field(&d,tag[1],b"variants"),&expected,field(&expected,0,b"variants")) { return None; }
+    fields(&d,small[1],&expected,b"small")?;
+    fields(&d,big[1],&expected,b"wide")?;
+    let rows = array_offsets(&expected,field(&expected,0,b"functions"))?;
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    if rows.len() != 6 { return None; }
+    let mut found = [false;6];
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let f = fns[i];
+        let name = field(&d,f,b"name");
+        for j in 0usize..6 {
+            if j >= rows.len() { return None; }
+            if same_encoded(&d,name,&expected,item(&expected,rows[j],0)) {
+                if found[j] { return None; }
+                signature(&d,f,&expected,rows[j])?;
+                found[j] = true;
+            }
+        }
+    }
+    for j in 0usize..6 { if !found[j] { return None; } }
+    let ok = copy(b"true")?;
+    if ok.len() != 4 { return None; }
+    Some(ok)
+}

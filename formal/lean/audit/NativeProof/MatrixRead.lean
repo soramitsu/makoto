@@ -12,19 +12,19 @@ def row {m : Input} (z : Cursor m) := z.row
 def col {m : Input} (z : Cursor m) := z.column
 
 def inputs (m : Input) (r : Nat) (s : Scratch) : Scratch :=
-  writes s [(0,.words (cells m)),(1,.words (multipliers m)),(2,.word (columns m)),(3,.word (rows m)),(23,.word r)]
+  writes s [(0,.words (cells m)),(1,.words (multipliers m)),(2,.word (columns m)),(3,.word (rows m)),(25,.word r)]
 
 def frame (m : Input) (r c : Nat) (pos neg : List Nat) (a b : Nat) (wide : Bool) (s : Scratch) :=
   Matrix.frame c pos neg a b wide (inputs m r s)
 
 def weightState (m : Input) (r : Nat) (s : Scratch) (bit : Bool) := writes s
-  [(24,.flag true),(25,.word r),(26,.word (weight m r)),(27,.flag bit)]
+  [(26,.flag true),(27,.word r),(28,.word (weight m r)),(29,.flag bit)]
 
 def fieldsState (m : Input) (r c : Nat) (s : Scratch) (bad : Bool) := writes s
-  [(28,.word (rowStart m r)),(29,.word (cellNumber m r c)),(30,.word (address m r c)),
-   (31,.word (address m r c)),(32,.word (field m r c 0)),(33,.word (address m r c+1)),
-   (34,.word (address m r c+1)),(35,.word (field m r c 1)),(36,.word (address m r c+2)),
-   (37,.word (address m r c+2)),(38,.word (field m r c 2)),(39,.flag bad)]
+  [(30,.word (rowStart m r)),(31,.word (cellNumber m r c)),(32,.word (address m r c)),
+   (33,.word (address m r c)),(34,.word (field m r c 0)),(35,.word (address m r c+1)),
+   (36,.word (address m r c+1)),(37,.word (field m r c 1)),(38,.word (address m r c+2)),
+   (39,.word (address m r c+2)),(40,.word (field m r c 2)),(41,.flag bad)]
 
 def badSign (v : Nat) := decide (v > 1)
 

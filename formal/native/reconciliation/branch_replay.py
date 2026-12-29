@@ -34,7 +34,7 @@ def inputs(folder):
     helpers.verify_extension(report["reports"], prior)
     check(len(report["controls"]) == 15 and report["controls"][-1] == "false-identity",
           "missing negative controls")
-    check(len(list(helpers.branch_probe.scenarios(requests))) == 1308, "unexpected branch cases")
+    check(len(json.loads(helpers.trials("scenarios", requests))) == 1308, "unexpected branch cases")
     files = full | memory | extra
     check(len(files) == 827 and files.keys() - helpers.bodies.trajectory.closure(
         files, "BranchExecution").keys() == {"MemoryCallsControls"}, "combined dependency closure")

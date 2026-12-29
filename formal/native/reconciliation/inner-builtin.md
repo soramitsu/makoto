@@ -106,7 +106,7 @@ as discharged by this packet.
 ## Replay
 
 Use the [join replay variables](inner-join.md) together with the
-qualified `paths` and `guarded` outputs. The [reader](inner_builtin.py)
+qualified `paths` and `guarded` outputs. The [reader](site_tables/README.md)
 checks the code pages, rule order, call labels, gates and program
 indices. `covered.json` lists decoder, local ordinal, global ordinal,
 program, mode, flag, path index and the optional `no15` predicate.
@@ -114,10 +114,10 @@ Set `builtin` to a new directory.
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS inner_builtin.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-builtin --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --guarded "$guarded" \
   --paths "$paths" --out "$builtin" --lean-bin "$leanbin"
-python3.12 -OBS inner_builtin.py --packet "$packet" --arm "$arm" \
+python3.12 -OBS operand_proofs.py --run-builtin --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --guarded "$guarded" \
   --paths "$paths" --archive "$builtin"
 ```

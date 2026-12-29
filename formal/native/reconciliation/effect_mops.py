@@ -8,8 +8,7 @@ import struct
 from tempfile import TemporaryDirectory
 
 import effect_graph as graph
-import effect_values as values
-import feature_trials as native
+import terminal_boot as native
 import operand_proofs as proof
 from open_operands import abi,base,check,dims,read
 
@@ -372,7 +371,7 @@ def main():
     group.add_argument("--archive",type=Path)
     a = parser.parse_args()
     check(bool(a.out)==bool(a.lean_bin),"use --lean-bin with --out")
-    _,tables = dims.pinned(a.values,values.REPORT)
+    _,tables = dims.pinned(a.values,graph.VALUE_REPORT)
     programs = json.loads(tables["targets.json"])
     rows = {k:bind(programs[k],i) for i,k in enumerate(TARGETS)}
     sigs,labels,_,_ = graph.inputs(a)
@@ -393,7 +392,7 @@ def main():
         check(a.object and a.gmp,"supply --object and --gmp")
         observed,binary = native.run(a.packet,a.object,a.gmp.resolve(),Path("/usr/bin/clang"),driver,inputs)
     check(observed==expected,"MOPS event sequence")
-    info = dict(model=abi.dec.MODEL,values=values.REPORT,object=native.OBJECT,runtime=runtime,
+    info = dict(model=abi.dec.MODEL,values=graph.VALUE_REPORT,object=native.OBJECT,runtime=runtime,
                 executable=binary,inputs=proof.digest(inputs),counts=counts,patched=pin,
                 records=len(observed)//32,calls=len(sites),positions=5*len(sites))
     docs = dict(targets=TARGETS,sites=sites,variants=rows,alignment=chain)

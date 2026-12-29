@@ -1,0 +1,303 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::decimal::digits;
+use std::template::Bindings;
+use std::template::bind;
+use std::template::render_named;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::json_string::encode;
+use std::bytes::concat;
+
+fn quote(out: &mut Writer, s: &[u8]) -> Option<()> uses alloc {
+    let text = encode(&s)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn take(fields: &mut Bindings, key: &[u8], text: Writer) -> Option<()> uses alloc {
+    let data = finish(text)?;
+    bind(&mut fields,&key,&data)
+}
+
+fn literal(out: &mut Writer, bit: bool) uses alloc {
+    if bit { put(&mut out,b"true"); }
+    else { put(&mut out,b"false"); }
+}
+
+struct Guard {
+    known: Vec<u8>,
+    actual: Vec<u8>,
+    projected: Vec<u8>,
+    tag: bool,
+    body: bool,
+}
+
+fn pair(out: &mut Writer, pc: u64, first: bool) uses alloc {
+    if !first { put(&mut out,b","); }
+    put(&mut out,b"(");
+    number(&mut out,pc);
+    put(&mut out,b",");
+}
+
+fn guards(d: &[u8], row: usize, geometry: &[usize]) -> Option<Guard> uses alloc {
+    let trace = array_offsets(&d,item(&d,row,0))?;
+    let terms = array_offsets(&d,item(&d,row,1))?;
+    if trace.len() == 0 || trace.len() != terms.len() { return None; }
+    let mut known = writer();
+    let mut actual = writer();
+    let mut projected = writer();
+    let mut tag = false;
+    let mut body = false;
+    put(&mut known,b"[");
+    put(&mut actual,b"[");
+    put(&mut projected,b"[");
+    for i in 0usize..trace.len() {
+        if i >= trace.len() || i >= terms.len() { return None; }
+        let pc = unsigned(&d,item(&d,trace[i],0))?;
+        if unsigned(&d,item(&d,terms[i],0))? != pc { return None; }
+        let seen = boolean(&d,item(&d,trace[i],1))?;
+        let var = string(&d,item(&d,terms[i],1))?;
+        pair(&mut known,pc,i == 0);
+        literal(&mut known,seen);
+        pair(&mut actual,pc,i == 0);
+        put(&mut actual,&var);
+        pair(&mut projected,pc,i == 0);
+        let mut found = false;
+        for j in 0usize..geometry.len() {
+            if j >= geometry.len() { return None; }
+            let step = geometry[j];
+            if unsigned(&d,item(&d,step,0))? == pc {
+                let required = boolean(&d,item(&d,step,2))?;
+                if found || seen != required { return None; }
+                let name = item(&d,step,1);
+                if is_value(&d,name,b"\"tag\"") { tag = true; }
+                else if is_value(&d,name,b"\"body\"") { body = true; }
+                else { return None; }
+                found = true;
+                literal(&mut projected,required);
+            }
+        }
+        if !found { put(&mut projected,&var); }
+        put(&mut known,b")");
+        put(&mut actual,b")");
+        put(&mut projected,b")");
+    }
+    put(&mut known,b"]");
+    put(&mut actual,b"]");
+    put(&mut projected,b"]");
+    Some(Guard { known:finish(known)?, actual:finish(actual)?, projected:finish(projected)?, tag:tag, body:body })
+}
+
+pub fn expressions(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() < 2 || doc[0] != 123 || doc[doc.len()-1] != 125 ||
+        field(&doc,0,b"roots") < doc.len() { return None; }
+    let paths = array_offsets(&doc,field(&doc,0,b"paths"))?;
+    let geometry = array_offsets(&doc,field(&doc,0,b"geometry"))?;
+    if paths.len() != 9 { return None; }
+    let mut keys = std::byte_pool::pool();
+    let mut out = writer();
+    put(&mut out,&doc[0..doc.len()-1]);
+    put(&mut out,b",\"roots\":[[");
+    put_json(&mut out,&doc,field(&doc,0,b"domain"))?;
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        let row = paths[i];
+        let g = guards(&doc,row,&geometry)?;
+        let new_id = std::byte_pool::intern(&mut keys,&g.known)?;
+        if new_id != i { return None; }
+        put(&mut out,b"],[");
+        quote(&mut out,&g.actual)?;
+        put(&mut out,b"],[");
+        quote(&mut out,&g.projected)?;
+        put(&mut out,b"],[");
+        put_json(&mut out,&doc,item(&doc,row,2))?;
+    }
+    put(&mut out,b"]]}");
+    finish(out)
+}
+
+fn uses_crc(d: &[u8], calls: usize, crc: u64) -> Option<bool> uses alloc {
+    let rows = array_offsets(&d,calls)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if unsigned(&d,item(&d,rows[i],1))? == crc { return Some(true); }
+    }
+    Some(false)
+}
+
+fn declaration(out: &mut Writer, j: &[u8], binders: &[u8], flags: &Guard, body: &[Vec<u8>], i: usize)
+    -> Option<()> uses alloc {
+    if i > 8 || i*3+3 >= body.len() { return None; }
+    let eval = render_two(b"def eval@0@ @1@ : List (Nat × Bool) :=\n",&j,&binders)?;
+    let projected = render_two(b"\ndef projected@0@ @1@ : List (Nat × Bool) :=\n",&j,&binders)?;
+    let fixed = render_two(b"\ndef fixed@0@ : List (Nat × Bool) := @1@\n",&j,&flags.known)?;
+    let guard = render_two(b"def abi@0@ @1@ : Bool :=\n",&j,&binders)?;
+    put(&mut out,&eval);
+    put(&mut out,&body[3*i+1]);
+    put(&mut out,&projected);
+    put(&mut out,&body[3*i+2]);
+    put(&mut out,&fixed);
+    put(&mut out,&guard);
+    put(&mut out,&body[3*i+3]);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn claim(out: &mut Writer, name: &[u8], j: &[u8], args: &[u8], crc: bool, first: bool) -> Option<()> uses alloc {
+    if !first { put(&mut out,b" ∨\n  "); }
+    let part = render_three(b"(@0@@1@ @2@ = fixed@1@ ∧ abi@1@ @2@ = true",&name,&j,&args)?;
+    put(&mut out,&part);
+    if crc { put(&mut out,b" ∧ tagLen + 1 + bodyLen ≤ cap"); }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn decision(out: &mut Writer, name: &[u8], off: &[u8], dest: &[u8]) -> Option<()> uses alloc {
+    let copy = render_two(b"  have ⟨ne@0@,far@0@⟩ := copyDecision out cap @0@ @0@Len @1@ (by grind) (by grind) (by grind) (by grind) (by grind) (by grind)\n",&name,&off)?;
+    let separate = render_two(b"  have @0@Eq : (@0@ == @1@) = false := by simpa using ne@0@\n",&name,&dest)?;
+    let distance = render_two(b"  have @0@Far : decide (@0@Len ≤ (if (decide (@0@ ≤ @1@) && (@1@-@0@ != 0)) then @1@-@0@ else @0@-@1@)) = true := by simpa using far@0@\n",&name,&dest)?;
+    put(&mut out,&copy);
+    put(&mut out,&separate);
+    put(&mut out,&distance);
+    Some(())
+}
+
+fn restore(out: &mut Writer, j: &[u8], binders: &[u8], args: &[u8], g: &Guard) -> Option<()> uses alloc {
+    let thm = render_three(b"theorem restore@0@ @1@ (ok : valid @2@ = true) (abi : abi@0@ @2@ = true) :\n    eval@0@ @2@ = projected@0@ @2@ := by\n",&j,&binders,&args)?;
+    put(&mut out,&thm);
+    if g.body || g.tag {
+        let at = render_one(b"  simp only [valid,abi@0@,Bool.and_eq_true,Bool.or_eq_true,beq_iff_eq,bne_iff_ne,decide_eq_true_eq] at ok abi\n",&j)?;
+        put(&mut out,&at);
+    }
+    if g.body { decision(&mut out,b"body",b"(tagLen+1)",b"(out+(tagLen+1))")?; }
+    if g.tag { decision(&mut out,b"tag",b"0",b"out")?; }
+    let head = render_one(b"  simp only [eval@0@,projected@0@",&j)?;
+    put(&mut out,&head);
+    if g.body { put(&mut out,b",bodyEq,bodyFar"); }
+    if g.tag { put(&mut out,b",tagEq,tagFar"); }
+    put(&mut out,b"]\n");
+    Some(())
+}
+
+fn witness(out: &mut Writer, i: usize, j: &[u8], args: &[u8], crc: bool) -> Option<()> uses alloc {
+    put(&mut out,b"  · ");
+    for k in 0usize..i { put(&mut out,b"right; "); }
+    if i < 8 { put(&mut out,b"left; "); }
+    let head = render_two(b"exact ⟨(restore@0@ @1@ ok h.2",&j,&args)?;
+    put(&mut out,&head);
+    if crc { put(&mut out,b".1"); }
+    put(&mut out,b").trans h.1,h.2⟩\n");
+    Some(())
+}
+
+fn record(out: &mut Writer, selected: &mut Writer, doc: &[u8], row: usize,
+          bits: u64, i: usize, g: &Guard, crc: bool) -> Option<()> uses alloc {
+    let calls = item(&doc,row,3);
+    let length = unsigned(&doc,item(&doc,row,4))?;
+    if length == 0 { return None; }
+    if i > 0 {
+        put(&mut out,b",");
+        put(&mut selected,b",");
+    }
+    put(&mut out,b"{\"cache_ready\":");
+    number(&mut out,bits);
+    put(&mut out,b",\"steps\":");
+    number(&mut out,length);
+    put(&mut out,b",\"guards\":");
+    put_json(&mut out,&doc,item(&doc,row,0))?;
+    put(&mut out,b",\"callees\":");
+    put_json(&mut out,&doc,calls)?;
+    put(&mut out,b"}");
+    put(&mut selected,b"[");
+    number(&mut selected,i as u64);
+    put(&mut selected,b",");
+    quote(&mut selected,&g.known)?;
+    put(&mut selected,b",");
+    put_json(&mut selected,&doc,calls)?;
+    put(&mut selected,b",");
+    number(&mut selected,length);
+    put(&mut selected,b",");
+    literal(&mut selected,crc);
+    put(&mut selected,b"]");
+    Some(())
+}
+
+pub fn module_source(doc: &[u8], projected: &[Vec<u8>], template: &[u8], capacity: &[u8],
+                     partition: &[u8], audit: &[u8]) -> Option<Vec<u8>> {
+    let bits = unsigned(&doc,field(&doc,0,b"bits"))?;
+    let target = unsigned(&doc,field(&doc,0,b"crc"))?;
+    let paths = array_offsets(&doc,field(&doc,0,b"paths"))?;
+    let geometry = array_offsets(&doc,field(&doc,0,b"geometry"))?;
+    if paths.len() != 9 || bits > 3 || projected.len() != 28 { return None; }
+    let args = std::json_array::join_strings(&doc,field(&doc,0,b"vars"),b" ")?;
+    let binders = string(&doc,field(&doc,0,b"binders"))?;
+    let index = digits(bits)?;
+    let ns = concat(b"FormatCases",&index)?;
+    let names: Vec<Vec<u8>> = vec_new();
+    let values: Vec<Vec<u8>> = vec_new();
+    let mut fields = Bindings { names:names, values:values };
+    bind(&mut fields,b"ns",&ns)?;
+    bind(&mut fields,b"binders",&binders)?;
+    bind(&mut fields,b"domain",&projected[0])?;
+    bind(&mut fields,b"args",&args)?;
+    bind(&mut fields,b"capacity",&capacity)?;
+    bind(&mut fields,b"partition",&partition)?;
+    bind(&mut fields,b"audit",&audit)?;
+    let mut defs = writer();
+    let mut abstract_claims = writer();
+    let mut concrete = writer();
+    let mut glue = writer();
+    let mut cases = writer();
+    let mut records = writer();
+    let mut selected = writer();
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        let row = paths[i];
+        let g = guards(&doc,row,&geometry)?;
+        let crc = uses_crc(&doc,item(&doc,row,3),target)?;
+        let j = digits(i as u64)?;
+        declaration(&mut defs,&j,&binders,&g,&projected,i)?;
+        claim(&mut abstract_claims,b"projected",&j,&args,crc,i == 0)?;
+        claim(&mut concrete,b"eval",&j,&args,crc,i == 0)?;
+        restore(&mut glue,&j,&binders,&args,&g)?;
+        witness(&mut cases,i,&j,&args,crc)?;
+        record(&mut records,&mut selected,&doc,row,bits,i,&g,crc)?;
+    }
+    take(&mut fields,b"declarations",defs)?;
+    take(&mut fields,b"abstract",abstract_claims)?;
+    take(&mut fields,b"alternatives",concrete)?;
+    take(&mut fields,b"restore",glue)?;
+    take(&mut fields,b"witnesses",cases)?;
+    let source = render_named(&template,&fields.names,&fields.values)?;
+    let routes = finish(selected)?;
+    let rows = finish(records)?;
+    let mut result_bytes = writer();
+    put(&mut result_bytes,b"[");
+    quote(&mut result_bytes,&ns)?;
+    put(&mut result_bytes,b",[");
+    put(&mut result_bytes,&routes);
+    put(&mut result_bytes,b"],[");
+    put(&mut result_bytes,&rows);
+    put(&mut result_bytes,b"],");
+    quote(&mut result_bytes,&args)?;
+    put(&mut result_bytes,b",");
+    quote(&mut result_bytes,&binders)?;
+    put(&mut result_bytes,b",");
+    quote(&mut result_bytes,&source)?;
+    put(&mut result_bytes,b"]");
+    finish(result_bytes)
+}

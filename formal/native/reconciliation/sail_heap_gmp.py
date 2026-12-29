@@ -1,6 +1,6 @@
 """Check the loaded ARM64 GMP resize helper at the cycle-count callback.
 
-The isolated probe uses a trusted local step_capture build. Archive replay
+The isolated probe uses a trusted local step_replay build. Archive replay
 reads data only. It does not load a shared object from the supplied path.
 """
 import argparse
@@ -107,7 +107,7 @@ def qualify(run, output, lean_bin, mutations):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, help="trusted local step_capture build directory")
+    parser.add_argument("--build", type=Path, help="trusted local step_replay build directory")
     parser.add_argument("--request", type=Path)
     parser.add_argument("--gmp", type=Path, default=heap.GMP)
     parser.add_argument("--mutations", action="store_true")

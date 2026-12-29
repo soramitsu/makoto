@@ -1,0 +1,107 @@
+mod changes;
+use changes::prepare;
+use changes::observed;
+use std::bytes::occurrences;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+mod dependencies;
+use dependencies::libraries;
+mod derived;
+use derived::checked;
+use derived::controls;
+use std::json_text::compact;
+mod runtime;
+use runtime::corpus;
+use std::template::render_one;
+mod schema;
+use schema::rust;
+use schema::inspect;
+use schema::lean;
+use std::file_args::read_argument;
+use std::bytes::equal;
+use std::bytes::copy;
+
+fn arg(index: usize) -> Option<Vec<u8>> uses alloc,env {
+    let mut value = [0u8;4096];
+    let n = os_arg(index,&mut value);
+    if n <= 0 { return None; }
+    copy(&value[0..n as usize])
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = arg(1)?;
+    if equal(&mode,b"libraries") {
+        let log = read_argument(2,16777216)?;
+        let raw = read_argument(3,1048576)?;
+        let locks = compact(&raw)?;
+        return libraries(&log,&locks);
+    }
+    if equal(&mode,b"stage") {
+        let root = arg(2)?;
+        let work = arg(3)?;
+        let raw = read_argument(4,1048576)?;
+        let changes = compact(&raw)?;
+        return prepare(&root,&work,&changes);
+    }
+    if equal(&mode,b"observed") {
+        let raw = read_argument(2,1048576)?;
+        let changes = compact(&raw)?;
+        let statuses = read_argument(3,1048576)?;
+        let original = read_argument(4,1048576)?;
+        let altered = read_argument(5,1048576)?;
+        observed(&changes,&statuses,&original,&altered)?;
+        return Some(vec_new());
+    }
+    let items = read_argument(2,16777216)?;
+    if equal(&mode,b"schema") { return rust(&items); }
+    let model = inspect(&items)?;
+    if equal(&mode,b"summary") {
+        let data = read_argument(3,16777216)?;
+        let rows = occurrences(&data,b"\n");
+        if rows != 29 { return None; }
+        let flag = arg(4)?;
+        let mut out = writer();
+        put(&mut out,b"Matched ");
+        number(&mut out,model.selectors.len() as u64);
+        put(&mut out,b" selector, ");
+        number(&mut out,model.steps.len() as u64);
+        put(&mut out,b" step and ");
+        number(&mut out,model.fields.len() as u64);
+        put(&mut out,b" field serializers. Checked ");
+        number(&mut out,rows as u64);
+        put(&mut out,b" compiled encoder cases with all 65,536 i16 values.");
+        if equal(&flag,b"1") { put(&mut out,b" Rejected thirteen source mutations."); }
+        put(&mut out,b"\n");
+        return finish(out);
+    }
+    if equal(&mode,b"derive") || equal(&mode,b"mutations") {
+        let program = read_argument(3,16777216)?;
+        if !checked(&model,&program)? { return None; }
+        if equal(&mode,b"mutations") {
+            let data = read_argument(4,1048576)?;
+            let changes = compact(&data)?;
+            controls(&model,&program,&changes)?;
+        }
+        return Some(vec_new());
+    }
+    if equal(&mode,b"input") || equal(&mode,b"expected") { return corpus(&model,equal(&mode,b"expected")); }
+    if equal(&mode,b"observer") {
+        let template = read_argument(3,1048576)?;
+        let code = rust(&items)?;
+        return render_one(&template,&code);
+    }
+    if equal(&mode,b"source") {
+        let template = read_argument(3,1048576)?;
+        return lean(&model,&template);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"changed serde schema, derived serializer or encoder\n"); 1 },
+    }
+}

@@ -1,0 +1,280 @@
+// This reader starts with observed rows. It does not call the case
+// generator or use its schedule, capacity fold or ledger serialization.
+use std::big_endian::load_uint;
+use std::big_endian::store_uint;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::member;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_edit::remove_member;
+use std::json_text::compact;
+use std::json_text::indented;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::unsigned128;
+use std::json_value::string;
+use std::sha256::hex;
+
+#[derive(Copy)]
+struct Row {
+    n: u64, lo: u64, hi: u64, fault: u64, code: u64, accepted: u64, position: u64,
+    extra: u64, reserved: u64, tail: u64, overflow: bool, target: u64, sums: [u128;7],
+}
+
+fn value(doc: &[u8], row: usize, name: &[u8]) -> Option<u64> {
+    unsigned(&doc,field(&doc,row,&name))
+}
+
+fn parse(doc: &[u8], pos: usize) -> Option<Row> {
+    let field_pos = field(&doc,pos,b"overflow_field");
+    let overflow = !is_value(&doc,field_pos,b"null");
+    let target = if overflow { unsigned(&doc,field_pos)? } else { 0u64 };
+    let site = field(&doc,pos,b"position");
+    let at = if is_value(&doc,site,b"null") { u64::MAX } else { unsigned(&doc,site)? };
+    let amounts = field(&doc,pos,b"sums");
+    if count(&doc,amounts)? != 7 { return None; }
+    let mut sums = [0u128;7];
+    for i in 0usize..7usize {
+        sums[i] = unsigned128(&doc,item(&doc,amounts,i))?;
+    }
+    Some(Row {
+        n:value(&doc,pos,b"len")?, lo:value(&doc,pos,b"lo")?, hi:value(&doc,pos,b"hi")?,
+        fault:value(&doc,pos,b"fault")?, code:value(&doc,pos,b"code")?,
+        accepted:value(&doc,pos,b"accepted")?, position:at, extra:value(&doc,pos,b"extra")?,
+        reserved:value(&doc,pos,b"reserved_bytes")?, tail:value(&doc,pos,b"tail_bytes")?,
+        overflow:overflow, target:target, sums:sums,
+    })
+}
+
+#[derive(Copy)]
+enum Fault {
+    Code, Valid, Consumed, Range, Position, Storage, Field, Inactive, Spurious, Ledger,
+}
+
+fn diagnostic(why: Fault) uses io {
+    match why {
+        Fault::Code => eprint_bytes(b"changed refusal code\n"),
+        Fault::Valid => eprint_bytes(b"valid rejection\n"),
+        Fault::Consumed => eprint_bytes(b"rejection consumed rows\n"),
+        Fault::Range => eprint_bytes(b"wrong accepted range\n"),
+        Fault::Position => eprint_bytes(b"wrong refusal position\n"),
+        Fault::Storage => eprint_bytes(b"changed storage extent\n"),
+        Fault::Field => eprint_bytes(b"wrong overflow field\n"),
+        Fault::Inactive => eprint_bytes(b"overflow on inactive field\n"),
+        Fault::Spurious => eprint_bytes(b"spurious overflow field\n"),
+        Fault::Ledger => eprint_bytes(b"wrong final ledger\n"),
+    }
+}
+
+// A pair contributes one receipt of each kind. The extra receipt in an
+// odd-length prefix belongs to the kind selected by the start parity.
+fn contribution(start: u64, length: u64) -> [u128;7] {
+    let pairs = (length/2) as u128;
+    let odd = (length%2) as u128;
+    let m = if start%2 == 0 { pairs+odd } else { pairs };
+    let p = if start%2 == 1 { pairs+odd } else { pairs };
+    [m,5*m,2*m,3*m,p,11*p,7*p]
+}
+
+fn opening(row: Row) -> Result<[u128;7],Fault> {
+    if row.code != (if row.fault < 7 { row.fault } else { 7u64 }) { return Err(Fault::Code); }
+    if row.code == 7 {
+        if row.lo <= row.hi && row.hi <= row.n && row.hi-row.lo <= 65535 &&
+           (row.fault < 8 || row.fault >= 16) { return Err(Fault::Valid); }
+        if row.accepted != 0 { return Err(Fault::Consumed); }
+    } else if row.code == 0 {
+        if row.lo > row.hi || row.hi > row.n || row.hi-row.lo != row.accepted ||
+           row.accepted > 65535 { return Err(Fault::Range); }
+    } else {
+        if row.lo > u64::MAX-row.accepted || row.lo+row.accepted != row.position ||
+           row.position >= row.hi || row.hi > row.n { return Err(Fault::Position); }
+    }
+    // Unequal spare capacities account for 8*(1+2+...+6)+7 bytes.
+    let spare = if row.extra == 0 { 0u128 } else { 175u128 };
+    let reserved = 50*(row.n as u128+row.extra as u128)+spare;
+    let short = if row.fault == 8 || row.fault == 15 { 1u128 }
+        else if row.fault >= 8 { 8u128 } else { 0u128 };
+    if reserved != row.reserved as u128 ||
+       reserved+short != 50*(row.n as u128)+row.tail as u128 { return Err(Fault::Storage); }
+    let add = contribution(row.lo,row.accepted);
+    let max = u64::MAX as u128;
+    let mut initial = [1u128,max,2*max,3*max,4,5*max,6*max];
+    if row.code == 4 || row.code == 5 {
+        let k = row.target as usize;
+        if !row.overflow || k >= 7 || (k == 0 || k == 4) != (row.code == 4) {
+            return Err(Fault::Field);
+        }
+        let upper = if row.code == 4 { max } else { u128::MAX };
+        if add[k] > upper { return Err(Fault::Field); }
+        initial[k] = upper-add[k];
+        let next = contribution(row.position,1);
+        if next[k] == 0 { return Err(Fault::Inactive); }
+    } else if row.overflow { return Err(Fault::Spurious); }
+    for i in 0usize..7usize {
+        if row.sums[i] < initial[i] || row.sums[i]-initial[i] != add[i] {
+            return Err(Fault::Ledger);
+        }
+    }
+    Ok(initial)
+}
+
+fn changes(row: Row) -> bool {
+    for i in 0usize..7usize {
+        let mut altered = row;
+        altered.sums[i] = row.sums[i]^1;
+        match opening(altered) { Err(Fault::Ledger) => {}, _ => { return false; }, }
+    }
+    let mut prefix = row;
+    prefix.accepted = row.accepted^1;
+    match opening(prefix) {
+        Err(Fault::Range) => row.code == 0,
+        Err(Fault::Consumed) => row.code == 7,
+        Err(Fault::Position) => row.code > 0 && row.code < 7,
+        _ => false,
+    }
+}
+
+struct Totals {
+    calls: u64,
+    counts: [u64;8],
+    accepted: u64,
+    reserved: u64,
+}
+
+fn emit(out: &mut Writer, stats: &mut Totals, row: Row, index: u64, kind: u64,
+        lo: u64, hi: u64, accepted: u64, sums: [u128;7]) -> Option<()> uses alloc {
+    if row.code >= 8 || stats.calls >= 352 || stats.counts[row.code as usize] >= 352 ||
+       stats.accepted > u64::MAX-accepted || stats.reserved > u64::MAX-row.reserved { return None; }
+    stats.calls += 1;
+    stats.counts[row.code as usize] += 1;
+    stats.accepted += accepted;
+    stats.reserved += row.reserved;
+    let fields = [index,kind,lo,hi,accepted,row.code,row.reserved];
+    for j in 0usize..7usize {
+        if j > 0 { put(&mut out,b" "); }
+        number(&mut out,fields[j]);
+    }
+    // Serialize all seven fields as a 96-byte ledger, then read it
+    // back as twelve words. Counts occupy only one word.
+    let offsets = [0usize,8,24,40,56,64,80];
+    let sizes = [8usize,16,16,16,8,16,16];
+    let mut bytes = [0u8;96];
+    for j in 0usize..7usize {
+        if sizes[j] == 8 && sums[j] > u64::MAX as u128 { return None; }
+        let ok = store_uint(&mut bytes,offsets[j],sizes[j],sums[j]);
+        if !ok { return None; }
+    }
+    for j in 0usize..12usize {
+        let word = load_uint(&bytes,8*j,8)?;
+        put(&mut out,b" ");
+        number128(&mut out,word);
+    }
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn output(out: &mut Writer, stats: &mut Totals, row: Row, index: u64) -> Option<()> uses alloc,io {
+    let initial = match opening(row) {
+        Ok(x) => x,
+        Err(why) => { diagnostic(why); return None; },
+    };
+    if !changes(row) { eprint_bytes(b"unexpected transcript error\n"); return None; }
+    emit(&mut out,&mut stats,row,index,0,row.lo,row.hi,row.accepted,row.sums)?;
+    if index == 0 { put(&mut out,b"controls 115 675\n"); }
+    if row.code == 7 { return Some(()); }
+    if row.code != 0 {
+        emit(&mut out,&mut stats,row,index,3,row.position,row.hi,0,row.sums)?;
+    } else {
+        let k = row.accepted/2;
+        if k > row.accepted || k > u64::MAX-row.lo { return None; }
+        let mid = contribution(row.lo,k);
+        let mut sums = initial;
+        for j in 0usize..7usize {
+            if initial[j] > u128::MAX-mid[j] { return None; }
+            sums[j] = initial[j]+mid[j];
+        }
+        emit(&mut out,&mut stats,row,index,1,row.lo,row.lo+k,k,sums)?;
+        emit(&mut out,&mut stats,row,index,2,row.lo+k,row.hi,row.accepted-k,row.sums)?;
+    }
+    put(&mut out,b"continuation ");
+    number(&mut out,index);
+    put(&mut out,b" 15\n");
+    Some(())
+}
+
+fn agree(doc: &[u8], stats: &Totals) -> bool {
+    let root = field(&doc,0,b"all_calls");
+    let codes = field(&doc,root,b"outcomes_by_code");
+    if stats.calls != 352 || value(&doc,root,b"calls") != Some(stats.calls) ||
+       value(&doc,root,b"accepted") != Some(stats.accepted) ||
+       value(&doc,root,b"reserved_bytes") != Some(stats.reserved) ||
+       count(&doc,codes) != Some(8) { return false; }
+    for i in 0usize..8usize {
+        if unsigned(&doc,item(&doc,codes,i)) != Some(stats.counts[i]) { return false; }
+    }
+    true
+}
+
+pub fn reconstruct(doc: &[u8], lines: bool) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let positions = array_offsets(&doc,field(&doc,0,b"cases"))?;
+    let n = positions.len();
+    if n > 352 { return None; }
+    let edits = 8*n as u64;
+    let mut stats = Totals { calls:0, counts:[0u64;8], accepted:0, reserved:0 };
+    let mut out = writer();
+    for i in 0usize..n {
+        if i >= positions.len() { return None; }
+        let row = parse(&doc,positions[i])?;
+        output(&mut out,&mut stats,row,i as u64)?;
+    }
+    if !agree(&doc,&stats) { eprint_bytes(b"different totals\n"); return None; }
+    let bytes = finish(out)?;
+    let expected = string(&doc,field(&doc,0,b"stdout_sha256"))?;
+    let digest = hex(&bytes);
+    if !equal(&digest,&expected) { eprint_bytes(b"different native transcript\n"); return None; }
+    if lines { return Some(bytes); }
+    if stats.calls != 352 { return None; }
+    let mut summary = writer();
+    put(&mut summary,b"{\"calls\":");
+    number(&mut summary,stats.calls);
+    put(&mut summary,b",\"ledger_words\":");
+    number(&mut summary,12*stats.calls);
+    put(&mut summary,b",\"case_edits\":");
+    number(&mut summary,edits);
+    put(&mut summary,b"}\n");
+    finish(summary)
+}
+
+pub fn controls(expected: &[u8], actual: &[u8]) -> Option<Vec<u8>> {
+    if actual.len() == 0 { return None; }
+    if !equal(&expected,&actual) { eprint_bytes(b"changed bridge report\n"); return None; }
+    let doc = compact(&actual)?;
+    let mut pos = 1usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let n = count(&doc,0)?;
+    for i in 0usize..n {
+        let m = member(&doc,pos)?;
+        let name = string(&doc,m.key)?;
+        let altered = remove_member(&doc,0,&name)?;
+        let pretty = indented(&altered,2)?;
+        let changed = concat(&pretty,b"\n")?;
+        if equal(&changed,&expected) { eprint_bytes(b"accepted changed bridge observation\n"); return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,m.key)?;
+        pos = m.next;
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}

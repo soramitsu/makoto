@@ -1,0 +1,245 @@
+// Collect the sources actually used by the checked, release and
+// composition observers. A package contributes its manifest and all
+// Makoto modules, excluding locks, evidence and build directories.
+use std::byte_fields::word;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+
+fn join(dir: &[u8], leaf: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if dir.len() == 0 { return std::bytes::copy(&leaf); }
+    match std::path::join(&dir,&leaf) {
+        Ok(path) => Some(path),
+        Err(_) => None,
+    }
+}
+
+fn files(set: &mut Pool, dir: &[u8], names: &[u8]) -> Option<()> uses alloc {
+    let mut cursor = 0usize;
+    while cursor < names.len() decreases names.len()-cursor {
+        let span = word(&names,cursor)?;
+        let path = join(&dir,&names[span.start..span.end])?;
+        let key = intern(&mut set,&path)?;
+        cursor = span.next;
+    }
+    Some(())
+}
+
+fn tree(set: &mut Pool, root: &[u8], dir: &[u8], suffix: &[u8]) -> Option<()> uses fs,alloc {
+    let path = join(&root,&dir)?;
+    let paths = std::file_tree::files(&path,32768,64)?;
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        if ends_with(&paths[i],&suffix) {
+            let name = join(&dir,&paths[i])?;
+            let id = intern(&mut set,&name)?;
+        }
+    }
+    Some(())
+}
+
+fn packages(set: &mut Pool, root: &[u8], dir: &[u8], names: &[u8]) -> Option<()> uses fs,alloc {
+    let mut cursor = 0usize;
+    while cursor < names.len() decreases names.len()-cursor {
+        let span = word(&names,cursor)?;
+        let folder = join(&dir,&names[span.start..span.end])?;
+        files(&mut set,&folder,b"Kamotsu.toml")?;
+        let source = join(&folder,b"src")?;
+        tree(&mut set,&root,&source,b".mkt")?;
+        cursor = span.next;
+    }
+    Some(())
+}
+
+fn matches(name: &[u8], list: &[u8], stem: bool) -> Option<bool> uses alloc {
+    let dot = std::bytes::find(&name,b".",0);
+    if dot > name.len() { return None; }
+    let mut cursor = 0usize;
+    while cursor < list.len() decreases list.len()-cursor {
+        let span = word(&list,cursor)?;
+        if stem {
+            if equal(&name[0..dot],&list[span.start..span.end]) { return Some(true); }
+        } else {
+            if name.len() > span.end-span.start && ends_with(&name,&list[span.start..span.end]) {
+                return Some(true);
+            }
+        }
+        cursor = span.next;
+    }
+    Some(false)
+}
+
+fn selected(name: &[u8], scope: u8) -> Option<bool> uses alloc {
+    if scope == 0 { return Some(true); }
+    if scope == 1 {
+        if starts_with(&name,b"container") || starts_with(&name,b"call_graph")
+            || starts_with(&name,b"streaming_") { return Some(true); }
+        if matches(&name,b"normal_effects guards benchmark benchmark_equivalence verify crc64_progress CrcSpan FieldRelease",true)?
+            || matches(&name,b"fields encoder_span_result control_bounds ControlBounds acyclic_progress acyclic_progress_domains",true)?
+            || matches(&name,b"writer_progress_guards progress array_read_progress scalar_progress link_slot_memory",true)? {
+            return Some(true);
+        }
+        return matches(&name,b"span_writer_result string_results checksum_domains link_slot_memory_header header_contract",true);
+    }
+    if matches(&name,b"compose_sha compose_sha_loops sha_stream_bounds ControlBounds checksum_domains frame_seal_progress",true)?
+        || matches(&name,b"ShaEntryProgress sha_closed_progress sha512_final_progress sha512_final_progress_cert",true)?
+        || matches(&name,b"forward_domains guards failure_flow literal_format_progress memory_domains link_slot_memory",true)?
+        || matches(&name,b"guard_package physical_returns literal_fixture_progress text_fixture_progress text_imports utf8_progress utf8_progress_scalar",true)? {
+        return Some(true);
+    }
+    matches(&name,b"utf8_progress_complete utf8_words composition",true)
+}
+
+fn directory(set: &mut Pool, root: &[u8], dir: &[u8], suffixes: &[u8], scope: u8) -> Option<()> uses fs,alloc {
+    let path = join(&root,&dir)?;
+    let names = match std::directory::names(&path,16384) {
+        Ok(entries) => entries,
+        Err(_) => { return None; },
+    };
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if matches(&names[i],&suffixes,false)? && selected(&names[i],scope)? {
+            let name = join(&dir,&names[i])?;
+            let id = intern(&mut set,&name)?;
+        }
+    }
+    Some(())
+}
+
+fn templates(set: &mut Pool, root: &[u8], folders: &[u8], suffix: &[u8]) -> Option<()> uses alloc,fs {
+    let mut cursor = 0usize;
+    while cursor < folders.len() decreases folders.len()-cursor {
+        let span = word(&folders,cursor)?;
+        let dir = join(b"formal/native/release",&folders[span.start..span.end])?;
+        directory(&mut set,&root,&dir,&suffix,0)?;
+        cursor = span.next;
+    }
+    Some(())
+}
+
+fn checked(set: &mut Pool, root: &[u8]) -> Option<()> uses alloc,fs {
+    let dir = b"formal/native";
+    directory(&mut set,&root,&dir,b".py .lean .inc .cpp",0)?;
+    files(&mut set,&dir,b"benchmark_result.sh prepared.sh utf8_core.sh length_read.sh length_write.sh")?;
+    files(&mut set,&dir,b"literal_io.sh release/literal_tools.sh release/literal_machine/codec.json")?;
+    files(&mut set,&dir,b"frame_trace.sh frame_trace/header.json frame_trace/writer.json frame_trace/reader.json frame_trace/stream.json")?;
+    packages(&mut set,&root,&dir,b"word_terms frame_machine frame_trace release/literal_machine")?;
+    files(&mut set,&dir,b"text_copy.sh text_object.sh flow.sh linked_library.sh linked_library/flags.txt linked_library/link.sh")?;
+    files(&mut set,&dir,b"length_write/core.json text_object/core.json length_read/core.json")?;
+    files(&mut set,&dir,b"release/fields.sh release/field_trace/prefix.json release/field_paths/partition.lean.inc")?;
+    files(&mut set,&dir,b"checked_calls/span.json checked_calls/collection.json checked_calls/tagged.json checked_calls/encoder.json")?;
+    files(&mut set,&dir,b"checked_buffers/array.json checked_buffers/fields.json release/text_loans/initial.lean.inc")?;
+    files(&mut set,&dir,b"core_lrat.sh binding_controls/cases.json diagnostics/windows.json crc64_contract.sh")?;
+    packages(&mut set,&root,b"formal/native/release",b"field_trace field_paths utf8_paths slot_claims term_bindings text_loans public_preflight")?;
+    files(&mut set,&dir,b"compression/check.sh compression/Prelude.lean.inc padding_effects/check.sh initial_effects/check.sh update_effects/check.sh")?;
+    packages(&mut set,&root,&dir,b"compression binding_controls checked_buffers checked_calls copy_loop core_controls core_tables crc64_machine diagnostics")?;
+    packages(&mut set,&root,&dir,b"encoder_calls encoder_controls frame_distance frame_obligations image image_controls inventory length_loops")?;
+    packages(&mut set,&root,&dir,b"length_read length_write linked_flow linked_library update_effects initial_effects padding_effects padding_goals portable_goals rup_check signed_abi signed_abi/probe")?;
+    packages(&mut set,&root,&dir,b"tagged_read tail_goals text_copy text_object timings unit_proofs proof_sources")?;
+    directory(&mut set,&root,b"formal/native/diagnostics/templates",b".lean.in",0)?;
+    directory(&mut set,&root,b"formal/native/saniwa",b".py .inc",0)?;
+    packages(&mut set,&root,b"formal/native/saniwa",b"counterexamples scalar_checks span_checks evidence_bundle span_bridge")?;
+    directory(&mut set,&root,b"formal/native/saniwa/counterexamples",b".json",0)?;
+    files(&mut set,b"formal/native/saniwa",b"entries.json length_loop.sh tail_goals.sh")?;
+    files(&mut set,b"formal/native/saniwa",b"native_evidence.sh verify.sh readers.sh span_goals.sh span_bridge/operations.sh")?;
+    directory(&mut set,&root,b"formal/native/faults",b".lean",0)?;
+    files(&mut set,&dir,b"faults/verify.sh fault_blocks/rotations.json")?;
+    files(&mut set,&dir,b"fault_guards/entries.json fault_guards/live.json fault_guards/local.json fault_guards/selection.json")?;
+    packages(&mut set,&root,&dir,b"fault_blocks fault_guards")?;
+    directory(&mut set,&root,b"formal/native/fault_blocks/templates",b".lean.in",0)?;
+    directory(&mut set,&root,b"formal/native/fault_guards/templates",b".lean.in",0)?;
+    files(&mut set,b"",b"crates/saniwa/examples/norito_native.rs")?;
+    directory(&mut set,&root,b"formal/lean/audit/Norito",b".lean",0)?;
+    tree(&mut set,&root,b"formal/lean/Makoto",b".lean")?;
+    packages(&mut set,&root,b"formal/lean/audit/Norito",b"checksum")?;
+    files(&mut set,b"formal/lean",b"audit/Norito/checksum/run.sh audit/check_norito_crc16.sh lean-toolchain")
+}
+
+fn release(set: &mut Pool, root: &[u8]) -> Option<()> uses alloc,fs {
+    let dir = b"formal/native/release";
+    directory(&mut set,&root,&dir,b".py .inc .lean .sh",1)?;
+    packages(&mut set,&root,&dir,b"array_plans field_paths prefix_paths prefix_writers reader_domains reader_calls span_paths")?;
+    packages(&mut set,&root,&dir,b"bench encoder kernel_words equivalence signed revision effect_groups progress_goals progress_audit")?;
+    packages(&mut set,&root,&dir,b"writer_trace writer_source call_rank crc_schedule crc_rank crc_loans crc_bindings")?;
+    packages(&mut set,&root,&dir,b"frame_paths frame_effects slot_claims term_bindings reader_ranks writer_ranks writer_branches")?;
+    packages(&mut set,&root,&dir,b"streaming_crc frame_checks return_replay return_sites link_marks qualification")?;
+    files(&mut set,&dir,b"field_paths/partition.lean.inc field_paths/walk.lean.inc field_paths/writer.lean.inc")?;
+    files(&mut set,&dir,b"prefix_paths/bounds.lean.inc span_paths/container.lean.inc progress_goals/Bounds.lean.inc")?;
+    files(&mut set,&dir,b"slot_claims/Access.lean.inc slot_claims/Bounds.lean.inc slot_claims/Spill.lean.inc slot_claims/Physical.lean.inc")?;
+    files(&mut set,&dir,b"slot_scalar_store.lean.inc store_effects.lean.inc")?;
+    files(&mut set,&dir,b"frame_paths/Bounded.lean.inc frame_paths/Finishes.lean.inc frame_paths/Refines.lean.inc")?;
+    files(&mut set,&dir,b"term_projection/header.lean.inc term_projection/any_order.lean.inc")?;
+    files(&mut set,&dir,b"reader_ranks/Domain.lean.inc reader_ranks/Prefix.lean.inc reader_ranks/Composed.lean.inc")?;
+    files(&mut set,&dir,b"writer_ranks/Image.lean.inc writer_progress.lean.inc")?;
+    files(&mut set,&dir,b"writer_branches/Extra.lean.inc writer_branches/Joined.lean.inc writer_branches/Normal.lean.inc writer_branches/Return.lean.inc")?;
+    files(&mut set,&dir,b"streaming_crc/Range.lean.inc streaming_crc/Report.json.in writer_trace/controls.json")?;
+    files(&mut set,&dir,b"crc_bindings/span.lean.inc crc_rank/Legacy.lean.inc crc_rank/RankBase.lean.inc crc_schedule/blocks.json crc_schedule/contracts.json")?;
+    files(&mut set,&dir,b"benchmark_core.sh encoder_contracts.sh encoder/drive.sh encoder/engines.py return_sites.sh return_replay/compile.sh")?;
+    files(&mut set,&dir,b"prepared_seal.sh encoder_seal_result.sh encoder_start_result.sh frame_primitives.lean.inc")?;
+    files(&mut set,&dir,b"encoder_start_bits.lean.inc encoder_start.lean.inc encoder_start_control.lean.inc")?;
+    files(&mut set,&dir,b"encoder_seal_machine.lean.inc encoder_seal_result.lean.inc encoder_seal_controls.lean.inc")?;
+    files(&mut set,&dir,b"prepared_seal.lean.inc prepared_seal_controls.lean.inc")?;
+    files(&mut set,&dir,b"prepared_kernel_words.sh kernel_words.sh header_word_store_kernel.lean.inc frame_word_range_kernel.lean.inc")?;
+    files(&mut set,&dir,b"header_collect_kernel.lean.inc native_offset_kernel.lean.inc utf8_fullword_kernel.lean.inc")?;
+    templates(&mut set,&root,b"return_sites link_marks kernel_words",b".lean.inc")?;
+    packages(&mut set,&root,b"examples/norito/benchmark",b"reference")?;
+    files(&mut set,b"",b"examples/norito/benchmark/rust_reference.sh crates/saniwa/examples/norito_call_graph.rs")
+}
+
+fn composition(set: &mut Pool, root: &[u8]) -> Option<()> uses alloc,fs {
+    let dir = b"formal/native/release";
+    directory(&mut set,&root,&dir,b".py .inc .lean",2)?;
+    packages(&mut set,&root,&dir,b"writer_domains closed_calls")?;
+    files(&mut set,&dir,b"utf8_progress.sh memory_domains.sh literal_fixture_progress.sh text_fixture_progress.sh")?;
+    files(&mut set,&dir,b"literal_format_progress.sh literal_tools.sh literal_machine/loans.json")?;
+    packages(&mut set,&root,&dir,b"term_projection parse_paths progress_audit")?;
+    templates(&mut set,&root,b"parse_paths",b".lean.inc")?;
+    files(&mut set,&dir,b"term_projection/FormatCases.lean.inc slot_claims/Route.lean.inc slot_claims/Window.lean.inc slot_claims/snippets.json")?;
+    let inputs = b"copy_paths utf8_bounds fixture_progress text_calls text_loans literal_loans frame_paths term_bindings sha_ranks sha_loans guard_goals guard_inventory";
+    packages(&mut set,&root,&dir,&inputs)?;
+    templates(&mut set,&root,&inputs,b".lean.inc")?;
+    templates(&mut set,&root,b"sha_ranks sha_loans guard_goals guard_inventory",b".json.in")
+}
+
+fn hashes(set: &Pool, root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let ids = std::byte_pool::ordered(&set)?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let name = std::byte_pool::entry(&set,ids[i])?;
+        let path = join(&root,&name)?;
+        let raw = match std::fs::read(&path,67108864) {
+            Ok(file) => file,
+            Err(_) => { return None; },
+        };
+        let hash = std::sha256::hex(&raw);
+        std::json_members::add(&mut members,&name,&hash,true)?;
+    }
+    std::json_members::ordered_object(&members)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let scope = path_argument(1)?;
+    let root = path_argument(2)?;
+    let mut extra = [0u8;1];
+    let end = os_arg(3,&mut extra);
+    if end != -2 { return None; }
+    let mut set = std::byte_pool::pool();
+    checked(&mut set,&root)?;
+    if !equal(&scope,b"checked") {
+        release(&mut set,&root)?;
+        if equal(&scope,b"composition") { composition(&mut set,&root)?; }
+        else if !equal(&scope,b"release") { return None; }
+    }
+    hashes(&set,&root)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(doc) => { print_bytes(&doc); 0 },
+        None => { eprint_bytes(b"missing or invalid proof sources\n"); 1 },
+    }
+}

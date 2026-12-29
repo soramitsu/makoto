@@ -1,0 +1,184 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::add_value;
+
+fn optional(fields: &mut Vec<u8>, d: &[u8], key: &[u8], fallback: &[u8]) -> Option<()> uses alloc {
+    let at = field(&d,0,&key);
+    if at == d.len() { add(&mut fields,&key,&fallback,false)?; }
+    else { add_value(&mut fields,&key,&d,at)?; }
+    Some(())
+}
+
+fn sizes(d: &[u8], cases: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"[");
+    let mut first = true;
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let edits = array_offsets(&d,item(&d,cases[i],4))?;
+        for j in 0usize..edits.len() {
+            if j >= edits.len() { return None; }
+            if !first { put(&mut w,b","); }
+            first = false;
+            put_json(&mut w,&d,item(&d,edits[j],6))?;
+        }
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn options(d: &[u8], plan: &[u8], controls: bool, cases: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    let all = sizes(&d,&cases)?;
+    add_value(&mut fields,b"family",&d,field(&d,0,b"family"))?;
+    add_value(&mut fields,b"roots",&plan,field(&plan,0,b"roots"))?;
+    add(&mut fields,b"sizes",&all,false)?;
+    if controls { add(&mut fields,b"controls",b"true",false)?; }
+    else { add(&mut fields,b"controls",b"false",false)?; }
+    optional(&mut fields,&d,b"byte",b"0")?;
+    optional(&mut fields,&d,b"byte_roots",b"null")?;
+    optional(&mut fields,&d,b"guarded",b"[]")?;
+    optional(&mut fields,&d,b"arrays",b"[]")?;
+    Some(fields)
+}
+
+fn needs_decoder(d: &[u8], name: &[u8]) -> Option<bool> uses alloc {
+    let list = field(&d,0,b"controls");
+    if list == d.len() { return Some(false); }
+    let controls = array_offsets(&d,list)?;
+    for i in 0usize..controls.len() {
+        if i >= controls.len() { return None; }
+        let entry = controls[i];
+        let label = string(&d,item(&d,entry,0))?;
+        let kind = string(&d,item(&d,entry,1))?;
+        if equal(&label,&name) && equal(&kind,b"decode_controls") { return Some(true); }
+    }
+    Some(false)
+}
+
+fn change(d: &[u8], at: usize, index: usize, folder: &[u8]) -> Option<()> uses alloc,fs {
+    let n = digits(index as u64)?;
+    let path = batch::create(&folder,&n)?;
+    let source = string(&d,item(&d,at,1))?;
+    let changes = files::value(&d,item(&d,at,3))?;
+    let opens = batch::opens(&d,item(&d,at,4))?;
+    files::save(&path,b"main.mkt",&source)?;
+    files::save(&path,b"changes",&changes)?;
+    files::save(&path,b"opens",&opens)?;
+    Some(())
+}
+
+fn stage(d: &[u8], at: usize, opts: &[u8], controls: bool, root: &[u8],
+         jobs: &mut Writer) -> Option<()> uses alloc,fs {
+    if count(&d,at)? != 5 { return None; }
+    let name = string(&d,item(&d,at,0))?;
+    let folder = batch::create(&root,&name)?;
+    let baseline = batch::create(&folder,b"0")?;
+    let source = string(&d,item(&d,item(&d,at,1),0))?;
+    let total = unsigned(&d,item(&d,at,2))?;
+    let expected = string(&d,item(&d,at,3))?;
+    let descriptor = files::value(&d,at)?;
+    let edits = array_offsets(&d,item(&d,at,4))?;
+    let mut options = copy(&opts)?;
+    add(&mut options,b"case",&name,true)?;
+    files::save(&folder,b"options",&options)?;
+    files::save(&folder,b"descriptor",&descriptor)?;
+    files::save(&folder,b"pin",&expected)?;
+    files::save(&baseline,b"main.mkt",&source)?;
+    files::save(&baseline,b"opens",b"[]")?;
+    let n = if controls { edits.len() } else { 0usize };
+    for i in 0usize..n {
+        if i >= edits.len() || i == usize::MAX { return None; }
+        change(&d,edits[i],i+1,&folder)?;
+    }
+    let decode = needs_decoder(&d,&name)?;
+    put(&mut jobs,&name);
+    put(&mut jobs,b" ");
+    number(&mut jobs,total);
+    put(&mut jobs,b" ");
+    number(&mut jobs,n as u64);
+    if controls && decode { put(&mut jobs,b" 1\n"); }
+    else { put(&mut jobs,b" 0\n"); }
+    Some(())
+}
+
+pub fn prepare(fixture: &[u8], plan: &[u8], controls: bool, folder: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let cases = array_offsets(&fixture,field(&fixture,0,b"cases"))?;
+    let opts = options(&fixture,&plan,controls,&cases)?;
+    let mut jobs = writer();
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        stage(&fixture,cases[i],&opts,controls,&folder,&mut jobs)?;
+    }
+    let out = finish(jobs)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+fn observation(folder: &[u8], desc: &[u8], edit: usize, index: usize)
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let mut fields: Vec<u8> = vec_new();
+    if index == 0 {
+        add_value(&mut fields,b"shape",&desc,item(&desc,item(&desc,0,1),1))?;
+    } else {
+        let width = count(&desc,edit)?;
+        let sample = std::json_array::subarray(&desc,edit,5,width)?;
+        add_value(&mut fields,b"edit",&desc,item(&desc,edit,0))?;
+        add_value(&mut fields,b"failed",&desc,item(&desc,edit,4))?;
+        add(&mut fields,b"sample",&sample,false)?;
+        add_value(&mut fields,b"shape",&desc,item(&desc,edit,2))?;
+    }
+    let n = digits(index as u64)?;
+    let source = std::template::render_one(b"@0@/core.json",&n)?;
+    let inventory = std::template::render_one(b"@0@/inventory.json",&n)?;
+    let raw = files::load(&folder,&source)?;
+    let info = files::load(&folder,&inventory)?;
+    let tree = core_tree::tree(&raw)?;
+    add(&mut fields,b"raw",&raw,true)?;
+    add(&mut fields,b"tree",&tree,true)?;
+    add(&mut fields,b"info",&info,false)?;
+    files::packet(&fields)
+}
+
+pub fn assemble(folder: &[u8], templates: &[u8], decoded: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let mut fields = files::load(&folder,b"options")?;
+    let request = files::packet(&fields)?;
+    let controls = std::json_value::boolean(&request,field(&request,0,b"controls"))?;
+    let desc = files::load(&folder,b"descriptor")?;
+    let baseline = observation(&folder,&desc,0,0)?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    put(&mut w,&baseline);
+    if controls {
+        let edits = array_offsets(&desc,item(&desc,0,4))?;
+        for i in 0usize..edits.len() {
+            if i >= edits.len() || i == usize::MAX { return None; }
+            let item = observation(&folder,&desc,edits[i],i+1)?;
+            put(&mut w,b",");
+            put(&mut w,&item);
+        }
+    }
+    put(&mut w,b"]");
+    let observations = finish(w)?;
+    add(&mut fields,b"templates",&templates,false)?;
+    add(&mut fields,b"decoded",&decoded,true)?;
+    add(&mut fields,b"observations",&observations,false)?;
+    files::packet(&fields)
+}

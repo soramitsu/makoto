@@ -1,0 +1,200 @@
+use std::byte_fields::line;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::decimal::canonical_u64;
+use std::source_text::replace_unique;
+use std::template::captures;
+use files::load;
+use files::store;
+use std::byte_fields::contains_word;
+use std::byte_fields::word;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::digits;
+use std::directory::names;
+use std::json::field;
+use std::json::item;
+use std::json_edit::replace_value;
+use std::json_edit::remove_item;
+use std::json_order::sorted_utf8;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+
+pub fn altered(core: &[u8], observed: &[u8], label: &[u8]) -> Option<Vec<u8>> {
+    if label.len() == 0 { return None; }
+    let doc = compact(&observed)?;
+    let pair = array_offsets(&doc,0)?;
+    if pair.len() != 2 { return None; }
+    let groups = array_offsets(&doc,pair[1])?;
+    if groups.len() != 1 { return None; }
+    let group = array_offsets(&doc,groups[0])?;
+    if group.len() != 2 { return None; }
+    let fid = unsigned(&doc,group[0])? as usize;
+    if equal(&label,b"LostDrop") {
+        let text = sorted_utf8(&core)?;
+        let function = item(&text,field(&text,0,b"fns"),fid);
+        let body = field(&text,function,b"body");
+        let stmts = array_offsets(&text,body)?;
+        if stmts.len() < 2 { return None; }
+        let i = stmts.len()-2;
+        if i >= stmts.len() { return None; }
+        let kind = field(&text,stmts[i],b"kind");
+        if field(&text,kind,b"Drop") >= text.len() { return None; }
+        return remove_item(&text,body,i);
+    }
+    let pos = item(&doc,group[1],0);
+    let first = array_offsets(&doc,pos)?;
+    if first.len() != 3 { return None; }
+    let steps = unsigned(&doc,first[2])?;
+    if equal(&label,b"Answer") {
+        let n = digits(steps)?;
+        let head = concat(b"[\"return\",[1,true],",&n)?;
+        let row = concat(&head,b"]")?;
+        return replace_value(&doc,pos,&row);
+    }
+    if !equal(&label,b"Steps") || steps == u64::MAX { return None; }
+    let n = digits(steps+1)?;
+    replace_value(&doc,first[2],&n)
+}
+
+fn contains(list: &[Vec<u8>], name: &[u8]) -> bool {
+    for i in 0usize..list.len() {
+        if i < list.len() && equal(&list[i],&name) { return true; }
+    }
+    false
+}
+
+fn directed(old_names: &[Vec<u8>], new_names: &[Vec<u8>], cases: &[u8], directed_only: bool) -> Option<()> uses alloc {
+    for i in 0usize..old_names.len() {
+        if i >= old_names.len() { return None; }
+        // A changed call validator can refuse previously accepted groups.
+        // These controls ask only which directed cases became accepted.
+        if !directed_only && starts_with(&old_names[i],b"case_") && ends_with(&old_names[i],b".accepted.seen") &&
+            !contains(&new_names,&old_names[i]) { return None; }
+    }
+    let mut pos = 0usize;
+    while pos < cases.len() decreases cases.len()-pos {
+        let key = word(&cases,pos)?;
+        let prefix = concat(b"case_",&cases[key.start..key.end])?;
+        let name = concat(&prefix,b".accepted.seen")?;
+        if contains(&old_names,&name) || !contains(&new_names,&name) { return None; }
+        pos = key.next;
+    }
+    Some(())
+}
+
+pub fn select(folder: &[u8], prior: &[u8], output: &[u8], cases: &[u8], directed_only: bool) -> Option<()> {
+    if folder.len() == 0 || prior.len() == 0 || output.len() == 0 { return None; }
+    let before = match names(&prior,32768) { Ok(v) => v, Err(_) => { return None; }, };
+    let after = match names(&folder,32768) { Ok(v) => v, Err(_) => { return None; }, };
+    directed(&before,&after,&cases,directed_only)?;
+    for i in 0usize..after.len() {
+        if i >= after.len() { return None; }
+        if ends_with(&after[i],b".accepted.seen") {
+            let n = after[i].len();
+            if n <= 14 { return None; }
+            let former = contains(&before,&after[i]);
+            if !former && starts_with(&after[i],b"case_") {
+                if n <= 19 || !contains_word(&cases,&after[i][5..n-14]) { return None; }
+            }
+            let file = concat(&after[i][0..n-5],b".json")?;
+            let core = load(&folder,&file)?;
+            let seen = load(&folder,&after[i])?;
+            let mut different = !former;
+            if former {
+                let original = load(&prior,&file)?;
+                let previous = load(&prior,&after[i])?;
+                different = !equal(&core,&original) || !equal(&seen,&previous);
+            }
+            if different && (!directed_only || (!former && starts_with(&after[i],b"case_"))) {
+                store(&output,&file,&core)?;
+                store(&output,&after[i],&seen)?;
+            }
+        }
+    }
+    Some(())
+}
+
+pub fn import_checker(vm: &[u8]) -> Option<Vec<u8>> {
+    if vm.len() == 0 { return None; }
+    replace_unique(&vm,b"import DataStaticRun\n",b"import DataStaticCheck\n")
+}
+
+fn failure(log: &[u8], label: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut pos = 0usize;
+    while pos < log.len() decreases log.len()-pos {
+        let row = line(&log,pos)?;
+        let k = find(&log[row.start..row.end],b"case_",0);
+        if k < row.end-row.start {
+            let start = row.start+k;
+            if equal(&label,b"Answer") || equal(&label,b"Steps") {
+                let match_row = captures(&log[start..row.end],
+                    b"case_join_agree.accepted function @0@ row 0: Rust @1@, Lean @2@")?;
+                if match_row.len() != 3 { return None; }
+                let fid = canonical_u64(&match_row[0])?;
+                if fid == u64::MAX { return None; }
+                let mut msg = writer();
+                put(&mut msg,b"Comparison rejected ");
+                put(&mut msg,&label);
+                put(&mut msg,b": ");
+                put(&mut msg,&log[start..row.end]);
+                put(&mut msg,b"\n");
+                return finish(msg);
+            }
+            let stopped = captures(&log[start..row.end],b"case_@0@.accepted function @1@: accepted by the checker, but @2@")?;
+            if stopped.len() != 3 || !equal(&stopped[0],&label) { return None; }
+            let id = canonical_u64(&stopped[1])?;
+            if id == u64::MAX { return None; }
+            return concat(&log[start..row.end],b"\n");
+        }
+        pos = row.next;
+    }
+    None
+}
+
+pub fn rejection(log: &[u8], label: &[u8], cases: &[u8]) -> Option<Vec<u8>> {
+    if log.len() == 0 || label.len() == 0 { return None; }
+    if equal(&label,b"Answer") || equal(&label,b"Steps") || starts_with(&label,b"alias_") {
+        return failure(&log,&label);
+    }
+    let mut pos = 0usize;
+    let mut next = 0usize;
+    let mut msg = writer();
+    let mut count = 0usize;
+    while pos < log.len() decreases log.len()-pos {
+        let row = line(&log,pos)?;
+        if find(&log[row.start..row.end],b" only",0) < row.end-row.start {
+            let fields = captures(&log[row.start..row.end],
+                b"case_@0@.accepted function @1@ accepted by Rust only (@2@), @3@ returns @4@ faults @5@ limits @6@ invalid @7@ internal")?;
+            let case = word(&cases,next)?;
+            if fields.len() != 8 || !equal(&fields[0],&cases[case.start..case.end]) { return None; }
+            let invalid = canonical_u64(&fields[6])?;
+            let fid = canonical_u64(&fields[1])?;
+            if invalid == 0 || fid == u64::MAX || count == usize::MAX { return None; }
+            if equal(&label,b"LostDrop") {
+                if !equal(&fields[0],b"join_agree") { return None; }
+                put(&mut msg,b"Checker refused LostDrop\n");
+            } else {
+                put(&mut msg,b"Changed validator ");
+                put(&mut msg,&label);
+                put(&mut msg,b" accepts case_");
+                put(&mut msg,&fields[0]);
+                put(&mut msg,b":");
+                put(&mut msg,&fields[1]);
+                put(&mut msg,b": ");
+                put(&mut msg,&fields[6]);
+                put(&mut msg,b" ill-formed runs\n");
+            }
+            count += 1;
+            next = case.next;
+        }
+        pos = row.next;
+    }
+    if count == 0 || next != cases.len() { return None; }
+    finish(msg)
+}

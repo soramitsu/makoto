@@ -3,8 +3,7 @@ import json
 import re
 
 import dispatch_c
-import dispatch_checks as checks
-import dispatch_source
+import dispatch_audit as audit
 import effect_mops
 import integrated_memory_extract as extract
 import integrated_memory_trials as trials
@@ -125,16 +124,16 @@ def checked(a,model):
     inputs = dict(abi.source.pin.arm(root,"new")[0]["inputs"])
     sail = {name:read(root/name,12<<20,inputs[name]).decode() for name in
             ("src/instrs64.sail","src/mem.sail","src/stubs.sail")}
-    groups,misses,roots = dispatch_source.read(root)
+    groups,misses,roots = dispatch_c.read_source(root)
     spans = abi.census.index(model)
     def reader(entry):
         return dispatch_c.Reader(entry,model[spans["z__Decode"+entry]]).read()
     group = "A64_LoadStore"
     raw,miss = reader(group)
     rows = groups[group]
-    check(miss==misses[group] and rows==list(map(checks.convert,raw)),"different LoadStore route")
+    check(miss==misses[group] and rows==audit.converted(raw),"different LoadStore route")
     raw,miss = reader("A64")
-    routes = [(checks.fields(f),t) for f,t in raw]
+    routes = audit.converted_routes(raw)
     check(miss is None and routes==[*roots["A64"][:-1],([],roots["A64"][-1][1])],"A64 root")
     labels,selectors = [],[]
     for row in rows:

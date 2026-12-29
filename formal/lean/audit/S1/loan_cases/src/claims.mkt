@@ -1,0 +1,343 @@
+// Scalar transport and reintroduction of the literal propositions. Check
+// pair dependencies before quoting terms into the scalar Lean language.
+use std::byte_fields::identifier;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json::count;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+
+pub fn published(raw: &[u8], template: &[u8], grouped: bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 || template.len() == 0 { return None; }
+    let doc = compact(&raw)?;
+    let goals = array_offsets(&doc,field(&doc,0,b"goals"))?;
+    if grouped && goals.len() != 29 || !grouped && goals.len() != 27 { return None; }
+    let mut out = writer();
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        if i == 0 || i == 16 {
+            if i == 0 { put(&mut out,b"def borrower"); }
+            else { put(&mut out,b"]\n\ndef scalar"); }
+            number(&mut out,goals.len() as u64);
+            put(&mut out,b" : List Claim := [\n  ");
+        } else { put(&mut out,b",\n  "); }
+        let id = string(&doc,field(&doc,goals[i],b"id"))?;
+        let statement = string(&doc,field(&doc,goals[i],b"statement"))?;
+        let key = encode(&id)?;
+        put(&mut out,b"publishedClaim% ");
+        put(&mut out,&key);
+        put(&mut out,b" {");
+        put(&mut out,&statement);
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]\n");
+    let groups = finish(out)?;
+    let skeleton = if grouped { replace_all(&template,b"COUNT",b"29")? }
+                   else { replace_all(&template,b"COUNT",b"27")? };
+    replace_unique(&skeleton,b"CLAIMS",&groups)
+}
+
+fn quote(doc: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let value = string(&doc, p)?;
+    for i in 0usize..value.len() {
+        if i >= value.len() { return None; }
+        let c = value[i];
+        if (c < 32 && c != 10) || c == 127 { return None; }
+    }
+    encode(&value)
+}
+
+fn binder(doc: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let s = string(&doc, p)?;
+    let span = identifier(&s, 0)?;
+    if s.len() == 0 || span.start != 0 || span.end != s.len() { return None; }
+    if s[0] >= 48 && s[0] <= 57 { return None; }
+    Some(s)
+}
+
+fn contains_pair(doc: &[u8], pos: usize, sorts: &[usize], fuel: usize) -> Option<bool>
+    uses alloc decreases fuel
+{
+    if fuel == 0 || pos >= doc.len() { return None; }
+    if doc[pos] != 91 { return Some(false); }
+    let values = array_offsets(&doc, pos)?;
+    if values.len() == 0 { return None; }
+    if is_value(&doc, values[0], b"\"var\"") {
+        if values.len() != 2 { return None; }
+        let i = unsigned(&doc, values[1])? as usize;
+        if i >= sorts.len() { return Some(false); }
+        return Some(is_value(&doc, sorts[i], b"[\"list\",[\"named\",\"main\",\"Pair\"]]"));
+    }
+    let mut pair = false;
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        if contains_pair(&doc, values[i], &sorts, fuel-1)? { pair = true; }
+    }
+    Some(pair)
+}
+
+fn integer(out: &mut Writer, text: &[u8], signed: bool) -> Option<()> uses alloc {
+    if text.len() == 0 { return None; }
+    let negative = text[0] == 45;
+    if negative && (!signed || text.len() == 1) { return None; }
+    if text.len() > 1 && (text[0] == 48 || (negative && text[1] == 48)) { return None; }
+    for i in 0usize..text.len() {
+        if (!negative || i > 0) && (text[i] < 48 || text[i] > 57) { return None; }
+    }
+    if negative { put(&mut out, b"("); }
+    put(&mut out, &text);
+    if negative { put(&mut out, b")"); }
+    Some(())
+}
+
+fn operator(op: &[u8]) -> Option<usize> uses alloc {
+    let mut key = writer();
+    put(&mut key,b" ");
+    put(&mut key,&op);
+    put(&mut key,b" ");
+    let text = finish(key)?;
+    let token = identifier(&op,0)?;
+    if token.start != 0 || token.end != op.len() { return None; }
+    let unary = b" not decide bnot neg ";
+    let binary = b" add sub mul eq ne le lt ge gt and or imp iff ";
+    if find(&unary,&text,0) < unary.len() { return Some(1); }
+    if find(&binary,&text,0) < binary.len() { return Some(2); }
+    if equal(&op,b"ite") { return Some(3); }
+    None
+}
+
+fn term(out: &mut Writer, doc: &[u8], p: usize, width: usize, signed: bool, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let n = count(&doc,p)?;
+    if n < 2 || n > 4 { return None; }
+    let op = string(&doc,item(&doc,p,0))?;
+    let operand = item(&doc,p,1);
+    put(&mut out,b"(.");
+    put(&mut out,&op);
+    if equal(&op,b"var") {
+        let index = unsigned(&doc,operand)?;
+        if n != 2 || index >= width as u64 { return None; }
+        put(&mut out,b" ");
+        number(&mut out,index);
+    } else if equal(&op,b"int") {
+        if n != 2 { return None; }
+        put(&mut out,b" ");
+        let lit = string(&doc,operand)?;
+        let ok = integer(&mut out,&lit,signed)?;
+    } else if equal(&op,b"bool") || equal(&op,b"truth") {
+        if n != 2 { return None; }
+        if is_value(&doc,operand,b"true") { put(&mut out,b" true"); }
+        else if is_value(&doc,operand,b"false") { put(&mut out,b" false"); }
+        else { return None; }
+    } else {
+        if operator(&op)? != n-1 { return None; }
+        for i in 1usize..n {
+            put(&mut out,b" ");
+            let sub = term(&mut out,&doc,item(&doc,p,i),width,signed && n != 4,fuel-1)?;
+        }
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn comma(out: &mut Writer, i: usize) uses alloc {
+    if i != 0 { put(&mut out,b", "); }
+}
+
+struct Quoted {
+    value: Vec<u8>,
+    kept: usize,
+    dropped: usize,
+}
+
+fn goal(doc: &[u8], p: usize, expanded: bool) -> Option<Quoted> uses alloc {
+    let names = array_offsets(&doc,field(&doc,p,b"binders"))?;
+    let sorts = array_offsets(&doc,field(&doc,p,b"carriers"))?;
+    if names.len() != sorts.len() { return None; }
+    let mut out = writer();
+    let mut slots = writer();
+    if expanded { put(&mut out,b"("); }
+    put(&mut out,b"\xe2\x9f\xa8");
+    let id = quote(&doc,field(&doc,p,b"id"))?;
+    let class = quote(&doc,field(&doc,p,b"class"))?;
+    put(&mut out,&id);
+    put(&mut out,b", ");
+    put(&mut out,&class);
+    put(&mut out,b", [");
+    let mut first = true;
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= sorts.len() { return None; }
+        let name = binder(&doc,names[i])?;
+        comma(&mut out,i);
+        put(&mut out,b"(\"");
+        put(&mut out,&name);
+        put(&mut out,b"\", ");
+        let t = sorts[i];
+        if expanded && is_value(&doc,t,b"[\"list\",[\"named\",\"main\",\"Pair\"]]") {
+            put(&mut out,b"none");
+        } else {
+            if expanded { put(&mut out,b"some "); }
+            if is_value(&doc,t,b"\"Int\"") { put(&mut out,b".int"); }
+            else if is_value(&doc,t,b"\"Bool\"") { put(&mut out,b".bool"); }
+            else { return None; }
+            if !first { put(&mut slots,b", "); }
+            number(&mut slots,i as u64);
+            first = false;
+        }
+        put(&mut out,b")");
+    }
+    put(&mut out,b"], [");
+    let hyps = array_offsets(&doc,field(&doc,p,b"hyps"))?;
+    let mut dropped = 0usize;
+    for i in 0usize..hyps.len() {
+        if i >= hyps.len() { return None; }
+        comma(&mut out,i);
+        let h = hyps[i];
+        if expanded && contains_pair(&doc,h,&sorts,128)? {
+            if dropped >= hyps.len() { return None; }
+            dropped += 1;
+            put(&mut out,b"none");
+        } else {
+            if expanded { put(&mut out,b"some "); }
+            let ok = term(&mut out,&doc,h,names.len(),true,128)?;
+        }
+    }
+    put(&mut out,b"], ");
+    let conclusion = field(&doc,p,b"claim");
+    if expanded && contains_pair(&doc,conclusion,&sorts,128)? { return None; }
+    let ok = term(&mut out,&doc,conclusion,names.len(),true,128)?;
+    put(&mut out,b"\xe2\x9f\xa9");
+    if expanded {
+        let used = finish(slots)?;
+        put(&mut out,b", [");
+        put(&mut out,&used);
+        put(&mut out,b"])");
+    }
+    if dropped > hyps.len() { return None; }
+    Some(Quoted { value: finish(out)?, kept: hyps.len()-dropped, dropped: dropped })
+}
+
+fn decimal(n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,n as u64);
+    finish(out)
+}
+
+fn literal_item(doc: &[u8], p: usize, j: usize, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if j >= 8 { return None; }
+    let expanded = goal(&doc,p,true)?;
+    let names = array_offsets(&doc,field(&doc,p,b"binders"))?;
+    let sorts = array_offsets(&doc,field(&doc,p,b"carriers"))?;
+    let mut intro = writer();
+    let mut pattern = writer();
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= sorts.len() { return None; }
+        let name = binder(&doc,names[i])?;
+        if i > 0 {
+            put(&mut intro,b" ");
+            put(&mut pattern,b"\n");
+        }
+        put(&mut intro,&name);
+        put(&mut pattern,b"    | ");
+        number(&mut pattern,i as u64);
+        put(&mut pattern,b" => ");
+        if is_value(&doc,sorts[i],b"\"Int\"") {
+            put(&mut pattern,&name);
+        } else if is_value(&doc,sorts[i],b"\"Bool\"") {
+            put(&mut pattern,b"if ");
+            put(&mut pattern,&name);
+            put(&mut pattern,b" then 1 else 0");
+        } else {
+            // The scalar term above has excluded every surviving use of
+            // an aggregate slot. Only its original binder remains.
+            put(&mut pattern,b"0");
+        }
+    }
+    let n = count(&doc,field(&doc,p,b"hyps"))?;
+    put(&mut intro,b" ");
+    for i in 0usize..n {
+        if i > 0 { put(&mut intro,b" "); }
+        put(&mut intro,b"h");
+        number(&mut intro,(i+1) as u64);
+    }
+    let header = finish(intro)?;
+    let env = finish(pattern)?;
+    let id = decimal(j+17)?;
+    let index = decimal(j)?;
+    let statement = string(&doc,field(&doc,p,b"statement"))?;
+    let a = replace_all(&template,b"@id@",&id)?;
+    let b = replace_unique(&a,b"@index@",&index)?;
+    let c = replace_unique(&b,b"@intro@",&header)?;
+    let d = replace_unique(&c,b"@environment@",&env)?;
+    let e = replace_unique(&d,b"@term@",&expanded.value)?;
+    replace_unique(&e,b"@statement@",&statement)
+}
+
+pub fn literals(raw: &[u8], template: &[u8], item_template: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || template.len() == 0 { return None; }
+    let doc = compact(&raw)?;
+    let goals = array_offsets(&doc,field(&doc,0,b"goals"))?;
+    if goals.len() != 24 { return None; }
+    let mut out = writer();
+    for i in 0usize..8 {
+        if i+16 >= goals.len() { return None; }
+        let text = literal_item(&doc, goals[i+16], i, &item_template)?;
+        put(&mut out,&text);
+    }
+    let proofs = finish(out)?;
+    replace_unique(&template,b"@proofs@",&proofs)
+}
+
+pub fn claims(raw: &[u8], original_data: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || original_data.len() == 0 { return None; }
+    let doc = compact(&raw)?;
+    let original = compact(&original_data)?;
+    let goals = array_offsets(&doc,field(&doc,0,b"goals"))?;
+    let prior = array_offsets(&original,field(&original,0,b"goals"))?;
+    if goals.len() != 24 || prior.len() != 8 { return None; }
+    let mut first = writer();
+    let mut second = writer();
+    let mut kept = 0usize;
+    let mut dropped = 0usize;
+    put(&mut first,b"[");
+    for i in 0usize..8 {
+        if i >= prior.len() || i+16 >= goals.len() { return None; }
+        let before = goal(&original,prior[i],false)?;
+        let after = goal(&doc,goals[i+16],true)?;
+        comma(&mut first,i);
+        if i != 0 { put(&mut second,b",\n  "); }
+        put(&mut first,&before.value);
+        put(&mut second,&after.value);
+        if after.kept > 1000000 || after.dropped > 1000000
+           || kept > 8000000 || dropped > 8000000 { return None; }
+        kept += after.kept;
+        dropped += after.dropped;
+    }
+    put(&mut first,b"]");
+    let scalar = finish(first)?;
+    let combined = finish(second)?;
+    let a = replace_unique(&template,b"@original@",&scalar)?;
+    let file = replace_unique(&a,b"@combined@",&combined)?;
+    let mut out = writer();
+    number(&mut out,kept as u64);
+    put(&mut out,b" ");
+    number(&mut out,dropped as u64);
+    put(&mut out,b"\n");
+    put(&mut out,&file);
+    finish(out)
+}

@@ -2,8 +2,6 @@
 
 import argparse
 import os
-import platform
-import sys
 from collections import Counter
 import hashlib
 import json
@@ -12,26 +10,12 @@ import shutil
 import subprocess
 import tempfile
 
-from macho import Image, require
+from core_binding import core_check, encoded, run_checker
+from macho import Image, proof_inventory, require
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 PACKAGE = ROOT / "libraries/norito"
-NATIVE_FLAGS = [
-    "-std=c11",
-    "-arch",
-    "arm64",
-    "-O3",
-    "-fwrapv",
-    "-fno-strict-aliasing",
-    "-fno-builtin",
-    "-D_FORTIFY_SOURCE=0",
-    "-dynamiclib",
-    "-Wl,-no_fixup_chains",
-    "-Wl,-no_adhoc_codesign",
-    "-install_name",
-    "@rpath/norito",
-]
 
 
 def sha(data):
@@ -91,106 +75,54 @@ def source_obligations(compiler, package, certificate):
     """Bind the emitting compiler's propositions and source definitions to the Ofuda."""
     output = command([compiler, "--message-format", "json", "obligations", package],
                      stdout=subprocess.PIPE).stdout
-    records = [json.loads(line) for line in output.splitlines()]
-    fields = ("id", "class", "span", "depends_on", "goal")
+    return json.loads(run_checker("linked_library", ["obligations"], [encoded(certificate), output]))
 
-    def statements(rows):
-        return [{key: row[key] for key in fields} for row in rows]
 
-    emitted = statements(row for row in records if row["kind"] == "obligation")
-    signed = statements(certificate["obligations"])
-    require(emitted == signed and len({r["id"] for r in emitted}) == len(signed),
-            "native emitter's ordered source obligations differ from the Ofuda")
-    definitions = certificate["definitions"]
-    # This CLI version reports the definitions digest and ledger in its Ukehi status.
-    summary = f"generated {len(signed)} obligations (definitions {definitions}); ledger: 0 entries"
-    require(any(r.get("kind") == "status" and r.get("component") == "Ukehi" and
-                r.get("message") == summary for r in records),
-            "native emitter's definitions or assumption ledger differ from the Ofuda")
-    return {"count": len(signed), "definitions": definitions,
-            "ordered_statements_sha256": sha(json.dumps(emitted, separators=(",", ":"), sort_keys=True).encode())}
+def signed_clauses(core, mode, fid=None):
+    trailing = [] if fid is None else [str(fid)]
+    return run_checker("release/signed", [mode], [encoded(core)], trailing=trailing).decode()
+
+
+def bind_source(image, checked_bytes, canonical, ofuda, replay):
+    """Send the original bytes to the source and image readers, and normalized Core to the transfer check."""
+    identity = core_check("source", checked_bytes, canonical, ofuda, replay)
+    transfer = core_check("compare", json.loads(checked_bytes), json.loads(canonical))
+    linked = run_checker("image", ["linked"], [image.data, checked_bytes, image.data, canonical])
+    return json.loads(run_checker("release/revision", ["binding"], [identity, linked, transfer]))
+
+
+def compare_loader(reference, candidate, receipt, digest, out):
+    """Run the native loader comparison and Darwin's isolated load probe."""
+    command([HERE / "release/loadable_image.sh", "--reference", reference, "--candidate", candidate,
+             "--reference-receipt", receipt, "--reference-receipt-sha256", digest,
+             "--out", out], stdout=subprocess.DEVNULL)
+    return json.loads(Path(out).read_bytes())
 
 
 def link_library(folder, source, output):
-    """Produce a loadable ARM64 image without moving the proof-bound sections."""
-    # The short provisional ID reserves the original code layout while ld emits
-    # its deterministic LC_UUID. Finalize the install ID in reserved header space
-    # before signing. The signature authenticates the final load commands.
-    command(["cc", *NATIVE_FLAGS, source, "-o", output], cwd=folder)
-    command(["install_name_tool", "-id", "@rpath/library.dylib", output], cwd=folder)
-    command(["codesign", "--sign", "-", "--identifier", output, "--timestamp=none", output], cwd=folder)
-    command(["codesign", "--verify", "--strict", output], cwd=folder)
-    if sys.platform == "darwin" and platform.machine() == "arm64":
-        # A fresh dyld namespace also checks a second build at the same path.
-        probe = ("import ctypes,sys; image=ctypes.CDLL(sys.argv[1]); "
-                 "ctypes.c_void_p.in_dll(image,'makoto_core_entries')")
-        command([sys.executable, "-c", probe, str((folder/output).resolve())], cwd=folder)
+    """Link the signed ABI probe with the same flags as the full library."""
+    with tempfile.TemporaryDirectory(prefix="library-probe-") as scratch:
+        command(["sh", HERE / "linked_library/link.sh", source, output,
+                 HERE / "linked_library/flags.txt", scratch], cwd=folder)
 
 
-def build(folder, compiler, ofuda, artifact, *, package=PACKAGE, release=False):
-    folder.mkdir(parents=True, exist_ok=True)
-    cert_bytes = ofuda.read_bytes()
-    cert = json.loads(cert_bytes)
-    core_bytes = command([compiler, "emit-core", package], stdout=subprocess.PIPE).stdout
-    canonical = artifact.read_bytes()
-    require(
-        cert["package"]["name"] == "norito"
-        and cert["package"]["kind"] == "lib"
-        and cert["stage"] == "S0"
-        and cert["assumptions"] == []
-        and cert["summary"]["open"] == 0
-        and cert["summary"]["assumed"] == 0
-        and cert["summary"]["proved"] == cert["summary"]["total"],
-        "expected a fully proved Norito source certificate",
-    )
-    require(
-        core_bytes == canonical + b"\n"
-        and digest("core", canonical) == cert["core"]
-        and digest("artifact", canonical) == cert["artifact"]["digest"],
-        "generated Core differs from the source certificate or library artifact",
-    )
-    source_goals = source_obligations(compiler, package, cert)
-    core = json.loads(canonical)
-    (folder / "library.core.json").write_bytes(core_bytes)
-    mode = ["--release"] if release else []
-    generated = command([compiler, "emit-c", *mode, package], stdout=subprocess.PIPE).stdout
-    (folder / "library.c").write_bytes(generated)
-    # Give every generated function a stable address at the ABI boundary while
-    # allowing ordinary optimization and inlining within its body.
-    table = "".join(
-        " (void (*)(void))mk_fn%d,\n" % i if f["intrinsic"] is None else " 0,\n"
-        for i, f in enumerate(core["fns"])
-    )
-    (folder / "all.c").write_text(
-        '#define main norito_generated_main\n#include "library.c"\n#undef main\n'
-        '__attribute__((used,visibility("default"))) void (*const makoto_core_entries[])(void) = {\n'
-        + table
-        + "};\n"
-    )
-    link_library(folder, "all.c", "library.dylib")
-    image = Image(folder / "library.dylib")
-    entries = image.core_entries(core)
-    meta = {
-        "source_certificate": digest("ofuda", cert_bytes),
-        "canonical_core": cert["core"],
-        "emitter_source_obligations": source_goals,
-        "toolchain": cert["toolchain"]["build"],
-        "compiler_sha256": sha(compiler.read_bytes()),
-        "generated_c_sha256": sha(generated),
-        "image_sha256": sha(image.data),
-        "entries": len(entries),
-        "functions": len(image.starts),
-        "c_flags": NATIVE_FLAGS,
-        "install_name": "@rpath/library.dylib",
-        "codesign_identifier": "library.dylib",
-    }
-    write_json(folder / "build.json", meta)
-    return core, meta
+def build(folder, compiler, ofuda, artifact, *, package=PACKAGE, release=False, candidate=None):
+    from core_binding import checker_path
+
+    args = ["sh", HERE / "linked_library.sh", "--out", folder, "--compiler", compiler,
+            "--ofuda", ofuda, "--artifact", artifact, "--package", package]
+    if release:
+        args.append("--release")
+    if candidate is not None:
+        args.extend(["--image", candidate])
+    env = dict(os.environ, MAKOTO_IMAGE_READER=str(checker_path("image")),
+               MAKOTO_LINKED_LIBRARY=str(checker_path("linked_library")))
+    report = command(args, env=env, stdout=subprocess.PIPE)
+    return json.loads((folder / "library.core.json").read_bytes()), json.loads(report.stdout)
 
 
 def summarize(core, image, results, source, flow, blocks, benchmark):
     entries = image.core_entries(core)
-    from coverage_audit import proof_inventory
 
     evidence, calls = proof_inventory(image, core, results)
     require(flow["image_sha256"] == sha(image.data), "control-flow report is for a different image")

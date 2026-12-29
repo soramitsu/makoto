@@ -1,0 +1,24 @@
+
+theorem result {q : Mutable.Table} (read : CoreBytes.Projected bytes Mutable.decode q)
+    (x y : Int) (wx : wf x) (wy : wf y) :
+    let p := Mutable.program q
+    let s := initial [x,y]
+    let restored := fun t : State => t 0 = some x ∧ t 1 = some y
+    Terminates p (p.lookup 6).body s ∧
+    (∃ t g, Run p (p.lookup 6).body s t (.ret y) g ∧ g ∧ restored t) ∧
+    ∀ t v g, Run p (p.lookup 6).body s t (.ret v) g → g ∧ v = y ∧ restored t := by
+  cases projected.unique read
+  have ready : ((Mutable.program ds).lookup 6).pre (initial [x,y]) := by
+    change ∃ xs, initial [x,y] = initial xs ∧ xs.length = 2 ∧
+      (∀ x ∈ xs, wf x) ∧ clauses (initial [x,y]) none []
+    exact ⟨[x,y],rfl,rfl,by simp [wx,wy],by simp [clauses]⟩
+  refine answer 6 (accepted ds projected) ready (by core_refl) ?_
+  intro t v h
+  have live : ∀ i, i < 2 → (t i).isSome = true := h.1.live
+  have spec : clauses (pair (initial [x,y]) t) (some v)
+      [.binary .eq (.reg 0) (.reg 1),.binary .eq (.reg 2) (.reg 3),
+       .binary .eq .result (.reg 3)] := h.2.2
+  obtain ⟨a,ha⟩ := Option.isSome_iff_exists.mp (live 0 (by decide))
+  obtain ⟨b,hb⟩ := Option.isSome_iff_exists.mp (live 1 (by decide))
+  simp [clauses,holds,eval,compute,pair,initial,ha,hb] at spec
+  simp [ha,hb,spec.1.2,spec.2.1.2,spec.2.2.2]

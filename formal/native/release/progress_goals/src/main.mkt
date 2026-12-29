@@ -1,0 +1,294 @@
+mod prefix;
+mod bounds;
+use bounds::ranked_image;
+use prefix::ranked;
+// Construct the Lean obligations and their reports from the same raw
+// bytes. The caller submits the exact generated source to both Lean and
+// leanchecker before publishing the report.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::count;
+use std::json::element;
+use std::json::item;
+use std::json::is_value;
+use std::json::end;
+use std::json_text::compact;
+use std::little_endian::load32;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8;4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn arg(d: &[u8], row: usize, idx: usize) -> Option<u64> {
+    let p = item(&d, row, idx);
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    parse_u64(&d[p..q])
+}
+
+fn words(out: &mut Writer, raw: &[u8], array: bool, mutate: bool) -> Option<bool>
+    uses alloc
+{
+    if raw.len() == 0 || raw.len()%4 != 0 { return None; }
+    if array { put(&mut out, b"#"); }
+    put(&mut out, b"[");
+    let mut changed = false;
+    for i in 0usize..raw.len()/4 {
+        if i != 0 {
+            if array { put(&mut out, b","); }
+            else { put(&mut out, b", "); }
+        }
+        let mut word = load32(&raw, 4*i) as u64;
+        // CBNZ Xn. Clear the signed imm19 field to branch back to the
+        // same instruction and preserve the register and opcode.
+        if mutate && word/16777216 == 181 {
+            if changed { return None; }
+            word = 3036676096 + word%32;
+            changed = true;
+        }
+        number(&mut out, word);
+    }
+    if mutate && !changed { return None; }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn mutation(out: &mut Writer, raw: &[u8]) -> Option<bool>
+    uses alloc
+{
+    put(&mut out, b"def mutatedWords : List Nat := ");
+    words(&mut out, &raw, false, true)?;
+    put(&mut out, b"\ndef stuck := plain.set 7 (.cbnz64 9 7)\n");
+    put(&mut out, b"theorem decode_mutation : decodeAll mutatedWords = some stuck := by decide +kernel\n");
+    put(&mut out, b"theorem mutation_refutes_bound : (decodeAll mutatedWords).map (fun p =>\n");
+    put(&mut out, b"    returnsIn p 41 0 (fun _ => 16384) false) = some false := by decide +kernel\n");
+    put(&mut out, b"theorem mutation_stays_at_backedge (fuel : Nat) (r : Regs) (lo : Bool) (nz : r 9 ≠ 0) :\n");
+    put(&mut out, b"    returnsIn stuck fuel 7 r lo = false := self_branch_stuck stuck 7 9 r lo (by decide +kernel) nz fuel\n");
+    Some(true)
+}
+
+fn width(out: &mut Writer, raw: &[u8], id: u64, plain: bool) -> Option<bool>
+    uses alloc
+{
+    put(&mut out, b"def words");
+    number(&mut out, id);
+    put(&mut out, b" : List Nat := ");
+    words(&mut out, &raw, false, false)?;
+    put(&mut out, b"\ntheorem decode");
+    number(&mut out, id);
+    put(&mut out, b" : decodeAll words");
+    number(&mut out, id);
+    if plain { put(&mut out, b" = some plain"); }
+    else { put(&mut out, b" = some selected"); }
+    put(&mut out, b" := by decide +kernel\ntheorem progresses");
+    number(&mut out, id);
+    put(&mut out, b" (regs : Regs) (lo : Bool) (hv : regs ");
+    number(&mut out, if plain { 0 } else { 1 });
+    put(&mut out, b" < 2^64) :\n    ((decodeAll words");
+    number(&mut out, id);
+    put(&mut out, b").map (fun p => returnsIn p 41 0 regs lo)) = some true := by\n  rw [decode");
+    number(&mut out, id);
+    put(&mut out, b"]; exact congrArg some (");
+    if plain { put(&mut out, b"plain"); }
+    else { put(&mut out, b"selected"); }
+    put(&mut out, b"_progress regs lo hv)\ntheorem tight");
+    number(&mut out, id);
+    put(&mut out, b" : ((decodeAll words");
+    number(&mut out, id);
+    put(&mut out, b").map (fun p =>\n    returnsIn p 40 0 (fun _ => 2^64-1) false)) = some false := by decide +kernel\n");
+    if plain { mutation(&mut out, &raw)?; }
+    Some(true)
+}
+
+fn width_id(d: &[u8], name: usize) -> usize {
+    if is_value(&d, name, b"\"payload::varint_width\"") { return 0; }
+    if is_value(&d, name, b"\"payload::prefix_width\"") { return 1; }
+    if is_value(&d, name, b"\"payload::length_size\"") { return 2; }
+    3
+}
+
+fn widths(report: &mut Writer, d: &[u8], raw: &[u8], template: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    put(&mut out, b"import Lean\nset_option maxRecDepth 16384\nset_option maxHeartbeats 1600000\n");
+    put(&mut out, &template);
+    put(&mut out, b"\nopen Norito.Release.Progress\n");
+    let mut seen = [false;3];
+    let mut comma = false;
+    let mut p = 1usize;
+    let n = count(&d, 0)?;
+    let mut offset = 0usize;
+    let mut entries = writer();
+    for i in 0usize..n {
+        let row = element(&d, p)?;
+        p = row.next;
+        let stop = arg(&d, row.start, 3)?;
+        if stop <= offset as u64 || stop > raw.len() as u64 || stop%4 != 0 { return None; }
+        let a = offset;
+        offset = stop as usize;
+        let name = item(&d, row.start, 0);
+        let idx = width_id(&d, name);
+        if idx >= 3 { continue; }
+        if seen[idx] { return None; }
+        seen[idx] = true;
+        let fid = arg(&d, row.start, 1)?;
+        let pc = arg(&d, row.start, 2)?;
+        if a > offset || offset > raw.len() { return None; }
+        width(&mut out, &raw[a..offset], fid, idx == 0)?;
+        let q = end(&d, name);
+        if q <= name || q > d.len() { return None; }
+        if comma { put(&mut entries, b","); }
+        comma = true;
+        put(&mut entries, &d[name..q]);
+        put(&mut entries, b":{\"address\":");
+        number(&mut entries, pc);
+        put(&mut entries, b",\"machine_sha256\":\"");
+        let digest = hex(&raw[a..offset]);
+        put(&mut entries, &digest);
+        put(&mut entries, b"\",\"max_instructions_including_ret\":41,\"bound_attained\":true}");
+    }
+    if offset != raw.len() || !seen[0] || !seen[1] || !seen[2] { return None; }
+    let source = finish(out)?;
+    let rows = finish(entries)?;
+    let digest = hex(&source);
+    put(&mut report, b"\"obligation_sha256\":\"");
+    put(&mut report, &digest);
+    put(&mut report, b"\",\"entries\":{");
+    put(&mut report, &rows);
+    put(&mut report, b"},\"mutation\":\"CBNZ self-edge violates the 41-instruction bound at input 16384\"}");
+    Some(source)
+}
+
+// Imports are [address, symbol] pairs. Probes are bare addresses.
+fn addresses(out: &mut Writer, d: &[u8], list: usize, probes: bool, stops: bool) -> Option<bool>
+    uses alloc
+{
+    let n = count(&d, list)?;
+    put(&mut out, b"#[");
+    let mut previous = 0u64;
+    let mut comma = false;
+    for i in 0usize..n {
+        let row = item(&d, list, i);
+        let pc = if probes { arg(&d, list, i)? } else { arg(&d, row, 0)? };
+        if i > 0 && pc <= previous { return None; }
+        previous = pc;
+        if stops && !is_value(&d, item(&d, row, 1), b"\"___stack_chk_fail\"") { continue; }
+        if comma { put(&mut out, b","); }
+        number(&mut out, pc);
+        comma = true;
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn empty(report: &mut Writer, d: &[u8], raw: &[u8], template: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    if raw.len() != 216 || arg(&d, 0, 1)? != 1023 { return None; }
+    let pc = arg(&d, 0, 0)?;
+    let imports = item(&d, 0, 2);
+    let probes = item(&d, 0, 3);
+    let mut code = writer();
+    words(&mut code, &raw, true, false)?;
+    let body = finish(code)?;
+    let mut env_data = writer();
+    put(&mut env_data, b"⟨#[],");
+    addresses(&mut env_data, &d, imports, false, false)?;
+    put(&mut env_data, b",");
+    addresses(&mut env_data, &d, imports, false, true)?;
+    put(&mut env_data, b",");
+    addresses(&mut env_data, &d, probes, true, false)?;
+    put(&mut env_data, b"⟩");
+    let context = finish(env_data)?;
+    let mut location = writer();
+    number(&mut location, pc);
+    let addr = finish(location)?;
+    let a = replace_unique(&template, b"IMAGEWORDS", &body)?;
+    let b = replace_unique(&a, b"IMAGEENV", &context)?;
+    let source = replace_unique(&b, b"ENTRYPC", &addr)?;
+    let digest = hex(&source);
+    put(&mut report, b"\"entries\":{\"text::empty\":{\"pc\":");
+    number(&mut report, pc);
+    put(&mut report, b",\"loop_iterations\":1023,\"guard_failure_instructions\":7203,\"instruction_bound_including_ret\":7207}},\"proof_sha256\":\"");
+    put(&mut report, &digest);
+    put(&mut report, b"\",\"domain\":\"valid indirect Text result and private stack, normal ARM64, returning Darwin stack probe and memcpy\"}");
+    Some(source)
+}
+
+fn generate() -> Option<bool>
+    uses alloc, env, fs, io
+{
+    let mut mode = [0u8;16];
+    let n = os_arg(1, &mut mode);
+    let mut extra = [0u8;1];
+    if n <= 0 { return None; }
+    let compact_prefix = equal(&mode[0..n as usize], b"prefix");
+    let more = if compact_prefix { os_arg(7, &mut extra) } else { os_arg(6, &mut extra) };
+    if more != -2 { return None; }
+    let data = input(2)?;
+    let d = compact(&data)?;
+    let raw = input(3)?;
+    let template = input(4)?;
+    let image = input(5)?;
+    let digest = hex(&image);
+    let mut report = writer();
+    put(&mut report, b"{\"image_sha256\":\"");
+    put(&mut report, &digest);
+    put(&mut report, b"\",");
+    let local = equal(&mode[0..n as usize],b"local");
+    if local || equal(&mode[0..n as usize],b"transitive") {
+        let ranks = ranked_image(&d,&raw,&template,local)?;
+        put(&mut report,&ranks.fields);
+        return publish(report,&ranks.source);
+    }
+    if compact_prefix {
+        if count(&d, 0)? != 1 { return None; }
+        let mut code = writer();
+        words(&mut code, &raw, false, false)?;
+        let text = finish(code)?;
+        let frame = input(6)?;
+        let ranks = ranked(arg(&d, 0, 0)?, &raw, &template, &frame, &text)?;
+        put(&mut report, &ranks.fields);
+        return publish(report, &ranks.source);
+    }
+    let source = if equal(&mode[0..n as usize], b"empty") {
+        empty(&mut report, &d, &raw, &template)?
+    } else if equal(&mode[0..n as usize], b"widths") {
+        widths(&mut report, &d, &raw, &template)?
+    } else { return None; };
+    publish(report, &source)
+}
+
+fn publish(report: Writer, source: &[u8]) -> Option<bool> uses alloc, io {
+    let data_out = finish(report)?;
+    print_bytes(&data_out);
+    print_bytes(b"\n");
+    print_bytes(&source);
+    Some(true)
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    match generate() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"invalid progress observations\n"); 1 },
+    }
+}

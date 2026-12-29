@@ -1,0 +1,58 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::makoto_digest::v1;
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::read(&file,1073741824) { Ok(raw) => Some(raw), Err(_) => None, }
+}
+
+fn component(d: &[u8], row: usize, root: &[u8], id: &[u8], names: &[Vec<u8>]) -> Option<()> uses alloc,fs {
+    let keys = std::json_object::index(&d,row)?;
+    let expected = string(&d,field(&d,row,b"id"))?;
+    if keys.keys.len() != 2 || !equal(&expected,&id) { return None; }
+    let mut out = writer();
+    put(&mut out,b"makoto.runtime-component.v1\n");
+    put(&mut out,&id);
+    put(&mut out,b"\n");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let bytes = read(&root,&names[i])?;
+        let hash = v1(b"tool",&bytes)?;
+        put(&mut out,&names[i]);
+        put(&mut out,b" ");
+        put(&mut out,&hash);
+        put(&mut out,b"\n");
+    }
+    let entries = finish(out)?;
+    let address = v1(b"tool",&entries)?;
+    let digest = string(&d,field(&d,row,b"digest"))?;
+    if !equal(&digest,&address) { return None; }
+    Some(())
+}
+
+pub fn bind(manifest: &[u8], events: &[u8], directory: &[u8]) -> Option<Vec<u8>> {
+    if !std::makoto_artifact::accepted_verification(&manifest,&events,b"makoto-linear",true) { return None; }
+    let d = std::json_text::compact(&manifest)?;
+    let expected = string(&d,field(&d,field(&d,0,b"codegen"),b"generated_c"))?;
+    let source = read(&directory,b"echo.c")?;
+    let generated = v1(b"generated-c",&source)?;
+    if !equal(&expected,&generated) { return None; }
+    let components = array_offsets(&d,field(&d,field(&d,0,b"runtime"),b"components"))?;
+    if components.len() != 3 { return None; }
+    let asm = [copy(b"rt_switch_arm64.S")?];
+    let host = [copy(b"rt_abi.h")?,copy(b"rt_internal.h")?,copy(b"host_io.c")?,copy(b"host_net.c")?,copy(b"host_crypto.c")?];
+    let scheduler = [copy(b"rt_sched.c")?];
+    component(&d,components[0],&directory,b"context-switch-arm64/1",&asm)?;
+    component(&d,components[1],&directory,b"host-runtime/2",&host)?;
+    component(&d,components[2],&directory,b"scheduler/1",&scheduler)?;
+    let digest = v1(b"ofuda",&manifest)?;
+    if digest.len() != 71 { return None; }
+    Some(digest)
+}

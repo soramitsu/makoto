@@ -90,7 +90,7 @@ describe the exact tests and step sizes.
 
 ## Coverage and remaining misses
 
-The [audit](../recall.py) checks the best value after every evaluation,
+The [audit](../study.sh) checks the best value after every evaluation,
 the gap at each checkpoint and first hits at 50%, 90% and 99% closure.
 It counts each case once across repeated trials. The scaled budget is
 3.2 calls per dimension, giving 1,024 calls at 320D and 2,048 at 640D.
@@ -127,7 +127,7 @@ to 628.992 calls. With the scaled budget they fell from 629.537 to
 
 ## Wall time to return
 
-The [timing driver](../target_time.py) passes a cost ceiling to the
+The [timing driver](../target_time.sh) passes a cost ceiling to the
 [native API](../plateau/target.rs) and verifies the exact evaluation
 count at return. Timing includes the COCO objective, Python callback
 and model destruction. Each of the [first](target.csv.gz) and
@@ -264,8 +264,8 @@ matched all 122,880 best values, with 70 of 80 fixed hits and
 
 ## Reproduce
 
-Start in `examples/learn-minimize/scaling`. The [archive audit](../recall.py)
-uses only the Python standard library. To verify the actual trajectories,
+Start in `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
+uses Kamotsu, gzip and shell utilities. To verify the actual trajectories,
 build both solvers from source with the [pinned packages](../requirements.txt).
 The live replay reconstructs the first changed batch from the common
 history, checks that each axis has eight steps in each direction and
@@ -273,12 +273,12 @@ compares every incumbent. These runs used Python 3.12.16 and rustc 1.95.0
 on an Apple M2 Ultra.
 
 ```sh
-python3 -S recall.py
+./study.sh recall
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 # Restore both versions in a temporary source tree.
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -302,9 +302,10 @@ patch -d "$src" -p1 < rescue/previous.patch
 patch -d "$src" -p1 < rebound/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < recall/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R recall turns "$runner/"
-python "$runner/recall.py" --replay "$old"
+"$runner/study.sh" recall --replay "$old"
 ```
 
 The [reverse patch](previous.patch) restores the optimizer measured by

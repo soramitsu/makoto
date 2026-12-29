@@ -1,0 +1,48 @@
+import InnerArguments
+namespace NiuePay.InnerEffects
+open ExecutionOperands
+set_option autoImplicit false
+set_option maxRecDepth 65536
+set_option maxHeartbeats 64000000
+noncomputable section
+@TABLES@
+
+theorem paired : fromC = fromSail := by rfl
+theorem tabulated : ∀ l ∈ lengths, ∀ w ∈ sizes, ∀ p : BitVec 5,
+    (fromSail l w)[p.toNat]? = some (count (l/w) p.toNat) := by decide +kernel
+
+theorem checked : sites.length = 176 ∧ sites.all legal = true := by decide +kernel
+
+theorem exact_rows :
+    sites.map (fun s => Fixed.rows[s.row]?) = sites.map (fun s => some (schema s)) := by rfl
+
+theorem both_calls (s : Site) (mem : s ∈ sites) (word vl : Nat) (sel : Selected s vl) :
+    Fixed.rows[s.row]? = some (schema s) ∧
+    sailCall word (fun _ => ()) 0 (schema s) = parameters s.source (decode s word vl) ∧
+    cCall word (fun _ => ()) 0 (schema s) = some (parameters s.source (decode s word vl)) := by
+  have validSite := List.all_eq_true.mp checked.2 s mem
+  exact ⟨List.map_inj_left.mp exact_rows s mem,
+    source_args s word vl validSite sel,generated_args s word vl validSite sel⟩
+
+theorem every_site {ε : Type} (s : Site) (mem : s ∈ sites) (word vl : Nat)
+    (sel : Selected s vl) (left right : Nat → Nat) (before : Outcome ε) :
+    let a := decode s word vl
+    ∃ after,
+      run false true s.source a left (fromSail vl a.size)[a.pattern.toNat]? before = some after ∧
+      run true false s.emitted a right (fromC vl a.size)[a.pattern.toNat]? before = some after := by
+  have h := List.all_eq_true.mp checked.2 s mem
+  have validArgs := valid s word vl h sel
+  have same : s.emitted = s.source :=
+    of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp
+      (Bool.and_eq_true_iff.mp h).1).1).1
+  rw [paired,same]
+  exact refinement _ _ _ _ _ _ _ (tabulated vl validArgs.1 _ validArgs.2.1 _) rfl
+
+#print axioms paired
+#print axioms tabulated
+#print axioms checked
+#print axioms exact_rows
+#print axioms both_calls
+#print axioms every_site
+end
+end NiuePay.InnerEffects

@@ -1,0 +1,68 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::hexadecimal;
+use std::bytes::equal;
+use std::little_endian::load32;
+
+fn identifier(bytes: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if bytes.len() != 16 || (bytes[8] & 0xc0) != 0x80 || bytes[6]/16 < 3 || bytes[6]/16 > 5 {
+        return None;
+    }
+    let mut out = writer();
+    for i in 0usize..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { put(&mut out, b"-"); }
+        hex_bytes(&mut out, &bytes[i..i+1], false);
+    }
+    finish(out)
+}
+
+pub fn commands(data: &[u8], uuid: bool) -> Option<Commands> {
+    if data.len() < 32 || load32(&data, 12) != 6 || (load32(&data, 24) & 128) == 0
+        || load32(&data, 28) != 0 { return None; }
+    let count = load32(&data, 16) as usize;
+    let stop = 32usize + load32(&data, 20) as usize;
+    if stop > data.len() { return None; }
+    let mut ordered = writer();
+    let mut entries = writer();
+    let mut first = true;
+    let mut identity: Vec<u8> = vec_new();
+    let mut p = 32usize;
+    put(&mut entries, b"[");
+    for i in 0usize..count {
+        if p > stop || stop - p < 8 || p > data.len() || data.len() - p < 8 { return None; }
+        let tag = load32(&data, p);
+        let len = load32(&data, p+4) as usize;
+        if len < 8 || len > stop - p || len > data.len() - p { return None; }
+        if tag == 0x1b {
+            if !uuid || identity.len() != 0 || len != 24 { return None; }
+            identity = identifier(&data[p+8..p+24])?;
+        } else if tag == 0x1d {
+            if len != 16 { return None; }
+            put(&mut ordered, &data[p..p+12]);
+        } else if tag == 0x19 && len >= 24
+            && equal(&data[p+8..p+24], b"__LINKEDIT\x00\x00\x00\x00\x00\x00") {
+            if len != 72 || load32(&data, p+64) != 0 { return None; }
+            put(&mut ordered, &data[p..p+48]);
+            let pad = [0u8;8];
+            put(&mut ordered, &pad);
+            put(&mut ordered, &data[p+56..p+72]);
+        } else {
+            put(&mut ordered, &data[p..p+len]);
+        }
+        if tag == 4 || tag == 5 || tag == 0x11 || tag == 0x1a || tag == 0x80000028 {
+            if !first { put(&mut entries, b","); }
+            first = false;
+            put(&mut entries, b"\"0x");
+            hexadecimal(&mut entries, tag as u64, 1);
+            put(&mut entries, b"\"");
+        }
+        p += len;
+    }
+    if p != stop || (uuid && identity.len() != 36) { return None; }
+    put(&mut entries, b"]");
+    let normalized = finish(ordered)?;
+    let entry_list = finish(entries)?;
+    Some(Commands { ordered:normalized, identity:identity, entries:entry_list })
+}

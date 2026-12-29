@@ -1,0 +1,94 @@
+use layout::Field;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_members::add_value;
+use std::json::field;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn digest(fields: &mut Vec<u8>, key: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let hash = hex(&data);
+    let ok = add(&mut fields,&key,&hash,true);
+    ok
+}
+
+pub fn observed(rows: &[Field], harness: &[u8], actual: &[u8], build: &[u8], pin: &[u8]) -> Option<Vec<u8>> {
+    if count(&build,0)? != 2 || actual.len() == 0 || actual.len()%16 != 0 { return None; }
+    let obj = string(&build,field(&build,0,b"object"))?;
+    let program = string(&build,field(&build,0,b"program"))?;
+    let executable = std::hex::decode_spaced(&program)?;
+    if executable.len() != 32 || obj.len() != 64 || !equal(&obj,&pin) { return None; }
+    let outputs = trials::samples(&rows,true)?;
+    if !equal(&actual,&outputs) { return None; }
+    let inputs = trials::samples(&rows,false)?;
+    if inputs.len()%32 != 0 || inputs.len()/32 != outputs.len()/16 { return None; }
+    let driver = trials::driver(&rows,&harness)?;
+    let n = std::decimal::digits((inputs.len()/32) as u64)?;
+    let mut members: Vec<u8> = vec_new();
+    add(&mut members,b"object",&obj,true)?;
+    add(&mut members,b"program",&program,true)?;
+    digest(&mut members,b"driver",&driver)?;
+    digest(&mut members,b"inputs",&inputs)?;
+    digest(&mut members,b"outputs",&actual)?;
+    add(&mut members,b"trials",&n,false)?;
+    let doc = object(&members)?;
+    if doc.len() == 0 { return None; }
+    Some(doc)
+}
+
+fn check(data: &[u8], key: &[u8], calls: u64, positions: u64, unused: u64) -> Option<Vec<u8>> uses alloc {
+    let edits = field(&data,field(&data,0,b"controls"),&key);
+    let observations = field(&data,field(&data,0,b"native"),&key);
+    let model = field(&data,field(&data,0,b"models"),&key);
+    if unsigned(&data,field(&data,edits,b"position"))? != positions ||
+       unsigned(&data,field(&data,edits,b"alias"))? != 496 ||
+       unsigned(&data,field(&data,edits,b"unused"))? != unused ||
+       unsigned(&data,field(&data,observations,b"trials"))? != calls ||
+       count(&data,field(&data,model,b"bodies"))? as u64 != positions { return None; }
+    string(&data,field(&data,observations,b"outputs"))
+}
+
+fn modules(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let index = std::json_object::index(&data,field(&data,0,b"modules"))?;
+    if index.keys.len() != 7 { return None; }
+    let mut hashes: Vec<u8> = vec_new();
+    for i in 0usize..index.keys.len() {
+        if i >= index.keys.len() { return None; }
+        let start = index.keys[i].start;
+        let stop = index.keys[i].end;
+        if start >= stop || stop > index.names.len() { return None; }
+        let body = string(&data,index.keys[i].value)?;
+        digest(&mut hashes,&index.names[start..stop],&body)?;
+    }
+    object(&hashes)
+}
+
+pub fn archive(data: &[u8]) -> Option<Vec<u8>> {
+    if unsigned(&data,field(&data,0,b"proof_checks"))? != 23 ||
+       count(&data,field(&data,0,b"models"))? != 3 ||
+       count(&data,field(&data,0,b"controls"))? != 3 ||
+       count(&data,field(&data,0,b"native"))? != 3 { return None; }
+    let fixed = check(&data,b"fixed",219610,1957,0)?;
+    let control = check(&data,b"no-fold",219874,1959,1)?;
+    let stock = check(&data,b"stock",219610,1957,0)?;
+    if !equal(&fixed,&stock) || fixed.len() != 64 || control.len() != 64 { return None; }
+    let hashes = modules(&data)?;
+    let mut fields: Vec<u8> = vec_new();
+    let names = [copy(b"runtime")?,copy(b"models")?,copy(b"native")?,copy(b"controls")?,copy(b"logs")?,copy(b"proof_checks")?];
+    for i in 0usize..6usize {
+        let at = field(&data,0,&names[i]);
+        add_value(&mut fields,&names[i],&data,at)?;
+    }
+    add(&mut fields,b"source",b"5836",false)?;
+    add(&mut fields,b"modules",&hashes,false)?;
+    let doc = object(&fields)?;
+    let sorted = std::json_order::sorted_ascii(&doc)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    let output = std::bytes::concat(&pretty,b"\n")?;
+    if output.len() < 2 { return None; }
+    Some(output)
+}

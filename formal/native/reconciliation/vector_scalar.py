@@ -15,18 +15,18 @@ This proves progress, access bounds, preservation, publication extent and
 return ranges. Arithmetic equivalence of the ledger is a separate question.
 """
 import argparse
+import sys
 from hashlib import sha256
 import json
 from pathlib import Path
-import struct
 
 import capstone as cs
 import z3 as z
 
 if __package__:
-    from . import driver, isa_memory as mem, vector_entry
+    from . import arm, isa_memory as mem, vector_entry
 else:
-    import driver
+    import arm
     import isa_memory as mem
     import vector_entry
 
@@ -315,29 +315,6 @@ class Suffix(mem.Analysis):
                     paths={f"{a}->{b}": n for (a,b), n in self.paths.items()})
 
 
-# Changes are made after link pinning. Each mutant must reach the changed
-# instruction and fail at the intended semantic obligation.
-MUTATIONS = (
-    (0, 0, 0x6db63bef, 0x6db73bef, "wrong scalar frame"),
-    (0, 13, 0xf9415ff6, 0xf94157f6, "suffix shape check"),
-    (0, 28, 0x54000521, 0x54000520, "suffix shape check"),
-    (0, 73, 0x54000ba8, 0x54000ba2, "reachable modulo path"),
-    (0, 818, 0x3ccf1125, 0x3ccf2125, "wrong selector load"),
-    (91, 88, 0x91000400, 0x91000800, "scalar loop bounds or progress"),
-    (91, 92, 0x38606908, 0x38606928, "wrong indexed load"),
-    (91, 93, 0xf860792c, 0xf860692c, "wrong indexed load"),
-    (91, 95, 0xf860794e, 0xf876794e, "wrong indexed load"),
-    (957, 1005, 0x91000400, 0x91000000, "scalar loop bounds or progress"),
-    (1012, 1011, 0x54001d00, 0x54001d01, "scalar loop bounds or progress"),
-    (91, 1280, 0x528000a1, 0x52800001, "scalar publication or return range"),
-    (957, 1282, 0xaa1803f9, 0xaa1203f9, "private state in scalar"),
-    (91, 1504, 0xa9002b69, 0xa9012b69, "nonsequential scalar publication"),
-    (957, 1507, 0xa902fb64, 0xa902fb72, "private state in scalar"),
-    (957, 1512, 0xa9497bfd, 0xa9487bfd, "callee save x29"),
-    (957, 1521, 0x6cca3bef, 0x6cc93bef, "wrong scalar frame"),
-)
-
-
 def check_call(batch, start, target):
     op, = mem.decode(batch[411*4:412*4], start+411*4)
     check(op.ins.mnemonic == "bl" and op.changes["pc"].as_long() == target and
@@ -345,40 +322,75 @@ def check_call(batch, start, target):
 
 
 def controls(proof, batch, start):
-    results = {}
-    changed = bytearray(batch)
-    changed[411*4] ^= 1
-    try:
-        check_call(changed, start, proof.base)
-    except ValueError as e:
-        check(str(e) == "scalar call or return address", "unexpected BL rejection")
-        results["batch.411"] = str(e)
-    else:
-        raise ValueError("accepted scalar call mutation")
+    code = b"".join(bytes(ins.bytes) for ins in proof.code)
 
-    for root, pc, old, new, reason in MUTATIONS:
-        code = proof.code.copy()
-        check(bytes(code[pc].bytes) == struct.pack("<I", old), "stale scalar control")
-        replacement, = mem.decode(struct.pack("<I", new), proof.base+4*pc)
-        code[pc] = replacement.ins
-        trial = Suffix(code, proof.base)
+    def replay(root, pc, word):
+        if pc == 411:
+            try:
+                check_call(batch[:411*4] + word + batch[412*4:], start, proof.base)
+            except ValueError as exc:
+                return True, str(exc)
+            return True, None
+        altered = proof.code.copy()
+        replacement, = mem.decode(word, proof.base+4*pc)
+        altered[pc] = replacement.ins
+        trial = Suffix(altered, proof.base)
         # Share only the decoded effects of unchanged words. Path states,
         # branch targets, proof obligations and solver queries are fresh.
         trial.effects = {k: v for k, v in proof.effects.items() if k != pc}
         try:
             trial.explore(root)
-        except ValueError as e:
-            check(pc in trial.visited and reason in str(e) and "unknown" not in str(e),
-                  f"unexpected failure of word {pc}: {e}")
-            results[str(pc)] = str(e)
-        else:
-            raise ValueError(f"accepted scalar mutation at {pc}")
-    return results
+        except ValueError as exc:
+            return pc in trial.visited, str(exc)
+        return pc in trial.visited, None
+
+    return vector_entry.path_edits("scalar", code + batch[411*4:412*4], replay)
+
+
+def observe(raw, action, *args):
+    proof = Suffix([], 0)
+    if action == "shape":
+        spans()
+        state = interface()
+        for pc, op in enumerate(mem.decode(raw, 0)):
+            proof.pc = pc
+            env = proof.step(state, op)
+        target = mem.evaluate(op.changes["pc"], env)
+        expected = z.If(mem.VALID, const(args[0]*4), const(args[1]*4))
+        return proof.prove(state, target == expected, "invalid scalar guard")
+    if action in ("head", "advance", "pointer"):
+        head = proof.pc = args[0]
+        state = cut(head)
+        if action != "head":
+            state = state.fork(z.ULT(ROW+1, N))
+            state.regs["x0"] += 1
+        if action == "pointer":
+            state.write(POINTERS[args[1]]-FRAME, mem.COLS[args[2]])
+        return proof.edge(state, head, head)
+    if action == "store":
+        proof.pc = args[0]
+        op, = mem.decode(args[1].to_bytes(4, "little"), proof.pc*4)
+        return proof.step(cut(proof.pc), op)
+    if action == "call":
+        return check_call(bytes(411*4) + args[1].to_bytes(4, "little"), args[0], args[0]+4*args[2])
+    if action == "branch":
+        branch, = mem.decode(args[1].to_bytes(4, "little"), args[0])
+        return graph([branch.ins], args[0])
+    raise ValueError("unknown scalar request")
+
+
+def retained(root):
+    def snapshot(_, kind):
+        report = audit(root / kind / "measure", kind, mutations=True)
+        return [report["words"], report["checked"], report["unreachable"], len(report["mutations"]),
+                sum(report["paths"].values()), sum(report["feasible_paths"].values())]
+
+    return vector_entry.path_cases("retained", snapshot)
 
 
 def audit(image: Path, kind: str, *, mutations=False):
     linked, start, batch, depth = vector_entry.load_image(image, kind)
-    base, raw = driver.unique(linked, "_mk_fn7")
+    base, raw = arm.unique(linked, "_mk_fn7")
     check(depth == FRAME+CALLER, "wrong joint frame")
     check_call(batch, start, base)
     spans()
@@ -394,6 +406,12 @@ def audit(image: Path, kind: str, *, mutations=False):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--controls":
+        print(retained(Path(sys.argv[2])))
+        raise SystemExit
+    if sys.argv[1:] == ["--controls"]:
+        print(vector_entry.path_cases("scalar", observe))
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True)
     parser.add_argument("--kind", choices=vector_entry.PINS, required=True)

@@ -1,0 +1,86 @@
+mod edits;
+mod receipts;
+mod machine;
+mod inventory;
+mod linked;
+mod bindings;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+use std::source_text::replace_first;
+
+fn file(index: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    read_argument(index,67108864)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let mut out: Vec<u8> = vec_new();
+    if equal(&mode,b"project") {
+        let family = path_argument(2)?;
+        let module = file(3)?;
+        let contract = file(4)?;
+        let core = file(5)?;
+        let receipt = file(6)?;
+        edits::sources(&mut out,&family,&module,&contract)?;
+        receipts::receipt(&mut out,&family,&core,&receipt)?;
+        return Some(out);
+    }
+    let first = file(2)?;
+    if equal(&mode,b"uuid") { return linked::uuid(&first); }
+    if equal(&mode,b"reassign") { return bindings::reassign(&first); }
+    if equal(&mode,b"manifests") {
+        inventory::manifests(&mut out,&first)?;
+        return Some(out);
+    }
+    if equal(&mode,b"payment") { return receipts::reverse_payment(&first); }
+    if equal(&mode,b"axiom") { return edits::axiom_edit(&first); }
+    if equal(&mode,b"holdout") { return replace_first(&first,b",whole,",b",split,"); }
+    if equal(&mode,b"adapter") {
+        machine::adapter(&mut out,&first)?;
+        return Some(out);
+    }
+    let second = file(3)?;
+    if equal(&mode,b"rehash") || equal(&mode,b"ordered") {
+        let name = path_argument(4)?;
+        return receipts::rehash(&first,&name,&second,equal(&mode,b"rehash"));
+    }
+    if equal(&mode,b"added") { return bindings::added(&first,&second); }
+    if equal(&mode,b"reindex") { return inventory::reindex(&first,&second); }
+    if equal(&mode,b"images") {
+        linked::images(&mut out,&first,&second)?;
+    } else if equal(&mode,b"chain") {
+        let object = file(4)?;
+        let manifest = file(5)?;
+        bindings::chain(&mut out,&first,&second,&object,&manifest)?;
+    } else if equal(&mode,b"carry") {
+        let source = file(4)?;
+        let object = file(5)?;
+        machine::carry(&mut out,&first,&second,&source,&object)?;
+    } else if equal(&mode,b"listing") {
+        machine::listing(&mut out,&first,&second)?;
+    } else if equal(&mode,b"references") {
+        edits::references(&mut out,&first,&second)?;
+    } else if equal(&mode,b"room") {
+        let source = file(4)?;
+        let object = file(5)?;
+        let alternate = file(6)?;
+        machine::room(&mut out,&first,&second,&source,&object,&alternate)?;
+    } else if equal(&mode,b"grouped") {
+        let witness = file(4)?;
+        let alternate = file(5)?;
+        let object = file(6)?;
+        let name = path_argument(7)?;
+        machine::grouped(&mut out,&first,&second,&name,&witness,&alternate,&object)?;
+    } else {
+        return None;
+    }
+    Some(out)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid archive control inputs\n"); 1 },
+    }
+}

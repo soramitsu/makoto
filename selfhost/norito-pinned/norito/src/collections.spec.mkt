@@ -1,0 +1,140 @@
+use payload::Layout;
+use payload::Span;
+
+/// State for a non-byte sequence or ordered map contained in one exact byte span.
+#[derive(Copy)]
+pub struct Entries {
+    layout: Layout,
+    pub pos: usize,
+    end: usize,
+    pub left: u64,
+    map: bool,
+}
+
+#[derive(Copy)]
+pub struct Entry {
+    pub key: Span,
+    pub value: Span,
+}
+
+// Each entry needs at least one child header. A map needs a second
+// header for its value. A count of zero consumes the exact input span.
+spec fn room(layout: Layout, map: bool, left: int, pos: int, end: int) -> bool {
+    let header = if layout == Layout::Fixed { 8 } else { 1 };
+    let minimum = if map { 2 * header } else { header };
+    0 <= left && pos + left * minimum <= end && (left != 0 || pos == end)
+}
+
+spec fn opened(
+    data: Seq<u8>,
+    at: usize,
+    end: usize,
+    layout: Layout,
+    map: bool,
+    result_it: Option<Entries>,
+) -> bool {
+    match result_it {
+        Some(it) => at < it.pos <= end <= data.len()
+            && it.end == end
+            && it.map == map
+            && it.layout == layout
+            && payload::prefix(
+                data,
+                at as int,
+                it.pos as int,
+                layout == Layout::Dense,
+                it.left as int,
+            )
+            && room(layout, map, it.left as int, it.pos as int, end as int),
+        None => !(exists |n in 1..11|
+            room(
+                layout,
+                map,
+                payload::candidate(data, at as int, end as int, n, layout == Layout::Dense, false),
+                at + n,
+                end as int,
+            )),
+    }
+}
+
+spec fn child_end(data: Seq<u8>, it: Entries, at: int, n: int) -> int {
+    let size = payload::candidate(data, at, it.end as int, n, it.layout != Layout::Fixed, true);
+    if size < 0 { -1 } else { at + n + size }
+}
+
+spec fn final_position(it: Entries, next: int) -> bool {
+    0 <= next && (if it.left == 1 { next == it.end } else { next < it.end })
+}
+
+spec fn child(data: Seq<u8>, it: Entries, at: int, span: Span) -> bool {
+    at < span.start <= span.end <= it.end <= data.len()
+        && payload::prefix(
+            data,
+            at,
+            span.start as int,
+            it.layout != Layout::Fixed,
+            span.end - span.start,
+        )
+}
+
+spec fn advanced(before: Entries, after: Entries, next: usize) -> bool {
+    after.pos == next
+        && after.left + 1 == before.left
+        && after.layout == before.layout
+        && after.map == before.map
+        && after.end == before.end
+        && final_position(before, next as int)
+}
+
+/// Open an exact, count-prefixed sequence of individually framed elements.
+pub fn open_sequence(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Entries>
+    ensures opened(data, at, end, layout, false, result);
+
+/// Open an exact ordered-map body of length-delimited key/value pairs.
+pub fn open_map(data: &[u8], at: usize, end: usize, layout: Layout) -> Option<Entries>
+    ensures opened(data, at, end, layout, true, result);
+
+/// Read the next bounded element. The cursor advances on success.
+pub fn next_element(data: &[u8], it: &mut Entries) -> Option<Span>
+    ensures match result {
+        Some(s) => !old(it).map
+            && child(data, old(it), old(it).pos as int, s)
+            && advanced(old(it), it, s.end),
+        None => it == old(it)
+            && (it.map
+                || it.left == 0
+                || !(exists |n in 1..11|
+                    final_position(it, child_end(data, it, it.pos as int, n)))),
+    };
+
+/// Read both bounded children of the next entry. The typed map decoder checks
+/// decoded key order according to the schema and rejects duplicate keys.
+pub fn next_entry(data: &[u8], it: &mut Entries) -> Option<Entry>
+    ensures match result {
+        Some(e) => old(it).map
+            && child(data, old(it), old(it).pos as int, e.key)
+            && child(data, old(it), e.key.end as int, e.value)
+            && advanced(old(it), it, e.value.end),
+        None => it == old(it)
+            && (!it.map
+                || it.left == 0
+                || !(exists |n in 1..11|
+                    exists |m in 1..11|
+                        final_position(
+                            it,
+                            child_end(data, it, child_end(data, it, it.pos as int, n), m),
+                        ))),
+    };
+
+spec fn empty(map: bool) -> Entries {
+    Entries { layout: Layout::Dense, pos: 1, end: 1, left: 0, map: map }
+}
+
+example open_sequence([0], 0, 1, Layout::Dense) == Some(empty(false));
+example open_sequence([0], 0, 1, Layout::Dense) != Some(empty(true));
+example open_map([0], 0, 1, Layout::Dense) == Some(empty(true));
+example open_map([0], 0, 1, Layout::Dense) != Some(empty(false));
+example next_element([0], empty(false) => empty(false)) == None;
+example next_element([0], empty(false) => empty(true)) != None;
+example next_entry([0], empty(true) => empty(true)) == None;
+example next_entry([0], empty(true) => empty(false)) != None;

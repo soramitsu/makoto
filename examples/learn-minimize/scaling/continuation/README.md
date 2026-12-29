@@ -18,7 +18,7 @@ with no observed improvement in success rate on unseen instances.
 
 The target is the first measurement closing at least half the gap
 between the initial midpoint and the known continuous optimum. The
-optimizer sees only the measured costs. The [runner](../benchmark.py)
+optimizer sees only the measured costs. The [runner](../benchmark.sh)
 uses the direct Learn library, a 48-bit grid per axis and the COCO
 large-scale BBOB problems. The CLI limit remains 256 inputs.
 
@@ -89,7 +89,7 @@ gives the thresholds.
 
 ### What changed on each miss?
 
-The [diagnostic replay](../continuation.py) verifies the first changed
+The [diagnostic replay](../study.sh) verifies the first changed
 batch against its expected center and radius including clipping, then
 checks each best cost. A dash means the old run never hit by its
 scaled cap. Times are medians in milliseconds from eight alternating
@@ -229,22 +229,23 @@ problems, with 70 fixed and 77 scaled hits for both versions.
 ## Reproduce
 
 Run from `examples/learn-minimize/scaling`. The archive check uses
-Python's standard library. Live runs used Python 3.12, rustc 1.95.0,
+Kamotsu, gzip and shell utilities. Live runs used Python 3.12, rustc 1.95.0,
 the [pinned packages](../requirements.txt) and a shared Apple M2 Ultra.
 The [reverse patch](previous.patch) reconstructs the previous optimizer.
 
 ```sh
-python3 continuation.py
+./study.sh continuation
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 # Restore the optimizer measured here in a disposable tree.
 tree="$work/tree"
 src="$tree/crates/makoto-learn/src"
 mkdir -p "$src/minimize" "$tree/examples/learn-minimize"
 cp -R . "$tree/examples/learn-minimize/scaling"
+./stage-results.sh "$tree/examples/learn-minimize/scaling"
 cp ../../../crates/makoto-learn/src/minimize.rs "$src/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$src/minimize/"
 patch -d "$src" -F0 -p1 < regions/previous.patch
@@ -271,7 +272,7 @@ mkdir -p "$old/minimize"
 cp ../../../crates/makoto-learn/src/minimize.rs "$old/"
 cp ../../../crates/makoto-learn/src/minimize/block.rs "$old/minimize/"
 patch -d "$old" -p1 < continuation/previous.patch
-python continuation.py --replay "$old"
+./study.sh continuation --replay "$old"
 ```
 
 | SHA-256 | Previous | Current |
@@ -283,27 +284,27 @@ To regenerate all trials continue in the same shell with fresh output
 paths. The comparison accepts both CSV and compressed CSV.
 
 ```sh
-python benchmark.py --workers 4 --out "$work/fixed.csv"
-python benchmark.py --workers 4 --scaled --out "$work/scaled.csv"
-python benchmark.py --workers 1 --instances 10 --out "$work/serial.csv"
-python paired.py --previous "$old" --workers 4 --repeats 4 --out "$work/main.csv"
-python paired.py --previous "$old" --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 550) --out "$work/weier-a.csv"
-python paired.py --previous "$old" --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 551 1100) --out "$work/weier-b.csv"
-python paired.py --previous "$old" --workers 4 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1101 1150) --out "$work/fresh.csv"
-python paired.py --previous "$old" --workers 3 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1151 1200) --out "$work/extra.csv"
-python paired.py --previous "$old" --workers 3 --scaled --dimensions 320 640 --functions 19 24 --instances $(seq 66 85) --out "$work/family.csv"
-python paired.py --previous "$old" --workers 1 --repeats 8 --dimensions 320 --functions 16 --instances 975 981 --out "$work/replay320.csv"
-python paired.py --previous "$old" --workers 1 --repeats 8 --dimensions 640 --functions 16 --instances 513 601 646 651 719 739 767 796 823 834 843 856 863 879 889 891 893 896 943 944 1073 1098 --out "$work/replay640.csv"
+./benchmark.sh --workers 4 --out "$work/fixed.csv"
+./benchmark.sh --workers 4 --scaled --out "$work/scaled.csv"
+./benchmark.sh --workers 1 --instances 10 --out "$work/serial.csv"
+./paired.sh --previous "$old" --workers 4 --repeats 4 --out "$work/main.csv"
+./paired.sh --previous "$old" --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1 550) --out "$work/weier-a.csv"
+./paired.sh --previous "$old" --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 551 1100) --out "$work/weier-b.csv"
+./paired.sh --previous "$old" --workers 4 --repeats 2 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1101 1150) --out "$work/fresh.csv"
+./paired.sh --previous "$old" --workers 3 --scaled --dimensions 320 640 --functions 16 --instances $(seq 1151 1200) --out "$work/extra.csv"
+./paired.sh --previous "$old" --workers 3 --scaled --dimensions 320 640 --functions 19 24 --instances $(seq 66 85) --out "$work/family.csv"
+./paired.sh --previous "$old" --workers 1 --repeats 8 --dimensions 320 --functions 16 --instances 975 981 --out "$work/replay320.csv"
+./paired.sh --previous "$old" --workers 1 --repeats 8 --dimensions 640 --functions 16 --instances 513 601 646 651 719 739 767 796 823 834 843 856 863 879 889 891 893 896 943 944 1073 1098 --out "$work/replay640.csv"
 for suffix in "" "-repeat"
 do
-    python paired.py --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1101 1150) --out "$work/short$suffix.csv"
-    python paired.py --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1101 1150) --out "$work/sphere$suffix.csv"
+    ./paired.sh --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1101 1150) --out "$work/short$suffix.csv"
+    ./paired.sh --previous "$old" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1101 1150) --out "$work/sphere$suffix.csv"
 done
-python paired.py --previous "$old" --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1151 1200) --out "$work/short-extra.csv"
-python paired.py --previous "$old" --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1151 1200) --out "$work/sphere-extra.csv"
+./paired.sh --previous "$old" --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 1151 1200) --out "$work/short-extra.csv"
+./paired.sh --previous "$old" --workers 1 --repeats 24 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 1151 1200) --out "$work/sphere-extra.csv"
 for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
 do
-    python overhead.py --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
+    ./overhead.sh --previous "$old" --short-batches --out "$work/overhead$suffix.csv"
 done
-python continuation.py "$work" --replay "$old"
+./study.sh continuation "$work" --replay "$old"
 ```

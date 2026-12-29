@@ -37,6 +37,15 @@ def write_json(path, data):
     Path(f.name).replace(path)
 
 
+def generate_pixels(compiler, out):
+    """Build the example's reference encoder with the matching Kamotsu."""
+    package = HERE.parents[1] / "examples/metal-map/data"
+    sibling = Path(shutil.which(compiler) or compiler).resolve().with_name("kamotsu")
+    subprocess.run([sibling if sibling.is_file() else "kamotsu",
+                    "--package", package, "build"], check=True)
+    subprocess.run([package / "target/debug/pixel_data", out], check=True)
+
+
 def runner(out):
     out.mkdir(exist_ok=True, parents=True)
     exe = out / "metal-runner"

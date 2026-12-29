@@ -4,16 +4,14 @@ import json
 import re
 
 import effect_a32 as a32
-import effect_a32_runtime as shift
+import terminal_boot as shift
 import effect_graph as graph
 import effect_mops as mops
-import effect_values as values
 import integrated_build as build
 import integrated_memory_binding as binding
 import integrated_memory_extract as setup
 import integrated_memory_resume as gate
 import integrated_policy as policy
-import integrated_proof_bank as bank
 import integrated_proof_rows as loops
 import operand_proofs as proof
 from open_operands import abi, check, dims, read
@@ -67,7 +65,7 @@ def sequence(body,terms):
 
 
 def arithmetic(runtime,model,spans):
-    check(runtime.count(shift.NEW+b"\n}")==1 and b"mpz_get_ui(op2)" in shift.NEW,
+    check(shift.shift_runtime("validate",runtime)==b"ok",
           "different repaired helper")
     text = runtime.decode()
     sequence(text,[
@@ -133,7 +131,7 @@ def stubs(files,model,spans):
 def projections(a,model,spans,files):
     _,signatures = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
     _,graphdata = dims.pinned(a.effects/"graph",graph.REPORT)
-    _,parent = dims.pinned(a.effects/"values",values.REPORT)
+    _,parent = dims.pinned(a.effects/"values",graph.VALUE_REPORT)
     sigs = json.loads(signatures["signatures.json"])
     names = {q for q in json.loads(graphdata["keys.json"]) if not q.startswith("store ")}
     writes = set(json.loads(graphdata["writes.json"]))
@@ -146,11 +144,9 @@ def projections(a,model,spans,files):
         src = decls[key].body
         dst = model[spans[key]].decode()
         pins[key] = dict(sail=digest(src.encode()),c=digest(dst.encode()))
-        for c,reader,text in [(False,values.data.Sail,src),(True,values.data.C,dst)]:
-            machine = reader(sig,names,writes)
-            machine.block(graph.syntax.body(text,c))
-            terms = values.data.normalize(machine.out)
-            values.Scope(len(sig["parameters"])).block(terms)
+        for c,text in [(False,src),(True,dst)]:
+            terms = graph.project(sig,names,writes,graph.body(text,c),c).normalized
+            graph.scope(len(sig["parameters"]),terms)
             program = json.loads(serialized(terms))
             check(program==original[key],"different terms in "+key)
             projected = loops.rows(program,i)
@@ -190,12 +186,12 @@ def candidates(a):
     generated = dict(IntegratedMemoryExtracted=setup.lean(setup_tables["effects"]),
                      IntegratedMemoryGate=gate.lean(setup_tables["resume"]),
                      IntegratedRows=loops.generate(arms),
-                     IntegratedBank=bank.generate(wires,prior["EffectA32Rows.lean"].decode()))
+                     IntegratedBank=a32.wire_module("bind",wires,prior["EffectA32Rows.lean"]))
     tables = dict(targets=programs,steps=arms,controls=controls,shifts=calls,pins=pins,
                   alignment=chain,setup=setup_tables["effects"],resume=setup_tables["resume"])
-    info = dict(build=build.REPORT,model=build.MODEL,object=build.OBJECT,runtime=shift.FIXED,
+    info = dict(build=build.REPORT,model=build.MODEL,object=build.OBJECT,runtime=shift.SHIFT_FIXED,
                 policy=policy.REPORT,policyModel=policy.MODEL,policyObject=policy.OBJECT,
-                a32=a32.REPORT,graph=graph.REPORT,values=values.REPORT,mops=mops.REPORT,
+                a32=a32.REPORT,graph=graph.REPORT,values=graph.VALUE_REPORT,mops=mops.REPORT,
                 signatures=abi.REPORT,targets=len(programs),loops=8,tagLoops=2,arms=len(arms),
                 asrSites=len(calls),asrAmounts=len(wires[0][2]),selectors=33*len(wires[0][2]),
                 mutations=len(controls))
@@ -203,7 +199,7 @@ def candidates(a):
 
 
 def main():
-    a = values.iv.options(__doc__,["packet","arm","effects"])
+    a = proof.options(__doc__,["packet","arm","effects"])
     generated,tables,info = candidates(a)
     files = {k:(proof.HERE/(k+".lean")).read_text() for k in FILES}
     check(not files.keys() & generated.keys(),"duplicate module")

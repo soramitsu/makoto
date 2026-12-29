@@ -1,0 +1,519 @@
+use terms::core_goal;
+use terms::core_inventory;
+use terms::statement_lines;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::json::field;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::json_value::same;
+use std::sha256::hex;
+use std::source_text::replace_exact;
+use std::template::render;
+
+const SAMPLE: u8 = 1;
+const WIDTHS: u8 = 2;
+const CALLS: u8 = 3;
+const REC: u8 = 4;
+const LOOP: u8 = 5;
+
+struct Audit {
+    kind: u8,
+    cfg: usize,
+    count: usize,
+    primary: Vec<u8>,
+    module_name: Vec<u8>,
+    scope: Vec<u8>,
+    pin: Vec<u8>,
+    edits: Vec<usize>,
+}
+
+fn text(doc: &[u8], obj: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,obj,&key))
+}
+
+// Review these pins before accepting any changed production statement
+// as a Lean proposition. They cover the compact ordered JSON string list.
+fn audit(doc: &[u8]) -> Option<Audit> uses alloc {
+    let family = text(&doc,0,b"family")?;
+    let cfg = field(&doc,0,b"fixture");
+    let mut n = 8usize;
+    let mut kind = SAMPLE;
+    let mut pin = copy(b"3626cade1a45e87c00e01258f4113fc959021a943ba7bd6f6aa1c5a22899aaca")?;
+    if equal(&family,b"widths") {
+        n = 13;
+        kind = WIDTHS;
+        pin = copy(b"01075e274ec75f4825cca3e186f391edf8fb801d0a7e60af115047225f6a6da2")?;
+    } else if equal(&family,b"calls") {
+        kind = CALLS;
+        pin = copy(b"5d06cf13cbd574381e6afcfcd3347cf254d4a7493f0226205c9af9661a4014ad")?;
+    } else if equal(&family,b"rec") {
+        n = 7;
+        kind = REC;
+        pin = copy(b"1595730910add2cd91fbce8f60e4bc8e871c946d3dcca0793bc2e9f5a5944262")?;
+    } else if equal(&family,b"loop") {
+        n = 6;
+        kind = LOOP;
+        pin = copy(b"3e0af68995c093ae6785f3da3cd08ae74769cb4ec74b2f213ab7b6c5ddf5a80c")?;
+    } else if !equal(&family,b"sample") { return None; }
+    let all = array_offsets(&doc,field(&doc,cfg,b"controls"))?;
+    let skip = kind == SAMPLE && !boolean(&doc,field(&doc,0,b"controls"))?;
+    let edits = if skip { vec_new() } else { all };
+    Some(Audit { kind: kind, count: n, cfg: cfg, pin: pin, edits: edits,
+        primary: text(&doc,cfg,b"main")?, scope: text(&doc,cfg,b"namespace")?,
+        module_name: text(&doc,cfg,b"module")? })
+}
+
+fn arg(values: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut values,1);
+    if !ok { return None; }
+    vec_push(&mut values,value);
+    Some(())
+}
+
+fn template(doc: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    text(&doc,field(&doc,0,b"templates"),&name)
+}
+
+fn code(doc: &[u8], name: &[u8], values: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let input = template(&doc,&name)?;
+    render(&input,&values)
+}
+
+fn parameters(kind: u8, check: bool) -> Option<Vec<u8>> uses alloc {
+    if kind == LOOP || (check && kind == REC) { copy(b"32") }
+    else { copy(b"ranks 32") }
+}
+
+fn dot(a: &[u8], b: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let prefix = concat(&a,b".")?;
+    concat(&prefix,&b)
+}
+
+fn pair(labels: &mut Vec<Vec<u8>>, root: &[u8], x: &[u8], y: &[u8]) -> Option<()> uses alloc {
+    arg(&mut labels,dot(&root,&x)?)?;
+    arg(&mut labels,dot(&root,&y)?)?;
+    Some(())
+}
+
+fn plan(doc: &[u8], a: &Audit) -> Option<Vec<u8>> uses alloc {
+    let table = a.kind >= CALLS;
+    let targets = array_offsets(&doc,field(&doc,a.cfg,b"targets"))?;
+    let mut labels: Vec<Vec<u8>> = vec_new();
+    if a.scope.len() < 11 || !equal(&a.scope[0..10],b"Makoto.S1.") { return None; }
+    let ns = copy(&a.scope[10..a.scope.len()])?;
+    for i in 0usize..targets.len() {
+        if i >= targets.len() { return None; }
+        let s = string(&doc,targets[i])?;
+        if table { arg(&mut labels,dot(&ns,&s)?)?; }
+        else { arg(&mut labels,s)?; }
+    }
+    let primary = dot(&ns,&a.primary)?;
+    if table {
+        pair(&mut labels,&primary,b"projected",b"matched")?;
+        for i in 0usize..a.edits.len() {
+            if i >= a.edits.len() { return None; }
+            let name = text(&doc,a.edits[i],b"name")?;
+            let root = dot(&ns,&name)?;
+            pair(&mut labels,&root,b"projected",b"matched")?;
+        }
+        for i in 0usize..a.edits.len() {
+            if i >= a.edits.len() { return None; }
+            let name = text(&doc,a.edits[i],b"name")?;
+            let root = dot(&ns,&name)?;
+            pair(&mut labels,&root,b"false_goal",b"rejected")?;
+        }
+    }
+    for i in 0usize..a.count {
+        let n = digits(i as u64)?;
+        let left = concat(b"literal",&n)?;
+        let right = concat(b"aligned",&n)?;
+        pair(&mut labels,&primary,&left,&right)?;
+    }
+    if a.kind == SAMPLE && a.edits.len() != 0 {
+        for i in 0usize..a.edits.len() {
+            if i >= a.edits.len() { return None; }
+            let name = text(&doc,a.edits[i],b"name")?;
+            let root = dot(&ns,&name)?;
+            pair(&mut labels,&root,b"projected",b"matched")?;
+            pair(&mut labels,&root,b"false_goal",b"rejected")?;
+            arg(&mut labels,dot(&root,b"fault")?)?;
+        }
+        arg(&mut labels,copy(b"CoreVC.unsound_program")?)?;
+    }
+    let mut seen = pool();
+    let mut out = writer();
+    put(&mut out,b"{\"statement_digest\":\"");
+    put(&mut out,&a.pin);
+    put(&mut out,b"\",\"count\":");
+    number(&mut out,a.count as u64);
+    put(&mut out,b",\"conclusions\":[");
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        let index = intern(&mut seen,&labels[i])?;
+        if index != i { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let label = encode(&labels[i])?;
+        put(&mut out,&label);
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+// Reproduce the typed application independently of the literal proof.
+// Each Bool argument gets its raw bit and equality proof from Fits. All
+// hypothesis projections remain explicit, in the original order.
+fn facts(n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..n {
+        if i > 0 { put(&mut out,b" "); }
+        put(&mut out,b"facts");
+        for j in 0usize..i { put(&mut out,b".2"); }
+        put(&mut out,b".1");
+    }
+    finish(out)
+}
+
+struct Binders {
+    args: Vec<u8>,
+    names: Vec<u8>,
+    cases: Vec<u8>,
+    obtain: Vec<u8>,
+    equalities: Vec<u8>,
+    bits: usize,
+}
+
+fn binders(doc: &[u8], row: usize) -> Option<Binders> uses alloc {
+    let carriers = array_offsets(&doc,field(&doc,row,b"carriers"))?;
+    if carriers.len() == 0 { return None; }
+    let mut args = writer();
+    let mut names = writer();
+    let mut cases = writer();
+    let mut obtain = writer();
+    let mut equalities = writer();
+    let mut bits = 0usize;
+    for i in 0usize..carriers.len() {
+        if i >= carriers.len() { return None; }
+        let n = digits(i as u64)?;
+        if i > 0 { put(&mut args,b" "); put(&mut names,b" "); }
+        put(&mut names,b"arg"); put(&mut names,&n);
+        if is_value(&doc,carriers[i],b"\"Bool\"") {
+            put(&mut args,b"b"); put(&mut args,&n);
+            put(&mut cases,b"  all_goals cases arg"); put(&mut cases,&n); put(&mut cases,b"\n");
+            put(&mut obtain,b"  obtain ⟨b"); put(&mut obtain,&n);
+            put(&mut obtain,b",hb"); put(&mut obtain,&n);
+            put(&mut obtain,b"⟩ := bit (ρ "); put(&mut obtain,&n);
+            put(&mut obtain,b") fit");
+            for j in 0usize..bits { put(&mut obtain,b".2"); }
+            put(&mut obtain,b".1\n");
+            if bits > 0 { put(&mut equalities,b","); }
+            put(&mut equalities,b"hb"); put(&mut equalities,&n);
+            if bits >= carriers.len() { return None; }
+            bits += 1;
+        } else {
+            if !is_value(&doc,carriers[i],b"\"Int\"") { return None; }
+            put(&mut args,b"(ρ "); put(&mut args,&n); put(&mut args,b")");
+        }
+    }
+    Some(Binders { args: finish(args)?, names: finish(names)?, cases: finish(cases)?,
+        obtain: finish(obtain)?, equalities: finish(equalities)?, bits: bits })
+}
+
+fn declaration(doc: &[u8], kind: u8, row: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut slots: Vec<Vec<u8>> = vec_new();
+    arg(&mut slots,digits(i as u64)?)?;
+    arg(&mut slots,text(&doc,row,b"statement")?)?;
+    let b = binders(&doc,row)?;
+    let premises = array_offsets(&doc,field(&doc,row,b"hyps"))?;
+    let refs = facts(premises.len())?;
+    if b.bits == 0 {
+        if kind == REC || kind == SAMPLE { return None; }
+        arg(&mut slots,core_goal(&doc,row)?)?;
+        let mut application = writer();
+        // The first eleven width goals are identities. Simplifying the
+        // conclusion would discard the proof application being tested.
+        let identity = kind == WIDTHS && i < 11;
+        if identity {
+            put(&mut application,b"(truth (ρ 0 = ρ 0)).mpr (");
+            arg(&mut slots,copy(b"facts")?)?;
+        } else { arg(&mut slots,copy(b"facts ⊢")?)?; }
+        put(&mut application,b"proof ");
+        put(&mut application,&b.args);
+        put(&mut application,b" ");
+        put(&mut application,&refs);
+        if identity { put(&mut application,b")"); }
+        arg(&mut slots,finish(application)?)?;
+        return code(&doc,b"Integer",&slots);
+    }
+    if kind == WIDTHS { return None; }
+    arg(&mut slots,copy(&b.names)?)?;
+    arg(&mut slots,copy(&b.cases)?)?;
+    arg(&mut slots,core_goal(&doc,row)?)?;
+    arg(&mut slots,copy(&b.obtain)?)?;
+    arg(&mut slots,copy(&b.equalities)?)?;
+    if kind == REC && i == 1 {
+        // The first tuple decrease compares n with itself.
+        let id = text(&doc,row,b"id")?;
+        if !equal(&id,b"main::climb#s4.termination.1") { return None; }
+        arg(&mut slots,copy(b"simpa only using")?)?;
+    } else { arg(&mut slots,copy(b"exact")?)?; }
+    arg(&mut slots,copy(&b.args)?)?;
+    arg(&mut slots,refs)?;
+    code(&doc,b"Boolean",&slots)
+}
+
+fn checked_text(doc: &[u8], a: &Audit, rows: &[usize]) -> Option<Vec<u8>> uses alloc {
+    if rows.len() != a.count { return None; }
+    let mut list = writer();
+    let mut lines = writer();
+    put(&mut list,b"[");
+    put(&mut lines,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let s = text(&doc,rows[i],b"statement")?;
+        let encoded = encode(&s)?;
+        let quoted = statement_lines(&s)?;
+        if i > 0 { put(&mut list,b","); put(&mut lines,b", "); }
+        put(&mut list,&encoded);
+        put(&mut lines,&quoted);
+    }
+    put(&mut list,b"]");
+    put(&mut lines,b"]");
+    let ordered = finish(list)?;
+    let measured = hex(&ordered);
+    if !equal(&measured,&a.pin) { return None; }
+    finish(lines)
+}
+
+fn statements(doc: &[u8], a: &Audit, info: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,info,b"goals"))?;
+    let quoted = checked_text(&doc,&a,&rows)?;
+    let mut declarations = writer();
+    let mut params = writer();
+    let mut steps = writer();
+    let mut values = writer();
+    let mut names = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 {
+            if a.kind != WIDTHS { put(&mut declarations,b"\n"); }
+            put(&mut params,b" ");
+            put(&mut steps,b"\n");
+            put(&mut values,b" ");
+            put(&mut names,b" ");
+        }
+        let n = digits(i as u64)?;
+        let piece = declaration(&doc,a.kind,rows[i],i)?;
+        put(&mut declarations,&piece);
+        put(&mut params,b"(s"); put(&mut params,&n);
+        put(&mut params,b" : Statement"); put(&mut params,&n); put(&mut params,b")");
+        put(&mut steps,b"  refine valid_cons (aligned"); put(&mut steps,&n);
+        put(&mut steps,b" s"); put(&mut steps,&n); put(&mut steps,b") ?_");
+        put(&mut values,b"literal"); put(&mut values,&n);
+        put(&mut names,b"s"); put(&mut names,&n);
+    }
+    let mut slots: Vec<Vec<u8>> = vec_new();
+    arg(&mut slots,quoted)?;
+    let body = finish(declarations)?;
+    if a.kind == WIDTHS {
+        arg(&mut slots,body)?;
+        arg(&mut slots,finish(params)?)?;
+        arg(&mut slots,finish(steps)?)?;
+        arg(&mut slots,finish(values)?)?;
+        return code(&doc,b"Widths",&slots);
+    }
+    let scope = dot(&a.scope,&a.primary)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,concat(&a.module_name,b"Observed")?)?;
+    arg(&mut args,copy(&scope)?)?;
+    let header = code(&doc,b"Header",&args)?;
+    let start = concat(&header,&body)?;
+    arg(&mut slots,finish(params)?)?;
+    arg(&mut slots,finish(steps)?)?;
+    if a.kind == SAMPLE {
+        arg(&mut slots,finish(names)?)?;
+        arg(&mut slots,finish(values)?)?;
+        let suffix = code(&doc,b"Sample",&slots)?;
+        return concat(&start,&suffix);
+    }
+    arg(&mut slots,finish(values)?)?;
+    arg(&mut slots,scope)?;
+    arg(&mut slots,parameters(a.kind,true)?)?;
+    let suffix = code(&doc,b"Checked",&slots)?;
+    concat(&start,&suffix)
+}
+
+// Split each Fits disjunction before arithmetic. The branch proof may
+// not depend on an observed execution or a concrete valuation.
+fn validity(doc: &[u8], info: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,info,b"goals"))?;
+    let mut out = writer();
+    put(&mut out,b"theorem all_valid : Valid observed.goals := by\n  unfold observed\n");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let carriers = array_offsets(&doc,field(&doc,rows[i],b"carriers"))?;
+        let mut bits = 0usize;
+        put(&mut out,b"  refine valid_cons ?_ ?_\n  · intro ρ fit facts\n");
+        for j in 0usize..carriers.len() {
+            if j >= carriers.len() { return None; }
+            if is_value(&doc,carriers[j],b"\"Bool\"") {
+                if bits >= 2 { return None; }
+                let n = digits(j as u64)?;
+                let k = digits(bits as u64)?;
+                put(&mut out,b"    all_goals rcases (show ρ "); put(&mut out,&n);
+                put(&mut out,b" = 0 ∨ ρ "); put(&mut out,&n);
+                put(&mut out,b" = 1 from fit");
+                if bits == 1 { put(&mut out,b".2"); }
+                put(&mut out,b".1) with b"); put(&mut out,&k);
+                put(&mut out,b"|b"); put(&mut out,&k); put(&mut out,b"\n");
+                bits += 1;
+            }
+        }
+        if bits == 0 { return None; }
+        put(&mut out,b"    all_goals simp [Holds,Term.holds,Term.val,b0");
+        if bits == 2 { put(&mut out,b",b1"); }
+        put(&mut out,b"] at facts ⊢\n    all_goals omega\n");
+    }
+    put(&mut out,b"  simp [Valid]\n");
+    let tail = template(&doc,b"Accepted")?;
+    put(&mut out,&tail);
+    finish(out)
+}
+
+fn refusal(doc: &[u8], a: &Audit, info: usize, edit: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,info,b"goals"))?;
+    let pos = unsigned(&doc,field(&doc,edit,b"row"))? as usize;
+    if pos >= rows.len() { return None; }
+    let goal = rows[pos];
+    let values = array_offsets(&doc,field(&doc,edit,b"values"))?;
+    let names = array_offsets(&doc,field(&doc,goal,b"binders"))?;
+    let error = field(&doc,edit,b"error");
+    if !same(&doc,error,field(&doc,goal,b"id")) || names.len() != values.len() { return None; }
+    let id = string(&doc,error)?;
+    let mut payload = writer();
+    put(&mut payload,b"[");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let start = values[i];
+        if start >= doc.len() { return None; }
+        let first = if doc[start] == 45 { start+1 } else { start };
+        unsigned(&doc,first)?;
+        if i > 0 { put(&mut payload,b", "); }
+        put_json(&mut payload,&doc,start)?;
+    }
+    put(&mut payload,b"]");
+    let mut slots: Vec<Vec<u8>> = vec_new();
+    if a.kind != SAMPLE {
+        arg(&mut slots,copy(&a.scope)?)?;
+        arg(&mut slots,text(&doc,edit,b"name")?)?;
+    }
+    arg(&mut slots,core_goal(&doc,goal)?)?;
+    arg(&mut slots,digits(pos as u64)?)?;
+    arg(&mut slots,encode(&id)?)?;
+    arg(&mut slots,finish(payload)?)?;
+    if a.kind == SAMPLE { return code(&doc,b"Negative",&slots); }
+    arg(&mut slots,copy(&a.primary)?)?;
+    arg(&mut slots,parameters(a.kind,false)?)?;
+    code(&doc,b"Refusal",&slots)
+}
+
+fn imports(doc: &[u8], a: &Audit, control: bool) -> Option<Vec<u8>> uses alloc {
+    if control {
+        let name = concat(b"import ",&a.module_name)?;
+        return concat(&name,b"Observed\n");
+    }
+    if a.kind == CALLS { return template(&doc,b"Call"); }
+    if a.kind == REC { return template(&doc,b"Rec"); }
+    template(&doc,b"Loop")
+}
+
+// The tree comes from the independent Core JSON reader. The encoded
+// theorem links that tree to the actual observed bytes, in reverse hex.
+fn witness(doc: &[u8], a: &Audit, info: usize, edit: usize, raw: &[u8], tree: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let control = edit < doc.len();
+    let name = if control { text(&doc,edit,b"name")? } else { copy(&a.primary)? };
+    let mut slots: Vec<Vec<u8>> = vec_new();
+    if a.kind >= CALLS { arg(&mut slots,copy(&a.scope)?)?; }
+    else if control { arg(&mut slots,copy(b"CoreVCObserved")?)?; }
+    else { arg(&mut slots,copy(b"CoreVCRelease")?)?; }
+    arg(&mut slots,name)?;
+    arg(&mut slots,copy(&tree)?)?;
+    arg(&mut slots,digits(raw.len() as u64)?)?;
+    let mut bytes = writer();
+    hex_bytes(&mut bytes,&raw,true);
+    arg(&mut slots,finish(bytes)?)?;
+    arg(&mut slots,core_inventory(&doc,info)?)?;
+    if a.kind <= WIDTHS { return code(&doc,b"Data",&slots); }
+    arg(&mut slots,parameters(a.kind,false)?)?;
+    let header = imports(&doc,&a,control)?;
+    let module_text = code(&doc,b"Table",&slots)?;
+    concat(&header,&module_text)
+}
+
+fn selected(doc: &[u8], a: &Audit) -> Option<usize> uses alloc {
+    let name = text(&doc,0,b"name")?;
+    if equal(&name,&a.primary) { return Some(doc.len()); }
+    for i in 0usize..a.edits.len() {
+        if i >= a.edits.len() { return None; }
+        let row = a.edits[i];
+        let label = text(&doc,row,b"name")?;
+        if equal(&name,&label) { return Some(row); }
+    }
+    None
+}
+
+pub fn core_vc(doc: &[u8], raw: &[u8], tree: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let a = audit(&doc)?;
+    let mode = text(&doc,0,b"mode")?;
+    if equal(&mode,b"plan") { return plan(&doc,&a); }
+    let info = field(&doc,0,b"info");
+    if equal(&mode,b"statements") { return statements(&doc,&a,info); }
+    let edit = selected(&doc,&a)?;
+    let control = edit < doc.len();
+    if equal(&mode,b"edit") && control {
+        let before = text(&doc,edit,b"before")?;
+        let after = text(&doc,edit,b"after")?;
+        let n = unsigned(&doc,field(&doc,edit,b"occurrences"))? as usize;
+        return replace_exact(&raw,&before,&after,n);
+    }
+    if equal(&mode,b"refusal") && control { return refusal(&doc,&a,info,edit); }
+    if !equal(&mode,b"witness") && !equal(&mode,b"module") { return None; }
+    let observed = witness(&doc,&a,info,edit,&raw,&tree)?;
+    if equal(&mode,b"witness") { return Some(observed); }
+    if a.kind == WIDTHS {
+        let checked = statements(&doc,&a,info)?;
+        return concat(&observed,&checked);
+    }
+    let mut out = writer();
+    put(&mut out,&observed);
+    if control {
+        let rejected = refusal(&doc,&a,info,edit)?;
+        put(&mut out,&rejected);
+    } else if a.kind == SAMPLE {
+        let accepted = validity(&doc,info)?;
+        put(&mut out,&accepted);
+    }
+    if a.kind == SAMPLE {
+        let name = text(&doc,0,b"name")?;
+        put(&mut out,b"\nend Makoto.S1.CoreVC."); put(&mut out,&name); put(&mut out,b"\n");
+    }
+    finish(out)
+}

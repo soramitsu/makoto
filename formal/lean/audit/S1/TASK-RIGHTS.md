@@ -7,9 +7,15 @@ compiler.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 LEAN_NUM_THREADS=2
-python3 -B formal/lean/audit/S1/task_rights.py --release --jobs 1 \
+bash formal/lean/audit/S1/check.sh --task-rights --release --jobs 1 \
   --kamotsu target/release/kamotsu
 ```
+
+The [Makoto generator](render/src/worker.mkt) checks the original and edited
+Core identities, declaration bytes and worker inventory against the
+[fixture](render/fixtures/Worker.json). The [host](production.sh) supplies
+the Rust observations and independent Core trees and invokes the compiler
+and verifier with the worker package's allocation and thread capabilities.
 
 The command checks 28 modules in a new directory, including two generated
 fixture modules and the assumption audit. It replays every module with
@@ -126,10 +132,13 @@ interpreted outcomes to 4 and 7.
 
 Run the [scheduled Gate check](real_goals.md#scheduled-calls-of-decoded-core)
 first. It and the atomic audit supply checked dependencies. Use the
-same frozen checkout and a new work directory.
+same frozen checkout and a new work directory. The
+[service planner](real_goals.md#shared-service-replay-driver) generates
+the four worker sources and checks their Core identities against the
+reviewed digests. Cargo builds the observer offline.
 
 ```sh
-python3 -B formal/lean/audit/S1/task_fork.py --work /tmp/s1-task-fork \
+sh formal/lean/audit/S1/service.sh task_fork --work /tmp/s1-task-fork \
   --tasks /tmp/s1-host-tasks/proof --atomic /tmp/s1-echo-atomic/proof
 ```
 

@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """Check retained count-first data from trusted source without running archive code.
 
-For a fresh native replay and locked rebuild run count_run.py separately.
+For a fresh native replay and locked rebuild run carry_run.py --variant count separately.
 """
 import argparse
+import json
 from collections import Counter
 from pathlib import Path
 import re
+import shutil
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import count_run, count_tests, count_trace_tests, count_verify
+    from . import carry_run, count_verify
     from . import grouped_archive as prior, room_archive as room
 else:
-    import count_run
-    import count_tests
-    import count_trace_tests
+    import carry_run
     import count_verify
     import grouped_archive as prior
     import room_archive as room
@@ -41,9 +41,9 @@ def sources(root):
     for name, total, fixture in [
         ("run", 844, mixes.rebuilt_fixture), ("carry", room.carry_run.TOTAL, mixes.carry_fixture),
         ("pay-run", room.pay_verify.TOTAL, mixes.pay_fixture),
-        ("room-run", room.room_run.TOTAL, mixes.room_fixture),
-        ("grouped-run", count_run.old.TOTAL, mixes.grouped_fixture),
-        ("count-run", count_run.TOTAL, mixes.count_fixture),
+        ("room-run", carry_run.RELEASES["room"]["total"], mixes.room_fixture),
+        ("grouped-run", carry_run.RELEASES["grouped"]["total"], mixes.grouped_fixture),
+        ("count-run", carry_run.RELEASES["count"]["total"], mixes.count_fixture),
     ]:
         run = root / name
         expect(name + " manifest", digest(run / "manifest.json"), pins[name])
@@ -56,13 +56,13 @@ def sources(root):
         files = verify.inventory(work / "package")
         require(len(files) == 8 and files == verify.inventory(root / "package"),
                 "different prepared count-first package")
-        count_run.source.check(base / "package")
+        verify.source.check(base / "package")
         room.carry_run.check_source(root / "carry/package", base, work / "carry")
-        previous = room.room_run.check_source(capacity / "package", base, work / "room",
+        previous = carry_run.project("room", capacity / "package", base, work / "room",
                                               root / "pay-run")
-        grouped_projection = count_run.old.check_source(grouped / "package", base,
+        grouped_projection = carry_run.project("grouped", grouped / "package", base,
                                                         work / "grouped", capacity)
-        current = count_run.check_source(root / "count-run/package", base, work / "count", grouped)
+        current = carry_run.project("count", root / "count-run/package", base, work / "count", grouped)
         return previous, grouped_projection, current
 
 
@@ -73,7 +73,7 @@ def replay(root, current):
     expect("manifest bindings", [record[k + "manifest_sha256"] for k in ("baseline_", "grouped_", "")],
            [room.MANIFESTS["run"], prior.MANIFEST, MANIFEST])
     locked = len(verify.inventory(run / "package/target/release")) + 1
-    expect("locked files including lock", locked, count_run.TOTAL + 3)
+    expect("locked files including lock", locked, carry_run.RELEASES["count"]["total"] + 3)
     expect("source replay", record["source"],
            {**current, "c_sha256": fixture.source, "locked_files": locked})
     image = mixes.arm.Image(run / "measure")
@@ -81,7 +81,7 @@ def replay(root, current):
     expect("linked rebuild", record["rebuild"], {
         "object_sha256": fixture.obj, "function_sha256": verify.digest(raw),
         "image_sha256": fixture.image, "entry": hex(address),
-        "wrapper_call": verify.wrapper.lift(run / "measure")["call"],
+        "wrapper_call": verify.arm.adapter(run / "measure")["call"],
         "sections": len(image.sections), "text_bytes": image.text.size,
         "rebuild_sha256": RELINK, "whole_file_identical": fixture.image == RELINK,
     })
@@ -93,7 +93,7 @@ def replay(root, current):
 
 
 def controls(root):
-    return check_controls(root, 43, count_run.CORE, count_run.TOTAL,
+    return check_controls(root, 43, carry_run.RELEASES["count"]["core"], carry_run.RELEASES["count"]["total"],
                           "2094bd598ec716f8cc3d5d07959387de4b03435a1d778960cb1287edd9211dba")
 
 
@@ -135,7 +135,7 @@ def check_controls(root, count, baseline_core, total, expected_digest):
                     f"K0201x{n} K0208x1\t{ids}")
     expect("diagnostic summary", (folder / "summary.tsv").read_text().splitlines()[1:], rows)
     expect("source controls", (root / "checks/mutations.log").read_text().splitlines(), rows)
-    expect("diagnostic identities", verify.digest(count_run.source.canonical(verify.inventory(folder))),
+    expect("diagnostic identities", verify.digest(verify.source.canonical(verify.inventory(folder))),
            expected_digest)
     return len(names)
 
@@ -193,6 +193,69 @@ def measurements(root):
     return reports
 
 
+def input_controls(root):
+    primary, grouped = root / "count-run", root / "grouped-run"
+    fixture = mixes.count_fixture(primary)
+    body = mixes.check_inputs(primary, fixture)
+    verify.inputs(primary, root / "tools", expected_obligations=carry_run.RELEASES["count"]["total"])
+    changes = []
+    listing = (root / "count-proof/count-llvm.txt").read_text()
+    base, raw = mixes.arm.Image(primary / "measure").symbol(mixes.arm.SYMBOL)
+    require(raw == body, "body mismatch")
+
+    def parse(text, data):
+        return count_verify.count_listing(text, base, data)
+
+    original = parse(listing, body)
+    for part, label, reason, data in verify.edits("listing", body, listing.encode()):
+        with verify.rejects(changes, label, reason):
+            if part == "word":
+                parse(listing, data)
+            else:
+                expect("mnemonic", parse(data.decode(), body), original)
+
+    with TemporaryDirectory(prefix="count-tests-") as tmp:
+        work = Path(tmp)
+        package = shutil.copytree(primary / "package", work / "package", symlinks=True)
+        verify.inventory(package)
+
+        def project():
+            with TemporaryDirectory(dir=work) as out:
+                return carry_run.project("count", package, root / "run", Path(out) / "src", grouped)
+
+        project()
+        verify.project_controls("count", package, project, changes)
+
+        paired = shutil.copytree(root / "paired", work / "paired", symlinks=True)
+        verify.inventory(paired)
+        count_pair.replay(root, paired)
+        first, other = (paired / k for k in count_pair.ORDERS)
+        with verify.rehashed(other, "trials.csv", (first / "trials.csv").read_bytes(), ordered=True), \
+                verify.rejects(changes, "duplicate timings", "repeated trial stream"):
+            count_pair.replay(root, paired)
+        with verify.edited(first / "grouped.o", (first / "kernel.o").read_bytes()), \
+                verify.rejects(changes, "wrong object", "different compiled objects"):
+            count_pair.replay(root, paired)
+        seeds = shutil.copytree(root / "seeds", work / "seeds", symlinks=True)
+        verify.inventory(seeds)
+        seed_checks.replay(primary, fixture, seeds)
+        data = verify.mutation("holdout", (seeds / "snapshots.csv").read_bytes())
+        with verify.rehashed(seeds, "snapshots.csv", data, ordered=True), \
+                verify.rejects(changes, "holdout", "changed holdout snapshots"):
+            seed_checks.replay(primary, fixture, seeds)
+        for name in count_verify.PRINTS:
+            path = work / (name + ".log")
+            text = (root / "count-proof" / path.name).read_text()
+            path.write_text(text)
+            count_verify.checked(name, work)
+            path.write_bytes(verify.mutation("axiom", text.encode()))
+            with verify.rejects(changes, name + " dependencies", "unexpected dependencies"):
+                count_verify.checked(name, work)
+    require(len(changes) == len(set(changes)), "duplicate control labels")
+    return {"rejected": len(changes), "word_changes": len(original),
+            "other": changes[len(original):]}
+
+
 def check(root):
     if (root / "SHA256SUMS").exists():
         print(room.check_inventory(root), "files agree with the inventory")
@@ -203,7 +266,7 @@ def check(root):
     print(controls(root), "source edits rejected in the changed function")
     modules, targets = proofs(root, previous, grouped_projection, current)
     print(modules, "Lean modules with", targets, "dependency checks and 299 batch words")
-    changes = count_tests.check(root)
+    changes = input_controls(root)
     expect("input controls", load(root / "checks/inputs.json"), changes)
     print(changes["rejected"], "input changes rejected")
     run = root / "count-run"
@@ -213,8 +276,7 @@ def check(root):
     expect("independent sums report", load(root / "checks/independent-check.json"),
            {**held, "independent": True})
     expect("trace rejections", (root / "checks/trace-tests.log").read_text().splitlines(),
-           [f"Rejected {label} in {target}Projection"
-            for label, _, _, target in count_trace_tests.CONTROLS])
+           verify.run_checker("reconciliation/count_projection", ["transcript"], []).decode().splitlines())
     expect("validation decisions log", digest(root / "checks/references.log"),
            "c644806b43bf4ee4394b63fc7733534995bd6518381e9630753fde67042743df")
     print(held["rows"], "additional rows and", held["snapshots"], "record snapshots")
@@ -231,4 +293,9 @@ def check(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
-    check(parser.parse_args().archive)
+    parser.add_argument("--controls", action="store_true", help="run input controls only")
+    args = parser.parse_args()
+    if args.controls:
+        print(json.dumps(input_controls(args.archive), indent=2))
+    else:
+        check(args.archive)

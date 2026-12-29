@@ -1,6 +1,6 @@
 """Run an isolated first instruction with GMP allocation callbacks.
 
-Use a trusted, fresh step_capture build. No part of the live model, input or
+Use a trusted, fresh step_replay build. No part of the live model, input or
 archive is modified. The only additional observations are at the instrumented
 runtime boundaries. Neither the allocator's machine instructions nor GMP's
 internal loads and stores are traced. A new lifetime can have the same
@@ -158,7 +158,7 @@ def capture(build, request, output, gmp=heap.GMP, *, instrument=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, help="trusted local step_capture build directory")
+    parser.add_argument("--build", type=Path, help="trusted local step_replay build directory")
     parser.add_argument("--request", type=Path)
     parser.add_argument("--output", required=True, type=Path, help="new run, or existing for replay")
     parser.add_argument("--gmp", type=Path, default=heap.GMP)

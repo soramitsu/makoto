@@ -1,0 +1,53 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::is_value;
+use std::json::field;
+use std::json_object::checked;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+pub fn core(data: &[u8], ofuda: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let mut stop = data.len();
+    if data[data.len()-1] == 10 { stop -= 1; }
+    if stop == 0 || stop > data.len() { return None; }
+    let tagged = concat(b"makoto.core.v1\0",&data[0..stop])?;
+    let digest = std::sha256::hex(&tagged);
+    let identity = concat(b"sha256:",&digest)?;
+    let d = checked(&ofuda)?;
+    let pkg = field(&d,0,b"package");
+    let summary = field(&d,0,b"summary");
+    let total = unsigned(&d,field(&d,summary,b"total"))?;
+    let proved = unsigned(&d,field(&d,summary,b"proved"))?;
+    let name = string(&d,field(&d,pkg,b"name"))?;
+    let kind = string(&d,field(&d,pkg,b"kind"))?;
+    let signed = string(&d,field(&d,0,b"core"))?;
+    if !equal(&name,b"norito") || !equal(&kind,b"lib") || total != proved
+        || !equal(&signed,&identity) || !is_value(&d,field(&d,0,b"assumptions"),b"[]") { return None; }
+    let caps = std::json_value::member_offsets(&d,field(&d,0,b"capabilities"))?;
+    for i in 0usize..caps.len() {
+        if i >= caps.len() || !is_value(&d,caps[i].value,b"[]") { return None; }
+    }
+    let bytes = std::bytes::copy(&data[0..stop])?;
+    if bytes.len() == 0 || bytes.len() > data.len() { return None; }
+    Some(bytes)
+}
+
+pub fn message(summary: &[u8]) -> Option<Vec<u8>> {
+    if summary.len() == 0 { return None; }
+    let d = checked(&summary)?;
+    let entries = std::json_value::array_offsets(&d,field(&d,0,b"entries"))?;
+    if entries.len() == 0 { return None; }
+    let cert = string(&d,field(&d,0,b"source_certificate"))?;
+    let mut out = writer();
+    put(&mut out,b"Accepted ");
+    number(&mut out,entries.len() as u64);
+    put(&mut out,b" native A2 objects for ");
+    put(&mut out,&cert);
+    put(&mut out,b"\n");
+    finish(out)
+}

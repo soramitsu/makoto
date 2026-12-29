@@ -167,3 +167,110 @@ def check_sum(result, kinds):
     expected = Counter(circuit.word(z.If(a == b, z.BitVecVal(0, 64), z.BitVecVal(1, 64)))
                        for a, b in zip(kinds, kinds[1:]))
     require(Counter(terms(circuit, result)) == expected, "different vector count")
+
+
+def circuit_observations():
+    """Export the real Z3 translation, before evaluating any bits or clauses."""
+    relations = []
+    for xor in (False, True):
+        for sa in (-1, 1):
+            for sb in (-1, 1):
+                c = Circuit()
+                a, b = sa * c.fresh(), sb * c.fresh()
+                relations.append([a, b, xor, c.gate(a, b, xor), c.clauses])
+    c = Circuit()
+    x, y = z.BitVecs("x y", 4)
+    inputs = c.word(x), c.word(y)
+    outputs = [c.word(expr) for expr in (
+        x + y, x - y, x & y, x | y, ~x, z.LShR(x, 3), z.LShR(x, 4),
+        z.ZeroExt(2, x), z.Extract(5, 2, z.Concat(x, y)),
+        x == y, x != y, z.ULT(x, y), z.ULE(x, y), z.UGT(x, y), z.UGE(x, y),
+        z.If(z.ULT(x, y), y, x), z.And(x == 0, y == 0), z.Or(x == 0, y == 0),
+        z.Implies(x == 0, y == 0), z.Not(x == 0),
+    )]
+    return dict(relations=relations, count=c.count, inputs=inputs, outputs=outputs,
+                gates=[(*key, gate) for key, gate in c.gates.items()], clauses=c.clauses)
+
+
+def observe(commands):
+    """Run native requests against the independent symbolic readers."""
+    from functools import reduce
+    from operator import add
+
+    if __package__:
+        from .adaptive_cpu import Address, CPU, bv
+    else:
+        from adaptive_cpu import Address, CPU, bv
+
+    def concrete(test):
+        if isinstance(test, bool):
+            return test
+        value = z.simplify(test)
+        require(z.is_true(value) or z.is_false(value), "unresolved observation")
+        return z.is_true(value)
+
+    kinds = [z.BitVec(f"k{i}", 8) for i in range(257)]
+    bits = [z.If(a == b, bv(0), bv(1)) for a, b in zip(kinds, kinds[1:])]
+    for name, *args in commands:
+        try:
+            if name == "init":
+                cpu = CPU([bv(1)] * 8, [bv(0)] * 12, [], None, 544)
+                cpu.write(8, bv(1 << 32))
+                cpu.zero, cpu.carry = z.BoolVal(False), z.BoolVal(True)
+                yield None
+            elif name == "step":
+                branch = cpu.step(*args)
+                yield None if branch is None else (concrete(branch[0]), branch[1])
+            elif name == "adjust":
+                yield cpu.adjust(*args)
+            elif name == "sp":
+                yield cpu.sp
+            elif name == "slot":
+                space, offset, *data = args
+                yield z.simplify(cpu.slot(Address(space), offset, *map(bv, data))).as_long()
+            elif name == "transfer":
+                yield cpu.transfer(True, "q", args[0], Address("data"), args[1])
+            elif name == "write":
+                yield cpu.write(args[0], bv(args[1]))
+            elif name == "inspect":
+                yield z.simplify(cpu.read(*args)).as_long(), concrete(cpu.zero), concrete(cpu.carry), cpu.sp
+            elif name == "unsupported":
+                x = z.BitVec("x", 64)
+                yield Circuit().word(x * x)
+            elif name == "selector":
+                mode, value = args
+                terms = bits.copy()
+                if mode == "reverse":
+                    terms.reverse()
+                elif mode == "repeat":
+                    terms[0] = bits[value]
+                elif mode == "literal":
+                    terms[0] = bv(value)
+                elif mode == "add":
+                    terms[0] += bv(value)
+                else:
+                    raise ValueError("unknown selector edit")
+                yield check_sum(reduce(add, terms), kinds)
+            else:
+                raise ValueError("unknown adaptive check")
+        except ValueError as exc:
+            yield str(exc).removesuffix(f" {z.Z3_OP_BMUL}")
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+    from pathlib import Path
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from core_binding import encoded, run_checker
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--controls", action="store_true", required=True,
+                        help="check the symbolic CPU, selector and four-bit circuit")
+    parser.parse_args()
+    package = "reconciliation/adaptive_checks"
+    program = json.loads(run_checker(package, ["requests"], []))
+    inputs = [encoded(list(observe(program))), encoded(circuit_observations())]
+    print(run_checker(package, ["check"], inputs).decode())

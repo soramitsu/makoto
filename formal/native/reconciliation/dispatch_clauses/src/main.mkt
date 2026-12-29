@@ -1,0 +1,60 @@
+mod tables;
+mod boundaries;
+mod decoder;
+mod patterns;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"read") {
+        let raw = read_argument(2,65536)?;
+        let names = std::json_object::checked(&raw)?;
+        let keys = std::json_value::array_offsets(&names,0)?;
+        if keys.len() > 64 { return None; }
+        let mut inputs: Vec<Vec<u8>> = vec_new();
+        for i in 0usize..keys.len() {
+            if i > 64 { return None; }
+            let source = read_argument(i+3,12582912)?;
+            let room = vec_try_reserve(&mut inputs,1);
+            if !room { return None; }
+            vec_push(&mut inputs,source);
+        }
+        return tables::read(&names,&inputs);
+    }
+    if equal(&mode,b"group") {
+        let key = path_argument(2)?;
+        let name = path_argument(3)?;
+        let text = read_argument(4,12582912)?;
+        return tables::group(&name,&text,&key);
+    }
+    if equal(&mode,b"declarations") {
+        let start = read_argument(2,12582912)?;
+        let end = read_argument(3,12582912)?;
+        return boundaries::declarations(&start,&end);
+    }
+    if equal(&mode,b"clause") {
+        let name = path_argument(2)?;
+        let text = read_argument(3,12582912)?;
+        return decoder::clause(&name,&text,0);
+    }
+    if equal(&mode,b"pattern") {
+        let width = std::decimal::argument(2,32)?;
+        if width > 32 { return None; }
+        let pat = read_argument(3,65536)?;
+        return patterns::pattern(&pat,width as usize);
+    }
+    if equal(&mode,b"selector") {
+        let pat = read_argument(2,65536)?;
+        return patterns::selector(&pat);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid scattered Sail decoder\n"); 1 },
+    }
+}

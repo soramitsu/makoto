@@ -1,0 +1,46 @@
+use std::bytes::copy;
+use std::bytes::equal;
+
+fn indent(src: &[u8], end: usize) -> Option<usize> {
+    if end > src.len() { return None; }
+    let mut i = end;
+    while i > 0
+        invariant i <= end
+        decreases i
+    {
+        if src[i-1] == 10 { break; }
+        if src[i-1] != 32 { return None; }
+        i = i-1;
+    }
+    Some(end-i)
+}
+
+pub fn block(src: &[u8], header: &[u8], nested: bool) -> Option<Vec<u8>> {
+    if src.len() <= header.len() { return None; }
+    let s = std::rust_tokens::unique_body(&src,&header)?;
+    if s.start < header.len() || !equal(&src[s.start-header.len()..s.start],&header) { return None; }
+    let spaces = indent(&src,s.start-header.len())?;
+    let closing = indent(&src,s.end)?;
+    if spaces != closing || nested != (spaces > 0) || closing > s.end-s.start ||
+        (s.next < src.len() && src[s.next] != 10) { return None; }
+    copy(&src[s.start..s.end-closing])
+}
+
+pub fn capture(src: &[u8], pattern: &[u8]) -> Option<Vec<u8>> {
+    if pattern.len() == 0 { return None; }
+    // Anchor the final delimiter at EOF. A body can itself contain the
+    // delimiter, for instance braces in a Rust record pattern.
+    let at = std::bytes::find(&pattern,b"@0@",0);
+    if at > pattern.len() || pattern.len()-at < 3 { return None; }
+    let suffix = pattern.len()-at-3;
+    if suffix > src.len() || at > src.len()-suffix ||
+        !equal(&src[0..at],&pattern[0..at]) ||
+        !equal(&src[src.len()-suffix..src.len()],&pattern[at+3..pattern.len()]) { return None; }
+    copy(&src[at..src.len()-suffix])
+}
+
+pub fn quoted_char(ch: &[u8]) -> Option<Vec<u8>> {
+    let chars = std::utf8::scalars(&ch)?;
+    if chars.len() != 1 { return None; }
+    std::json_string::encode(&ch)
+}

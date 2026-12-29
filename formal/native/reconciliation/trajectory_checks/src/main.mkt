@@ -1,0 +1,263 @@
+use std::byte_fields::column;
+use std::byte_fields::line;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use std::sha256::stream;
+use std::sha256::update;
+use std::sha256::finalize;
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn checkpoint_size(i: usize) -> usize {
+    if i%2 == 0 { return 542544; }
+    if i == 31 { return 1391294; }
+    3819294
+}
+
+fn sizes() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..33 {
+        number(&mut out,checkpoint_size(i) as u64);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+// Authenticate every byte, including the framing and the suffix after
+// the register dump. Only publish the selected bytes once all 33 match.
+fn checkpoints(pin: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mut state = stream();
+    let mut data: Vec<u8> = vec_new();
+    for i in 0usize..33 {
+        let size = checkpoint_size(i);
+        let raw = read_argument(3+i,3819294)?;
+        if raw.len() != size || raw.len() < 4992 { return fail(b"wrong checkpoint length"); }
+        let valid = update(&mut state,&raw);
+        if !valid { return None; }
+        let added = append(&mut data,&raw[16..4992]);
+        if !added { return None; }
+    }
+    let digest = finalize(&state)?;
+    if !equal(&digest,&pin) { return fail(b"changed checkpoint data"); }
+    Some(data)
+}
+
+fn conclusion(output: &[u8], name: &[u8]) -> Option<bool> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"'NiuePay.");
+    put(&mut out,&name);
+    put(&mut out,b"' depends on axioms: [propext, Classical.choice, Quot.sound]");
+    let expected = finish(out)?;
+    let mut pos = 0usize;
+    while pos < output.len() decreases output.len()-pos {
+        let span = line(&output,pos)?;
+        if equal(&output[span.start..span.end],&expected) { return Some(true); }
+        if span.next <= pos || span.next > output.len() { return None; }
+        pos = span.next;
+    }
+    Some(false)
+}
+
+fn missing(name: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"missing conclusion or changed axioms for ");
+    put(&mut out,&name);
+    let reason = finish(out)?;
+    fail(&reason)
+}
+
+fn reports(extension: bool, raw: &[u8], pin: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let digest = hex(&raw);
+    if !equal(&digest,&pin) {
+        if extension { return fail(b"changed handler proof reports"); }
+        return fail(b"changed proof dependency reports");
+    }
+    let modules = index(&raw,0)?;
+    if extension {
+        let data = string(&raw,get(&modules,b"SailDirect")?)?;
+        if !conclusion(&data,b"SailDirect.faithful")? || !conclusion(&data,b"SailDirect.everyStep")? ||
+           !conclusion(&data,b"SailDirect.retail")? {
+            return fail(b"missing handler conclusion or changed axioms");
+        }
+    } else {
+        let retail = string(&raw,get(&modules,b"RetailTrajectory")?)?;
+        let flat = string(&raw,get(&modules,b"TrajectoryLoaded")?)?;
+        if !conclusion(&retail,b"Trajectory.RetailTrajectory.agreement")? { return missing(b"agreement"); }
+        if !conclusion(&retail,b"Trajectory.RetailTrajectory.byteAgreement")? { return missing(b"byteAgreement"); }
+        if !conclusion(&flat,b"Trajectory.Flat.retail")? { return missing(b"retail"); }
+        if !conclusion(&flat,b"Trajectory.Flat.everyStep")? { return missing(b"everyStep"); }
+    }
+    copy(b"verified\n")
+}
+
+// A pinned export already passed authentication. Check its closure,
+// extension, local source bytes and key declarations before asking the
+// observer to change each of the seven source markers.
+fn closed(raw: &[u8], data: &[u8], retail: &[u8], root: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let fields = array_offsets(&data,0)?;
+    if fields.len() != 5 { return None; }
+    if !boolean(&data,fields[0])? || unsigned(&data,fields[1])? != 766 ||
+       !boolean(&data,fields[2])? || !boolean(&data,fields[3])? {
+        return fail(b"different trajectory closure");
+    }
+    let modules = array_offsets(&data,fields[4])?;
+    let mut count = 0usize;
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let name = string(&data,modules[i])?;
+        if starts_with(&name,b"Call") && find(&name,b"Page",0) < name.len() {
+            if count >= 489 { return fail(b"different trajectory page count"); }
+            count += 1;
+        }
+    }
+    if count != 489 { return fail(b"different trajectory page count"); }
+    if find(&retail,b"theorem agreement",0) == retail.len() ||
+       find(&root,b"theorem everyStep",0) == root.len() { return fail(b"missing trajectory conclusion"); }
+    let markers = b"theorem agreement|def imageCode|theorem checkedLeaf|def start : Frame|def data0 : Window|def store (bytes|theorem everyStep";
+    let mut out = writer();
+    for i in 0usize..7 {
+        let marker = column(&markers,i,124)?;
+        let offset = find(&raw,&markers[marker.start..marker.end],0);
+        if offset >= raw.len() { return fail(b"missing trajectory marker"); }
+        number(&mut out,offset as u64);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn errors(doc: &[u8], expected: &[u8], count: usize) -> Option<bool> uses alloc {
+    let responses = array_offsets(&doc,0)?;
+    if responses.len() != count { return Some(false); }
+    for i in 0usize..count {
+        if i >= responses.len() { return None; }
+        let actual = match string(&doc,responses[i]) {
+            Some(value) => value, None => { return Some(false); },
+        };
+        let required = column(&expected,i,124)?;
+        if find(&actual,&expected[required.start..required.end],0) == actual.len() {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn archive_errors(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let labels = b"unrecognized|unrecognized|unrecognized|unrecognized|unrecognized|unrecognized|unrecognized";
+    if !errors(&doc,&labels,7)? { return fail(b"unexpected trajectory archive verdict"); }
+    copy(b"Checked 489 trajectory pages and rejected seven changed markers.\n")
+}
+
+fn stimuli() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[[\"\",\"{\\\"../evil\\\":\\\"#eval 0\\\"}\",\"{\\\"RetailTrajectory\\\":\\\"axiom false : False\\\"}\"],");
+    put(&mut out,b"[\"regular\",\"large\",\"link\",\"fifo\",\"directory\"],");
+    put(&mut out,b"[31,[\"short\",0,16,4992,1391293]],");
+    put(&mut out,b"[\"blocks\",\"pages\",\"joins\"]]");
+    finish(out)
+}
+
+fn verify_controls(doc: &[u8], identities: &[u8], records: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut reasons = writer();
+    put(&mut reasons,b"unrecognized|unrecognized|unrecognized|unrecognized|bad trajectory bundle|bad trajectory bundle|bad trajectory bundle|bad trajectory bundle|");
+    put(&mut reasons,b"checkpoint|checkpoint|checkpoint|checkpoint|checkpoint|changed handler sources|overlapping handler sources|changed handler proof reports|");
+    put(&mut reasons,b"wrong boot|wrong boot|wrong step|missing trajectory module|changed proof|");
+    put(&mut reasons,b"incomplete trajectory module|incomplete trajectory module|incomplete trajectory module");
+    let expected = finish(reasons)?;
+    if !errors(&doc,&expected,24)? { return fail(b"unexpected trajectory control verdict"); }
+    let names = array_offsets(&identities,0)?;
+    if names.len() != 3 || !same(&identities,names[0],names[1]) {
+        return fail(b"different handler module order");
+    }
+    let lengths = array_offsets(&identities,names[2])?;
+    if lengths.len() != 33 { return fail(b"wrong checkpoint count"); }
+    for i in 0usize..33 {
+        if i >= lengths.len() || unsigned(&identities,lengths[i])? != 4976 { return fail(b"wrong checkpoint length"); }
+    }
+    if records.len() != 33*4976 { return fail(b"wrong checkpoint count"); }
+    for i in 0usize..records.len() {
+        if records[i] != 0 { return fail(b"different checkpoint bytes"); }
+    }
+    copy(b"Checked 33 checkpoints and rejected 24 authentication and assembly changes.\n")
+}
+
+fn broken(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&source);
+    put(&mut out,b"\ntheorem wrong (v : Nat) : v + 1 = v := by kernel_refl\n");
+    finish(out)
+}
+
+fn rejection(code: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if equal(&code,b"0") || find(&log,b"(kernel) declaration type mismatch",0) == log.len() {
+        return fail(b"unexpected specialization verdict");
+    }
+    copy(b"Lean rejected the changed specialization in the kernel.\n")
+}
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"sizes") { return sizes(); }
+    if equal(&mode,b"checkpoints") {
+        let pin = path_argument(2)?;
+        return checkpoints(&pin);
+    }
+    if equal(&mode,b"handlers") || equal(&mode,b"reports") {
+        let pin = path_argument(2)?;
+        let raw = read_argument(3,67108864)?;
+        return reports(equal(&mode,b"handlers"),&raw,&pin);
+    }
+    if equal(&mode,b"stimuli") { return stimuli(); }
+    if equal(&mode,b"controls") {
+        let doc = read_argument(2,65536)?;
+        let identities = read_argument(3,65536)?;
+        let records = read_argument(4,1048576)?;
+        return verify_controls(&doc,&identities,&records);
+    }
+    if equal(&mode,b"closed") {
+        let raw = read_argument(2,201326592)?;
+        let summary = read_argument(3,1048576)?;
+        let retail = read_argument(4,201326592)?;
+        let root = read_argument(5,201326592)?;
+        return closed(&raw,&summary,&retail,&root);
+    }
+    if equal(&mode,b"changed") {
+        let doc = read_argument(2,65536)?;
+        return archive_errors(&doc);
+    }
+    if equal(&mode,b"broken") {
+        let source = read_argument(2,1048576)?;
+        return broken(&source);
+    }
+    if equal(&mode,b"rejection") {
+        let code = path_argument(2)?;
+        let log = read_argument(3,1048576)?;
+        return rejection(&code,&log);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(out) => { print_bytes(&out); 0 }, None => 1, }
+}

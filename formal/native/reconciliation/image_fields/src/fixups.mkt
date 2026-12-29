@@ -1,0 +1,225 @@
+use std::bytes::equal;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use stream::byte;
+use stream::uleb;
+use stream::name;
+use stream::finish;
+
+struct Local {
+    constants: [bool;1186],
+    lazy: [bool;72],
+    total: usize,
+}
+
+fn valid(value: u64, starts: &[usize]) -> bool {
+    if (value >= 310864 && value < 335616) || (value >= 376832 && value < 386312) {
+        return true;
+    }
+    for i in 0usize..starts.len() {
+        if starts[i] as u64 == value { return true; }
+    }
+    false
+}
+
+fn rebase(data: &[u8], starts: &[usize], local: &mut Local, slot: usize) -> Result<(),Failure> {
+    if slot%8 != 0 || local.total >= 1258 { return Err(Failure::Destination); }
+    let address = load64(&data,slot);
+    if slot >= 376832 && slot <= 386312 {
+        let index = (slot-376832)/8;
+        if index >= 1186 || local.constants[index] { return Err(Failure::Destination); }
+        if address < 0x100000000 || !valid(address-0x100000000,&starts) { return Err(Failure::Target); }
+        local.constants[index] = true;
+    } else if slot >= 393216 && slot < 393792 {
+        let index = (slot-393216)/8;
+        if index >= 72 || local.lazy[index] { return Err(Failure::Destination); }
+        if address != 0x100000000+304336+12*(index as u64) { return Err(Failure::LazyAddress); }
+        local.lazy[index] = true;
+    } else { return Err(Failure::Destination); }
+    local.total += 1;
+    Ok(())
+}
+
+struct Run {
+    count: usize,
+    skip: usize,
+}
+
+fn decode(code: &[u8], pos: &mut usize, op: u8) -> Result<Run,Failure> {
+    if op >> 4 == 5 { return Ok(Run { count:(op&15) as usize, skip:0 }); }
+    if op == 0x60 {
+        let n = uleb(&code,&mut pos)?;
+        return Ok(Run { count:n, skip:0 });
+    }
+    if op == 0x70 {
+        let delta = uleb(&code,&mut pos)?;
+        return Ok(Run { count:1, skip:delta });
+    }
+    if op == 0x80 {
+        let n = uleb(&code,&mut pos)?;
+        let delta = uleb(&code,&mut pos)?;
+        return Ok(Run { count:n, skip:delta });
+    }
+    Err(Failure::Opcode)
+}
+
+fn rebases(data: &[u8], code: &[u8], starts: &[usize]) -> Result<Local,Failure> {
+    let mut local = Local { constants:[false;1186], lazy:[false;72], total:0 };
+    let mut pos = 0usize;
+    let tag = byte(&code,&mut pos)?;
+    if tag != 0x11 { return Err(Failure::RebaseType); }
+    let mut slot = 0usize;
+    for step in 0usize..code.len() {
+        let op = byte(&code,&mut pos)?;
+        if op == 0 {
+            finish(&code,pos)?;
+            if local.total != 636 || !local.constants[1185] || load64(&data,386312) != 0x100021150 {
+                return Err(Failure::Coverage);
+            }
+            return Ok(local);
+        }
+        if op == 0x22 || op == 0x23 {
+            let offset = uleb(&code,&mut pos)?;
+            slot = (if op == 0x22 { 0x5c000usize } else { 0x60000usize }) + offset;
+        } else if op >> 4 == 4 {
+            if slot > usize::MAX-120 { return Err(Failure::Destination); }
+            slot += 8*((op&15) as usize);
+        } else {
+            let run = decode(&code,&mut pos,op)?;
+            if run.count == 0 || run.count > 636 || run.skip%8 != 0 || run.skip > 0x1fffff {
+                return Err(Failure::Run);
+            }
+            for j in 0usize..run.count {
+                rebase(&data,&starts,&mut local,slot)?;
+                if slot > usize::MAX-0x200008 { return Err(Failure::Destination); }
+                slot += 8+run.skip;
+            }
+        }
+    }
+    Err(Failure::Truncated)
+}
+
+fn expect(code: &[u8], pos: &mut usize, wanted: u8, reason: Failure) -> Result<(),Failure> {
+    let value = byte(&code,&mut pos)?;
+    if value != wanted { return Err(reason); }
+    Ok(())
+}
+
+fn operand(code: &[u8], pos: &mut usize, wanted: usize, reason: Failure) -> Result<(),Failure> {
+    let value = uleb(&code,&mut pos)?;
+    if value != wanted { return Err(reason); }
+    Ok(())
+}
+
+fn binding(code: &[u8], pos: &mut usize, wanted: &[u8], reason: Failure) -> Result<(),Failure> {
+    let offset = pos;
+    name(&code,&mut pos)?;
+    if pos <= offset || pos > code.len() || !equal(&code[offset..pos-1],&wanted) {
+        return Err(reason);
+    }
+    Ok(())
+}
+
+fn imported(data: &[u8], table: &Symbols, ordinal: usize, wanted: &[u8]) -> bool {
+    if ordinal < 2955 || ordinal-2955 >= table.imports.len() { return false; }
+    let index = ordinal-2955;
+    let a = table.imports[index].start;
+    let b = table.imports[index].end;
+    a <= b && b <= data.len() && equal(&data[a..b],&wanted)
+}
+
+fn eager(data: &[u8], code: &[u8], table: &Symbols) -> Result<(),Failure> {
+    let mut pos = 0usize;
+    let bad = Failure::Eager;
+    let first = b"__tlv_bootstrap";
+    let second = b"dyld_stub_binder";
+    expect(&code,&mut pos,0x11,bad)?;
+    expect(&code,&mut pos,0x40,bad)?;
+    binding(&code,&mut pos,&first,bad)?;
+    if !imported(&data,&table,2975,&first) { return Err(bad); }
+    expect(&code,&mut pos,0x51,bad)?;
+    expect(&code,&mut pos,0x73,bad)?;
+    operand(&code,&mut pos,3072,bad)?;
+    expect(&code,&mut pos,0xc0,bad)?;
+    operand(&code,&mut pos,4,bad)?;
+    operand(&code,&mut pos,16,bad)?;
+    expect(&code,&mut pos,0x90,bad)?;
+    expect(&code,&mut pos,0x40,bad)?;
+    binding(&code,&mut pos,&second,bad)?;
+    if !imported(&data,&table,3028,&second) { return Err(bad); }
+    expect(&code,&mut pos,0x72,bad)?;
+    operand(&code,&mut pos,9488,bad)?;
+    expect(&code,&mut pos,0x90,bad)?;
+    expect(&code,&mut pos,0,bad)?;
+    finish(&code,pos)?;
+    // None of these six offsets belongs to either allowed rebase interval.
+    for i in 0usize..5usize {
+        if load64(&data,396288+24*i) != 0 { return Err(Failure::EagerSlot); }
+    }
+    if load64(&data,386320) != 0 { return Err(Failure::EagerSlot); }
+    Ok(())
+}
+
+fn indirect(data: &[u8]) -> bool {
+    if load32(&data,461064+72*4) != 0x80000000 || load32(&data,461064+73*4) != 3028 {
+        return false;
+    }
+    for i in 0usize..72usize {
+        if load32(&data,461064+4*i) != load32(&data,461064+4*(74+i)) { return false; }
+    }
+    true
+}
+
+fn stub(data: &[u8], i: usize, cursor: usize) -> Result<(),Failure>
+    requires i < 72
+{
+    let loc = 303448+12*i;
+    // ADRP, scaled LDR and BR X16.
+    if load32(&data,loc) != 0xd00000b0 || load32(&data,loc+4) != 0xf9400210+1024*(i as u32) ||
+       load32(&data,loc+8) != 0xd61f0200 { return Err(Failure::Stub); }
+    // The rebase target was checked above. B immediate here is the
+    // signed word displacement back to the common helper at 304312.
+    let helper = 304336+12*i;
+    let branch = 0x14000000u32 | (0x4000000-7-3*(i as u32));
+    if load32(&data,helper) != 0x18000050 || load32(&data,helper+4) != branch ||
+       load32(&data,helper+8) as usize != cursor { return Err(Failure::Helper); }
+    Ok(())
+}
+
+fn lazy(data: &[u8], code: &[u8], table: &Symbols, local: &Local) -> Result<(),Failure> {
+    let mut used = [false;74];
+    let mut pos = 0usize;
+    let bad = Failure::Lazy;
+    for i in 0usize..72usize {
+        let ordinal = load32(&data,461064+4*i) as usize;
+        if !local.lazy[i] || ordinal < 2955 || ordinal > 3028 { return Err(bad); }
+        let index = ordinal-2955;
+        if index >= table.imports.len() || used[index] { return Err(bad); }
+        let a = table.imports[index].start;
+        let b = table.imports[index].end;
+        if a > b || b > data.len() { return Err(bad); }
+        let cursor = pos;
+        expect(&code,&mut pos,0x73,bad)?;
+        operand(&code,&mut pos,8*i,bad)?;
+        expect(&code,&mut pos,0x11,bad)?;
+        expect(&code,&mut pos,0x40,bad)?;
+        binding(&code,&mut pos,&data[a..b],bad)?;
+        expect(&code,&mut pos,0x90,bad)?;
+        expect(&code,&mut pos,0,bad)?;
+        used[index] = true;
+        stub(&data,i,cursor)?;
+    }
+    finish(&code,pos)?;
+    // Seventy-two distinct lazy ordinals must exclude the two eager ones.
+    if used[2975-2955] || used[3028-2955] { return Err(Failure::Unbound); }
+    Ok(())
+}
+
+pub fn check(data: &[u8], strings: usize) -> Result<(),Failure> {
+    if data.len() < 461648 { return Err(Failure::Symbols); }
+    let table = symbols::check(&data,strings)?;
+    let local = rebases(&data,&data[409600..409784],&table.starts)?;
+    if !indirect(&data) { return Err(Failure::Indirect); }
+    eager(&data,&data[409784..409840],&table)?;
+    lazy(&data,&data[409840..411416],&table,&local)
+}

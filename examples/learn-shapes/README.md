@@ -75,11 +75,11 @@ see [linked histories](../learn-recursive/README.md),
 ## Check native selection
 
 ```sh
-python3 -B examples/learn-shapes/benchmark.py \
+examples/learn-shapes/benchmark.sh \
   --kamotsu "$k" --report "$out/shapes.json"
 ```
 
-The [driver](benchmark.py) trains all six structured and neural examples.
+The [driver](benchmark.sh) trains all six structured and neural examples.
 It also fits [channel conversion](../learn/README.md) across competing
 model families on all 65,536 input values. It independently recomputes
 timing medians, paired speedups and the winning attempt from the raw

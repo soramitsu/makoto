@@ -1,0 +1,185 @@
+// Remove a ConditionPassed prerequisite only if it is common to every
+// alternative. A zero offset is reserved for the unconditional guard.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::end;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+fn raw(out: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    if p == 0 { put(&mut out, b"[\"num\",1]"); return Some(()); }
+    let limit = end(&d, p);
+    if p >= limit || limit > d.len() { return None; }
+    put(&mut out, &d[p..limit]);
+    Some(())
+}
+
+fn collect(names: &mut Pool, d: &[u8], p: usize, depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if p >= d.len() || depth == 0 { return None; }
+    if p == 0 || d[p] != 91 { return Some(()); }
+    if is_value(&d, item(&d, p, 0), b"\"reply\"") {
+        let name = item(&d, p, 1);
+        let checked = string(&d, name)?;
+        let limit = end(&d, name);
+        if name >= limit || limit > d.len() { return None; }
+        let index = intern(&mut names, &d[name..limit])?;
+    }
+    let items = array_offsets(&d, p)?;
+    for j in 0usize..items.len() {
+        if j >= items.len() { return None; }
+        collect(&mut names, &d, items[j], depth-1)?;
+    }
+    Some(())
+}
+
+fn complement(d: &[u8], p: usize, q: usize) -> bool {
+    let limit = end(&d, q);
+    if q >= limit || limit > d.len() { return false; }
+    match count(&d, p) {
+        Some(n) => n == 3 && is_value(&d, item(&d, p, 0), b"\"eq\"") &&
+            is_value(&d, item(&d, p, 1), &d[q..limit]) &&
+            is_value(&d, item(&d, p, 2), b"[\"num\",0]"),
+        None => false,
+    }
+}
+
+fn conjunction(d: &[u8], p: usize) -> bool {
+    match count(&d, p) {
+        Some(n) => n == 3 && is_value(&d, item(&d, p, 0), b"\"and\""),
+        None => false,
+    }
+}
+
+fn start(out: &mut Writer, d: &[u8], guards: &[usize], events: &[usize]) -> Option<usize> uses alloc {
+    if guards.len() == 0 || events.len() == 0 { return None; }
+    let q = guards[0];
+    let a = item(&d, events[0], 1);
+    if q == 0 || is_value(&d, q, b"[\"num\",1]") {
+        put(&mut out, b"[\"plain\",");
+        raw(&mut out, &d, a)?;
+        return Some(1);
+    }
+    if guards.len() < 2 || events.len() < 2 { return None; }
+    let r = guards[1];
+    let b = item(&d, events[1], 1);
+    if complement(&d, r, q) {
+        put(&mut out, b"[\"pair\",");
+        raw(&mut out, &d, q)?;
+        put(&mut out, b",");
+        raw(&mut out, &d, a)?;
+        put(&mut out, b",");
+        raw(&mut out, &d, b)?;
+        return Some(2);
+    }
+    if guards.len() < 3 || events.len() < 3 { return None; }
+    let u = guards[2];
+    let second = item(&d, r, 2);
+    if !conjunction(&d, r) || !conjunction(&d, u) ||
+       !complement(&d, item(&d, r, 1), q) || !complement(&d, item(&d, u, 1), q) ||
+       !complement(&d, item(&d, u, 2), second) { return None; }
+    put(&mut out, b"[\"triple\",");
+    raw(&mut out, &d, q)?;
+    put(&mut out, b",");
+    raw(&mut out, &d, a)?;
+    put(&mut out, b",");
+    raw(&mut out, &d, second)?;
+    put(&mut out, b",");
+    raw(&mut out, &d, b)?;
+    put(&mut out, b",");
+    raw(&mut out, &d, item(&d, events[2], 1))?;
+    Some(3)
+}
+
+fn row(out: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    if count(&d, p)? != 2 { return None; }
+    let events = array_offsets(&d, item(&d, p, 0))?;
+    let kind = item(&d, p, 1);
+    let mut names = pool();
+    collect(&mut names, &d, kind, 128)?;
+    let mut guards: Vec<usize> = vec_new();
+    let mut gated = false;
+    for i in 0usize..events.len() {
+        if i >= events.len() || count(&d, events[i])? != 2 { return None; }
+        let g = item(&d, events[i], 0);
+        let mut q = g;
+        if is_value(&d, g, b"[\"reply\",\"condition\"]") { q = 0; }
+        else if conjunction(&d, g) && is_value(&d, item(&d, g, 1), b"[\"reply\",\"condition\"]") {
+            q = item(&d, g, 2);
+        }
+        if i == 0 { gated = q != g; }
+        if gated != (q != g) { return None; }
+        collect(&mut names, &d, q, 128)?;
+        collect(&mut names, &d, item(&d, events[i], 1), 128)?;
+        let ok = vec_try_reserve(&mut guards, 1);
+        if !ok { return None; }
+        vec_push(&mut guards, q);
+    }
+    if gated { put(&mut out, b"[[true,"); } else { put(&mut out, b"[[false,"); }
+    raw(&mut out, &d, kind)?;
+    put(&mut out, b",");
+    let skip = start(&mut out, &d, &guards, &events)?;
+    put(&mut out, b"],[");
+    if skip > events.len() { return None; }
+    for i in skip..events.len() {
+        if i >= guards.len() || i >= events.len() { return None; }
+        if i > skip { put(&mut out, b","); }
+        put(&mut out, b"[");
+        raw(&mut out, &d, guards[i])?;
+        put(&mut out, b",");
+        raw(&mut out, &d, item(&d, events[i], 1))?;
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]],[");
+    match locate(&names, b"\"condition\"") {
+        Some(index) => { return None; },
+        None => (),
+    }
+    emit(&mut out, &names)?;
+    put(&mut out, b"]]");
+    Some(())
+}
+
+fn emit(out: &mut Writer, names: &Pool) -> Option<()> uses alloc {
+    for i in 0usize..size(&names) {
+        if i > 0 { put(&mut out, b","); }
+        let key = entry(&names, i)?;
+        put(&mut out, &key);
+    }
+    Some(())
+}
+
+pub fn project(d: &[u8], replies_only: bool) -> Option<Vec<u8>> {
+    let rows = array_offsets(&d, 0)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out, b","); }
+        if replies_only {
+            let mut names = pool();
+            collect(&mut names, &d, rows[i], 128)?;
+            put(&mut out, b"[");
+            emit(&mut out, &names)?;
+            put(&mut out, b"]");
+        } else {
+            row(&mut out, &d, rows[i])?;
+        }
+    }
+    put(&mut out, b"]\n");
+    let bytes = finish(out)?;
+    if bytes.len() < 3 { return None; }
+    Some(bytes)
+}

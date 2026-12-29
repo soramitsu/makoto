@@ -20,10 +20,10 @@ proves which children the compiler accepts when an earlier child never
 completes. In the compiler,
 an index following a diverging base is unreachable. A repeat length is
 checked as a constant regardless of the element's reachability.
-`source_assumption_cases.py` checks both decisions on the actual compiler.
+`source_assumption_cases.sh` checks both decisions on the actual compiler.
 The theorems below concern the modeled list.
 
-Each Boolean of `SourceAssumptionRules` is set by `source_assumptions.py` from
+Each Boolean of `SourceAssumptionRules` is set by `lowering.sh source_assumptions` from
 the presence of one reviewed text snippet in the front end; the parser
 functions contribute only to its digest. A recognized textual weakening sets a
 Boolean to `false`, and this module then fails to compile; that tests the

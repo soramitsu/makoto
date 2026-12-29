@@ -1,0 +1,234 @@
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::mt19937::seed;
+use std::mt19937::below;
+
+lemma push_length(xs: Seq<u8>, x: u8)
+    ensures xs.push(x).len() == xs.len() + 1
+{}
+
+pub fn order(trials: usize) -> Vec<u8> {
+    let mut sides: Vec<u8> = vec_new();
+    if trials < 2 || trials > 65536 || trials % 2 != 0 {
+        return sides;
+    }
+    let room = vec_try_reserve(&mut sides, trials);
+    if !room {
+        return sides;
+    }
+    while sides.len() < trials
+        invariant capacity(sides) >= trials && sides.len() <= trials
+        decreases trials - sides.len()
+    {
+        let side = (sides.len() % 2) as u8;
+        proof {
+            push_length(sides@, side);
+        }
+        vec_push(&mut sides, side);
+    }
+    // Fisher-Yates with the reference driver's seed and draw order.
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, 41);
+    let mut n = trials;
+    while n > 1
+        invariant n <= trials && sides.len() == trials
+        decreases n
+    {
+        let j = below(&mut state, &mut cursor, n);
+        if j >= n {
+            let empty: Vec<u8> = vec_new();
+            return empty;
+        }
+        n -= 1;
+        slice_swap(&mut sides, n, j);
+    }
+    sides
+}
+
+// Times per item have a common divisor. Paired speedups have different
+// divisors, so compare their full cross products before formatting.
+struct Ratio {
+    num: u64,
+    den: u64,
+}
+
+fn observation(a: u64, b: u64, items: u64, metric: u8) -> Ratio {
+    if metric == 0 {
+        return Ratio { num: a, den: items };
+    }
+    if metric == 1 {
+        return Ratio { num: b, den: items };
+    }
+    Ratio { num: a, den: b }
+}
+
+// For small trial sets count ranks directly. Equal ratios occupy all
+// ranks from the number strictly below to the number at or below minus one.
+fn select(pairs: &[u64], items: u64, metric: u8, rank: usize) -> Ratio {
+    let mut i = 0usize;
+    while i < pairs.len()
+        decreases pairs.len() - i
+    {
+        if i + 1 == pairs.len() {
+            break;
+        }
+        let x = observation(pairs[i], pairs[i + 1], items, metric);
+        let mut below = 0usize;
+        let mut through = 0usize;
+        let mut j = 0usize;
+        while j < pairs.len()
+            invariant below <= j && through <= j
+            decreases pairs.len() - j
+        {
+            if j + 1 == pairs.len() {
+                break;
+            }
+            let y = observation(pairs[j], pairs[j + 1], items, metric);
+            let lhs = (y.num as u128) * (x.den as u128);
+            let rhs = (x.num as u128) * (y.den as u128);
+            if lhs < rhs {
+                below += 1;
+            }
+            if lhs <= rhs {
+                through += 1;
+            }
+            j += 2;
+        }
+        if below <= rank && rank < through {
+            return x;
+        }
+        i += 2;
+    }
+    Ratio { num: 0, den: 0 }
+}
+
+// Two blocks of 18 fractional places cover even 1/u64::MAX at the
+// precision of a JSON double. Each long division starts with a u64.
+const SCALE: u128 = 1000000000000000000;
+struct Decimal {
+    high: u128,
+    low: u128,
+}
+
+fn decimal(a: u64, b: u64) -> Decimal
+    requires b > 0
+    ensures result.high <= (u64::MAX as u128) * SCALE
+    ensures result.low < SCALE
+{
+    let first = (a as u128) * SCALE;
+    let rest = (first % (b as u128)) as u64;
+    Decimal { high: first / (b as u128), low: ((rest as u128) * SCALE) / (b as u128) }
+}
+
+fn median(out: &mut Vec<u8>, pairs: &[u64], items: u64, metric: u8, label: &[u8]) -> bool
+    uses alloc
+{
+    let mid = pairs.len() / 4;
+    let named = append(&mut out, &label);
+    if !named || mid == 0 {
+        return false;
+    }
+    let x = select(&pairs, items, metric, mid - 1);
+    let y = select(&pairs, items, metric, mid);
+    if x.den == 0 || y.den == 0 {
+        return false;
+    }
+    let a = decimal(x.num, x.den);
+    let b = decimal(y.num, y.den);
+    // Round at 35 decimal places, keeping the last digit as a guard.
+    // Ten units before halving add half a place to the mean. Carry
+    // before division so repeating fractions can sum to an integer.
+    let lower = a.low + b.low + 10;
+    let upper = a.high + b.high + lower / SCALE;
+    let mean = upper / 2;
+    let tail = ((upper % 2) * SCALE + lower % SCALE) / 20 * 10;
+    let ok = append_decimal(&mut out, (mean / SCALE) as u64);
+    if !ok {
+        return false;
+    }
+    let mut digits = [0u8; 37];
+    digits[0] = 46;
+    let mut fraction = (mean % SCALE) * SCALE + tail;
+    let mut i = 37usize;
+    while i > 1
+        invariant i <= 37
+        decreases i
+    {
+        i -= 1;
+        digits[i] = 48 + (fraction % 10) as u8;
+        fraction = fraction / 10;
+    }
+    let mut end = 37usize;
+    while end > 2 && digits[end - 1] == 48
+        invariant end <= 37
+        decreases end
+    {
+        end -= 1;
+    }
+    append(&mut out, &digits[0..end])
+}
+
+fn samples(out: &mut Vec<u8>, pairs: &[u64]) -> bool
+    uses alloc
+{
+    let mut i = 0usize;
+    while i < pairs.len()
+        decreases pairs.len() - i
+    {
+        if i + 1 == pairs.len() {
+            return false;
+        }
+        let sep = if i == 0 { append(&mut out, b"[") } else { append(&mut out, b",[") };
+        if !sep {
+            return false;
+        }
+        let exact = append_decimal(&mut out, pairs[i]);
+        let comma = append(&mut out, b",");
+        let learned = append_decimal(&mut out, pairs[i + 1]);
+        let close = append(&mut out, b"]");
+        if !exact || !comma || !learned || !close {
+            return false;
+        }
+        i += 2;
+    }
+    append(&mut out, b"]")
+}
+
+pub fn summary(pairs: &[u64], items: usize) -> bool {
+    if items == 0 || pairs.len() == 0 || pairs.len() % 4 != 0 {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut wins = 0usize;
+    while i < pairs.len()
+        invariant i <= pairs.len() && wins <= i
+        invariant forall |j in 0..i| pairs[j] > 0
+        decreases pairs.len() - i
+    {
+        if pairs[i] == 0 {
+            return false;
+        }
+        if i % 2 == 1 && i > 0 && pairs[i - 1] > pairs[i] {
+            wins += 1;
+        }
+        i += 1;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let count = items as u64;
+    let exact = median(&mut out, &pairs, count, 0, b"\"exact_ns_per_item\":");
+    let learned = median(&mut out, &pairs, count, 1, b",\"learned_ns_per_item\":");
+    let speedup = median(&mut out, &pairs, count, 2, b",\"median_paired_speedup\":");
+    if !exact || !learned || !speedup {
+        return false;
+    }
+    let label = append(&mut out, b",\"learned_wins\":");
+    let value = append_decimal(&mut out, wins as u64);
+    let batch = append(&mut out, b",\"paired_batch_ns\":[");
+    let times = samples(&mut out, &pairs);
+    if !label || !value || !batch || !times {
+        return false;
+    }
+    print_bytes(&out);
+    true
+}

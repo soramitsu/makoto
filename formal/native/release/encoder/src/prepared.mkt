@@ -1,0 +1,255 @@
+// Check the actual typed benchmark operands and the Option continuation,
+// independently of the linked library's instruction and source projections.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::parse_u64;
+use std::json::count;
+use std::json::is_value;
+use std::json::item;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn slot(d: &[u8], obj: usize, key: &[u8]) -> Option<usize> {
+    let value = unsigned(&d, field(&d, obj, &key))?;
+    if value >= d.len() as u64 { return None; }
+    Some(value as usize)
+}
+
+fn local(d: &[u8], params: usize, i: usize) -> Option<usize> {
+    slot(&d, item(&d, params, i), b"local")
+}
+
+fn kind(d: &[u8], body: usize, i: usize, key: &[u8]) -> usize {
+    field(&d, field(&d, item(&d, body, i), b"kind"), &key)
+}
+
+fn single(d: &[u8], p: usize, key: &[u8]) -> Option<usize> {
+    if count(&d, p)? != 1 { return None; }
+    let v = field(&d, p, &key);
+    if v >= d.len() { return None; }
+    Some(v)
+}
+
+fn operand(d: &[u8], args: usize, i: usize, key: &[u8], id: usize) -> Option<()> {
+    let value = single(&d, item(&d, args, i), &key)?;
+    if equal(&key, b"Value") {
+        if unsigned(&d, single(&d, value, b"Copy")?)? != id as u64 { return None; }
+    } else if count(&d, value)? != 2 || slot(&d, value, b"local")? != id
+        || !is_value(&d, field(&d, value, b"proj"), b"[]") { return None; }
+    Some(())
+}
+
+fn arguments(d: &[u8], call: usize, n: usize) -> Option<usize> {
+    let args = field(&d, call, b"args");
+    if count(&d, args)? != n || !is_value(&d, field(&d, call, b"ghost_args"), b"[]")
+        || field(&d, call, b"dst") >= d.len() { return None; }
+    Some(args)
+}
+
+fn named(d: &[u8], p: usize, module_name: &[u8], name: &[u8]) -> Option<()> {
+    let id = field(&d, p, b"name");
+    if count(&d, id)? != 2 || !is_value(&d, field(&d, id, b"module"), &module_name)
+        || !is_value(&d, field(&d, id, b"name"), &name) { return None; }
+    Some(())
+}
+
+fn initialize(d: &[u8], params: usize, body: usize) -> Option<usize> {
+    let select = kind(&d, body, 0, b"Let");
+    let variant = field(&d, field(&d, select, b"rv"), b"Variant");
+    let ty = item(&d, field(&d, 0, b"types"), slot(&d, variant, b"ty")?);
+    let layout = field(&d, ty, b"Enum");
+    named(&d, layout, b"\"payload\"", b"\"Layout\"")?;
+    if !is_value(&d, field(&d, layout, b"variants"), b"[\"Fixed\",\"Compact\",\"Dense\"]")
+        || slot(&d, variant, b"index")? != 1 { return None; }
+    let start = kind(&d, body, 1, b"Call");
+    let args = arguments(&d, start, 2)?;
+    operand(&d, args, 0, b"Value", slot(&d, select, b"dst")?)?;
+    operand(&d, args, 1, b"Value", local(&d, params, 3)?)?;
+    let moved = kind(&d, body, 2, b"Let");
+    let used = single(&d, field(&d, moved, b"rv"), b"Use")?;
+    if unsigned(&d, single(&d, used, b"Move")?)? != slot(&d, start, b"dst")? as u64 { return None; }
+    slot(&d, moved, b"dst")
+}
+
+fn writer_call(d: &[u8], params: usize, body: usize, state: usize, sealing: bool) -> Option<()> {
+    let call = kind(&d, body, if sealing { 4 } else { 3 }, b"Call");
+    let args = arguments(&d, call, 3)?;
+    if sealing {
+        operand(&d, args, 0, b"Shared", state)?;
+        operand(&d, args, 2, b"Shared", local(&d, params, 1)?)?;
+    } else {
+        if !is_value(&d, field(&d, call, b"dst"), b"null") { return None; }
+        operand(&d, args, 0, b"Mut", state)?;
+        operand(&d, args, 2, b"Shared", local(&d, params, 2)?)?;
+    }
+    operand(&d, args, 1, b"Mut", local(&d, params, 0)?)?;
+    Some(())
+}
+
+fn local_type(d: &[u8], locals: usize, i: usize) -> Option<usize> {
+    let info = item(&d, locals, i);
+    if !is_value(&d, field(&d, info, b"ghost"), b"false") { return None; }
+    Some(field(&d, info, b"ty"))
+}
+
+fn signature(d: &[u8], function: usize, params: usize, locals: usize) -> Option<()> {
+    let bytes = b"{\"Slice\":{\"Int\":\"U8\"}}";
+    let scalar = b"{\"Int\":\"Usize\"}";
+    if !is_value(&d, local_type(&d, locals, local(&d, params, 0)?)?, &bytes)
+        || !is_value(&d, local_type(&d, locals, local(&d, params, 1)?)?, &bytes)
+        || !is_value(&d, local_type(&d, locals, local(&d, params, 3)?)?, &scalar)
+        || !is_value(&d, field(&d, function, b"ret"), &scalar) { return None; }
+    let text = local_type(&d, locals, local(&d, params, 2)?)?;
+    let ty = item(&d, field(&d, 0, b"types"), slot(&d, text, b"Struct")?);
+    named(&d, field(&d, ty, b"Struct"), b"\"text\"", b"\"Text\"")
+}
+
+fn continuation(d: &[u8], body: usize, locals: usize) -> Option<usize> {
+    let seal = kind(&d, body, 4, b"Call");
+    let callee = slot(&d, field(&d, seal, b"callee"), b"Fn")?;
+    let function = item(&d, field(&d, 0, b"fns"), callee);
+    let option = b"{\"Option\":{\"Int\":\"Usize\"}}";
+    let id = slot(&d, seal, b"dst")?;
+    let binding = kind(&d, body, 5, b"Let");
+    let bound = slot(&d, binding, b"dst")?;
+    let used = single(&d, field(&d, binding, b"rv"), b"Use")?;
+    let switch = kind(&d, body, 6, b"Switch");
+    let disc = single(&d, field(&d, switch, b"scrutinee"), b"Copy")?;
+    if id == bound || !is_value(&d, field(&d, function, b"ret"), &option)
+        || !is_value(&d, local_type(&d, locals, id)?, &option)
+        || !is_value(&d, local_type(&d, locals, bound)?, &option)
+        || unsigned(&d, single(&d, used, b"Copy")?)? != id as u64
+        || unsigned(&d, disc)? != bound as u64 { return None; }
+    Some(field(&d, switch, b"arms"))
+}
+
+fn branch(d: &[u8], arm: usize, payload: usize, destination: usize) -> Option<Vec<u8>> uses alloc {
+    let statements = field(&d, arm, b"body");
+    if count(&d, statements)? != 1 { return None; }
+    let assignment = kind(&d, statements, 0, b"Let");
+    if slot(&d, assignment, b"dst")? != destination { return None; }
+    let used = field(&d, field(&d, assignment, b"rv"), b"Use");
+    if field(&d, used, b"Copy") < d.len() {
+        if payload >= d.len() || unsigned(&d, single(&d, used, b"Copy")?)? != payload as u64 {
+            return None;
+        }
+        return copy(b"used");
+    }
+    let literal = field(&d, field(&d, used, b"Const"), b"Int");
+    if !is_value(&d, field(&d, literal, b"ty"), b"\"Usize\"") { return None; }
+    let text = string(&d, field(&d, literal, b"value"))?;
+    let mut out = writer();
+    number(&mut out, parse_u64(&text)?);
+    finish(out)
+}
+
+fn project(d: &[u8], arms: usize, body: usize, locals: usize, params: usize) -> Option<Vec<u8>> uses alloc {
+    let ret = kind(&d, body, 7, b"Return");
+    let dst = slot(&d, field(&d, ret, b"value"), b"Copy")?;
+    if !is_value(&d, local_type(&d, locals, dst)?, b"{\"Int\":\"Usize\"}") || count(&d, arms)? != 2 {
+        return None;
+    }
+    let first = item(&d, arms, 0);
+    let second = item(&d, arms, 1);
+    let reversed = is_value(&d, field(&d, first, b"pattern"), b"\"None\"");
+    let empty = if reversed { first } else { second };
+    let full = if reversed { second } else { first };
+    if !is_value(&d, field(&d, empty, b"pattern"), b"\"None\"") { return None; }
+    let pattern = field(&d, full, b"pattern");
+    let payload = slot(&d, pattern, b"Some")?;
+    if count(&d, pattern)? != 1 || payload == dst
+        || !is_value(&d, local_type(&d, locals, payload)?, b"{\"Int\":\"Usize\"}") { return None; }
+    for i in 0usize..4 {
+        if local(&d, params, i)? == payload { return None; }
+    }
+    let some = branch(&d, full, payload, dst)?;
+    let none = branch(&d, empty, d.len(), dst)?;
+    let mut out = writer();
+    put(&mut out, b"def sourceReturn (written : Option W) : W :=\n  match written with\n  | some ");
+    if equal(&some, b"used") { put(&mut out, b"used"); }
+    else { put(&mut out, b"_"); }
+    put(&mut out, b" => ");
+    put(&mut out, &some);
+    put(&mut out, b"\n  | none => ");
+    put(&mut out, &none);
+    put(&mut out, b"\n");
+    finish(out)
+}
+
+pub fn prepared(d: &[u8], function: usize, full: bool) -> Option<Vec<u8>>
+{
+    if function >= d.len() { return None; }
+    let params = field(&d, function, b"params");
+    let body = field(&d, function, b"body");
+    let state = initialize(&d, params, body)?;
+    writer_call(&d, params, body, state, false)?;
+    match writer_call(&d, params, body, state, true) {
+        Some(_) => (),
+        None => {
+            eprint_bytes(b"wrong prepared arguments for seal\n");
+            return None;
+        },
+    }
+    if !full { return copy(b"Compact"); }
+    let locals = field(&d, function, b"locals");
+    if count(&d, body)? != 8 { return None; }
+    signature(&d, function, params, locals)?;
+    let arms = match continuation(&d, body, locals) {
+        Some(at) => at,
+        None => {
+            eprint_bytes(b"different prepared seal scrutinee\n");
+            return None;
+        },
+    };
+    project(&d, arms, body, locals, params)
+}
+
+// Make changes to the actual caller. Each result goes back through
+// the ordinary call/return checker before it reaches a proof.
+pub fn mutate(d: &[u8], function: usize, mode: &[u8]) -> Option<Vec<u8>> {
+    if function >= d.len() { return None; }
+    let params = field(&d,function,b"params");
+    let body = field(&d,function,b"body");
+    let seal = kind(&d,body,4,b"Call");
+    if equal(&mode,b"text") {
+        let call = kind(&d,body,3,b"Call");
+        let args = field(&d,call,b"args");
+        let mut replacement = writer();
+        put(&mut replacement,b"{\"Shared\":{\"local\":");
+        number(&mut replacement,local(&d,params,1)? as u64);
+        put(&mut replacement,b",\"proj\":[]}}");
+        let v = finish(replacement)?;
+        return std::json_edit::replace_value(&d,item(&d,args,2),&v);
+    }
+    if equal(&mode,b"schema") {
+        let arg = item(&d,field(&d,seal,b"args"),2);
+        let loc = field(&d,field(&d,arg,b"Shared"),b"local");
+        let id = std::decimal::digits(local(&d,params,0)? as u64)?;
+        return std::json_edit::replace_value(&d,loc,&id);
+    }
+    if equal(&mode,b"destination") {
+        let dest = field(&d,kind(&d,body,5,b"Let"),b"dst");
+        let other = std::json_value::encoded(&d,dest)?;
+        return std::json_edit::replace_value(&d,field(&d,seal,b"dst"),&other);
+    }
+    if !equal(&mode,b"arms") { return None; }
+    let arms = field(&d,kind(&d,body,6,b"Switch"),b"arms");
+    if count(&d,arms)? != 2 { return None; }
+    let mut changed = copy(&d)?;
+    // Work backwards so all remaining offsets stay valid.
+    for i in 0usize..2 {
+        let arm = item(&d,arms,1-i);
+        let none = is_value(&d,field(&d,arm,b"pattern"),b"\"None\"");
+        let assignment = kind(&d,field(&d,arm,b"body"),0,b"Let");
+        let rv = field(&d,assignment,b"rv");
+        let v = if none { b"{\"Use\":{\"Const\":{\"Int\":{\"ty\":\"Usize\",\"value\":\"1\"}}}}" }
+            else { b"{\"Use\":{\"Const\":{\"Int\":{\"ty\":\"Usize\",\"value\":\"0\"}}}}" };
+        changed = std::json_edit::replace_value(&changed,rv,&v)?;
+    }
+    Some(changed)
+}

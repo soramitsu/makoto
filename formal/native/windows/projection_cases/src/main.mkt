@@ -1,0 +1,119 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::at_path;
+use std::json_value::string;
+use std::source_text::replace_span;
+use std::source_text::replace_unique;
+
+fn copy_token(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put_json(&mut out, &d, pos)?;
+    finish(out)
+}
+
+// A change is [path, replacement]. Apply changes in order, re-reading
+// offsets after each edit so changes may grow or shrink a subtree.
+fn changed(d: &[u8], p: usize, base: usize) -> Option<Vec<u8>> uses alloc {
+    let mut program = copy_token(&d, base)?;
+    let edits = array_offsets(&d, field(&d, p, b"changes"))?;
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let change = edits[i];
+        if count(&d, change)? != 2 { return None; }
+        let path = item(&d, change, 0);
+        let value = item(&d, change, 1);
+        let pos = at_path(&program, 0, &d, path)?;
+        let stop = end(&program, pos);
+        let limit = end(&d, value);
+        if limit <= value || limit > d.len() || stop <= pos { return None; }
+        program = replace_span(&program, pos, stop, &d[value..limit])?;
+    }
+    // Exercise the canonical-byte boundary as well as the projection.
+    let wire = field(&d, p, b"wire");
+    if wire == d.len() { return Some(program); }
+    if is_value(&d, wire, b"\"duplicate-entry\"") {
+        return replace_unique(&program, b"\"entry\":0", b"\"entry\":1,\"entry\":0");
+    }
+    let mut out = writer();
+    if is_value(&d, wire, b"\"truncated\"") {
+        if program.len() == 0 { return None; }
+        put(&mut out, &program[0..program.len()-1]);
+    } else {
+        put(&mut out, &program);
+        if is_value(&d, wire, b"\"newline\"") { put(&mut out, b"\n"); }
+        else if is_value(&d, wire, b"\"double-newline\"") { put(&mut out, b"\n\n"); }
+        else { return None; }
+    }
+    finish(out)
+}
+
+// Input programs and the expected Lean terms are separate fixture data.
+// Never import the projection when constructing the comparison cases.
+fn group(out: &mut Writer, d: &[u8], root: usize, first: bool) -> Option<()> uses alloc {
+    let name = field(&d, root, b"test");
+    let label = string(&d, name)?;
+    let base = field(&d, root, b"program");
+    let cases = array_offsets(&d, field(&d, root, b"cases"))?;
+    if label.len() == 0 || cases.len() == 0 || base >= d.len() || d[base] != 123 { return None; }
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let p = cases[i];
+        let program = changed(&d, p, base)?;
+        let escaped = encode(&program)?;
+        let expected = field(&d, p, b"expected");
+        let reason = field(&d, p, b"reason");
+        if !is_value(&d, expected, b"null") {
+            let value = string(&d, expected)?;
+            if value.len() == 0 || reason < d.len() { return None; }
+        }
+        if !first || i != 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        put_json(&mut out, &d, name)?;
+        put(&mut out, b",");
+        put(&mut out, &escaped);
+        put(&mut out, b",");
+        put_json(&mut out, &d, expected)?;
+        put(&mut out, b",");
+        if reason == d.len() { put(&mut out, b"null"); }
+        else { put_json(&mut out, &d, reason)?; }
+        put(&mut out, b"]");
+    }
+    Some(())
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut extra = [0u8; 1];
+    let last = os_arg(2, &mut extra);
+    if last != -2 { return None; }
+    let raw = read_argument(1, 1048576)?;
+    let d = compact(&raw)?;
+    let tests = array_offsets(&d, 0)?;
+    if tests.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..tests.len() {
+        if i >= tests.len() { return None; }
+        group(&mut out, &d, tests[i], i == 0)?;
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid projection control\n"); 1 },
+    }
+}

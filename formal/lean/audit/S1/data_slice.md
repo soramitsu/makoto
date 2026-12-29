@@ -138,13 +138,24 @@ validator, the interpreter or Ukehi.
 
 ## Reproduction
 
-Lean 4.30.0 and `leanchecker` must be on the path.
+Use Kamotsu built from this checkout. The [Makoto driver](data_cases/src/main.mkt)
+selects the comparison plan and generates the changes to the Lean proofs,
+Rust validator and recorded observations. A fresh replay needs Lean 4.30.0
+and `leanchecker` on the path.
 
 ```sh
 cd formal/lean/audit/S1
-python3.12 -B data_slice.py --work /path/to/new/folder --jobs 1
-python3.12 -B data_slice.py --archive /path/to/new/folder
+sh data_call.sh --snapshot --family slices --work /path/to/new/folder --jobs 1
+sh data_call.sh --snapshot --family slices --archive /path/to/new/folder
 ```
+
+The [native replay](../../../native/raw_runs/src/packets.mkt) checks
+the original logs and constructs the complete report. `--snapshot`
+exports the sources from `99ee3e40` and the control plan from `64e4720f`.
+The slices report has SHA-256
+`651a825d6fbe21926a89e9ef1f57bd97b369896ca620a0ff1c4d482108207b80`.
+For the published archive omit `--snapshot` and supply its matching
+source tree with `--sources ROOT`. The two digests are checked separately.
 
 `--work` replays all modules, also those of the earlier packets, and runs the
 comparisons and all controls. `--archive` needs neither Rust nor Lean.

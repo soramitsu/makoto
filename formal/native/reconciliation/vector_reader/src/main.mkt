@@ -1,0 +1,465 @@
+mod counts;
+use counts::count_transfer;
+use counts::count_sail;
+mod projection;
+use projection::project;
+mod expected;
+mod machine;
+use machine::matches;
+use machine::vector;
+use expected::scenario;
+use expected::deferred;
+use std::byte_fields::identifier;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::json_value::boolean;
+use std::source_text::replace_all;
+// Identify the Sail body independently of the C result. Mode numbers
+// are internal. The archive carries only the symbolic names below.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_string::encode_ascii;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same;
+use std::source_text::words;
+use std::unicode::whitespace;
+use std::utf8::scalars;
+
+fn name(k: usize) -> Option<Vec<u8>> uses alloc {
+    if k == 0 { return copy(b"pFalse"); }
+    if k == 1 { return copy(b"pRev"); }
+    if k == 2 { return copy(b"pAnd"); }
+    if k == 3 { return copy(b"pBic"); }
+    if k == 4 { return copy(b"pEor"); }
+    if k == 5 { return copy(b"pNand"); }
+    if k == 6 { return copy(b"pNor"); }
+    if k == 7 { return copy(b"pOrn"); }
+    if k == 8 { return copy(b"pOrr"); }
+    if k == 9 { return copy(b"pSel"); }
+    if k == 10 { return copy(b"immediate"); }
+    if k == 11 { return copy(b"vector"); }
+    if k == 12 { return copy(b"wide"); }
+    None
+}
+
+fn layout(k: usize) -> Option<Vec<u8>> uses alloc {
+    if k == 0 { return copy(b"(VL, d)"); }
+    if k == 1 { return copy(b"(VL, d, esize, n)"); }
+    if k < 9 { return copy(b"(VL, d, esize, g, m, n, setflags)"); }
+    if k == 9 { return copy(b"(VL, d, esize, g, m, n)"); }
+    if k == 10 { return copy(b"(VL, d, esize, g, imm, n, op, is_unsigned)"); }
+    copy(b"(VL, d, esize, g, m, n, op, is_unsigned)")
+}
+
+fn signature(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let args = array_offsets(&doc,pos)?;
+    let mut out = writer();
+    put(&mut out,b"(");
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        let x = string(&doc,item(&doc,args[i],0))?;
+        for j in 0usize..x.len() {
+            if j >= x.len() || x[j] == 44 { return None; }
+        }
+        put(&mut out,&x);
+    }
+    put(&mut out,b")");
+    finish(out)
+}
+
+fn write(out: &mut Writer, text: &[u8]) uses alloc {
+    put(&mut out,b"result = Elem_set(result, e, psize, ZeroExtend(");
+    put(&mut out,&text);
+    put(&mut out,b", psize)) }");
+}
+
+fn flags(out: &mut Writer) uses alloc {
+    put(&mut out,b"(PSTATE.N @ PSTATE.Z @ PSTATE.C @ PSTATE.V) = PredTest(mask, result, esize)");
+}
+
+fn setup(out: &mut Writer) uses alloc {
+    put(&mut out,b"result : bits('PL) = undefined; let 'psize = DIV(esize, 8); ");
+    put(&mut out,b"foreach (e from 0 to (elements - 1) by 1 in inc) { ");
+}
+
+fn logical(out: &mut Writer, k: usize) uses alloc {
+    put(&mut out,b"let operand1 : bits('PL) = P_read(n, PL); ");
+    put(&mut out,b"let operand2 : bits('PL) = P_read(m, PL); ");
+    setup(&mut out);
+    put(&mut out,b"let element1 : bits(1) = PredicateElement(operand1, e, esize); ");
+    put(&mut out,b"let element2 : bits(1) = PredicateElement(operand2, e, esize); ");
+    put(&mut out,b"if ActivePredicateElement(mask, e, esize) then { ");
+    if k == 2 { write(&mut out,b"element1 & element2"); }
+    if k == 3 { write(&mut out,b"element1 & not_vec(element2)"); }
+    if k == 4 { write(&mut out,b"EOR(element1, element2)"); }
+    if k == 5 { write(&mut out,b"not_vec(element1 & element2)"); }
+    if k == 6 { write(&mut out,b"not_vec(element1 | element2)"); }
+    if k == 7 { write(&mut out,b"element1 | not_vec(element2)"); }
+    if k == 8 { write(&mut out,b"element1 | element2"); }
+    if k == 9 { write(&mut out,b"element1"); }
+    put(&mut out,b" else { ");
+    if k == 9 { write(&mut out,b"element2"); }
+    else { write(&mut out,b"0b0"); }
+    put(&mut out,b" }; ");
+    if k != 9 {
+        put(&mut out,b"if setflags then { ");
+        flags(&mut out);
+        put(&mut out,b" }; ");
+    }
+}
+
+fn comparison(out: &mut Writer, k: usize) uses alloc {
+    put(&mut out,b"let operand1 : bits('VL) = if AnyActiveElement(mask, esize) then Z_read(n, VL) else Zeros(VL); ");
+    if k != 10 {
+        put(&mut out,b"let operand2 : bits('VL) = if AnyActiveElement(mask, esize) then Z_read(m, VL) else Zeros(VL); ");
+    }
+    setup(&mut out);
+    put(&mut out,b"let 'element1 = asl_Int(Elem_read(operand1, e, esize), is_unsigned); ");
+    put(&mut out,b"if ActivePredicateElement(mask, e, esize) then { cond : bool = undefined; ");
+    if k == 11 {
+        put(&mut out,b"let 'element2 = asl_Int(Elem_read(operand2, e, esize), is_unsigned); ");
+    }
+    if k == 12 {
+        put(&mut out,b"let 'element2 = asl_Int(Elem_read(operand2, DIV(e * esize, 64), 64), is_unsigned); ");
+    }
+    put(&mut out,b"match op { ");
+    for i in 0usize..6usize {
+        if i == 0 { put(&mut out,b"Cmp_EQ => { cond = element1 == "); }
+        if i == 1 { put(&mut out,b"Cmp_NE => { cond = element1 != "); }
+        if i == 2 { put(&mut out,b"Cmp_GE => { cond = element1 >= "); }
+        if i == 3 { put(&mut out,b"Cmp_LT => { cond = element1 < "); }
+        if i == 4 { put(&mut out,b"Cmp_GT => { cond = element1 > "); }
+        if i == 5 { put(&mut out,b"Cmp_LE => { cond = element1 <= "); }
+        if k == 10 { put(&mut out,b"imm }, "); }
+        else { put(&mut out,b"element2 }, "); }
+    }
+    put(&mut out,b"_ => () }; let pbit : bits(1) = if cond then 0b1 else 0b0; ");
+    write(&mut out,b"pbit");
+    put(&mut out,b" else { ");
+    write(&mut out,b"0b0");
+    put(&mut out,b" }; ");
+    flags(&mut out);
+    put(&mut out,b"; ");
+}
+
+fn sail(k: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"CheckSVEEnabled(); let 'VL = VL; let 'PL = DIV(VL, 8); ");
+    if k == 0 {
+        put(&mut out,b"P_set(d, PL) = Zeros(PL)");
+        return finish(out);
+    }
+    if k == 1 {
+        put(&mut out,b"let operand : bits('PL) = P_read(n, PL); ");
+        put(&mut out,b"let result : bits('PL) = Reverse(operand, DIV(esize, 8)); ");
+    } else {
+        put(&mut out,b"let 'elements = DIV(VL, esize); let mask : bits('PL) = P_read(g, PL); ");
+        if k < 10 { logical(&mut out,k); }
+        else { comparison(&mut out,k); }
+    }
+    put(&mut out,b"P_set(d, PL) = result");
+    finish(out)
+}
+
+fn catalog() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[[\"EQ\",\"NE\",\"GE\",\"GT\",\"LT\",\"LE\",\"UN\"],[");
+    for k in 0usize..13usize {
+        if k > 0 { put(&mut out,b","); }
+        let id = name(k)?;
+        let template = sail(k)?;
+        let body = encode_ascii(&template)?;
+        put(&mut out,b"[\"");
+        put(&mut out,&id);
+        if k < 2 { put(&mut out,b"\",\"simple\","); }
+        else if k < 10 { put(&mut out,b"\",\"logic\","); }
+        else { put(&mut out,b"\",\"comparison\","); }
+        put(&mut out,&body);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+// These closed templates contain ASCII words. Separators may be any
+// Unicode whitespace accepted by the source discovery pass.
+fn normalized(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let points = scalars(&text)?;
+    let mut plain: Vec<u8> = vec_new();
+    for i in 0usize..points.len() {
+        if i >= points.len() { return None; }
+        let cp = points[i];
+        let mut byte = 32u8;
+        if !whitespace(cp) {
+            if cp > 127 { return None; }
+            byte = cp as u8;
+        }
+        let room = vec_try_reserve(&mut plain,1);
+        if !room { return None; }
+        vec_push(&mut plain,byte);
+    }
+    words(&plain)
+}
+
+fn source(doc: &[u8], vector_body: bool) -> Option<Vec<u8>> uses alloc {
+    if count(&doc,0)? != 3 { return None; }
+    let raw = string(&doc,item(&doc,0,0))?;
+    let body = normalized(&raw)?;
+    let pattern = string(&doc,item(&doc,0,1))?;
+    let args = signature(&doc,item(&doc,0,2))?;
+    if !equal(&pattern,&args) { return None; }
+    if vector_body { return project(&body,&doc,item(&doc,0,2)); }
+    for k in 0usize..13usize {
+        let wanted = layout(k)?;
+        if equal(&wanted,&args) {
+            let template = sail(k)?;
+            if equal(&body,&template) { return name(k); }
+        }
+    }
+    None
+}
+
+fn paths(k: usize) -> usize {
+    if k < 2 { return 1; }
+    if k < 9 { return 4; }
+    if k == 9 { return 2; }
+    28
+}
+
+// The bit-store mode is set only by a source spelling, never inferred
+// from a candidate transfer. The syntax reader receives plain C labels.
+fn declaration(text: &[u8], at: usize) -> bool {
+    if at >= text.len() || !starts_with(&text[at..text.len()],b" zgaz3") || text.len()-at < 8 {
+        return false;
+    }
+    for i in (at+6)..text.len() {
+        if i >= text.len() { return false; }
+        if text[i] == 59 { return i != at+6; }
+        if text[i] < 48 || text[i] > 57 { return false; }
+    }
+    false
+}
+
+fn prepare(text: &[u8], remaining: bool) -> Option<Vec<u8>> uses alloc {
+    if !remaining {
+        if find(&text,b"wireXor",0) < text.len() { return None; }
+        return replace_all(&text,b"(zelement1 ^ zelement2)",b"wireXor(zelement1, zelement2)");
+    }
+    let bit = find(&text,b"update_lbits(",0) < text.len();
+    if bit && find(&text,b"zElem_set(",0) < text.len() { return None; }
+    let mut out = writer();
+    if bit { put(&mut out,b"1"); } else { put(&mut out,b"0"); }
+    let mut pos = 0usize;
+    let mut zs = false;
+    let mut ze = false;
+    while pos < text.len()
+        invariant pos <= text.len()
+        decreases text.len()-pos
+    {
+        match identifier(&text,pos) {
+            Some(word) => {
+                put(&mut out,&text[pos..word.start]);
+                let token = copy(&text[word.start..word.end])?;
+                if equal(&token,b"zs") {
+                    zs = true;
+                    put(&mut out,b"ze");
+                } else if equal(&token,b"real") && declaration(&text,word.end) {
+                    put(&mut out,b"sail_int");
+                } else {
+                    if equal(&token,b"ze") { ze = true; }
+                    put(&mut out,&token);
+                }
+                pos = word.end;
+            },
+            None => {
+                put(&mut out,&text[pos..text.len()]);
+                break;
+            },
+        }
+    }
+    if zs && ze { return None; }
+    let clean = finish(out)?;
+    if bit { return replace_all(&clean,b"update_lbits(",b"zElem_set("); }
+    Some(clean)
+}
+
+fn deferred_name(k: usize) -> Option<Vec<u8>> uses alloc {
+    if k == 0 { return copy(b"chooseLast"); }
+    if k == 1 { return copy(b"copyX"); }
+    if k == 2 { return copy(b"copyV"); }
+    if k == 3 { return copy(b"duplicateQ"); }
+    if k == 4 { return copy(b"duplicateX"); }
+    if k == 5 { return copy(b"moveP"); }
+    if k == 6 { return copy(b"divideR"); }
+    if k == 7 { return copy(b"divide"); }
+    if k == 8 { return copy(b"extend"); }
+    if k == 9 { return copy(b"recip"); }
+    if k == 10 { return copy(b"rsqrt"); }
+    if k == 11 { return copy(b"rotate"); }
+    None
+}
+
+fn recognize(doc: &[u8], catalog: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if count(&doc,0)? != 2 { return None; }
+    let p = string(&doc,item(&doc,0,0))?;
+    let s = string(&doc,item(&doc,0,1))?;
+    let pattern = normalized(&p)?;
+    let body = normalized(&s)?;
+    let rows = array_offsets(&catalog,0)?;
+    if rows.len() != 12 { return None; }
+    let mut selected = 12usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let k = string(&catalog,item(&catalog,row,0))?;
+        let wanted = deferred_name(i)?;
+        if !equal(&k,&wanted) { return None; }
+        let params = string(&catalog,item(&catalog,row,1))?;
+        if equal(&params,&pattern) {
+            let template = string(&catalog,item(&catalog,row,2))?;
+            if equal(&template,&body) {
+                if selected != 12 { return None; }
+                selected = i;
+            }
+        }
+    }
+    deferred_name(selected)
+}
+
+fn remaining_transfer(doc: &[u8], args: &[usize], ins: &[usize])
+    -> Option<Vec<u8>> uses alloc
+{
+    let bit = boolean(&doc,item(&doc,0,4))?;
+    let static_zero = is_value(&doc,item(&doc,0,5),b"[0]");
+    let mode = if bit { 2u8 } else { 1u8 };
+    let mut selected = 12usize;
+    let mut branches = 0usize;
+    let limits = [4usize,5,4,1,2,2,6,6,6,4,4,1,1];
+    // The candidate comes exclusively from the C transfer, with the
+    // immediate domain deciding whether moveP can omit its test.
+    for i in 0usize..12usize {
+        let k = if i == 5 && static_zero { 12usize } else { i };
+        if k >= 13 { return None; }
+        let n = limits[k];
+        let mut ok = true;
+        for j in 0usize..n {
+            let path = deferred(k,j)?;
+            if !matches(&doc,&args,&ins,&path.answers,&path.events,mode)? {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            if selected != 12 { return None; }
+            selected = i;
+            branches = n;
+        }
+    }
+    let id = deferred_name(selected)?;
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&id);
+    put(&mut out,b"\",[");
+    number(&mut out,ins.len() as u64);
+    put(&mut out,b",");
+    number(&mut out,branches as u64);
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn generated(doc: &[u8], profile: u8) -> Option<Vec<u8>> uses alloc {
+    let remaining = profile == 1;
+    let n = if remaining { 6usize } else { 4usize };
+    if count(&doc,0)? != n || !is_value(&doc,item(&doc,0,1),b"\"unit\"") { return None; }
+    let params = item(&doc,0,0);
+    let sig = signature(&doc,params)?;
+    let descriptors = array_offsets(&doc,params)?;
+    let args = array_offsets(&doc,item(&doc,0,2))?;
+    if descriptors.len() != args.len() { return None; }
+    for i in 0usize..descriptors.len() {
+        if i >= descriptors.len() || i >= args.len() { return None; }
+        if count(&doc,descriptors[i])? != 4 || count(&doc,args[i])? != 2
+            || !same(&doc,item(&doc,descriptors[i],3),item(&doc,args[i],0))
+            || !same(&doc,item(&doc,descriptors[i],1),item(&doc,args[i],1)) { return None; }
+    }
+    let ins = array_offsets(&doc,item(&doc,0,3))?;
+    if profile == 2 { return vector(&doc,&args,&ins); }
+    if profile == 3 { return count_transfer(&doc,&args,&ins); }
+    let fail = scenario(13,0)?;
+    let mode = if remaining { 1u8 } else { 0u8 };
+    if !matches(&doc,&args,&ins,&fail.answers,&fail.events,mode)? { return None; }
+    if remaining { return remaining_transfer(&doc,&args,&ins); }
+    let mut selected = 13usize;
+    for k in 0usize..13usize {
+        let form = layout(k)?;
+        if !equal(&form,&sig) { continue; }
+        let mut ok = true;
+        for i in 0usize..paths(k) {
+            let path = scenario(k,i)?;
+            if !matches(&doc,&args,&ins,&path.answers,&path.events,0)? {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            if selected != 13 { return None; }
+            selected = k;
+        }
+    }
+    let id = name(selected)?;
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&id);
+    put(&mut out,b"\",");
+    number(&mut out,ins.len() as u64);
+    put(&mut out,b",");
+    number(&mut out,paths(selected) as u64);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    if equal(&mode,b"catalog") { return catalog(); }
+    let raw = read_argument(2,16*1024*1024)?;
+    if equal(&mode,b"count-s") {
+        let text = normalized(&raw)?;
+        return count_sail(&text);
+    }
+    if equal(&mode,b"prepare") { return prepare(&raw,false); }
+    if equal(&mode,b"prepare-sve") { return prepare(&raw,true); }
+    let doc = compact(&raw)?;
+    if equal(&mode,b"source-sve") {
+        let text = read_argument(3,1024*1024)?;
+        let forms = compact(&text)?;
+        return recognize(&doc,&forms);
+    }
+    if equal(&mode,b"generated-sve") { return generated(&doc,1); }
+    if equal(&mode,b"vector-c") { return generated(&doc,2); }
+    if equal(&mode,b"count-c") { return generated(&doc,3); }
+    if equal(&mode,b"vector-s") { return source(&doc,true); }
+    if equal(&mode,b"generated") { return generated(&doc,0); }
+    if equal(&mode,b"source") { return source(&doc,false); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid predicate or vector projection\n"); 1 },
+    }
+}

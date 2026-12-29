@@ -1,0 +1,158 @@
+// Check that the exact positive sources are present before staging mutations.
+// Only trusted Lean runs in the job directory. Its status and diagnostics
+// are checked separately for every entry in the ordered rule table.
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_string::encode;
+
+pub fn batch(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 8 { return None; }
+    let doc = std::json_text::compact(&data)?;
+    let row = item(&doc,0,0);
+    if item(&doc,0,1) != doc.len() || item(&doc,row,2) != doc.len() { return None; }
+    let address = std::json_value::unsigned(&doc,item(&doc,row,0))?;
+    if address % 4 != 0 { return None; }
+    let text = string(&doc,item(&doc,row,1))?;
+    std::hex::decode(&text)
+}
+
+fn path(dir: &[u8], name: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !std::lean_tokens::identifier(&name,false) { return None; }
+    let file = concat(&name,&suffix)?;
+    match std::path::join(&dir,&file) {
+        Ok(full) => Some(full),
+        Err(_) => None,
+    }
+}
+
+fn load(dir: &[u8], name: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let file = path(&dir,&name,&suffix)?;
+    match std::fs::read(&file,16777216) {
+        Ok(body) => Some(body),
+        Err(_) => None,
+    }
+}
+
+fn positive(positive_dir: &[u8], name: &[u8], original: &[u8]) -> Option<()> uses alloc, fs, io {
+    let current = load(&positive_dir,&name,b".lean")?;
+    if !equal(&original,&current) {
+        eprint_bytes(b"stale positive module ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    Some(())
+}
+
+fn append_group(out: &mut Writer, doc: &[u8], k: usize, local: &[u8], positive_dir: &[u8]) -> Option<()> uses alloc, fs, io {
+    let group = if k == 0 { field(&doc,0,b"driver") } else { field(&doc,0,b"handoffs") };
+    let rows = array_offsets(&doc,group)?;
+    if rows.len() != (if k == 0 { 3usize } else { 7usize }) { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,item(&doc,rows[i],k))?;
+        let body = load(&local,&name,b".lean")?;
+        positive(&positive_dir,&name,&body)?;
+        let key = encode(&name)?;
+        let value = encode(&body)?;
+        if k != 0 || i != 0 { put(&mut out,b","); }
+        put(&mut out,&key);
+        put(&mut out,b":");
+        put(&mut out,&value);
+    }
+    Some(())
+}
+
+pub fn originals(catalog: &[u8], rules: &[u8], flow: &[u8], local: &[u8], positive_dir: &[u8]) -> Option<Vec<u8>> {
+    if local.len() == 0 || positive_dir.len() == 0 { return None; }
+    positive(&positive_dir,b"LinkedFlowProof",&flow)?;
+    let mut out = writer();
+    put(&mut out,b"{");
+    append_group(&mut out,&catalog,0,&local,&positive_dir)?;
+    append_group(&mut out,&rules,1,&local,&positive_dir)?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+pub fn rejected(status: &[u8], log: &[u8], expected: &[u8]) -> bool {
+    status.len() == 1 && status[0] == 49 && expected.len() != 0
+        && find(&log,b"error:",0) < log.len() && find(&log,&expected,0) < log.len()
+}
+
+fn check(job: &[u8], name: &[u8], expected: &[u8]) -> Option<()> uses alloc, fs, io {
+    let status = load(&job,&name,b".status")?;
+    let log = load(&job,&name,b".log")?;
+    if !rejected(&status,&log,&expected) {
+        eprint_bytes(b"missing expected rejection of ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        if log.len() > 900 { eprint_bytes(&log[0..900]); } else { eprint_bytes(&log); }
+        eprint_bytes(b"\n");
+        return None;
+    }
+    Some(())
+}
+
+pub fn controls(raw: &[u8], rules: &[u8], edits: &[u8], job: &[u8], stage: bool) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let entries = member_offsets(&edits,0)?;
+    if entries.len() != 16 { return None; }
+    let mut out = writer();
+    if !stage {
+        let digest = std::sha256::hex(&raw);
+        put(&mut out,b"{\"batch\":\"");
+        put(&mut out,&digest);
+        put(&mut out,b"\",\"rejected\":{");
+    }
+    for k in 0usize..3 {
+        let group = if k == 0 { field(&rules,0,b"flow") }
+            else if k == 1 { field(&rules,0,b"driver") } else { field(&rules,0,b"handoffs") };
+        let rows = array_offsets(&rules,group)?;
+        let start = if k == 0 { 0usize } else if k == 1 { 4usize } else { 9usize };
+        let count = if k == 0 { 4usize } else if k == 1 { 5usize } else { 7usize };
+        if rows.len() != count { return None; }
+        for i in 0usize..count {
+            if i >= rows.len() || start + i >= entries.len() { return None; }
+            let name = string(&rules,item(&rules,rows[i],0))?;
+            let expected = string(&rules,item(&rules,rows[i],4))?;
+            let actual = string(&edits,entries[start+i].key)?;
+            let pair = entries[start+i].value;
+            let message = string(&edits,item(&edits,pair,1))?;
+            if !equal(&name,&actual) || !equal(&message,&expected) || expected.len() == 0 { return None; }
+            if stage {
+                let body = string(&edits,item(&edits,pair,0))?;
+                let file = path(&job,&name,b".lean")?;
+                match std::fs::write_new(&file,&body) {
+                    Ok(_) => (),
+                    Err(_) => { return None; },
+                }
+                put(&mut out,&name);
+                put(&mut out,b"\n");
+            } else {
+                check(&job,&name,&expected)?;
+                let key = encode(&name)?;
+                let value = encode(&expected)?;
+                if start + i != 0 { put(&mut out,b","); }
+                put(&mut out,&key);
+                put(&mut out,b":");
+                put(&mut out,&value);
+            }
+        }
+    }
+    if stage { return finish(out); }
+    put(&mut out,b"}}");
+    let doc = finish(out)?;
+    let ascii = std::json_order::compact_ascii(&doc)?;
+    let pretty = std::json_text::indented(&ascii,2)?;
+    concat(&pretty,b"\n")
+}

@@ -23,7 +23,7 @@ that ignores the edge feature cannot fit both.
 
 ## Train and replay
 
-Run from the repository root with Clang and the Makoto toolchain.
+Run from the repository root with Clang, jq and the Makoto toolchain.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -66,11 +66,11 @@ ordinary recurrence. Very short sequences may see little benefit.
 ## Native benchmark
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/switch.json"
 ```
 
-The [driver](benchmark.py) checks both compiled functions against a
+The [driver](benchmark.sh) checks both compiled functions against a
 closed-form calculation for every pairing of a byte-valued vertex and
 a self-edge bonus. It then times the entire proof domain and four output
 sizes using 16 randomized pairs per workload. Timing includes allocation,

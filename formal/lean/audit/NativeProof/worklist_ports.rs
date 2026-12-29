@@ -1,4 +1,4 @@
-// Compiled by worklist_table.py with the unchanged two production methods.
+// Compiled by runner/worklist.sh with the unchanged two production methods.
 // Method bodies can observe only the identifiers and side effects below.
 mod ports {
     use std::ops::{Index, IndexMut};

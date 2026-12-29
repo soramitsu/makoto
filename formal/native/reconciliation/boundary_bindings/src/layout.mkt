@@ -1,0 +1,490 @@
+// The host runs image index and image code on a private copy. Offsets in
+// both outputs are interpreted only against that copy.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::json::item;
+use std::json::field;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::object;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::decimal_words_le;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+use std::decimal::digits;
+use imports::resolver;
+use imports::helper;
+use imports::stub;
+use pusher::verify;
+
+#[derive(Copy)]
+struct Range {
+    address: u64,
+    size: u64,
+    file: u64,
+}
+
+fn value(doc:&[u8], row:usize, n:usize) -> Option<u64> {
+    unsigned(&doc,item(&doc,row,n))
+}
+
+fn name_at(raw:&[u8], offset:u64, name:&[u8]) -> bool {
+    let start = offset as usize;
+    if name.len() > 16 || start > raw.len() || raw.len()-start < 16 { return false; }
+    let stop = start+name.len();
+    if stop > raw.len() || !equal(&raw[start..stop],&name) { return false; }
+    name.len() == 16 || (stop < raw.len() && raw[stop] == 0)
+}
+
+fn segment(raw:&[u8], doc:&[u8], name:&[u8]) -> Option<usize> uses alloc {
+    let entries = array_offsets(&doc,field(&doc,0,b"segments"))?;
+    let mut at = entries.len();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let p = value(&doc,entries[i],0)?;
+        if name_at(&raw,p,&name) {
+            if at != entries.len() { return None; }
+            at = i;
+        }
+    }
+    if at == entries.len() { return None; }
+    Some(at)
+}
+
+fn section(raw:&[u8], doc:&[u8], seg:usize, name:&[u8]) -> Option<Range> uses alloc {
+    let entries = array_offsets(&doc,field(&doc,0,b"sections"))?;
+    let mut selected: Option<Range> = None;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = entries[i];
+        if value(&doc,row,0)? != seg as u64 || !name_at(&raw,value(&doc,row,1)?,&name) { continue; }
+        if selected != None || value(&doc,row,5)? != 1 { return None; }
+        selected = Some(Range { address:value(&doc,row,2)?, size:value(&doc,row,3)?, file:value(&doc,row,4)? });
+    }
+    selected
+}
+
+fn span(raw:&[u8], doc:&[u8], row:usize, start:usize) -> Option<Vec<u8>> uses alloc {
+    if start > 1 { return None; }
+    let a = value(&doc,row,start)? as usize;
+    let b = value(&doc,row,start+1)? as usize;
+    if a >= b || b > raw.len() { return None; }
+    copy(&raw[a..b])
+}
+
+fn text(raw:&[u8], area:Range, pc:u64, size:u64) -> Option<Vec<u8>> uses alloc {
+    let offset = std::byte_ranges::translate(area.address,area.file,area.size,pc,size,raw.len())?;
+    let bytes = size as usize;
+    if offset > raw.len() || bytes > raw.len()-offset { return None; }
+    copy(&raw[offset..offset+bytes])
+}
+
+fn lazy_table(raw:&[u8]) -> Option<Vec<u8>> uses alloc {
+    if raw.len() < 32 { return None; }
+    let commands = load32(&raw,16) as usize;
+    let mut at = 32usize;
+    for i in 0usize..commands {
+        if at > raw.len() || raw.len()-at < 8 { return None; }
+        let size = load32(&raw,at+4) as usize;
+        if size < 8 || size > raw.len()-at { return None; }
+        if load32(&raw,at) == 0x80000022 {
+            if size < 40 || raw.len()-at < 40 { return None; }
+            let pos = load32(&raw,at+32) as usize;
+            let n = load32(&raw,at+36) as usize;
+            if pos > raw.len() || n > raw.len()-pos { return None; }
+            return copy(&raw[pos..pos+n]);
+        }
+        at += size;
+    }
+    None
+}
+
+// The initial pointer is rebased. Its later dynamic binding must name
+// the expected import at the exact same slot.
+fn binding(raw:&[u8], doc:&[u8], rows:&[usize], slot:u64, needs_rebase:bool) -> Option<Vec<u8>> uses alloc {
+    let mut rebase = false;
+    let mut found = doc.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if value(&doc,row,0)? != slot { continue; }
+        let n = count(&doc,row)?;
+        if n == 1 {
+            if rebase { return None; }
+            rebase = true;
+        } else {
+            if n != 5 || found != doc.len() { return None; }
+            found = row;
+        }
+    }
+    if found == doc.len() || (needs_rebase && !rebase) { return None; }
+    let key = span(&raw,&doc,found,1)?;
+    let name = std::json_string::encode(&key)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&name);
+    put(&mut out,b",");
+    put_json(&mut out,&doc,item(&doc,found,3))?;
+    put(&mut out,b",");
+    put_json(&mut out,&doc,item(&doc,found,4))?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn words(raw:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    decimal_words_le(&mut out,&raw,false);
+    finish(out)
+}
+
+fn resolver_input(raw:&[u8], doc:&[u8], rows:&[usize], area:Range, helpers:Range) -> Option<Vec<u8>> uses alloc {
+    let libs = field(&doc,0,b"dylibs");
+    if count(&doc,libs)? != 1 { return None; }
+    let lib = span(&raw,&doc,item(&doc,libs,0),0)?;
+    let key = std::json_string::encode(&lib)?;
+    let symbol = binding(&raw,&doc,&rows,0x100052470,false)?;
+    let code = text(&raw,area,0x10003e6b4,24)?;
+    let mut out = writer();
+    put(&mut out,b"{\"start\":");
+    number(&mut out,helpers.address);
+    put(&mut out,b",\"size\":");
+    number(&mut out,helpers.size);
+    put(&mut out,b",\"backed\":true,\"binding\":");
+    put(&mut out,&symbol);
+    put(&mut out,b",\"libraries\":[");
+    put(&mut out,&key);
+    put(&mut out,b"],\"words\":");
+    decimal_words_le(&mut out,&code,false);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+#[derive(Copy)]
+struct Sections {
+    area: Range,
+    helpers: Range,
+    stubs: Range,
+    pointers: Range,
+}
+
+fn descriptor(r:Range, file:bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,r.address);
+    put(&mut out,b",");
+    number(&mut out,r.size);
+    put(&mut out,b",true");
+    if file {
+        put(&mut out,b",");
+        number(&mut out,r.file);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn link(raw:&[u8], sections:Sections, name:&[u8], start:u64, slot:u64,
+        symbol:&[u8], table:&[u8], detail:bool, controls:bool) -> Option<Vec<u8>> uses alloc,io {
+    let mut fields: Vec<u8> = vec_new();
+    let pc = digits(start)?;
+    let pointer = digits(slot)?;
+    let address = digits(sections.helpers.address)?;
+    let stubs = descriptor(sections.stubs,false)?;
+    let pointers = descriptor(sections.pointers,true)?;
+    let mut seg = writer();
+    put(&mut seg,b"[\"__DATA\",");
+    number(&mut seg,sections.pointers.address);
+    put(&mut seg,b"]");
+    let data = finish(seg)?;
+    add(&mut fields,b"name",&name,true)?;
+    add(&mut fields,b"start",&pc,false)?;
+    add(&mut fields,b"slot",&pointer,false)?;
+    add(&mut fields,b"resolver",&address,false)?;
+    add(&mut fields,b"stubs",&stubs,false)?;
+    add(&mut fields,b"pointers",&pointers,false)?;
+    add(&mut fields,b"segment",&data,false)?;
+    add(&mut fields,b"patch",b"true",false)?;
+    add(&mut fields,b"bound",b"true",false)?;
+    add(&mut fields,b"rebased",b"true",false)?;
+    add(&mut fields,b"binding",&symbol,false)?;
+    let input = object(&fields)?;
+    let target = helper(&input,&raw)?;
+    let location = std::decimal::parse_u64(&target)?;
+    let stub_bytes = text(&raw,sections.area,start,12)?;
+    let helper_bytes = text(&raw,sections.area,location,12)?;
+    let total = concat(&stub_bytes,&helper_bytes)?;
+    let code = words(&total)?;
+    add(&mut fields,b"words",&code,false)?;
+    add(&mut fields,b"helper",&target,false)?;
+    let request = object(&fields)?;
+    let checked = stub(&request,&table,false)?;
+    let short = words(&stub_bytes)?;
+    let mut output: Vec<u8> = vec_new();
+    add(&mut output,b"start",&pc,false)?;
+    add(&mut output,b"words",&short,false)?;
+    add(&mut output,b"helper",&target,false)?;
+    if detail {
+        if controls { imports::release_controls(&request,&table)?; }
+        if helper_bytes.len() != 12 || !equal(&checked,b"192") { return None; }
+        let head = words(&helper_bytes[0..8])?;
+        let off = digits(load32(&helper_bytes,8) as u64)?;
+        let hash = std::sha256::hex(&stub_bytes);
+        if !equal(&hash,b"43900a13a561b0a0ca9a705e224259f1abe3031d281fe2503a3d4a4068352e9d") { return None; }
+        add(&mut output,b"sha256",&hash,true)?;
+        add(&mut output,b"symbol",&name,true)?;
+        add(&mut output,b"slot",&pointer,false)?;
+        add(&mut output,b"helper_words",&head,false)?;
+        add(&mut output,b"binding_offset",&off,false)?;
+    }
+    object(&output)
+}
+
+fn inspect(raw:&[u8], doc:&[u8], rows:&[usize], sections:Sections) -> Option<Vec<u8>> uses alloc,io {
+    let metadata = resolver_input(&raw,&doc,&rows,sections.area,sections.helpers)?;
+    let verified = resolver(&metadata,false)?;
+    let table = lazy_table(&raw)?;
+    let mut out: Vec<u8> = vec_new();
+    let starts = [0x10003e4ecu64,0x10003e51c,0x10003e534,0x10003e594,0x10003e648];
+    let slots = [0x100054100u64,0x100054120,0x100054130,0x100054170,0x1000541e8];
+    for i in 0usize..5usize {
+        let name = match i {
+            0 => copy(b"_free")?, 1 => copy(b"_malloc")?, 2 => copy(b"_memcpy")?,
+            3 => copy(b"_posix_memalign")?, _ => copy(b"_realloc")?,
+        };
+        let symbol = binding(&raw,&doc,&rows,slots[i],true)?;
+        let view = link(&raw,sections,&name,starts[i],slots[i],&symbol,&table,false,false)?;
+        add(&mut out,&name,&view,false)?;
+    }
+    object(&out)
+}
+
+fn functions(selected:&[u8], raw:&[u8], area:Range) -> Option<Vec<u8>> uses alloc {
+    if count(&selected,0)? != 8 { return None; }
+    let starts = [0x100000cb8u64,0x100007258,0x10000180c,0x10000701c,
+                  0x100001ab0,0x100039da8,0x10003a0f4,0x100039d40];
+    let mut output: Vec<u8> = vec_new();
+    let mut table: Vec<u8> = vec_new();
+    for i in 0usize..8usize {
+        let row = item(&selected,0,i);
+        if value(&selected,row,0)? != starts[i] { return None; }
+        let encoded = string(&selected,item(&selected,row,1))?;
+        let body = std::hex::decode(&encoded)?;
+        let code = text(&raw,area,starts[i],body.len() as u64)?;
+        if body.len() == 0 || body.len()%4 != 0 || !equal(&body,&code) { return None; }
+        if i == 3 { let n = verify(&body)?; }
+        if i == 0 {
+            let mut caller = writer();
+            put(&mut caller,b"[");
+            number(&mut caller,starts[i]);
+            put(&mut caller,b",");
+            decimal_words_le(&mut caller,&body,false);
+            put(&mut caller,b"]");
+            let pair = finish(caller)?;
+            add(&mut output,b"caller",&pair,false)?;
+        } else if i < 6 {
+            let key = match i {
+                1 => copy(b"scratch")?, 2 => copy(b"drop")?, 3 => copy(b"push_row")?,
+                4 => copy(b"try_reserve_exact")?, _ => copy(b"finish_grow")?,
+            };
+            let mut record: Vec<u8> = vec_new();
+            let address = digits(starts[i])?;
+            let list = words(&body)?;
+            add(&mut record,b"start",&address,false)?;
+            add(&mut record,b"words",&list,false)?;
+            let doc = object(&record)?;
+            add(&mut table,&key,&doc,false)?;
+        }
+    }
+    let all = object(&table)?;
+    add(&mut output,b"functions",&all,false)?;
+    Some(output)
+}
+
+fn destructor(raw:&[u8], doc:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let symbols = array_offsets(&doc,field(&doc,0,b"symbols"))?;
+    let section = unsigned(&doc,field(&doc,0,b"text"))?;
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let row = symbols[i];
+        if value(&doc,row,2)? == 0x10000180c && value(&doc,row,3)? == section {
+            return span(&raw,&doc,row,0);
+        }
+    }
+    None
+}
+
+fn mappings(index:&[u8],image:&[u8]) -> Option<Sections> uses alloc {
+    let segments = field(&index,0,b"segments");
+    let code = segment(&image,&index,b"__TEXT")?;
+    let data = segment(&image,&index,b"__DATA")?;
+    if data != 3 { return None; }
+    let text_row = item(&index,segments,code);
+    let area = Range { address:value(&index,text_row,1)?, size:value(&index,text_row,4)?, file:value(&index,text_row,3)? };
+    let pointers = section(&image,&index,data,b"__la_symbol_ptr")?;
+    if value(&index,item(&index,segments,data),1)? != pointers.address { return None; }
+    let helpers = section(&image,&index,code,b"__stub_helper")?;
+    let stubs = section(&image,&index,code,b"__stubs")?;
+    Some(Sections { area:area, helpers:helpers, pointers:pointers, stubs:stubs })
+}
+
+pub fn reservation(index:&[u8], selected:&[u8], image:&[u8]) -> Option<Vec<u8>> {
+    if index.len() == 0 || image.len() < 32 { return None; }
+    let ranges = mappings(&index,&image)?;
+    let area = ranges.area;
+    let helpers = ranges.helpers;
+    let rows = array_offsets(&index,field(&index,0,b"patches"))?;
+    let imports = inspect(&image,&index,&rows,ranges)?;
+    let mut output = functions(&selected,&image,area)?;
+    let name = destructor(&image,&index)?;
+    let base = digits(area.address)?;
+    let offset = digits(area.file)?;
+    let mut fixes = writer();
+    put(&mut fixes,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut fixes,b","); }
+        number(&mut fixes,value(&index,rows[i],0)?);
+    }
+    put(&mut fixes,b"]");
+    let patches = finish(fixes)?;
+    let start = digits(helpers.address)?;
+    let mut row: Vec<u8> = vec_new();
+    add(&mut row,b"start",&start,false)?;
+    let binder = object(&row)?;
+    add(&mut output,b"destructor",&name,true)?;
+    add(&mut output,b"text_address",&base,false)?;
+    add(&mut output,b"text_offset",&offset,false)?;
+    add(&mut output,b"imports",&imports,false)?;
+    add(&mut output,b"binder",&binder,false)?;
+    add(&mut output,b"patches",&patches,false)?;
+    std::json_members::add_value(&mut output,b"data_in_code",&index,field(&index,0,b"data_in_code"))?;
+    object(&output)
+}
+
+// Resolve constants through the file-backed section. Check the metadata
+// before reading bytes, including writes that start before the first lane.
+fn constant_range(area:Range, backed:bool, address:u64, count:u64, limit:usize) -> Option<usize> {
+    if !backed { return None; }
+    std::byte_ranges::translate(area.address,area.file,area.size,address,count,limit)
+}
+
+fn no_fixup(index:&[u8], address:u64, count:u64) -> Option<()> uses alloc {
+    let entries = array_offsets(&index,field(&index,0,b"patches"))?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let patch = value(&index,entries[i],0)?;
+        if std::byte_ranges::intersects(address,count,patch,8) { return None; }
+    }
+    Some(())
+}
+
+pub fn vectors(index:&[u8], raw:&[u8], address:u64, count:u64, controls:bool) -> Option<Vec<u8>> {
+    if index.len() == 0 || count < 8 || address < 4 { return None; }
+    let code = segment(&raw,&index,b"__TEXT")?;
+    let area = section(&raw,&index,code,b"__const")?;
+    let offset = constant_range(area,true,address,count,raw.len())?;
+    no_fixup(&index,address,count)?;
+    if controls {
+        if constant_range(area,false,address,count,raw.len()) != None { return None; }
+        if address < area.address || count-1 > u64::MAX-(address-area.address) { return None; }
+        let shortened = Range { address:area.address, size:(address-area.address)+(count-1), file:area.file };
+        if constant_range(shortened,true,address,count,raw.len()) != None { return None; }
+        if count-8 > u64::MAX-address { return None; }
+        let altered = [address-4,address+(count-8)];
+        for i in 0usize..2usize {
+            if i >= 2 { return None; }
+            let mut out = writer();
+            put(&mut out,b"{\"patches\":[[");
+            number(&mut out,altered[i]);
+            put(&mut out,b"]]}");
+            let doc = finish(out)?;
+            if no_fixup(&doc,address,count) != None { return None; }
+        }
+    }
+    let length = count as usize;
+    if offset > raw.len() || length > raw.len()-offset { return None; }
+    copy(&raw[offset..offset+length])
+}
+
+pub fn body(selected:&[u8], i:usize, expected:u64, patches:&[u8]) -> Option<Vec<u8>> {
+    let row = item(&selected,0,i);
+    let addr = unsigned(&selected,item(&selected,row,0))?;
+    if addr != expected { return None; }
+    let text = string(&selected,item(&selected,row,1))?;
+    let raw = std::hex::decode(&text)?;
+    let fixes = array_offsets(&patches,0)?;
+    for j in 0usize..fixes.len() {
+        if j >= fixes.len() { return None; }
+        let loc = unsigned(&patches,item(&patches,fixes[j],0))?;
+        if std::byte_ranges::intersects(addr,raw.len() as u64,loc,8) { return None; }
+    }
+    if raw.len() == 0 || raw.len()%4 != 0 { return None; }
+    Some(raw)
+}
+
+fn clean(doc:&[u8], area:Range, address:u64, size:u64, limit:usize) -> Option<()> uses alloc {
+    no_fixup(&doc,address,size)?;
+    let offset = std::byte_ranges::translate(area.address,area.file,area.size,address,size,limit)?;
+    let rows = array_offsets(&doc,field(&doc,0,b"data_in_code"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let a = value(&doc,rows[i],0)?;
+        let b = value(&doc,rows[i],1)?;
+        if b < a || std::byte_ranges::intersects(offset as u64,size,a,b-a) { return None; }
+    }
+    Some(())
+}
+
+fn inspect_range(doc:&[u8], area:Range, address:u64, size:u64, limit:usize,
+    tests:bool) -> Option<()> uses alloc {
+    clean(&doc,area,address,size,limit)?;
+    if !tests { return Some(()); }
+    if address == 0 { return None; }
+    let offset = std::byte_ranges::translate(area.address,area.file,area.size,address,size,limit)?;
+    let mut edit = writer();
+    put(&mut edit,b"{\"data_in_code\":[],\"patches\":[[");
+    number(&mut edit,address-1);
+    put(&mut edit,b"]]}");
+    let patch = finish(edit)?;
+    if clean(&patch,area,address,size,limit) != None { return None; }
+    if offset > usize::MAX-4 { return None; }
+    let mut modified = writer();
+    put(&mut modified,b"{\"patches\":[],\"data_in_code\":[[");
+    number(&mut modified,offset as u64);
+    put(&mut modified,b",");
+    number(&mut modified,(offset+4) as u64);
+    put(&mut modified,b"]]}");
+    let span_doc = finish(modified)?;
+    if clean(&span_doc,area,address,size,limit) != None { return None; }
+    Some(())
+}
+
+pub fn allocator(index:&[u8], image:&[u8], tests:bool) -> Option<Vec<u8>> {
+    if index.len() == 0 || image.len() < 32 { return None; }
+    let ranges = mappings(&index,&image)?;
+    let rows = array_offsets(&index,field(&index,0,b"patches"))?;
+    let resolver_doc = resolver_input(&image,&index,&rows,ranges.area,ranges.helpers)?;
+    let bits = resolver(&resolver_doc,false)?;
+    if !equal(&bits,b"192") { return None; }
+    let binder = std::json_members::select_fields(&resolver_doc,0,b"[\"start\",\"words\"]")?;
+    let table = lazy_table(&image)?;
+    let symbol = binding(&image,&index,&rows,0x100054100,true)?;
+    let stub_info = link(&image,ranges,b"_free",0x10003e4ec,0x100054100,&symbol,&table,true,tests)?;
+    let address = unsigned(&stub_info,field(&stub_info,0,b"helper"))?;
+    inspect_range(&index,ranges.area,0x10003e4ec,12,image.len(),tests)?;
+    inspect_range(&index,ranges.area,address,12,image.len(),tests)?;
+    inspect_range(&index,ranges.area,ranges.helpers.address,24,image.len(),tests)?;
+    let name = destructor(&image,&index)?;
+    if !equal(&name,b"__RINvNtCsgtPOCBgevO_4core3ptr9drop_glueNtNtNtCseZB7EzNwQQN_14projection_run6corpus3ffi7ColumnsEBG_") { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"free",&stub_info,false)?;
+    add(&mut fields,b"binder",&binder,false)?;
+    add(&mut fields,b"symbol",&name,true)?;
+    object(&fields)
+}

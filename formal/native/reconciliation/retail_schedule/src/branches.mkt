@@ -1,0 +1,149 @@
+use std::bit_fields::displacement;
+use std::bytes::repeat;
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::byte_writer::writer;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+
+const THUNK: usize = 0x3628;
+const CLOSURE: usize = 0x3080;
+const ADAPTER: usize = 0x1098c;
+const BATCH: usize = 0x449d0;
+const SCALAR: usize = 0x4527c;
+
+pub fn relative(pc: u64, target: u64, width: u32) -> Option<u64> {
+    if width == 0 || width > 26 { return None; }
+    displacement(pc,target,width,2)
+}
+
+fn site(base: usize, i: usize) -> Option<usize> {
+    if base > 0x4527c || i >= 1527 { return None; }
+    Some(base+4*i)
+}
+
+fn store(expected: &mut [u8], pc: usize, word: u32) -> Option<()> {
+    if load32(&expected,pc) != 0 { return None; }
+    let saved = store32(&mut expected,pc,word);
+    if !saved { return None; }
+    Some(())
+}
+
+fn guard(expected: &mut [u8], base: usize, i: usize, dest: usize, condition: u32) -> Option<()> {
+    let pc = site(base,i)?;
+    let target = site(base,dest)?;
+    let opcode = if condition < 16 { 0x54000000u32 | condition } else { condition };
+    let width = if opcode>>24 == 0x37 { 14u32 } else { 19u32 };
+    let bits = relative(pc as u64,target as u64,width)?;
+    if bits > 0x7ffff { return None; }
+    let word = opcode | ((bits as u32) << 5);
+    store(&mut expected,pc,word)
+}
+
+fn jump(expected: &mut [u8], base: usize, i: usize, target: usize, link: bool) -> Option<()> {
+    let pc = site(base,i)?;
+    let bits = relative(pc as u64,target as u64,26)?;
+    if bits > 0x3ffffff { return None; }
+    let opcode = if link { 0x94000000u32 } else { 0x14000000u32 };
+    store(&mut expected,pc,opcode | (bits as u32))
+}
+
+// Condition fields below use EQ=0, NE=1, HS=2, LO=3, HI=8 and LS=9.
+// Compare/test branches carry their own opcode and register.
+fn construct(words: &mut [u8], calls: &[u8;16]) -> Option<()> {
+    let returns = [THUNK+4*9,CLOSURE+4*277,ADAPTER+4*76,BATCH+4*62,SCALAR+4*1522];
+    for i in 0usize..5usize { store(&mut words,returns[i],0xd65f03c0)?; }
+    jump(&mut words,THUNK,6,CLOSURE,true)?;
+    for i in 0usize..16usize {
+        let call = calls[i] as usize;
+        let skip = if i < 2 { 6usize } else { 7usize };
+        if skip > 7 { return None; }
+        jump(&mut words,CLOSURE,call,ADAPTER,true)?;
+        guard(&mut words,CLOSURE,call+skip,278,1)?;
+        guard(&mut words,CLOSURE,call+skip+2,278,1)?;
+    }
+    guard(&mut words,ADAPTER,1,5,2)?;
+    guard(&mut words,ADAPTER,9,75,0xb500000a)?;
+    guard(&mut words,ADAPTER,12,75,8)?;
+    for i in 0usize..7usize { guard(&mut words,ADAPTER,15+3*i,2,1)?; }
+    jump(&mut words,ADAPTER,71,BATCH,true)?;
+
+    guard(&mut words,BATCH,15,49,0xb5000008)?;
+    let lengths = [18usize,21,24,27,30,33,37];
+    for i in 0usize..7usize { guard(&mut words,BATCH,lengths[i],49,1)?; }
+    guard(&mut words,BATCH,46,63,2)?;
+    guard(&mut words,BATCH,96,271,2)?;
+    guard(&mut words,BATCH,269,114,3)?;
+    let checks = [(277usize,1u32),(283,2),(286,2),(305,3),(311,0x37000011),
+                  (318,0x37000011),(331,3),(355,3)];
+    for i in 0usize..8usize {
+        let (pc,condition) = checks[i];
+        guard(&mut words,BATCH,pc,368,condition)?;
+    }
+    guard(&mut words,BATCH,367,83,9)?;
+    guard(&mut words,BATCH,383,414,9)?;
+    jump(&mut words,BATCH,411,SCALAR,true)?;
+    jump(&mut words,BATCH,413,BATCH+415*4,false)?;
+    jump(&mut words,BATCH,421,BATCH+51*4,false)?;
+
+    guard(&mut words,SCALAR,28,69,1)?;
+    for i in 0usize..7usize {
+        let cond = if i >= 1 && i <= 3 { 2u32 } else { 8u32 };
+        guard(&mut words,SCALAR,51+2*i,72,cond)?;
+    }
+    guard(&mut words,SCALAR,66,348,2)?;
+    jump(&mut words,SCALAR,68,SCALAR+929*4,false)?;
+    let heads = [935usize,937,939,941,943,946];
+    for i in 0usize..6usize { guard(&mut words,SCALAR,heads[i],1059,8)?; }
+    let exits = [(949usize,1239usize,0xb4000016u32),(955,1012,0x3700000f),
+                 (1011,1243,0),(1024,1038,0),(1025,1381,0x35000008),
+                 (1032,1393,1),(1039,1429,1),(1050,1438,1)];
+    for i in 0usize..8usize {
+        let (pc,dest,condition) = exits[i];
+        guard(&mut words,SCALAR,pc,dest,condition)?;
+    }
+    jump(&mut words,SCALAR,1037,SCALAR+1009*4,false)?;
+    jump(&mut words,SCALAR,1058,SCALAR+1009*4,false)?;
+    jump(&mut words,SCALAR,1272,SCALAR+1507*4,false)?;
+    Some(())
+}
+
+pub fn check(image: &[u8]) -> Option<[u8;16]> {
+    if image.len() < 0x4527c+1527*4 {
+        eprint_bytes(b"truncated chain\n");
+        return None;
+    }
+    let calls = [19u8,33,47,62,77,93,109,124,139,155,171,187,203,219,235,251];
+    let mut words = repeat(0,0x4527c+1527*4)?;
+    construct(&mut words,&calls)?;
+    let intervals = [
+        (THUNK,0usize,10usize),(CLOSURE,0,278),(ADAPTER,0,2),(ADAPTER,5,77),
+        (BATCH,0,47),(BATCH,51,414),(BATCH,415,422),(SCALAR,0,69),(SCALAR,929,956),
+        (SCALAR,1009,1059),(SCALAR,1243,1273),(SCALAR,1507,1523),
+    ];
+    let mut count = 0usize;
+    for i in 0usize..12usize {
+        let (base,first,end) = intervals[i];
+        if first >= end { return None; }
+        for at in first..end {
+            let pc = site(base,at)?;
+            let want = load32(&words,pc);
+            let found = load32(&image,pc);
+            if want != 0 || (found & 0x1c000000) == 0x14000000 {
+                if found != want {
+                    let mut loc = writer();
+                    hexadecimal(&mut loc,pc as u64,0);
+                    let text = finish(loc)?;
+                    eprint_bytes(b"wrong control word at 0x");
+                    eprint_bytes(&text);
+                    eprint_bytes(b"\n");
+                    return None;
+                }
+                if count >= 116 { return None; }
+                count += 1;
+            }
+        }
+    }
+    if count != 116 { eprint_bytes(b"control layout incomplete\n"); return None; }
+    Some(calls)
+}

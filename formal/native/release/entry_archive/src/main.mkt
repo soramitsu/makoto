@@ -1,0 +1,239 @@
+// Bind the two public compositions to their signed bytes and actual
+// imported Lean objects. The host supplies canonical, sorted JSON.
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_object::checked;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::sha256::hex;
+
+struct Module {
+    group: usize,
+    identity: usize,
+    shared: bool,
+}
+
+// Preserve the first group's search order, even if another archive has
+// a second copy of the same module. Both digests must agree first.
+fn merge(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let groups = array_offsets(&d, 0)?;
+    let mut names = pool();
+    let mut modules: Vec<Module> = vec_new();
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let rows = member_offsets(&d, groups[i])?;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let name = string(&d, rows[j].key)?;
+            let identity = rows[j].value;
+            let id = intern(&mut names, &name)?;
+            if id < modules.len() {
+                if !same(&d, modules[id].identity, identity) { return None; }
+                modules[id].shared = true;
+            } else {
+                if id != modules.len() || field(&d, identity, b"object_sha256") >= d.len()
+                    || field(&d, identity, b"source_sha256") >= d.len() { return None; }
+                let room = vec_try_reserve(&mut modules, 1);
+                if !room { return None; }
+                vec_push(&mut modules, Module { group: i, identity: identity, shared: false });
+            }
+        }
+    }
+    let order = ordered(&names)?;
+    let mut out = writer();
+    let mut shared = writer();
+    let mut any = false;
+    put(&mut out, b"[[");
+    put(&mut shared, b"[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let id = order[i];
+        if id >= modules.len() { return None; }
+        let raw = entry(&names, id)?;
+        let key = encode(&raw)?;
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        put(&mut out, &key);
+        put(&mut out, b",");
+        number(&mut out, modules[id].group as u64);
+        put(&mut out, b",");
+        put_json(&mut out, &d, modules[id].identity)?;
+        put(&mut out, b"]");
+        if modules[id].shared {
+            if any { put(&mut shared, b","); }
+            put(&mut shared, &key);
+            any = true;
+        }
+    }
+    put(&mut shared, b"]");
+    let common = finish(shared)?;
+    put(&mut out, b"],");
+    put(&mut out, &common);
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn matches(d: &[u8], a: usize, b: usize, key: &[u8]) -> bool {
+    same(&d, field(&d, a, &key), field(&d, b, &key))
+}
+
+fn linked(d: &[u8], report: usize, key: &[u8], hashes: usize, label: &[u8]) -> bool {
+    same(&d, field(&d, report, &key), field(&d, hashes, &label))
+}
+
+fn frame(d: &[u8], prepared: usize, hashes: usize) -> Option<()> {
+    let public = field(&d, 0, b"public");
+    let text = field(&d, 0, b"text");
+    let start = field(&d, 0, b"start");
+    let seal = field(&d, 0, b"seal");
+    let writer = field(&d, 0, b"frame");
+    let source = field(&d, prepared, b"signed");
+    let signed = field(&d, writer, b"signed");
+    if !matches(&d, prepared, writer, b"image_sha256")
+        || !matches(&d, prepared, public, b"image_sha256")
+        || !matches(&d, prepared, text, b"image_sha256")
+        || !matches(&d, prepared, start, b"image_sha256")
+        || !matches(&d, prepared, seal, b"image_sha256")
+        || !matches(&d, signed, source, b"core") || !matches(&d, signed, source, b"ofuda")
+        || !matches(&d, signed, source, b"checked_core_sha256")
+        || !matches(&d, signed, source, b"signed_core_sha256")
+        || !linked(&d, prepared, b"start_receipt_sha256", hashes, b"start")
+        || !linked(&d, prepared, b"seal_receipt_sha256", hashes, b"seal")
+        || !linked(&d, start, b"encoder_text_receipt_sha256", hashes, b"text")
+        || !linked(&d, text, b"public_receipt_sha256", hashes, b"public") { return None; }
+    Some(())
+}
+
+fn proof_text(d: &[u8], report: usize, name: &[u8]) -> bool {
+    let modules = field(&d, report, b"compiled_modules");
+    let dependency = field(&d, modules, &name);
+    same(&d, field(&d, report, b"proof_sha256"), field(&d, dependency, b"source_sha256"))
+}
+
+fn assignment(d: &[u8], prepared: usize, hashes: usize, template: &[u8]) -> Option<()> uses alloc {
+    let assign = field(&d, 0, b"assignment");
+    let actual = hex(&template);
+    let expected = string(&d, field(&d, prepared, b"proof_sha256"))?;
+    if !matches(&d, prepared, assign, b"image_sha256") || !matches(&d, prepared, assign, b"signed")
+        || !linked(&d, prepared, b"frame_receipt_sha256", hashes, b"frame")
+        || !is_value(&d, field(&d, prepared, b"theorem"), b"\"Norito.Release.PreparedFrame.outcome\"")
+        || !is_value(&d, field(&d, assign, b"theorem"), b"\"Norito.Release.TextAssignResult.verified\"")
+        || !equal(&actual, &expected) || !proof_text(&d, prepared, b"PreparedFrame")
+        || !proof_text(&d, assign, b"TextAssignResult") { return None; }
+    Some(())
+}
+
+fn receipt(d: &[u8], assign: bool) -> Option<Vec<u8>> uses env, fs, alloc {
+    let prepared = field(&d, 0, b"prepared");
+    let hashes = field(&d, 0, b"hashes");
+    let mut out = writer();
+    if assign {
+        let template = read_argument(3, 16777216)?;
+        assignment(&d, prepared, hashes, &template)?;
+        put(&mut out, b"{\"theorem\":\"Norito.Release.PreparedAssign.encoded\",");
+        put(&mut out, b"\"assignment\":\"Norito.Release.PreparedAssign.assigned\",");
+        put(&mut out, b"\"domain\":\"Mapped, disjoint mutable Text and assignment input/descriptor, mapped output and schema ");
+        put(&mut out, b"disjoint from the Text and each other, private stack, returning Darwin memcpy and normal ");
+        put(&mut out, b"linked CRC execution on fitting inputs. The public encoder receives the successful ");
+        put(&mut out, b"assignment heap and the identical Text pointer.\",\"assignment_receipt_sha256\":");
+        put_json(&mut out, &d, field(&d, hashes, b"assignment"))?;
+        put(&mut out, b",\"frame_imports_sha256\":");
+    } else {
+        frame(&d, prepared, hashes)?;
+        put(&mut out, b"{\"theorem\":\"Norito.Release.PreparedFrame.outcome\",");
+        put(&mut out, b"\"admission_theorem\":\"Norito.Release.PreparedFrame.admittedSource\",");
+        put(&mut out, b"\"domain\":\"All stored lengths, alignments and output capacities on disjoint, mapped, nonwrapping ");
+        put(&mut out, b"ABI loans with a 16-byte schema and isolated private memory. An admitted input requires ");
+        put(&mut out, b"the normal execution of the linked CRC helper on the actual payload.\",\"frame_receipt_sha256\":");
+    }
+    put_json(&mut out, &d, field(&d, hashes, b"frame"))?;
+    put(&mut out, b",\"prepared_receipt_sha256\":");
+    put_json(&mut out, &d, field(&d, hashes, b"prepared"))?;
+    put(&mut out, b",\"image_sha256\":");
+    put_json(&mut out, &d, field(&d, prepared, b"image_sha256"))?;
+    put(&mut out, b",\"signed\":");
+    put_json(&mut out, &d, field(&d, prepared, b"signed"))?;
+    put(&mut out, b"}");
+    finish(out)
+}
+
+// Select exactly the dependencies actually resolved by Lean. The
+// independent object checker compares this map to the observed closure.
+fn dependencies(d: &[u8], assign: bool) -> Option<Vec<u8>> uses alloc {
+    let table = index(&d, item(&d, 0, 0))?;
+    let actual = index(&d, item(&d, 0, 1))?;
+    if assign {
+        get(&actual, b"TextAssignResult")?;
+        get(&actual, b"PreparedFrame")?;
+        get(&actual, b"PreparedAssign")?;
+        get(&actual, b"PreparedAssignControls")?;
+    } else {
+        get(&actual, b"FrameSuccessCrc")?;
+        get(&actual, b"PreparedSeal")?;
+        get(&actual, b"PreparedFrame")?;
+        get(&actual, b"PreparedFrameControls")?;
+    }
+    let mut out = writer();
+    put(&mut out, b"{");
+    let mut first = true;
+    for i in 0usize..actual.keys.len() {
+        if i >= actual.keys.len() { return None; }
+        let a = actual.keys[i].start;
+        let b = actual.keys[i].end;
+        if a >= b || b > actual.names.len() { return None; }
+        if assign {
+            if equal(&actual.names[a..b], b"PreparedAssign") || equal(&actual.names[a..b], b"PreparedAssignControls") {
+                continue;
+            }
+        } else if equal(&actual.names[a..b], b"PreparedFrame") || equal(&actual.names[a..b], b"PreparedFrameControls") {
+            continue;
+        }
+        let pos = get(&table, &actual.names[a..b])?;
+        let name = encode(&actual.names[a..b])?;
+        if !first { put(&mut out, b","); }
+        put(&mut out, &name);
+        put(&mut out, b":");
+        put_json(&mut out, &d, pos)?;
+        first = false;
+    }
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut mode = [0u8; 16];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return None; }
+    let raw = read_argument(2, 67108864)?;
+    let d = checked(&raw)?;
+    if equal(&mode[0..n as usize], b"merge") { return merge(&d); }
+    if equal(&mode[0..n as usize], b"frame") { return receipt(&d, false); }
+    if equal(&mode[0..n as usize], b"assign") { return receipt(&d, true); }
+    if equal(&mode[0..n as usize], b"frame-imports") { return dependencies(&d, false); }
+    if equal(&mode[0..n as usize], b"assign-imports") { return dependencies(&d, true); }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid prepared encoder proof archive\n"); 1 },
+    }
+}

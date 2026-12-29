@@ -1,0 +1,117 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::source_text::replace_span;
+use failure::Failure;
+use failure::message;
+
+fn rejection(out: &mut Writer, label: &[u8], reason: Failure, expected: &[u8])
+    -> Option<()> uses alloc
+{
+    let text = message(reason)?;
+    if !equal(&text,&expected) { return None; }
+    if !equal(&label,b"foreign cpu") { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    put(&mut out,&label);
+    put(&mut out,b"\":\"");
+    put(&mut out,&text);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn flip(data: &[u8], offset: usize, mask: u8) -> Option<Vec<u8>> uses alloc {
+    let mut changed = copy(&data)?;
+    if offset >= changed.len() { return None; }
+    changed[offset] = changed[offset] ^ mask;
+    Some(changed)
+}
+
+fn image(out: &mut Writer, data: &[u8], offset: usize, mask: u8,
+         label: &[u8], expected: &[u8]) -> Option<()> uses alloc
+{
+    let changed = flip(&data,offset,mask)?;
+    match chain::verify(&changed) {
+        Ok(_) => None,
+        Err(reason) => rejection(&mut out,&label,reason,&expected),
+    }
+}
+
+fn module_edit(out: &mut Writer, data: &[u8], source: &[u8],
+               label: &[u8], expected: &[u8]) -> Option<()> uses alloc
+{
+    match chain::module_pages(&source,&data) {
+        Ok(_) => None,
+        Err(reason) => rejection(&mut out,&label,reason,&expected),
+    }
+}
+
+fn token(out: &mut Writer, data: &[u8], source: &[u8], first: usize,
+         label: &[u8], before: &[u8], after: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let pos = find(&source,&before,first);
+    if pos >= source.len() || before.len() > source.len()-pos { return None; }
+    let changed = replace_span(&source,pos,pos+before.len(),&after)?;
+    module_edit(&mut out,&data,&changed,&label,&expected)
+}
+
+fn binary_changes(out: &mut Writer, data: &[u8]) -> Option<()> uses alloc
+    requires data.len() == 537368
+{
+    image(&mut out,&data,4,1,b"foreign cpu",b"thin ARM64 executable")?;
+    image(&mut out,&data,160,2,b"writable text",b"segment mapping")?;
+    image(&mut out,&data,1108,4,b"executable data",b"segment mapping")?;
+    image(&mut out,&data,304,4,b"aliased section",b"section mapping")?;
+    image(&mut out,&data,236,1,b"section relocation",b"section mapping")?;
+    image(&mut out,&data,1696,1,b"hidden weak bind",b"dyld ranges")?;
+    image(&mut out,&data,1845,1,b"changed dyld",b"dynamic linker")?;
+    image(&mut out,&data,1989,1,b"changed library",b"libSystem")?;
+    image(&mut out,&data,1936,4,b"changed entry",b"entry point")?;
+    image(&mut out,&data,412848,4,b"caller address",b"function boundaries")?;
+    image(&mut out,&data,411461,4,b"batch export",b"export trie")?;
+    image(&mut out,&data,459887,1,b"import library",b"import ordinal")?;
+    image(&mut out,&data,409601,3,b"rebase text segment",b"rebase opcode")?;
+    image(&mut out,&data,409602,1,b"unaligned fixup",b"rebase destination")?;
+    image(&mut out,&data,376839,1,b"pointer outside mappings",b"rebase target")?;
+    image(&mut out,&data,393216,4,b"wrong helper",b"lazy helper address")?;
+    image(&mut out,&data,303453,4,b"wrong stub slot",b"lazy stub")?;
+    image(&mut out,&data,304344,1,b"wrong helper index",b"lazy helper")?;
+    image(&mut out,&data,409807,1,b"wrong TLV count",b"eager binding")?;
+    image(&mut out,&data,409859,8,b"duplicate lazy slot",b"lazy binding")?;
+    image(&mut out,&data,409845,1,b"wrong import",b"lazy binding")?;
+    image(&mut out,&data,461064,1,b"wrong indirect symbol",b"indirect symbol table")?;
+    image(&mut out,&data,533063,1,b"signature blob",b"signature container")?;
+    image(&mut out,&data,data.len()-1,1,b"signature padding",b"signature container")?;
+    image(&mut out,&data,533111,1,b"short code limit",b"CodeDirectory layout")?;
+    image(&mut out,&data,533172,1,b"first page hash",b"code slot 0")?;
+    image(&mut out,&data,281040,1,b"batch instruction",b"code slot 68")?;
+    image(&mut out,&data,data.len()-5,1,b"last page hash",b"code slot 130")?;
+    Some(())
+}
+
+fn source_changes(out: &mut Writer, data: &[u8], source: &[u8]) -> Option<()> uses alloc {
+    let grammar = b"Lean grammar or page index";
+    token(&mut out,&data,&source,0,b"length",b"537368",b"537369",&grammar)?;
+    token(&mut out,&data,&source,0,b"branch",b"index < 66 then",b"index < 65 then",&grammar)?;
+    let batch = find(&source,b"def batchWords",0);
+    token(&mut out,&data,&source,batch,b"batch word",b"0xaa0103e9",b"0xaa0103e8",b"Lean instruction bytes")?;
+    let pos = find(&source,b"0x",0);
+    if pos >= source.len() || source.len()-pos < 3 { return None; }
+    let altered = flip(&source,pos+2,1)?;
+    module_edit(&mut out,&data,&altered,b"page bytes",b"Lean page bytes")?;
+    let extra = concat(&source,b"def extra := 0\n")?;
+    module_edit(&mut out,&data,&extra,b"additional declarations",b"Lean suffix")
+}
+
+pub fn check(data: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    if data.len() != 537368 || source.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{");
+    binary_changes(&mut out,&data)?;
+    source_changes(&mut out,&data,&source)?;
+    put(&mut out,b"}");
+    finish(out)
+}

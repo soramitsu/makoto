@@ -1,0 +1,59 @@
+/// One key stored as a byte range in a shared buffer. The payload
+/// can be a row number or an offset in another document.
+pub struct Key {
+    pub start: usize,
+    pub end: usize,
+    pub value: usize,
+}
+
+/// Sort keys in place by unsigned byte order, preserving every payload.
+/// Equal keys may change their relative order. Invalid ranges return
+/// false before any key is moved.
+pub fn sort(text: &[u8], keys: &mut [Key]) -> bool
+    ensures keys.len() == old(keys).len()
+    ensures keys.len() == 0 ==> result;
+
+example sort(b"ab", [Key { start: 1, end: 2, value: 1 }, Key { start: 0, end: 1, value: 2 }]
+    => [Key { start: 0, end: 1, value: 2 }, Key { start: 1, end: 2, value: 1 }]) admits true;
+example sort(b"x", [Key { start: 0, end: 1, value: 0 }, Key { start: 0, end: 1, value: 0 }]
+    => [Key { start: 0, end: 1, value: 0 }, Key { start: 0, end: 1, value: 0 }]) admits true;
+example sort(b"", [Key { start: 0, end: 1, value: 1 }]
+    => [Key { start: 0, end: 1, value: 1 }]) admits false;
+example sort(b"", [] => []) forbids false;
+
+/// Sort keys in place by unsigned byte order. Return false for an
+/// invalid range or repeated key. A duplicate may be detected after sorting.
+pub fn sort_unique(text: &[u8], keys: &mut [Key]) -> bool
+    ensures keys.len() == old(keys).len()
+    ensures keys.len() == 0 ==> result;
+
+/// Return the payload of a key in a table prepared by sort_unique.
+/// Use the same immutable text for both operations.
+pub fn lookup(text: &[u8], keys: &[Key], needle: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(_) => keys.len() > 0,
+        None => true,
+    };
+
+example sort_unique(b"ab", [Key { start: 1, end: 2, value: 0 }, Key { start: 0, end: 1, value: 1 }]
+    => [Key { start: 0, end: 1, value: 1 }, Key { start: 1, end: 2, value: 0 }]) admits true;
+example sort_unique(b"a", [Key { start: 0, end: 2, value: 0 }]
+    => [Key { start: 0, end: 2, value: 0 }]) admits false;
+example lookup(b"abc", [Key { start: 1, end: 3, value: 42 }], b"bc") admits Some(42);
+example lookup(b"abc", [], b"bc") forbids Some(0);
+example sort_unique(b"", [] => []) forbids false;
+
+/// Compare unsigned bytes in lexicographic order. Return -1, 0 or 1.
+/// A proper prefix sorts before the longer key.
+pub fn compare(a: &[u8], b: &[u8]) -> i32
+    ensures -1 <= result && result <= 1
+    ensures result == 0 ==> a.len() == b.len()
+    ensures a.len() == 0 && b.len() > 0 ==> result == -1
+    ensures b.len() == 0 && a.len() > 0 ==> result == 1;
+
+example compare(b"", b"") == 0;
+example compare(b"v10", b"v2") == -1;
+example compare(b"abc", b"abc") == 0;
+example compare(b"abc", b"ab") == 1;
+example compare([255], [127]) == 1;
+example compare(b"", b"z") != 0;

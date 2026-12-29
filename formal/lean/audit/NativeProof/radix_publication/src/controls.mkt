@@ -1,0 +1,81 @@
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_fields::digit_run;
+use std::byte_fields::line;
+use std::byte_fields::word;
+
+pub fn off_domain(defs: &[u8], namespace: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if defs.len() == 0 { return None; }
+    let prefix = std::template::render_two(b"def m_@0@.sf_@1@ (",&namespace,&name)?;
+    let start = find(&defs,&prefix,0);
+    let stop = find(&defs,b"\ntermination_by ",start);
+    if start >= stop || stop >= defs.len() { return None; }
+    let zero = b"(0 : Int)";
+    let index = std::source_text::find_last(&defs[start..stop],&zero);
+    if index >= stop-start || zero.len() > stop-start-index { return None; }
+    let end = start+index+zero.len();
+    for i in end..stop {
+        if i >= defs.len() { return None; }
+        let c = defs[i];
+        if c != 41 && c != 32 && (c < 9 || c > 13) { return None; }
+    }
+    std::source_text::replace_span(&defs,start+index,end,b"(1 : Int)")
+}
+
+fn error_line(row: &[u8]) -> Option<u64> uses alloc {
+    let prefix = b"Publication.lean:";
+    if !starts_with(&row,&prefix) { return None; }
+    let number = digit_run(&row,prefix.len(),10)?;
+    if number.end >= row.len() || row[number.end] != 58 { return None; }
+    let column = digit_run(&row,number.end+1,10)?;
+    if !starts_with(&row[column.end..row.len()],b": error") { return None; }
+    std::decimal::parse_u64(&row[number.start..number.end])
+}
+
+// Track only declaration boundaries used by the generated proof module.
+fn theorem(source: &[u8], n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut pos = 0usize;
+    let mut remaining = n;
+    let mut current = std::bytes::copy(b"")?;
+    while pos < source.len() && remaining > 0
+        decreases source.len()-pos
+    {
+        let row = line(&source,pos)?;
+        if starts_with(&source[pos..row.end],b"def ") || starts_with(&source[pos..row.end],b"theorem ") {
+            let kind = word(&source[pos..row.end],0)?;
+            let name = word(&source[pos..row.end],kind.end)?;
+            if name.end > row.end-pos { return None; }
+            current = std::bytes::copy(&source[pos+name.start..pos+name.end])?;
+        }
+        pos = row.next;
+        remaining -= 1;
+    }
+    if remaining != 0 { return None; }
+    Some(current)
+}
+
+pub fn rejected(source: &[u8], log: &[u8]) -> bool {
+    if source.len() == 0 || log.len() == 0 { return false; }
+    let mut found = false;
+    let mut pos = 0usize;
+    while pos < log.len()
+        decreases log.len()-pos
+    {
+        let row = match line(&log,pos) { Some(r) => r, None => { return false; }, };
+        match error_line(&log[pos..row.end]) {
+            Some(n) => {
+                match theorem(&source,n) {
+                    Some(name) => {
+                        if equal(&name,b"recognized") { return false; }
+                        if equal(&name,b"publication") { found = true; }
+                    },
+                    None => { return false; },
+                }
+            },
+            None => {},
+        }
+        pos = row.next;
+    }
+    found
+}

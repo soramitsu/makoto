@@ -1,0 +1,101 @@
+mod echo;
+mod entries;
+mod options;
+mod subsets;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json_members::nul_pairs;
+use std::json_object::checked;
+use std::json::field;
+use std::json::end;
+use std::json_value::string;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn arity(last: usize) -> bool uses env requires last < usize::MAX {
+    let mut ignored = [0u8;1];
+    let rc = os_arg(last+1,&mut ignored);
+    rc == -2
+}
+
+fn extract(mode: &[u8], doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = field(&doc,0,&key);
+    if equal(&mode,b"value") {
+        let stop = end(&doc,pos);
+        if pos >= stop || stop > doc.len() { return None; }
+        return copy(&doc[pos..stop]);
+    }
+    if equal(&mode,b"text") { return string(&doc,pos); }
+    if !equal(&mode,b"names") { return None; }
+    subsets::names(&doc,pos)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env {
+    let mode = path_argument(1)?;
+    let data = read_argument(2,67108864)?;
+    if equal(&mode,b"options") && arity(4) {
+        let task = path_argument(3)?;
+        let flags = read_argument(4,1048576)?;
+        return options::select(&data,&task,&flags);
+    }
+    if equal(&mode,b"wire") && arity(2) { return nul_pairs(&data); }
+    if equal(&mode,b"subsets") && arity(2) { return subsets::report(&data); }
+    let doc = checked(&data)?;
+    if equal(&mode,b"entry") && arity(4) {
+        let name = path_argument(3)?;
+        let row = read_argument(4,1048576)?;
+        return entries::check(&doc,&name,&row);
+    }
+    if equal(&mode,b"canonical") && arity(2) {
+        let ordered = std::json_order::sorted_ascii(&doc)?;
+        let pretty = std::json_text::indented(&ordered,2)?;
+        return std::bytes::concat(&pretty,b"\n");
+    }
+    if equal(&mode,b"keys") && arity(2) { return echo::keys(&doc); }
+    if equal(&mode,b"base") && arity(4) {
+        let job = path_argument(3)?;
+        let here = path_argument(4)?;
+        return echo::base(&doc,&job,&here);
+    }
+    if equal(&mode,b"probe") && arity(4) {
+        let label = path_argument(3)?;
+        let observed = read_argument(4,67108864)?;
+        return echo::probe(&doc,&label,&observed);
+    }
+    if equal(&mode,b"summary") && arity(2) { return subsets::summary(&doc); }
+    if equal(&mode,b"list") && arity(2) { return subsets::names(&doc,0); }
+    if !arity(3) { return None; }
+    if equal(&mode,b"tables") {
+        let job = path_argument(3)?;
+        return echo::tables(&doc,&job);
+    }
+    if equal(&mode,b"combine") {
+        let raw = read_argument(3,67108864)?;
+        return std::json_edit::overlay(&doc,&raw);
+    }
+    if equal(&mode,b"without") {
+        let removed = read_argument(3,67108864)?;
+        return echo::without(&doc,&removed);
+    }
+    if equal(&mode,b"core") {
+        let bytes = read_argument(3,67108864)?;
+        let expected = string(&doc,field(&doc,0,b"core"))?;
+        let actual = std::makoto_digest::v1(b"core",&bytes)?;
+        if !equal(&expected,&actual) { return None; }
+        return copy(b"");
+    }
+    if equal(&mode,b"probes") {
+        let raw = read_argument(3,67108864)?;
+        let stage = checked(&raw)?;
+        return subsets::probes(&doc,&stage);
+    }
+    let key = path_argument(3)?;
+    extract(&mode,&doc,&key)
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"Invalid S1 host input or changed Core\n"); 1 },
+    }
+}

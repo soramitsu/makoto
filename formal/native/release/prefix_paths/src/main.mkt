@@ -1,0 +1,247 @@
+mod flow;
+use flow::coverage;
+mod read;
+mod digits;
+use read::decode;
+use digits::action;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::little_endian::load32;
+use std::bytes::equal;
+use std::json_string::encode;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_text::compact;
+
+fn print_fixed(out: &mut Writer, expr: &[u8], observed: bool) uses alloc {
+    if observed {
+        put(&mut out, b"import Lean\nimport Std.Tactic.BVDecide\nnamespace Norito.Release.PrefixImage\n");
+        put(&mut out, b"def observed (b0 b1 b2 b3 b4 b5 b6 b7 : BitVec 8) := ");
+        put(&mut out, &expr);
+        put(&mut out, b"\n");
+    }
+    put(&mut out, b"theorem releaseFixedValue (b0 b1 b2 b3 b4 b5 b6 b7 : BitVec 8) : ");
+    if observed { put(&mut out, b"observed b0 b1 b2 b3 b4 b5 b6 b7"); }
+    else { put(&mut out, &expr); }
+    put(&mut out, b" = ");
+    for j in 0usize..8 { put(&mut out, b"(("); }
+    put(&mut out, b"(0 : BitVec 64)");
+    for j in 0usize..8 {
+        put(&mut out, b" <<< 8) ||| (b");
+        number(&mut out, (7-j) as u64);
+        put(&mut out, b".zeroExtend 64))");
+    }
+    if observed {
+        put(&mut out, b" := by unfold observed; bv_decide (config := {binaryProofs := false,trimProofs := false})\n");
+        put(&mut out, b"end Norito.Release.PrefixImage\n");
+    } else { put(&mut out, b" := by bv_decide\n"); }
+}
+
+fn bounds(out: &mut Writer, template: &[u8]) uses alloc {
+    put(&mut out, b"\n\n");
+    put(&mut out, &template);
+    for i in 0u32..10 {
+        let shift = 7*i;
+        let previous = 1u64 <<% shift;
+        put(&mut out, b"\ntheorem releaseValueBound");
+        number(&mut out, i as u64);
+        put(&mut out, b" (previous digit : Nat)\n    (hp : previous < ");
+        number(&mut out, previous);
+        if i == 9 { put(&mut out, b") (hd : digit = 1"); }
+        else { put(&mut out, b") (hd : digit < 128"); }
+        put(&mut out, b") :\n    previous + digit * ");
+        number(&mut out, previous);
+        put(&mut out, b" < ");
+        if i == 9 { put(&mut out, b"18446744073709551616"); }
+        else { number(&mut out, 1u64 <<% (shift+7)); }
+        put(&mut out, b" := by omega\n\ntheorem releaseDigit");
+        number(&mut out, i as u64);
+        put(&mut out, b" (acc : BitVec 64) (b : BitVec 8)\n    (previous : acc < ");
+        number(&mut out, previous);
+        if i == 9 { put(&mut out, b") (top : b = 1"); }
+        put(&mut out, b") :\n    (acc ||| (((b.zeroExtend 64) &&& 127) <<< ");
+        number(&mut out, shift as u64);
+        put(&mut out, b")) =\n      acc + (((b.zeroExtend 64) &&& 127) <<< ");
+        number(&mut out, shift as u64);
+        put(&mut out, b") := by bv_decide\n");
+    }
+}
+
+fn table(out: &mut Writer) uses alloc {
+    put(&mut out, b"[");
+    for digit in 0usize..10 {
+        if digit != 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        for byte in 0usize..256 {
+            if byte != 0 { put(&mut out, b","); }
+            if digit == 9 && byte != 1 { put(&mut out, b"\"fail\""); }
+            else if byte >= 128 { put(&mut out, b"\"more\""); }
+            else if digit != 0 && byte == 0 { put(&mut out, b"\"fail\""); }
+            else { put(&mut out, b"\"done\""); }
+        }
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]");
+}
+
+fn lift(code: &[u32], container: bool, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut seen = [false;134];
+    let expr = decode(&code, &mut seen)?;
+    let mut lemmas = writer();
+    // Keep the signed archive's exact preamble and reflected assertion.
+    let signed = !container && template.len() != 0;
+    if signed { put(&mut lemmas, b"import Lean\nimport Std.Tactic.BVDecide\n"); }
+    print_fixed(&mut lemmas, &expr, !container);
+    if signed {
+        put(&mut lemmas, b"\nnamespace PrefixImage.Audit\n");
+        put(&mut lemmas, &template);
+        put(&mut lemmas, b"\nrun_cmd checkCoreAxioms `Norito.Release.PrefixImage.releaseFixedValue true\nend PrefixImage.Audit\n");
+    }
+    let mut out = writer();
+    put(&mut out, b"[");
+    if container {
+        if template.len() == 0 { return None; }
+        table(&mut out);
+        put(&mut out, b",");
+        bounds(&mut lemmas, &template);
+    }
+    let source = finish(lemmas)?;
+    let text = encode(&source)?;
+    put(&mut out, &text);
+    if !container {
+        let model = action(&code)?;
+        let body = encode(&model)?;
+        put(&mut out, b",");
+        put(&mut out, &body);
+    }
+    put(&mut out, b",[");
+    let mut first = true;
+    for i in 0usize..134 {
+        if seen[i] {
+            if !first { put(&mut out, b","); }
+            number(&mut out, (4*i) as u64);
+            first = false;
+        }
+    }
+    put(&mut out, b"]]");
+    finish(out)
+}
+
+fn wrapper(doc: &[u8], name: &[u8], dest: u64, count: bool) -> Option<bool> uses alloc {
+    let start = field(&doc, 0, &name);
+    let base = unsigned(&doc, field(&doc, start, b"pc"))?;
+    let words = array_offsets(&doc, field(&doc, start, b"code"))?;
+    if base > 0xffffffff || words.len() < 3 { return None; }
+    let cmp = unsigned(&doc, words[0])?;
+    let cset = unsigned(&doc, words[1])?;
+    let b = unsigned(&doc, words[2])?;
+    if count {
+        if cmp != 0x7100087f || cset != 0x1a9f17e3 { return None; }
+    } else if cmp != 0x7100007f || cset != 0x1a9f07e3 { return None; }
+    if b >> 26 != 5 { return None; }
+    let off = b & 0x3ffffff;
+    let mut target = base+8+4*off;
+    if off >= 0x2000000 {
+        if target < 0x10000000 { return None; }
+        target -= 0x10000000;
+    }
+    if target != dest { return None; }
+    Some(true)
+}
+
+fn wrappers(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let digest = string(&doc, field(&doc, 0, b"binding"))?;
+    if !equal(&digest, b"d9750793d291a5e2e1819ea243cf3da74d4db9530fc94851e8df616a44c463a2") { return None; }
+    let dest = unsigned(&doc, field(&doc, 0, b"prefix"))?;
+    wrapper(&doc, b"read_length", dest, false)?;
+    wrapper(&doc, b"read_count", dest, true)?;
+    let mut out = writer();
+    put(&mut out, b"{\"payload::read_length\":3,\"payload::read_count\":3}");
+    finish(out)
+}
+
+fn controls(code: &mut [u32;134], lifted: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    // Make sure the original passes both checks before using failures
+    // to establish that each changed instruction is rejected.
+    lift(&code, false, b"")?;
+    coverage(&code, &lifted, &template)?;
+    let sites = [0x10usize,0x3c,0x48,0x50,0x54,0x188,0x190,0x200,0x208,0x164];
+    let masks = [1u32,1,1024,65536,524288,1,1024,32,1024,4096];
+    for i in 0usize..10 {
+        let k = sites[i]/4;
+        if k >= 134 { return None; }
+        code[k] = code[k] ^ masks[i];
+        let changed = lift(&code, false, b"");
+        code[k] = code[k] ^ masks[i];
+        match changed { Some(_) => { return None; }, None => {}, }
+    }
+    // Check the graph independently against the original lifted words.
+    let positions = [0x98usize,0xa4,0x68];
+    let words = [0xf10011dfu32,0xeb0b017f,0x1400004e];
+    for j in 0usize..3 {
+        let k = positions[j]/4;
+        if k >= 134 { return None; }
+        let saved = code[k];
+        code[k] = words[j];
+        let changed = coverage(&code, &lifted, &template);
+        code[k] = saved;
+        match changed { Some(_) => { return None; }, None => {}, }
+    }
+    let mut out = writer();
+    put(&mut out, b"[\"compact range order\",\"tenth-byte guard\",\"low group mask\",");
+    put(&mut out, b"\"accumulator operand\",\"continuation bit\",\"minimum encoding\",");
+    put(&mut out, b"\"failure result payload\",\"success tag\",\"terminal result slots\",");
+    put(&mut out, b"\"fixed reply padding\",\"lowered fixed-width admission to four bytes\",");
+    put(&mut out, b"\"compared fixed byte index with itself\",");
+    put(&mut out, b"\"redirected a compact exit into an excluded block\"]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut arg = [0u8;16];
+    let n = os_arg(1, &mut arg);
+    if n <= 0 { return None; }
+    let body = read_argument(2, 65536)?;
+    let mut extra = [0u8;1];
+    let third = os_arg(3, &mut extra);
+    if equal(&arg[0..n as usize], b"wrappers") && third == -2 {
+        let doc = compact(&body)?;
+        return wrappers(&doc);
+    }
+    if body.len() != 536 { return None; }
+    let mut code = [0u32;134];
+    for i in 0usize..134 { code[i] = load32(&body, i*4); }
+    let edits = equal(&arg[0..n as usize], b"controls");
+    if edits || equal(&arg[0..n as usize], b"flow") {
+        let fifth = os_arg(5, &mut extra);
+        if fifth != -2 { return None; }
+        let offsets = read_argument(3, 8192)?;
+        let lifted = compact(&offsets)?;
+        let model = read_argument(4, 65536)?;
+        if edits { return controls(&mut code, &lifted, &model); }
+        return coverage(&code, &lifted, &model);
+    }
+    if equal(&arg[0..n as usize], b"audit") && third == -2 { return lift(&code, false, b""); }
+    let container = equal(&arg[0..n as usize], b"container");
+    if container || equal(&arg[0..n as usize], b"signed") {
+        let fourth = os_arg(4, &mut extra);
+        if fourth != -2 { return None; }
+        let template = read_argument(3, 65536)?;
+        if template.len() == 0 { return None; }
+        return lift(&code, container, &template);
+    }
+    None
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked prefix check\n"); 1 },
+    }
+}

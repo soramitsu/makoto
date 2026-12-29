@@ -23,7 +23,7 @@ import mixes
 import paired_stats
 import room_chain
 import room_controls
-import timing
+from run import check_timing
 
 require = mixes.require
 SAMPLES = 120
@@ -140,7 +140,7 @@ def measure(root, base, kernel):
                             files=room_chain.files(out, ("trials.csv", "measurement.log")),
                             exit=result.returncode, load_before=before, load_after=after)
                 mixes.write(out / "manifest.json", info)
-                report = timing.check(out, info) if chain else mixes.summarize(out, SAMPLES)
+                report = check_timing(out, info) if chain else mixes.summarize(out, SAMPLES)
                 mixes.write(out / "report.json", report)
 
 
@@ -170,7 +170,7 @@ def replay(root, *, seen=None):
                         and info["files"] == room_chain.files(out, ("trials.csv", "measurement.log")),
                         "changed measurement")
                 if name == "chain":
-                    report = timing.check(out, info)
+                    report = check_timing(out, info)
                     pairs = paired_stats.read_blocks(out / "trials.csv", SAMPLES, seen=seen)["chain"]
                     results["chain_" + label] = {
                         "wall": adaptive_checks.chain_stats([r[:2] for r in pairs]),

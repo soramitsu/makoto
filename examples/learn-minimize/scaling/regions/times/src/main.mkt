@@ -1,0 +1,682 @@
+use std::statistics::sort_u64;
+// Paired region timings. Sort a compact index rather than relying on row
+// order. Replay each repeat before reducing the medians for that problem.
+use std::bytes::equal;
+use std::binary64::add;
+use std::binary64::div;
+use std::binary64::from_u64;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+
+const SIGN: u64 = 0x8000000000000000;
+const INVALID: u64 = 0x7ff0000000000000;
+const MASK: u64 = 1048575;
+
+fn put(v: &mut Vec<u64>, value: u64) -> bool
+    uses alloc
+{
+    let room = vec_try_reserve(&mut v, 1);
+    if !room {
+        return false;
+    }
+    vec_push(&mut v, value);
+    true
+}
+
+// CPU readings can be smaller than the independent objective replay.
+// Flip all negative bits and the positive sign bit for numerical ordering.
+fn key(bits: u64) -> u64 {
+    if bits >= SIGN { !bits } else { bits ^ SIGN }
+}
+
+fn bits(k: u64) -> u64 {
+    if k >= SIGN { k ^ SIGN } else { !k }
+}
+
+fn divide(a: u64, b: u64) -> u64 {
+    match div(a, b) {
+        Some(q) => q,
+        None => INVALID,
+    }
+}
+
+fn median(values: &mut [u64]) -> u64 {
+    if values.len() == 0 {
+        return INVALID;
+    }
+    sort_u64(&mut values);
+    let i = values.len() / 2;
+    if i >= values.len() {
+        return INVALID;
+    }
+    let hi = bits(values[i]);
+    if values.len() % 2 == 1 || i == 0 {
+        return hi;
+    }
+    match add(bits(values[i - 1]), hi) {
+        Some(sum) => divide(sum, from_u64(2)),
+        None => INVALID,
+    }
+}
+
+struct Columns {
+    start: [usize; 9],
+    stop: [usize; 9],
+}
+
+fn fields(line: &[u8], c: &mut Columns) -> bool {
+    let mut n = 0usize;
+    for i in 0usize..line.len()
+        invariant n <= 8
+    {
+        if line[i] == 44 {
+            if n >= 8 || i == c.start[n] {
+                return false;
+            }
+            c.stop[n] = i;
+            n += 1;
+            c.start[n] = i + 1;
+        }
+    }
+    c.stop[8] = line.len();
+    n == 8 && c.start[8] < line.len()
+}
+
+fn number(line: &[u8], c: &Columns, i: usize) -> u64 {
+    if i >= 9 || c.start[i] >= c.stop[i] || c.stop[i] > line.len() {
+        return u64::MAX;
+    }
+    match parse_u64(&line[c.start[i]..c.stop[i]]) {
+        Some(n) => n,
+        None => u64::MAX,
+    }
+}
+
+fn named(line: &[u8], c: &Columns, i: usize, text: &[u8]) -> bool {
+    if i >= 9 || c.start[i] >= c.stop[i] || c.stop[i] > line.len() {
+        return false;
+    }
+    equal(&line[c.start[i]..c.stop[i]], &text)
+}
+
+// Intern exact set/family/space triples by the byte range of their first
+// occurrence. No hashes or assumed enumeration of the landscape names.
+fn label(data: &[u8], start: usize, stop: usize, labels: &mut Vec<u64>) -> u64
+    uses alloc
+{
+    if start >= stop || stop > data.len() {
+        return u64::MAX;
+    }
+    let mut i = 0usize;
+    while i < labels.len()
+        decreases labels.len() - i
+    {
+        if i + 1 >= labels.len() {
+            return u64::MAX;
+        }
+        let a = labels[i] as usize;
+        let b = labels[i + 1] as usize;
+        if a < b && b <= data.len() && equal(&data[a..b], &data[start..stop]) {
+            return i as u64;
+        }
+        i += 2;
+    }
+    let first = put(&mut labels, start as u64);
+    let second = put(&mut labels, stop as u64);
+    if !first || !second {
+        return u64::MAX;
+    }
+    i as u64
+}
+
+struct Rows {
+    index: Vec<u64>,
+    rounds: Vec<u64>,
+    calls: Vec<u64>,
+    times: Vec<u64>,
+    objective: Vec<u64>,
+}
+
+fn row(
+    data: &[u8],
+    line: &[u8],
+    start: usize,
+    stop: usize,
+    cpu: bool,
+    labels: &mut Vec<u64>,
+    rows: &mut Rows,
+) -> bool
+    uses alloc
+    requires start <= stop && stop <= data.len()
+{
+    let mut c = Columns { start: [0usize; 9], stop: [0usize; 9] };
+    let valid = fields(&line, &mut c);
+    if !valid || rows.index.len() > 1048575 {
+        return false;
+    }
+    let version = if cpu { 4usize } else { 1usize };
+    let side = if named(&line, &c, version, b"previous") { 0u64 } else { 1u64 };
+    if side == 1 && !named(&line, &c, version, b"current") {
+        return false;
+    }
+    let axes = number(&line, &c, if cpu { 0usize } else { 5usize });
+    let instance = number(&line, &c, if cpu { 2usize } else { 6usize });
+    let round = number(&line, &c, if cpu { 3usize } else { 0usize });
+    let calls = number(&line, &c, if cpu { 5usize } else { 7usize });
+    let time = number(&line, &c, if cpu { 7usize } else { 8usize });
+    if axes == 0
+        || axes > 65535
+        || instance > 2047
+        || round == 0
+        || round > 64
+        || calls == 0
+        || calls > 65535
+        || time == 0
+        || time > 9007199254740991 {
+        return false;
+    }
+    let mut code = 0u64;
+    let mut objective = 0u64;
+    if cpu {
+        code = number(&line, &c, 1);
+        objective = number(&line, &c, 8);
+        let wall = number(&line, &c, 6);
+        if code == 0
+            || calls > code
+            || objective > 9007199254740991
+            || wall == 0
+            || wall == u64::MAX {
+            return false;
+        }
+    } else {
+        if c.start[2] >= c.stop[4] || c.stop[4] > stop - start {
+            return false;
+        }
+        code = label(&data, start + c.start[2], start + c.stop[4], &mut labels);
+        if named(&line, &c, 3, b"needle") || named(&line, &c, 3, b"hash") {
+            code = code | 1;
+        }
+    }
+    if code > 65535 {
+        return false;
+    }
+    let id = (axes <<% 48)
+        | (code <<% 32)
+        | (instance <<% 21)
+        | (side <<% 20)
+        | (rows.index.len() as u64);
+    let a = put(&mut rows.index, id);
+    let b = put(&mut rows.rounds, round);
+    let d = put(&mut rows.calls, calls);
+    let e = put(&mut rows.times, time);
+    let f = put(&mut rows.objective, objective);
+    a && b && d && e && f
+}
+
+fn parse(data: &[u8], cpu: bool, rows: &mut Rows) -> bool
+    uses alloc
+{
+    let mut labels: Vec<u64> = vec_new();
+    let mut start = 0usize;
+    for i in 0usize..data.len()
+        invariant start <= i
+    {
+        if data[i] == 10 || i + 1 == data.len() {
+            let mut stop = if data[i] == 10 { i } else { i + 1 };
+            if stop > start && data[stop - 1] == 13 {
+                stop -= 1;
+            }
+            if stop <= start {
+                return false;
+            }
+            if start == 0 {
+                let ok = if cpu {
+                    equal(
+                        &data[0..stop],
+                        b"axes,budget,instance,repeat,version,calls,wall_ns,cpu_ns,objective_cpu_ns",
+                    )
+                } else {
+                    equal(&data[0..stop], b"round,version,set,family,space,axes,instance,calls,ns")
+                };
+                if !ok {
+                    return false;
+                }
+            } else {
+                let ok = row(&data, &data[start..stop], start, stop, cpu, &mut labels, &mut rows);
+                if !ok {
+                    return false;
+                }
+            }
+            start = i + 1;
+        }
+    }
+    sort_u64(&mut rows.index);
+    rows.index.len() > 0
+}
+
+fn sum(a: u64, b: u64) -> u64 {
+    match add(a, b) {
+        Some(n) => n,
+        None => INVALID,
+    }
+}
+
+// Rounding the binary64 result to the displayed precision, halfway to even.
+fn rounded(value: u64, places: usize) -> u64 {
+    let exponent = (value >> 52) & 2047;
+    if exponent < 1014 {
+        return 0;
+    }
+    if exponent > 1075 || places > 2 {
+        return u64::MAX;
+    }
+    let m = (value & 0xfffffffffffff) + 0x10000000000000;
+    let factor = if places == 0 { 1u64 } else { if places == 1 { 10u64 } else { 100u64 } };
+    let scaled = m * factor;
+    let shift = (1075 - exponent) as u32;
+    if shift == 0 {
+        return scaled;
+    }
+    let q = scaled >> shift;
+    let rest = scaled ^ (q <<% shift);
+    let half = 1u64 <<% (shift - 1);
+    if rest > half || (rest == half && q % 2 != 0) {
+        return q + 1;
+    }
+    q
+}
+
+fn pad(width: usize, count: usize)
+    uses io
+{
+    if count < width {
+        for i in count..width {
+            print_str(" ");
+        }
+    }
+}
+
+fn digits(n: u64) -> usize {
+    let mut v = n;
+    let mut count = 1usize;
+    for i in 0usize..19usize
+        invariant count <= i + 1
+    {
+        if v < 10 {
+            break;
+        }
+        v = v / 10;
+        count += 1;
+    }
+    count
+}
+
+fn integer(n: u64, width: usize)
+    uses io
+{
+    pad(width, digits(n));
+    print_uint(n);
+}
+
+fn fixed(value: u64, places: usize, width: usize, left: bool) -> bool
+    uses io
+{
+    let n = rounded(value, places);
+    if n == u64::MAX || places > 2 {
+        return false;
+    }
+    let factor = if places == 0 { 1u64 } else { if places == 1 { 10u64 } else { 100u64 } };
+    let whole = n / factor;
+    let fraction = n % factor;
+    let size = digits(whole);
+    if size > 20 {
+        return false;
+    }
+    let sign = if value >= SIGN { 1usize } else { 0usize };
+    let count = size + sign + (if places > 0 { 1 + places } else { 0usize });
+    if !left {
+        pad(width, count);
+    }
+    if sign == 1 {
+        print_str("-");
+    }
+    print_uint(whole);
+    if places > 0 {
+        print_str(".");
+        if places == 2 && fraction < 10 {
+            print_str("0");
+        }
+        print_uint(fraction);
+    }
+    if left {
+        pad(width, count);
+    }
+    true
+}
+
+struct Sample {
+    calls: u64,
+    center: u64,
+}
+
+// Each case/version occupies an adjacent block after sorting. Check its
+// round numbers, including the excluded needle and hash control families.
+fn sample(rows: &Rows, start: usize, count: usize, cpu: bool, objective: &mut Vec<u64>) -> Sample
+    uses alloc
+{
+    let bad = Sample { calls: 0, center: INVALID };
+    if start >= rows.index.len() || count > rows.index.len() - start || count == 0 || count > 64 {
+        return bad;
+    }
+    let first = rows.index[start] >> 20;
+    let mut seen = [false; 64];
+    let mut calls = 0u64;
+    let mut values: Vec<u64> = vec_new();
+    for i in start..start + count {
+        let entry = rows.index[i];
+        let pos = (entry & MASK) as usize;
+        if (entry >> 20) != first
+            || pos >= rows.rounds.len()
+            || pos >= rows.calls.len()
+            || pos >= rows.times.len()
+            || pos >= rows.objective.len() {
+            return bad;
+        }
+        let r = rows.rounds[pos] as usize;
+        let n = rows.calls[pos];
+        if r == 0 || r > count || seen[r - 1] || n == 0 || (!cpu && calls != 0 && calls != n) {
+            return bad;
+        }
+        seen[r - 1] = true;
+        calls = n;
+        let t = rows.times[pos];
+        let mut value = from_u64(t);
+        if cpu {
+            let cost = rows.objective[pos];
+            let delta = if t < cost { SIGN | from_u64(cost - t) } else { from_u64(t - cost) };
+            value = divide(delta, from_u64(n));
+            let y = divide(from_u64(cost), from_u64(n));
+            let saved = put(&mut objective, key(y));
+            if !saved || y == INVALID {
+                return bad;
+            }
+        }
+        let ok = put(&mut values, key(value));
+        if !ok || value == INVALID {
+            return bad;
+        }
+    }
+    let center = median(&mut values);
+    Sample { calls: calls, center: center }
+}
+
+struct Group {
+    previous: u64,
+    current: u64,
+    calls_a: u64,
+    calls_b: u64,
+    ratios: Vec<u64>,
+}
+
+fn empty() -> Group
+    uses alloc
+{
+    Group { previous: 0, current: 0, calls_a: 0, calls_b: 0, ratios: vec_new() }
+}
+
+fn accumulate(g: &mut Group, a: &Sample, b: &Sample) -> bool
+    uses alloc
+{
+    let ratio = divide(b.center, a.center);
+    if ratio == INVALID || a.calls > u64::MAX - g.calls_a || b.calls > u64::MAX - g.calls_b {
+        return false;
+    }
+    g.calls_a += a.calls;
+    g.calls_b += b.calls;
+    g.previous = sum(g.previous, a.center);
+    g.current = sum(g.current, b.center);
+    put(&mut g.ratios, key(ratio))
+}
+
+fn group(g: &mut Group, axes: u64) -> bool
+    uses io
+{
+    let count = g.ratios.len() as u64;
+    if axes == 0 {
+        print_str("      all");
+    } else {
+        integer(axes, 4);
+        print_str(" axes");
+    }
+    print_str(" n=");
+    print_uint(count);
+    pad(5, digits(count));
+    print_str(" total ");
+    let a = fixed(divide(g.previous, from_u64(1000000)), 1, 8, false);
+    print_str(" / ");
+    let b = fixed(divide(g.current, from_u64(1000000)), 1, 8, false);
+    print_str(" ms, calls ");
+    integer(g.calls_a, 7);
+    print_str(" / ");
+    integer(g.calls_b, 7);
+    print_str(", median case ratio ");
+    let ratio = median(&mut g.ratios);
+    let c = fixed(ratio, 2, 0, false);
+    println();
+    a && b && c
+}
+
+fn searches(rows: &Rows, repeats: usize) -> bool
+    uses io, alloc
+{
+    if repeats == 0 || repeats > 64 {
+        return false;
+    }
+    let mut all = empty();
+    let mut current = empty();
+    let mut axes = 0u64;
+    let mut unused: Vec<u64> = vec_new();
+    let mut i = 0usize;
+    print_str("\nTime to a tenth of the first cost, or the 1,024-call cap: previous / current\n");
+    while i < rows.index.len()
+        decreases rows.index.len() - i
+    {
+        let id = rows.index[i] >> 20;
+        let d = rows.index[i] >> 48;
+        if rows.index.len() - i < 2 * repeats
+            || id % 2 != 0
+            || (rows.index[i + repeats] >> 20) != id + 1 {
+            return false;
+        }
+        let a = sample(&rows, i, repeats, false, &mut unused);
+        let b = sample(&rows, i + repeats, repeats, false, &mut unused);
+        if a.center == INVALID || b.center == INVALID {
+            return false;
+        }
+        if ((id >> 12) & 1) == 0 {
+            if d != axes && axes > 0 {
+                let done = group(&mut current, axes);
+                if !done {
+                    return false;
+                }
+                current = empty();
+            }
+            axes = d;
+            let ok = accumulate(&mut current, &a, &b);
+            let saved = accumulate(&mut all, &a, &b);
+            if !ok || !saved {
+                return false;
+            }
+        }
+        i += 2 * repeats;
+    }
+    if axes == 0 {
+        return false;
+    }
+    let last = group(&mut current, axes);
+    let total = group(&mut all, 0);
+    last && total
+}
+
+// Each version contributes one per-instance median. The objective column
+// instead pools individual samples from both versions across all instances.
+fn cell(rows: &Rows, start: usize, repeats: usize) -> bool
+    uses alloc, io
+{
+    if repeats == 0
+        || repeats > 64
+        || start >= rows.index.len()
+        || 6 * repeats > rows.index.len() - start {
+        return false;
+    }
+    let block = rows.index[start] >> 32;
+    let mut previous: Vec<u64> = vec_new();
+    let mut current: Vec<u64> = vec_new();
+    let mut objective: Vec<u64> = vec_new();
+    for j in 0usize..3usize {
+        let offset = j * 2 * repeats;
+        if offset >= rows.index.len() - start || offset + repeats >= rows.index.len() - start {
+            return false;
+        }
+        let i = start + offset;
+        let id = rows.index[i] >> 20;
+        if (id >> 12) != block
+            || (id & 4095) != (j as u64 + 1) * 2
+            || rows.index[i + repeats] >> 20 != id + 1 {
+            return false;
+        }
+        let a = sample(&rows, i, repeats, true, &mut objective);
+        let b = sample(&rows, i + repeats, repeats, true, &mut objective);
+        if a.center == INVALID || b.center == INVALID {
+            return false;
+        }
+        let saved_a = put(&mut previous, key(a.center));
+        let saved_b = put(&mut current, key(b.center));
+        if !saved_a || !saved_b {
+            return false;
+        }
+    }
+    let earlier = median(&mut previous);
+    let new = median(&mut current);
+    let cost = median(&mut objective);
+    print_uint(block & 65535);
+    print_str(" calls ");
+    let a = fixed(earlier, 0, 6, false);
+    print_str(" / ");
+    let b = fixed(new, 0, 5, true);
+    print_str("(");
+    let c = fixed(cost, 0, 0, false);
+    print_str(")");
+    a && b && c
+}
+
+fn overhead(rows: &Rows, repeats: usize) -> bool
+    uses io, alloc
+{
+    if repeats == 0 || repeats > 64 {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut axes = 0u64;
+    let mut col = 0usize;
+    let mut budgets: Vec<u64> = vec_new();
+    let mut first = true;
+    print_str(
+        "\nOptimizer CPU per call in ns, median of three problems: previous / current (objective)\n",
+    );
+    while i < rows.index.len()
+        decreases rows.index.len() - i
+    {
+        let d = rows.index[i] >> 48;
+        let budget = (rows.index[i] >> 32) & 65535;
+        if d != axes {
+            if axes > 0 {
+                if col != budgets.len() {
+                    return false;
+                }
+                first = false;
+                println();
+            }
+            integer(d, 5);
+            print_str(" axes: ");
+            col = 0;
+            axes = d;
+        } else {
+            print_str("  ");
+        }
+        if first {
+            let ok = put(&mut budgets, budget);
+            if !ok {
+                return false;
+            }
+        } else if col >= budgets.len() || budgets[col] != budget {
+            return false;
+        }
+        if col == usize::MAX || rows.index.len() - i < 6 * repeats {
+            return false;
+        }
+        let ok = cell(&rows, i, repeats);
+        if !ok {
+            return false;
+        }
+        col += 1;
+        i += 6 * repeats;
+    }
+    println();
+    axes > 0 && col == budgets.len()
+}
+
+fn process(index: usize, cpu: bool) -> bool
+    uses env, io, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(index, &mut path);
+    if n <= 0 {
+        return false;
+    }
+    let data = match read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return false;
+        },
+    };
+    let mut rows = Rows {
+        index: vec_new(),
+        calls: vec_new(),
+        times: vec_new(),
+        objective: vec_new(),
+        rounds: vec_new(),
+    };
+    let valid = parse(&data, cpu, &mut rows);
+    if !valid || rows.index.len() == 0 {
+        return false;
+    }
+    let first = rows.index[0] >> 20;
+    let mut repeats = 0usize;
+    while repeats < rows.index.len() && (rows.index[repeats] >> 20) == first
+        decreases rows.index.len() - repeats
+    {
+        repeats += 1;
+    }
+    if cpu {
+        return overhead(&rows, repeats);
+    }
+    searches(&rows, repeats)
+}
+
+fn main() -> u8
+    uses env, io, fs, alloc
+{
+    let wall = process(1, false);
+    if !wall {
+        eprint_bytes(b"invalid wall timings, missing pairs or inconsistent repeats\n");
+        return 1;
+    }
+    let cpu = process(2, true);
+    if !cpu {
+        eprint_bytes(b"invalid CPU timings or incomplete problems\n");
+        return 1;
+    }
+    0
+}

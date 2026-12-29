@@ -1,0 +1,195 @@
+use std::little_endian::load32;
+use std::bit_fields::relative;
+
+fn contains(xs: &[u64], pc: u64) -> bool {
+    for i in 0usize..xs.len() {
+        if i < xs.len() && xs[i] == pc { return true; }
+    }
+    false
+}
+
+// Kind 0 is an ordinary local step. The remaining kinds contribute to
+// returns, probes, direct calls, tail calls and conditional branches.
+// The end address is a sentinel for an absent edge.
+struct Edges { kind: usize, a: u64, b: u64 }
+
+fn step(env: &Env, base: u64, end: u64, pc: u64, w: u64) -> Option<Edges> {
+    if pc > u64::MAX-4 { return None; }
+    let next = pc+4;
+    if w == 0xd65f03c0 { return Some(Edges {kind:1, a:end, b:end}); }
+    if contains(&env.probes,pc) {
+        if w != 0xd63f0200 || next >= end { return None; }
+        return Some(Edges {kind:2, a:next, b:end});
+    }
+    if w == 0xd63f0200 { return None; }
+    if (w & 0x7c000000) == 0x14000000 {
+        let dst = relative(pc,w & 0x3ffffff,26,2)?;
+        if (w >> 31) == 1 {
+            if contains(&env.fatal,dst) {
+                if !contains(&env.imports,dst) { return None; }
+                return Some(Edges {kind:3, a:end, b:end});
+            }
+            if !contains(&env.imports,dst) && !contains(&env.entries,dst) { return None; }
+            if next >= end { return None; }
+            return Some(Edges {kind:3, a:next, b:end});
+        }
+        if dst < base || dst >= end { return Some(Edges {kind:4, a:end, b:end}); }
+        return Some(Edges {kind:0, a:dst, b:end});
+    }
+    if next >= end { return None; }
+    let narrow = (w & 0x7e000000) == 0x36000000;
+    if narrow || (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 {
+        let dst = if narrow { relative(pc,(w >> 5) & 0x3fff,14,2)? }
+                  else { relative(pc,(w >> 5) & 0x7ffff,19,2)? };
+        if dst < base || dst >= end { return None; }
+        return Some(Edges {kind:5, a:next, b:dst});
+    }
+    Some(Edges {kind:0, a:next, b:end})
+}
+
+fn transfer(w: u64, before: u8) -> u8 {
+    if w == 0xd63f0200 || (w >> 26) == 37 { return before & 2; }
+    if (w & 0x3a000000) == 0x28000000 && ((w >> 26) & 1) == 0 && ((w >> 10) & 31) == 30 {
+        let needed = if ((w >> 22) & 1) == 1 { 2u8 } else { 1u8 };
+        if (before & needed) != 0 { return 3; }
+        return 0;
+    }
+    before
+}
+
+struct State { marks: Vec<u8>, pending: Vec<usize> }
+
+fn join(state: &mut State, base: u64, pc: u64, depths: &[u8], mark: u8) -> Option<()> uses alloc {
+    if pc < base || pc-base >= depths.len() as u64 || (pc-base)%4 != 0 { return None; }
+    let offset = (pc-base) as usize;
+    let i = offset/4;
+    if i >= state.marks.len() { return None; }
+    let before = state.marks[i];
+    let mut next = if load32(&depths,offset) >= 8 { mark } else { mark & 1 };
+    if before != 4 { next = next & before; }
+    if before != next {
+        state.marks[i] = next;
+        let room = vec_try_reserve(&mut state.pending,1);
+        if !room { return None; }
+        vec_push(&mut state.pending,i);
+    }
+    Some(())
+}
+
+pub fn candidate(env: &Env, base: u64, code: &[u8], depths: &[u8], frame: bool) -> Option<Labels> {
+    if code.len() == 0 || code.len() != depths.len() || code.len()%4 != 0
+        || code.len() > 67108864 || base > 0xffffffff { return None; }
+    let end = base+code.len() as u64;
+    let mut state = State {marks: vec_new(), pending: vec_new()};
+    let mut counts = [0u64;6];
+    let mut edges: Vec<Edges> = vec_new();
+    for i in 0usize..(code.len()/4) {
+        if i > 16777216 { return None; }
+        let pc = base + 4*(i as u64);
+        let edge = step(&env,base,end,pc,load32(&code,4*i) as u64)?;
+        let k = edge.kind;
+        if k >= 6 { return None; }
+        if k != 0 {
+            let n = counts[k];
+            if n == u64::MAX { return None; }
+            counts[k] = n+1;
+        }
+        let ok = vec_try_reserve(&mut edges,1);
+        if !ok { return None; }
+        vec_push(&mut edges,edge);
+        let room = vec_try_reserve(&mut state.marks,1);
+        if !room { return None; }
+        vec_push(&mut state.marks,4u8);
+    }
+    join(&mut state,base,base,&depths,if frame { 0u8 } else { 1u8 })?;
+    // Each site can first acquire a mark and then lose at most two bits.
+    let bound = 3*(code.len()/4);
+    let mut cursor = 0usize;
+    while cursor < state.pending.len() && cursor < bound
+        decreases bound-cursor
+    {
+        let i = state.pending[cursor];
+        if i >= state.marks.len() || i >= edges.len() || i >= code.len()/4 { return None; }
+        let w = load32(&code,4*i) as u64;
+        let mut mark = transfer(w,state.marks[i]);
+        if frame {
+            let depth = load32(&depths,4*i) as u64;
+            mark = if next_frame(w,depth,state.marks[i] == 1) { 1u8 } else { 0u8 };
+        }
+        let kind = edges[i].kind;
+        if !frame && (kind == 1 || kind == 4) && (mark & 1) == 0 { return None; }
+        if edges[i].a != end { join(&mut state,base,edges[i].a,&depths,mark)?; }
+        if edges[i].b != end { join(&mut state,base,edges[i].b,&depths,mark)?; }
+        cursor += 1;
+    }
+    if cursor != state.pending.len() { return None; }
+    let mut bits: Vec<u8> = vec_new();
+    for i in 0usize..state.marks.len() {
+        if i >= state.marks.len() || state.marks[i] == 4 { return None; }
+        let ok = vec_try_reserve(&mut bits,1);
+        if !ok { return None; }
+        vec_push(&mut bits,state.marks[i]);
+    }
+    Some(Labels {bits: bits, counts: counts})
+}
+
+// The frame-pointer origin is a proposal. GuardModel independently verifies
+// where a write, reload or address update invalidates that origin.
+fn next_frame(w: u64, depth: u64, known: bool) -> bool {
+    let rd = w & 31;
+    let rn = (w >> 5) & 31;
+    if (w & 0xffc003ff) == 0x910003fd {
+        return depth == ((w >> 10) & 4095)+16;
+    }
+    if !known { return false; }
+    let group = (w >> 25) & 15;
+    if group == 5 || group == 7 || group == 8 || group == 9 || group == 13 || group == 15 {
+        return rd != 29;
+    }
+    if group == 10 || group == 11 { return true; }
+    let vector = (w & 0x4000000) != 0;
+    if (w & 0x3a000000) == 0x28000000 {
+        return ((w & 0x400000) == 0 || vector || (rd != 29 && ((w >> 10) & 31) != 29))
+            && (rn != 29 || (w & 0x800000) == 0);
+    }
+    let address = w & 0x3b000000;
+    if address == 0x39000000 || address == 0x38000000 {
+        return (vector || ((w >> 22) & 3) == 0 || rd != 29)
+            && (rn != 29 || address == 0x39000000 || (w & 0x400) == 0);
+    }
+    if address == 0x18000000 { return vector || rd != 29; }
+    rn != 29 || (w & 0x800000) == 0
+}
+
+pub fn slot_kind(w: u64) -> u8 {
+    let group = (w >> 25) & 15;
+    if group != 4 && group != 6 && group != 12 && group != 14 { return 0; }
+    let rn = (w >> 5) & 31;
+    let direct = rn == 29 || rn == 31;
+    let vector = (w & 0x4000000) != 0;
+    if (w & 0x3a000000) == 0x28000000 {
+        if (w & 0x400000) != 0 { return 0; }
+        if (w & 0x3f) == 0x3d && ((w >> 10) & 31) == 30 && (w >> 30) == 2 && direct && !vector {
+            return 1;
+        }
+    } else if (w & 0x3b000000) == 0x39000000 || (w & 0x3b000000) == 0x38000000 {
+        let mask = if vector { 1u64 } else { 3u64 };
+        if ((w >> 22) & mask) != 0 { return 0; }
+    } else { return 0; }
+    if direct { 2 } else { 3 }
+}
+
+pub fn graph(env: &Env, base: u64, code: &[u8]) -> Option<Vec<[usize;2]>> {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 67108864 || base > 0xffffffff { return None; }
+    let end = base+code.len() as u64;
+    let mut rows: Vec<[usize;2]> = vec_new();
+    for i in 0usize..(code.len()/4) {
+        if i > 16777216 { return None; }
+        let e = step(&env,base,end,base+4*(i as u64),load32(&code,4*i) as u64)?;
+        if e.a < base || e.a > end || e.b < base || e.b > end { return None; }
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,[((e.a-base)/4) as usize, ((e.b-base)/4) as usize]);
+    }
+    Some(rows)
+}

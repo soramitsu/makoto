@@ -1,0 +1,378 @@
+mod writers;
+use writers::writers;
+mod transfers;
+use transfers::handoff;
+mod bounded;
+use bounded::reader;
+mod loans;
+use loans::domains;
+use loans::raw;
+use term_bindings::bindings;
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::template::render;
+
+fn num(d: &[u8], row: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,row,&key))
+}
+
+// The encoder observer supplies the sorted union of reached offsets.
+// Require the entire instruction range, and recover its sole call from
+// the words, independently of the observed transfer.
+fn call_index(d: &[u8], code: &[u8], start: u64, target: u64) -> Option<usize> uses alloc {
+    let seen = array_offsets(&d,field(&d,0,b"seen"))?;
+    if seen.len() != code.len()/4 || code.len()%4 != 0 || start > 0xffffffff || start%4 != 0 { return None; }
+    let mut found = seen.len();
+    for i in 0usize..seen.len() {
+        if i >= seen.len() || i >= 16777216 { return None; }
+        let off = unsigned(&d,seen[i])?;
+        if off != (4*i) as u64 || off > 67108864 { return None; }
+        let word = load32(&code,4*i) as u64;
+        if word >> 26 == 37 {
+            if found != seen.len() || relative(start+off,word & 0x3ffffff,26,2)? != target { return None; }
+            found = i;
+        }
+    }
+    if found >= seen.len() { return None; }
+    Some(found)
+}
+
+fn encoder(d: &[u8], code: &[u8], model: &[u8], machine: Vec<u8>, progress: Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let start = num(&d,0,b"start")?;
+    let target = num(&d,0,b"target")?;
+    let index = call_index(&d,&code,start,target)?;
+    if index >= 16777216 || start > 0xffffffff { return None; }
+    let args = [digits(start)?,raw(&code)?,digits(index as u64)?,machine,progress];
+    let source = render(&model,&args)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let text = encode(&source)?;
+    put(&mut out,&text);
+    put(&mut out,b",{\"pc\":");
+    number(&mut out,start);
+    put(&mut out,b",\"words\":");
+    number(&mut out,(code.len()/4) as u64);
+    put(&mut out,b",\"call\":");
+    number(&mut out,start+(4*index) as u64);
+    put(&mut out,b",\"target\":");
+    number(&mut out,target);
+    put(&mut out,b"}]");
+    finish(out)
+}
+
+struct Rules {
+    helper: Vec<u8>, scalar: Vec<u8>, header: Vec<u8>, frame: Vec<u8>,
+}
+
+struct Descriptor {
+    address: u64, data: u64, size: u64,
+}
+
+fn descriptor(d: &[u8], row: usize, key: &[u8]) -> Option<Descriptor> uses alloc {
+    let off = array_offsets(&d,field(&d,row,&key))?;
+    if off.len() != 3 { return None; }
+    Some(Descriptor {address:unsigned(&d,off[0])?,data:unsigned(&d,off[1])?,size:unsigned(&d,off[2])?})
+}
+
+fn pointers(out: &mut Writer, addresses: &[u64]) -> Option<()> uses alloc {
+    for i in 0usize..addresses.len() {
+        if i >= addresses.len() { return None; }
+        if i > 0 { put(&mut out,b" "); }
+        put(&mut out,b"(sp-");
+        number(&mut out,addresses[i]);
+        put(&mut out,b")");
+    }
+    Some(())
+}
+
+fn word(out: &mut Writer, value: u64) uses alloc {
+    put(&mut out,b" (");
+    number(&mut out,value);
+    put(&mut out,b" : BitVec 64)");
+}
+
+// Reorder the descriptors according to the public theorem's binders.
+// The header takes descriptor pointers first, the writer takes data first.
+fn callee(d: &[u8], site: usize, depth: u64, rules: &Rules) -> Option<Vec<u8>> uses alloc {
+    let pc = unsigned(&d,item(&d,site,0))?;
+    let dest = unsigned(&d,item(&d,site,1))?;
+    let name = string(&d,item(&d,site,2))?;
+    let local = unsigned(&d,item(&d,site,3))?;
+    let args = item(&d,site,4);
+    if equal(&name,b"crc") {
+        let data = num(&d,args,b"data")?;
+        let count = num(&d,args,b"count")?;
+        if count > data || data > local { return None; }
+        let values = [digits(pc)?,digits(depth)?,digits(data)?,digits(count)?,digits(local)?];
+        return render(&rules.helper,&values);
+    }
+    if equal(&name,b"inspect_header") || equal(&name,b"inspect_header_bounded") || equal(&name,b"write_word") {
+        let mut key = writer();
+        put(&mut key,b"frame::");
+        put(&mut key,&name);
+        let label = finish(key)?;
+        let bound = num(&d,field(&d,0,b"limits"),&label)?;
+        let values = [digits(pc)?,digits(depth)?,digits(bound)?,digits(dest)?];
+        return render(&rules.scalar,&values);
+    }
+    let output = descriptor(&d,args,b"0")?;
+    let schema = descriptor(&d,args,b"1")?;
+    let layout = num(&d,args,b"2")?;
+    let offset = num(&d,args,b"3")?;
+    let mut a = writer();
+    if equal(&name,b"write_header") {
+        if schema.size != 16 { return None; }
+        let ptrs = [output.address,schema.address,output.data,schema.data];
+        pointers(&mut a,&ptrs)?;
+        put(&mut a,b" bytes");
+        word(&mut a,output.size);
+        word(&mut a,layout);
+        word(&mut a,offset);
+        word(&mut a,num(&d,args,b"4")?);
+        let group = if offset == 40 { copy(b"Plain")? } else { copy(b"Padded")? };
+        let side = if offset == 40 { copy(b"inl")? } else { copy(b"inr")? };
+        let values = [digits(pc)?,digits(depth)?,finish(a)?,group,side];
+        return render(&rules.header,&values);
+    }
+    if !equal(&name,b"write_frame") { return None; }
+    let payload = descriptor(&d,args,b"4")?;
+    let ptrs = [output.data,schema.data,payload.data,output.address,schema.address,payload.address];
+    pointers(&mut a,&ptrs)?;
+    word(&mut a,output.size);
+    word(&mut a,schema.size);
+    word(&mut a,payload.size);
+    word(&mut a,num(&d,args,b"5")?);
+    word(&mut a,offset);
+    word(&mut a,layout);
+    put(&mut a,b" crc");
+    let values = [digits(pc)?,digits(depth)?,finish(a)?];
+    render(&rules.frame,&values)
+}
+fn addresses(d: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,&key))?;
+    let mut out = writer();
+    let mut previous = 0u64;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pc = unsigned(&d,rows[i])?;
+        if i > 0 {
+            if previous >= pc { return None; }
+            put(&mut out,b", ");
+        }
+        number(&mut out,pc);
+        previous = pc;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn guards(d: &[u8], rows: &[usize], fixed: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"(");
+        number(&mut out,unsigned(&d,item(&d,row,0))?);
+        put(&mut out,b",");
+        if fixed {
+            if boolean(&d,item(&d,row,2))? { put(&mut out,b"true"); }
+            else { put(&mut out,b"false"); }
+        } else {
+            let name = string(&d,item(&d,row,1))?;
+            if name.len() == 0 { return None; }
+            put(&mut out,&name);
+        }
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn stack_depth(d: &[u8], rows: &[usize]) -> Option<u64> {
+    let mut max_depth = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let depth = unsigned(&d,item(&d,rows[i],3))?;
+        if depth > max_depth { max_depth = depth; }
+    }
+    Some(max_depth)
+}
+
+struct Children {
+    calls: Vec<u8>, definitions: Vec<u8>, cases: Vec<u8>, term: Vec<u8>, report: Vec<u8>,
+}
+
+fn children(d: &[u8], rows: &[usize], depth: u64, rules: &Rules) -> Option<Children> uses alloc {
+    let mut calls = writer();
+    let mut defs = writer();
+    let mut cases = writer();
+    let mut term = writer();
+    let mut report = writer();
+    put(&mut calls,b"[");
+    put(&mut report,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let pc = unsigned(&d,item(&d,row,0))?;
+        let dest = unsigned(&d,item(&d,row,1))?;
+        for j in 0usize..i {
+            if j >= rows.len() { return None; }
+            if unsigned(&d,item(&d,rows[j],0))? == pc && unsigned(&d,item(&d,rows[j],1))? == dest { return None; }
+        }
+        if i > 0 {
+            put(&mut calls,b",");
+            put(&mut report,b",");
+        }
+        put(&mut calls,b"(");
+        number(&mut calls,pc);
+        put(&mut calls,b",");
+        number(&mut calls,dest);
+        put(&mut calls,b")");
+        put(&mut report,b"[");
+        number(&mut report,pc);
+        put(&mut report,b",");
+        number(&mut report,dest);
+        put(&mut report,b"]");
+        let cert = callee(&d,row,depth,&rules)?;
+        put(&mut defs,&cert);
+        put(&mut cases,b"  | (");
+        number(&mut cases,pc);
+        put(&mut cases,b",");
+        number(&mut cases,dest);
+        put(&mut cases,b") => At");
+        number(&mut cases,pc);
+        put(&mut cases,b" sp\n");
+        put(&mut term,b"\xe2\x9f\xa8finishes");
+        number(&mut term,pc);
+        put(&mut term,b" sp room,");
+    }
+    put(&mut calls,b"]");
+    put(&mut report,b"]");
+    put(&mut term,b"True.intro");
+    for i in 0usize..rows.len() { put(&mut term,b"\xe2\x9f\xa9"); }
+    Some(Children {calls:finish(calls)?,definitions:finish(defs)?,cases:finish(cases)?,
+                   term:finish(term)?,report:finish(report)?})
+}
+
+fn fixture(d: &[u8], code: &[u8], model: &[u8], rules: &Rules) -> Option<Vec<u8>> uses alloc {
+    let fid = num(&d,0,b"fid")?;
+    let start = num(&d,0,b"start")?;
+    let visits = num(&d,0,b"visits")?;
+    if visits == 0 || start%4 != 0 { return None; }
+    let lines = array_offsets(&d,field(&d,0,b"lines"))?;
+    let decisions = array_offsets(&d,field(&d,0,b"guards"))?;
+    let actual = guards(&d,&decisions,false)?;
+    let fixed = guards(&d,&decisions,true)?;
+    let rows = array_offsets(&d,field(&d,0,b"calls"))?;
+    let depth = stack_depth(&d,&rows)?;
+    let sites = children(&d,&rows,depth,&rules)?;
+    let values = [
+        digits(fid)?, string(&d,field(&d,0,b"unit"))?, raw(&code)?, digits(start)?,
+        addresses(&d,b"names")?, addresses(&d,b"imports")?, addresses(&d,b"stops")?,
+        string(&d,field(&d,0,b"binders"))?, bindings(&d,&lines,&actual)?, fixed,
+        copy(&sites.calls)?, string(&d,field(&d,0,b"args"))?, digits(visits)?,
+        copy(&sites.definitions)?, copy(&sites.cases)?, digits(depth)?, copy(&sites.term)?,
+    ];
+    let source = render(&model,&values)?;
+    let text = encode(&source)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&text);
+    put(&mut out,b",{\"pc\":");
+    number(&mut out,start);
+    put(&mut out,b",\"caller_instructions\":");
+    number(&mut out,visits);
+    put(&mut out,b",\"reached_transfers\":");
+    put(&mut out,&sites.report);
+    put(&mut out,b",\"stack_at_calls\":");
+    number(&mut out,depth);
+    put(&mut out,b",\"module\":\"FrameFixture");
+    number(&mut out,fid);
+    put(&mut out,b"\"}]");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let input = read_argument(2,67108864)?;
+    let d = compact(&input)?;
+    let code = read_argument(3,67108864)?;
+    let mut extra = [0u8;1];
+    if equal(&mode,b"writers") {
+        let last = os_arg(10,&mut extra);
+        if last != -2 { return None; }
+        let rules = [read_argument(4,1048576)?,read_argument(5,1048576)?,read_argument(6,1048576)?,
+                     read_argument(7,1048576)?,read_argument(8,1048576)?,read_argument(9,1048576)?];
+        return writers(&d,&code,&rules);
+    }
+    if equal(&mode,b"handoff") {
+        let last = os_arg(9,&mut extra);
+        if last != -2 { return None; }
+        let statements = read_argument(4,67108864)?;
+        let claims = compact(&statements)?;
+        let forward = read_argument(5,1048576)?;
+        let op = read_argument(6,1048576)?;
+        let calls = read_argument(7,1048576)?;
+        let audit = read_argument(8,1048576)?;
+        return handoff(&d,&code,&claims,&forward,&op,&calls,&audit);
+    }
+    if equal(&mode,b"bounded") {
+        let last = os_arg(10,&mut extra);
+        if last != -2 { return None; }
+        let wrapper = read_argument(4,67108864)?;
+        let word = read_argument(5,67108864)?;
+        let machine = read_argument(6,1048576)?;
+        let model = read_argument(7,1048576)?;
+        let finishes = read_argument(8,1048576)?;
+        let refines = read_argument(9,1048576)?;
+        return reader(&d,&code,&wrapper,&word,&machine,&model,&finishes,&refines);
+    }
+    let model = read_argument(4,1048576)?;
+    if equal(&mode,b"domains") {
+        let last = os_arg(6,&mut extra);
+        if last != -2 { return None; }
+        let check = read_argument(5,1048576)?;
+        return domains(&d,&code,&model,&check);
+    }
+    if equal(&mode,b"encoder") {
+        let last = os_arg(7,&mut extra);
+        if last != -2 { return None; }
+        let machine = read_argument(5,1048576)?;
+        let progress = read_argument(6,1048576)?;
+        return encoder(&d,&code,&model,machine,progress);
+    }
+    let last = os_arg(9,&mut extra);
+    if !equal(&mode,b"fixture") || last != -2 { return None; }
+    let rules = Rules {helper:read_argument(5,1048576)?, scalar:read_argument(6,1048576)?,
+                       header:read_argument(7,1048576)?, frame:read_argument(8,1048576)?};
+    fixture(&d,&code,&model,&rules)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode = [0u8;7];
+    let n = os_arg(1,&mut mode);
+    if n != 7 { return 1; }
+    match run(&mode) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid frame observations\n"); 1 },
+    }
+}

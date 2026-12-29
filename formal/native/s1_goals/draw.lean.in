@@ -1,0 +1,54 @@
+import Lean
+import GateReleased
+import GateControls
+import GateLoop
+open Lean
+run_cmd do
+  let env := (← getEnv).setExporting false
+  let allowed := #[`propext, `Quot.sound, `Classical.choice]
+  let mut checked : Array Name := #[]
+  for mod in #[`GateBounds, `GateControls, `HostBuffers, `GateRandom, `GateReleased, `GateLoop] do
+    let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
+    let some data := env.header.moduleData[i]? | throwError "missing declarations for {mod}"
+    let before := checked.size
+    for decl in data.constants do
+      match decl with
+      | .axiomInfo a => throwError "unexpected assumption {a.name} in {mod}"
+      | .thmInfo t =>
+        for dep in ← collectAxioms t.name do
+          unless allowed.contains dep do throwError "{t.name} depends on {dep}"
+        checked := checked.push t.name
+      | _ => pure ()
+    if checked.size == before then throwError "no theorems in {mod}"
+  for key in #[`Makoto.S1.GateBounds.s6Kernel,
+               `Makoto.S1.GateBounds.s13Kernel,
+               `Makoto.S1.GateBounds.site6,
+               `Makoto.S1.GateBounds.site13,
+               `Makoto.S1.GateBounds.fromReply,
+               `Makoto.S1.GateBounds.Controls.negativeS6,
+               `Makoto.S1.GateBounds.Controls.negativeS13,
+               `Makoto.S1.GateRandom.hostFacts,
+               `Makoto.S1.GateRandom.exactReply,
+               `Makoto.S1.GateRandom.sliceBound,
+               `Makoto.S1.GateRandom.drawLength,
+               `Makoto.S1.GateRandom.changes,
+               `Makoto.S1.GateRandom.shortBuffer,
+               `Makoto.S1.GateRandom.refused,
+               `Makoto.S1.HostBuffers.exactOutcome,
+               `Makoto.S1.HostBuffers.exactBuffer,
+               `Makoto.S1.HostBuffers.hostFacts,
+               `Makoto.S1.HostBuffers.Facts.sliceBound,
+               `Makoto.S1.HostBuffers.shortRead,
+               `Makoto.S1.HostBuffers.invalidWindows,
+               `Makoto.S1.HostBuffers.wipeOnly,
+               `Makoto.S1.HostBuffers.noBadWitness,
+               `Makoto.S1.GateLoop.progress,
+               `Makoto.S1.GateLoop.draw,
+               `Makoto.S1.GateLoop.append,
+               `Makoto.S1.GateLoop.waitingIff,
+               `Makoto.S1.GateLoop.zeros,
+               `Makoto.S1.GateLoop.zeroThenSuccess,
+               `Makoto.S1.GateLoop.errorThenZero,
+               `Makoto.S1.GateLoop.malformed] do
+    unless checked.contains key do throwError "missing conclusion {key}"
+  logInfo m!"Audited {checked.size} theorem declarations."

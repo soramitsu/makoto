@@ -385,7 +385,12 @@ def references(modules):
 
 def imports(module):
     """Text of a driver and of the local modules it imports."""
-    seen,todo = {},[module]
+    # Keep the issued names in the historical report. Inspect today's
+    # entry points for the corresponding retail, storage and RAM modes.
+    current = {"integrated_retail": "integrated_runner",
+               "closure_storage": "closure_execution",
+               "concrete_ram": "concrete_replay"}
+    seen,todo = {},[current.get(module, module)]
     while todo:
         k = todo.pop()
         path = HERE/(k+".py")

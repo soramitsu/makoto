@@ -1,0 +1,402 @@
+// Check the memory observer bodies and their operands independently of
+// the call graph and erasure pass. Both consume the same normalized unit.
+use std::byte_fields::line;
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::source_text::replace_unique;
+
+fn definition(d: &[u8], functions: &[usize], r: &[u8], name: usize) -> Option<usize> {
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let entry = functions[i];
+        if same_encoded(&d,item(&d,entry,0),&r,name) { return Some(entry); }
+    }
+    None
+}
+
+fn head(d: &[u8], p: usize, op: &[u8]) -> bool {
+    is_value(&d,item(&d,p,0),&op)
+}
+
+fn call(d: &[u8], p: usize, name: &[u8]) -> bool {
+    head(&d,p,b"\"call\"") && is_value(&d,item(&d,p,1),&name)
+}
+
+// A checked expression has a complete failure arm, including a diagnostic
+// on stderr and exit(1). Only the spelling of the assertion may vary.
+fn checked(d: &[u8], stmt: usize) -> Option<usize> uses alloc {
+    let block = item(&d,stmt,1);
+    let branch = item(&d,block,1);
+    let guard = item(&d,branch,1);
+    let reject = item(&d,branch,2);
+    let print = item(&d,reject,1);
+    let stream = item(&d,print,2);
+    if !head(&d,stmt,b"\"DoStmt\"") || count(&d,stmt)? != 3 ||
+       !is_value(&d,item(&d,stmt,2),b"0") ||
+       !head(&d,block,b"\"CompoundStmt\"") || count(&d,block)? != 2 ||
+       !head(&d,branch,b"\"IfStmt\"") || count(&d,branch)? != 3 ||
+       !head(&d,guard,b"\"!\"") || count(&d,guard)? != 2 ||
+       !head(&d,reject,b"\"CompoundStmt\"") || count(&d,reject)? != 3 ||
+       !is_value(&d,item(&d,reject,2),b"[\"call\",\"exit\",1]") ||
+       !call(&d,print,b"\"output_fprintf\"") || count(&d,print)? != 7 ||
+       (!is_value(&d,stream,b"\"__stderrp\"") && !is_value(&d,stream,b"\"stderr\"")) ||
+       !is_value(&d,item(&d,print,4),b"\"row\"") { return None; }
+    let source_line = unsigned(&d,item(&d,print,5))?;
+    let source_text = string(&d,item(&d,print,6))?;
+    Some(item(&d,guard,1))
+}
+
+fn slice_matches(d: &[u8], seq: usize, r: &[u8], expected: usize, suffix: bool) -> Option<bool> {
+    let n = count(&d,seq)?;
+    let width = count(&r,expected)?;
+    if n < width || (!suffix && n-width != 1) { return Some(false); }
+    let start = if suffix { n-width } else { 0usize };
+    for i in 0usize..width {
+        if i >= width || start > n || i >= n-start { return None; }
+        if !same_encoded(&d,item(&d,seq,start+i),&r,item(&r,expected,i)) { return Some(false); }
+    }
+    Some(true)
+}
+
+fn matching_calls(d: &[u8], p: usize, r: &[u8], expected: usize, fuel: usize) -> Option<usize> uses alloc
+    decreases fuel
+{
+    if p >= d.len() || fuel == 0 { return None; }
+    if d[p] != 91 { return Some(0); }
+    let mut total = 0usize;
+    if head(&d,p,b"\"call\"") && same_encoded(&d,item(&d,p,1),&r,item(&r,expected,1)) {
+        if !same_encoded(&d,p,&r,expected) { return Some(2); }
+        total = 1;
+    }
+    let parts = array_offsets(&d,p)?;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let found = matching_calls(&d,parts[i],&r,expected,fuel-1)?;
+        if total > 1 || found > 1 { return Some(2); }
+        total += found;
+    }
+    Some(total)
+}
+
+fn follow(d: &[u8], root: usize, r: &[u8], path: usize) -> Option<usize> uses alloc {
+    let indices = array_offsets(&r,path)?;
+    let mut p = root;
+    for i in 0usize..indices.len() {
+        if i >= indices.len() { return None; }
+        let n = unsigned(&r,indices[i])?;
+        if n > 256 { return None; }
+        p = item(&d,p,n as usize);
+    }
+    Some(p)
+}
+
+fn rule(d: &[u8], entries: &[usize], r: &[u8], at: usize, err: &mut Writer) -> Option<()> uses alloc {
+    if count(&r,at)? != 5 { return None; }
+    let action = item(&r,at,0);
+    let name = item(&r,at,1);
+    let expected = item(&r,at,3);
+    let reason = string(&r,item(&r,at,4))?;
+    let entry = match definition(&d,&entries,&r,name) {
+        Some(p) => p,
+        None => { put(&mut err,&reason); return None; },
+    };
+    let body = item(&d,entry,2);
+    let node = follow(&d,body,&r,item(&r,at,2))?;
+    let mut ok = false;
+    if is_value(&r,action,b"\"signature\"") {
+        ok = same_encoded(&d,item(&d,entry,1),&r,expected);
+    } else if is_value(&r,action,b"\"body\"") {
+        match count(&d,node) {
+            Some(n) => { ok = n as u64 == unsigned(&r,expected)?; },
+            None => {},
+        }
+    } else if is_value(&r,action,b"\"step\"") {
+        ok = same_encoded(&d,node,&r,expected);
+    } else if is_value(&r,action,b"\"check\"") {
+        match checked(&d,node) {
+            Some(test) => { ok = same_encoded(&d,test,&r,expected); },
+            None => { put(&mut err,b"missing observer check"); return None; },
+        }
+    } else if is_value(&r,action,b"\"prefix\"") || is_value(&r,action,b"\"suffix\"") {
+        match slice_matches(&d,node,&r,expected,is_value(&r,action,b"\"suffix\"")) {
+            Some(matched) => { ok = matched; },
+            None => {},
+        }
+    } else if is_value(&r,action,b"\"call\"") {
+        ok = matching_calls(&d,node,&r,expected,256)? == 1;
+    } else { return None; }
+    if !ok { put(&mut err,&reason); return None; }
+    Some(())
+}
+
+struct Loads {
+    n: usize, entries: [usize;10], found: [bool;10],
+}
+
+fn reviewed(r: &[u8], observed: bool, readback: bool) -> Option<Loads> {
+    let mut l = Loads { n: 0, entries: [0usize;10], found: [false;10] };
+    let mut p = 0usize;
+    for i in 0usize..10 {
+        let row = line(&r,p)?;
+        if count(&r,p)? != 3 || end(&r,p) != row.end { return None; }
+        let mode = item(&r,p,0);
+        if is_value(&r,mode,b"\"all\"") || (observed && is_value(&r,mode,b"\"observed\"")) ||
+           (!observed && is_value(&r,mode,b"\"plain\"")) ||
+           (observed && readback && is_value(&r,mode,b"\"readback\"")) {
+            if l.n >= 10 { return None; }
+            l.entries[l.n] = p;
+            l.n += 1;
+        }
+        p = row.next;
+    }
+    if p != r.len() { return None; }
+    Some(l)
+}
+
+fn changed(w: &mut Writer, d: &[u8], name: usize, prior: bool) -> Option<()> uses alloc {
+    let text = string(&d,name)?;
+    if prior { put(&mut w,b", "); }
+    put(&mut w,b"'");
+    put(&mut w,&text);
+    put(&mut w,b"'");
+    Some(())
+}
+
+// Check the actual conversions, not just subscript syntax. A function
+// with a byte load outside this inventory is itself a changed function.
+fn loads(d: &[u8], r: &[u8], observed: bool, readback: bool, err: &mut Writer) -> Option<()> uses alloc {
+    let mut l = reviewed(&r,observed,readback)?;
+    let entries = array_offsets(&d,0)?;
+    let mut names: Vec<Key> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = entries[i];
+        if !is_value(&d,item(&d,row,5),b"true") { continue; }
+        let name = item(&d,row,0);
+        let actual = item(&d,row,3);
+        if is_value(&d,actual,b"[]") { continue; }
+        let mut ok = false;
+        for j in 0usize..l.n {
+            if j >= 10 { return None; }
+            let p = l.entries[j];
+            if same_encoded(&r,item(&r,p,1),&d,name) {
+                l.found[j] = true;
+                ok = same_encoded(&r,item(&r,p,2),&d,actual);
+                break;
+            }
+        }
+        if !ok {
+            let space = vec_try_reserve(&mut names,1);
+            if !space { return None; }
+            vec_push(&mut names,Key { start: name, end: end(&d,name), value: 0 });
+        }
+    }
+    // Missing names refer to the reviewed list. Changed or added names
+    // point into the observed unit. Sort both in one diagnostic.
+    if r.len() > 65536 || d.len() > 2097152 { return None; }
+    for i in 0usize..l.n {
+        if i >= 10 { return None; }
+        if !l.found[i] {
+            let start = item(&r,l.entries[i],1);
+            let stop = end(&r,start);
+            if start >= stop || stop > r.len() { return None; }
+            let space = vec_try_reserve(&mut names,1);
+            if !space { return None; }
+            vec_push(&mut names,Key { start: d.len()+start, end: d.len()+stop, value: 0 });
+        }
+    }
+    if names.len() > 0 {
+        let mut both = writer();
+        put(&mut both,&d);
+        put(&mut both,&r);
+        let source = finish(both)?;
+        let sorted = sort_unique(&source,&mut names);
+        if !sorted { return None; }
+        let mut report = writer();
+        put(&mut report,b"changed byte loads in [");
+        for i in 0usize..names.len() {
+            if i >= names.len() { return None; }
+            changed(&mut report,&source,names[i].start,i > 0)?;
+        }
+        put(&mut report,b"]");
+        let msg = finish(report)?;
+        put(&mut err,&msg); return None;
+    }
+    Some(())
+}
+
+struct Decisions {
+    rows: [usize;18], seen: [bool;18], total: usize,
+}
+
+fn visit(t: &mut Decisions, r: &[u8], d: &[u8], fn_name: usize, p: usize, fuel: usize)
+    -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 || p >= d.len() { return None; }
+    if d[p] != 91 { return Some(()); }
+    if head(&d,p,b"\"call\"") {
+        let name = item(&d,p,1);
+        if is_value(&d,name,b"\"local_guard\"") || is_value(&d,name,b"\"local_limit\"") ||
+           is_value(&d,name,b"\"lookup_predicate\"") {
+            let mut found = false;
+            for i in 0usize..18 {
+                let row = t.rows[i];
+                if !t.seen[i] && same_encoded(&d,fn_name,&r,item(&r,row,0)) &&
+                   same_encoded(&d,p,&r,item(&r,row,1)) {
+                    if t.total >= 18 { return None; }
+                    t.seen[i] = true;
+                    t.total += 1;
+                    found = true;
+                    break;
+                }
+            }
+            if !found { return None; }
+        }
+    }
+    let args = array_offsets(&d,p)?;
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        visit(&mut t,&r,&d,fn_name,args[i],fuel-1)?;
+    }
+    Some(())
+}
+
+fn decisions(d: &[u8], entries: &[usize], r: &[u8]) -> Option<()> uses alloc {
+    let mut t = Decisions { rows: [0usize;18], seen: [false;18], total: 0 };
+    let mut p = 0usize;
+    for i in 0usize..18 {
+        let row = line(&r,p)?;
+        if count(&r,p)? != 2 || end(&r,p) != row.end { return None; }
+        t.rows[i] = p;
+        p = row.next;
+    }
+    if p != r.len() { return None; }
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let entry = entries[i];
+        if is_value(&d,item(&d,entry,5),b"true") {
+            visit(&mut t,&r,&d,item(&d,entry,0),item(&d,entry,2),256)?;
+        }
+    }
+    if t.total != 18 { return None; }
+    Some(())
+}
+
+fn compare(before: &[u8], after: &[u8], r: &[u8], byte_reads: &[u8], tests: &[u8], readback: bool,
+           err: &mut Writer) -> Option<()> uses alloc
+{
+    let entries = array_offsets(&after,0)?;
+    let mut p = 0usize;
+    for i in 0usize..108 {
+        let row = line(&r,p)?;
+        if end(&r,p) != row.end { return None; }
+        if i == 48 {
+            if !is_value(&r,p,b"[\"loads\"]") { return None; }
+            loads(&before,&byte_reads,false,false,&mut err)?;
+            loads(&after,&byte_reads,true,readback,&mut err)?;
+        } else {
+            rule(&after,&entries,&r,p,&mut err)?;
+        }
+        p = row.next;
+    }
+    if p != r.len() { return None; }
+    match decisions(&after,&entries,&tests) {
+        Some(_) => Some(()),
+        None => { put(&mut err,b"wrong decision site or operands"); None },
+    }
+}
+
+// Every C mutation starts from the same unmodified files. Each replacement
+// has exactly one anchor and its own diagnostic substring.
+fn controls(files: &[u8], rules: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut p = 0usize;
+    let mut w = writer();
+    put(&mut w,b"[");
+    for i in 0usize..43 {
+        let row = line(&rules,p)?;
+        if count(&rules,p)? != 4 || end(&rules,p) != row.end { return None; }
+        let file = item(&rules,p,0);
+        let name = string(&rules,file)?;
+        let original = string(&files,field(&files,0,&name))?;
+        let anchor = string(&rules,item(&rules,p,1))?;
+        let replacement = string(&rules,item(&rules,p,2))?;
+        let changed = match replace_unique(&original,&anchor,&replacement) {
+            Some(text) => text,
+            None => {
+                put(&mut err,b"ambiguous control: ");
+                put(&mut err,&anchor);
+                return None;
+            },
+        };
+        let edited = encode(&changed)?;
+        if i > 0 { put(&mut w,b","); }
+        put(&mut w,b"[");
+        put_json(&mut w,&rules,file)?;
+        put(&mut w,b",");
+        put(&mut w,&edited);
+        put(&mut w,b",");
+        put_json(&mut w,&rules,item(&rules,p,3))?;
+        put(&mut w,b"]");
+        p = row.next;
+    }
+    if p != rules.len() { return None; }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn arg(mode: &[u8]) -> bool uses env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    n > 0 && n <= 32 && equal(&name[0..n as usize],&mode)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let before = read_argument(2,2097152)?;
+    if arg(b"controls") {
+        let rules = read_argument(3,65536)?;
+        let mutations = controls(&before,&rules,&mut err);
+        return mutations;
+    }
+    if !arg(b"check") && !arg(b"readback") { return None; }
+    let after = read_argument(3,2097152)?;
+    let rules = read_argument(4,65536)?;
+    let loads = read_argument(5,65536)?;
+    let decisions = read_argument(6,65536)?;
+    compare(&before,&after,&rules,&loads,&decisions,arg(b"readback"),&mut err)?;
+    let mut w = writer();
+    put(&mut w,b"ok");
+    finish(w)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

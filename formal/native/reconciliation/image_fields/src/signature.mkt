@@ -1,0 +1,54 @@
+use std::big_endian::load_uint;
+use std::bytes::equal;
+use std::sha256::hex;
+use std::sha256::digest;
+
+// All offsets here are relative to the start of the SuperBlob. The
+// 20-byte header has a single entry followed by one v20400 directory.
+fn layout(data: &[u8], limit: usize, slots: usize, executable_size: u64) -> bool {
+    if data.len() < 120 { return false; }
+    load_uint(&data,20,4) == Some(0xfade0c02) &&
+    load_uint(&data,24,4) == Some((data.len()-24) as u128) &&
+    load_uint(&data,28,4) == Some(0x20400) && load_uint(&data,32,4) == Some(0x20002) &&
+    load_uint(&data,36,4) == Some(96) && load_uint(&data,40,4) == Some(88) &&
+    load_uint(&data,44,4) == Some(0) && load_uint(&data,48,4) == Some(slots as u128) &&
+    load_uint(&data,52,4) == Some(limit as u128) &&
+    load_uint(&data,56,4) == Some(0x2002000c) &&
+    load_uint(&data,60,16) == Some(0) && load_uint(&data,76,16) == Some(0) &&
+    load_uint(&data,92,8) == Some(executable_size as u128) &&
+    load_uint(&data,100,8) == Some(1) && equal(&data[108..116],b"measure\0")
+}
+
+pub fn check(data: &[u8], limit: usize, executable_size: u64) -> Result<[u8;64],Failure> {
+    if limit > data.len() || limit > 0xffffffff || data.len()-limit < 120 {
+        return Err(Failure::Container);
+    }
+    inspect(&data,&data[limit..data.len()],limit,executable_size)
+}
+
+fn inspect(data: &[u8], blob: &[u8], limit: usize, executable_size: u64) -> Result<[u8;64],Failure>
+    requires limit <= 0xffffffff
+{
+    let slots = (limit+4095)/4096;
+    if slots > 1048576 || blob.len() != 120+slots*32 || blob.len() < 120 {
+        return Err(Failure::Container);
+    }
+    let end = blob.len()-4;
+    if load_uint(&blob,0,4) != Some(0xfade0cc0) ||
+       load_uint(&blob,4,4) != Some(end as u128) || load_uint(&blob,8,4) != Some(1) ||
+       load_uint(&blob,12,4) != Some(0) || load_uint(&blob,16,4) != Some(20) ||
+       load_uint(&blob,end,4) != Some(0) { return Err(Failure::Container); }
+    if !layout(&blob,limit,slots,executable_size) { return Err(Failure::Directory); }
+    for i in 0usize..slots {
+        let start = i*4096;
+        let stop = if start+4096 < limit { start+4096 } else { limit };
+        let at = 116+32*i;
+        if start > stop || stop > data.len() || at+32 > end { return Err(Failure::Directory); }
+        let hash = match digest(&data[start..stop]) {
+            Some(bytes) => bytes,
+            None => { return Err(Failure::Directory); },
+        };
+        if !equal(&hash,&blob[at..at+32]) { return Err(Failure::Slot(i)); }
+    }
+    Ok(hex(&blob[20..end]))
+}

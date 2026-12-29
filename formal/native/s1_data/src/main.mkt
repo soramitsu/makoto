@@ -1,0 +1,194 @@
+mod lockfile;
+mod storage;
+mod archive;
+mod product;
+mod compiler;
+mod release;
+mod cert;
+mod changes;
+mod transcript;
+mod cert_report;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+fn run() -> Option<Vec<u8>> uses env,alloc,fs {
+    let action = path_argument(1)?;
+    if equal(&action,b"prove") || equal(&action,b"ofuda") {
+        let root = path_argument(2)?;
+        let name = path_argument(3)?;
+        let job = path_argument(4)?;
+        return archive::prepare(&root,&name,&job,equal(&action,b"ofuda"));
+    }
+    if equal(&action,b"check") {
+        let job = path_argument(2)?;
+        return archive::checked(&job);
+    }
+    if equal(&action,b"observation") {
+        let expected = read_argument(2,16777216)?;
+        let actual = read_argument(3,16777216)?;
+        return archive::observation(&expected,&actual);
+    }
+    if equal(&action,b"emitted") {
+        let raw = read_argument(2,67108864)?;
+        if raw.len() > 0 && raw[raw.len()-1] == 10 {
+            return std::bytes::copy(&raw[0..raw.len()-1]);
+        }
+        return Some(raw);
+    }
+    if equal(&action,b"snapshot") {
+        let folder = path_argument(2)?;
+        return std::file_manifest::tree(&folder,65536,48,268435456);
+    }
+    if equal(&action,b"modules") {
+        let tree = path_argument(2)?;
+        let list = read_argument(3,8388608)?;
+        return storage::modules(&tree,&list);
+    }
+    if equal(&action,b"matched") {
+        let job = path_argument(2)?;
+        let templates = path_argument(3)?;
+        return product::matched(&job,&templates);
+    }
+    if equal(&action,b"request") {
+        let job = path_argument(2)?;
+        let templates = path_argument(3)?;
+        let stage = path_argument(4)?;
+        return product::request(&job,&templates,&stage);
+    }
+    if equal(&action,b"schedule") {
+        let job = path_argument(2)?;
+        let raw = read_argument(3,524288)?;
+        let plan = std::json_object::checked(&raw)?;
+        let stage = path_argument(4)?;
+        return product::schedule(&job,&plan,&stage);
+    }
+    if equal(&action,b"report") {
+        let job = path_argument(2)?;
+        return product::report(&job);
+    }
+    if equal(&action,b"package") || equal(&action,b"negative") {
+        let templates = path_argument(2)?;
+        let name = path_argument(3)?;
+        let root = path_argument(4)?;
+        return compiler::package(&templates,&name,&root,equal(&action,b"negative"));
+    }
+    if equal(&action,b"cert-report") || equal(&action,b"validate") {
+        let folder = path_argument(2)?;
+        let config = read_argument(3,524288)?;
+        let plan = std::json_object::checked(&config)?;
+        if equal(&action,b"cert-report") { return cert_report::body(&folder,&plan); }
+        let raw = read_argument(4,67108864)?;
+        return cert_report::validate(&folder,&plan,&raw);
+    }
+    if equal(&action,b"pinned") {
+        let config = read_argument(2,524288)?;
+        let plan = std::json_object::checked(&config)?;
+        let raw = read_argument(3,67108864)?;
+        return cert_report::pinned(&plan,&raw);
+    }
+    if equal(&action,b"controls") || equal(&action,b"answers") {
+        let raw = read_argument(2,524288)?;
+        let controls = std::json_object::checked(&raw)?;
+        return changes::schedule(&controls,equal(&action,b"answers"));
+    }
+    if equal(&action,b"differences") {
+        let want = read_argument(2,16777216)?;
+        let log = read_argument(3,16777216)?;
+        return changes::differences(&want,&log);
+    }
+    if equal(&action,b"alter") {
+        let label = path_argument(2)?;
+        let raw = read_argument(3,67108864)?;
+        return changes::alter(&raw,&label);
+    }
+    if equal(&action,b"flip") {
+        let label = path_argument(2)?;
+        let raw = read_argument(3,67108864)?;
+        let config = read_argument(4,524288)?;
+        let plan = std::json_object::checked(&config)?;
+        return changes::flip(&raw,&plan,&label);
+    }
+    if equal(&action,b"path") {
+        let raw = read_argument(2,524288)?;
+        let plan = std::json_object::checked(&raw)?;
+        let affected = read_argument(3,524288)?;
+        let required = read_argument(4,524288)?;
+        return changes::path(&plan,&affected,&required);
+    }
+    if equal(&action,b"roots") {
+        let raw = read_argument(2,524288)?;
+        let plan = std::json_object::checked(&raw)?;
+        return cert::roots(&plan);
+    }
+    if equal(&action,b"targets") || equal(&action,b"inputs") {
+        let folder = path_argument(2)?;
+        let raw = read_argument(3,524288)?;
+        let plan = std::json_object::checked(&raw)?;
+        if equal(&action,b"inputs") { return cert::inputs(&folder,&plan); }
+        return cert::targets(&folder,&plan);
+    }
+    if equal(&action,b"coverage") {
+        let job = path_argument(2)?;
+        return product::coverage(&job);
+    }
+    if equal(&action,b"transcript") {
+        let name = path_argument(2)?;
+        let traces = read_argument(3,67108864)?;
+        let rows = std::json_object::checked(&traces)?;
+        return release::transcript(&name,&rows);
+    }
+    if equal(&action,b"left-open") {
+        let expected = path_argument(2)?;
+        let log = read_argument(3,16777216)?;
+        return release::left_open(&expected,&log);
+    }
+    if equal(&action,b"versioned") {
+        let root = path_argument(2)?;
+        let files = read_argument(3,16777216)?;
+        let version = read_argument(4,131072)?;
+        return compiler::versioned(&root,&files,&version);
+    }
+    if equal(&action,b"released") {
+        let dir = path_argument(2)?;
+        let folder = path_argument(3)?;
+        return compiler::released(&dir,&folder);
+    }
+    if equal(&action,b"inventory") {
+        let root = path_argument(2)?;
+        let files = read_argument(3,16777216)?;
+        let candidate = read_argument(4,16777216)?;
+        return compiler::inventory(&root,&files,&candidate);
+    }
+    if equal(&action,b"select") {
+        let manifest = read_argument(2,16777216)?;
+        let paths = read_argument(3,16777216)?;
+        return compiler::select(&manifest,&paths);
+    }
+    if equal(&action,b"jobs") {
+        let cache = path_argument(2)?;
+        let folder = path_argument(3)?;
+        return compiler::jobs(&cache,&folder);
+    }
+    if equal(&action,b"trace") {
+        let raw = read_argument(2,67108864)?;
+        let job = path_argument(3)?;
+        return compiler::trace(&raw,&job);
+    }
+    if equal(&action,b"ordered-lock") {
+        let bytes = read_argument(2,8388608)?;
+        return lockfile::ordered(&bytes);
+    }
+    if equal(&action,b"lock") {
+        let bytes = read_argument(2,8388608)?;
+        return lockfile::manifest(&bytes);
+    }
+    None
+}
+
+fn main() -> u8 uses env,alloc,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"Invalid S1 data archive, proof inventory or replay\n"); 1 },
+    }
+}

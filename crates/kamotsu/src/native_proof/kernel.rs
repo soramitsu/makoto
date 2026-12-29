@@ -7,9 +7,9 @@ use std::sync::OnceLock;
 
 pub(super) const SOURCE: &[u8] = include_bytes!("kernel.mkt");
 const MAX_CELLS: usize = 65_536;
-// Requalify changes with formal/lean/audit/NativeProof/core_witness.py.
+// Requalify changes with formal/lean/audit/NativeProof/core_witness.sh.
 const AUDITED_CORE_DIGEST: &str =
-    "35206dc8d79181cc94530134a50e351600455515041b3d8b0393482498aff0c8";
+    "db6860d9d492a2278cf94b849b62ee0dbff425b088c700edca29baa2206c5001";
 
 struct Kernel {
     interpreter: Interpreter<'static>,

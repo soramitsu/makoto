@@ -1,0 +1,194 @@
+// The control outcomes below are independent of the symbolic evaluation.
+// Lean executes the altered word at the original site to check each one.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::little_endian::load32;
+
+struct Controls { source: Writer, faults: Writer, semantic: Writer, seen: bool, changes: bool }
+
+fn edit(c: &mut Controls, raw: &[u8], name: &[u8], pc: usize, word: u32,
+        args: &[u8], before: &[u8], after: &[u8]) -> Option<()> uses alloc,io {
+    if pc >= raw.len()/4 { return None; }
+    let offset = 4*pc;
+    if offset > raw.len() || raw.len()-offset < 4 { return None; }
+    if load32(&raw,offset) == word {
+        eprint_bytes(b"unchanged iteration control\n");
+        return None;
+    }
+    let semantic = before.len() != 0;
+    if c.seen { put(&mut c.source,b"\n\n"); }
+    put(&mut c.source,b"theorem ");
+    put(&mut c.source,&name);
+    put(&mut c.source,b" :\n    iterateWords ");
+    if semantic {
+        if std::bytes::equal(&before,&after) { return None; }
+        if c.changes { put(&mut c.semantic,b","); }
+        put(&mut c.semantic,b"\"");
+        put(&mut c.semantic,&name);
+        put(&mut c.semantic,b"\"");
+        c.changes = true;
+        put(&mut c.source,b"image ");
+        put(&mut c.source,&args);
+        put(&mut c.source,b" = some (");
+        put(&mut c.source,&before);
+        put(&mut c.source,b") ∧\n    iterateWords ");
+    } else {
+        if c.seen { put(&mut c.faults,b","); }
+        put(&mut c.faults,b"\"");
+        put(&mut c.faults,&name);
+        put(&mut c.faults,b"\"");
+    }
+    c.seen = true;
+    put(&mut c.source,b"(image.set ");
+    number(&mut c.source,pc as u64);
+    put(&mut c.source,b" 0x");
+    std::byte_writer::hexadecimal(&mut c.source,word as u64,0);
+    put(&mut c.source,b") ");
+    put(&mut c.source,&args);
+    if semantic {
+        put(&mut c.source,b" = some (");
+        put(&mut c.source,&after);
+        put(&mut c.source,b") := by\n  constructor <;> rfl");
+    } else { put(&mut c.source,b" = none := by rfl"); }
+    Some(())
+}
+
+fn room(c: &mut Controls, raw: &[u8]) -> Option<()> uses alloc,io {
+    if raw.len() != 1160 { return None; }
+    edit(&mut c,&raw,b"unsetCarry",68,load32(&raw,348),
+         b"true one 0 zero maint",b"",b"")?;
+    edit(&mut c,&raw,b"uninitializedSpill",111,load32(&raw,444) ^ 0x400,
+         b"true one 0 zero pay",b"",b"")?;
+    edit(&mut c,&raw,b"wrongLoop",117,0x540001a1,
+         b"true two 0 zero pay",b"",b"")?;
+    edit(&mut c,&raw,b"badLinkSlot",280,load32(&raw,1120) ^ 0x8000,
+         b"false one 0 slow pay",b"",b"")?;
+    edit(&mut c,&raw,b"lostCarry",87,0xaa0d03ed,
+         b"true two 0 { zero with sl := top } maint",
+         b".more 1 { zero with m := 1, sh := 1, wl := 1 }",
+         b".more 1 { zero with m := 1, wl := 1 }")?;
+    edit(&mut c,&raw,b"assessmentRead",105,load32(&raw,420) ^ 0x20,
+         b"true one 0 zero { pay with af := 2 }",
+         b".ret ⟨zero, 0, 3⟩",
+         b".ret ⟨{ zero with p := 1, ql := 1, pl := 1 }, 1, 0⟩")?;
+    edit(&mut c,&raw,b"waiverPriority",219,0x52800061,
+         b"true one 0 zero { pay with w := top, s := 0 }",
+         b".ret ⟨zero, 0, 1⟩",
+         b".ret ⟨zero, 0, 3⟩")?;
+    edit(&mut c,&raw,b"acceptedOverflow",194,load32(&raw,776) ^ 0x1000000,
+         b"false one 0 full pay",
+         b".ret ⟨full, 0, 5⟩",
+         b".ret ⟨{ zero with p := 1, ql := 1 }, 1, 0⟩")?;
+    edit(&mut c,&raw,b"partialRollback",271,load32(&raw,1084) ^ 0x400,
+         b"false one 0 full pay",
+         b".ret ⟨full, 0, 5⟩",
+         b".ret ⟨{ full with ql := top }, 0, 5⟩")?;
+    edit(&mut c,&raw,b"swappedSpills",196,0xa9006bf1,
+         b"false two 0 slow { pay with s := 2, c := 2, af := 2 }",
+         b".more 1 { slow with p := 1, ql := 1, pl := 2 }",
+         b".more 1 { slow with p := 1, ql := 2, pl := 1 }")?;
+    Some(())
+}
+
+fn grouped(c: &mut Controls, raw: &[u8]) -> Option<()> uses alloc,io {
+    if raw.len() != 1120 { return None; }
+    edit(&mut c,&raw,b"fastRead",68,0x0,
+         b"true one 0 zero maint",b"",b"")?;
+    edit(&mut c,&raw,b"slowRead",120,0x0,
+         b"false one 0 zero maint",b"",b"")?;
+    edit(&mut c,&raw,b"fastSpill",91,0x0,
+         b"true one 0 zero maint",b"",b"")?;
+    edit(&mut c,&raw,b"slowSpill",140,0x0,
+         b"false one 0 zero maint",b"",b"")?;
+    edit(&mut c,&raw,b"restore",209,0x0,
+         b"false one 0 zero pay",b"",b"")?;
+    edit(&mut c,&raw,b"subtrahend",77,load32(&raw,308) ^ 0x10000,
+         b"true one 0 zero maint",
+         b".ret ⟨{ zero with m := 1, sl := 1, wl := 1 }, 1, 0⟩",
+         b".ret ⟨zero, 0, 1⟩")?;
+    edit(&mut c,&raw,b"ignoredBorrow",78,0x14000001,
+         b"true one 0 zero ⟨0,0,top,1,0,0,0,4⟩",
+         b".ret ⟨zero, 0, 1⟩",
+         b".ret ⟨{ zero with m := 1, cl := top, wl := 1 }, 1, 0⟩")?;
+    edit(&mut c,&raw,b"wrongWaiver",156,load32(&raw,624) ^ 0x10000,
+         b"false one 0 zero maint",
+         b".ret ⟨{ zero with m := 1, sl := 1, wl := 1 }, 1, 0⟩",
+         b".ret ⟨{ zero with m := 1, sl := 1 }, 1, 0⟩")?;
+    edit(&mut c,&raw,b"paymentOverflow",188,load32(&raw,752) ^ 0x1000000,
+         b"false one 0 full pay",
+         b".ret ⟨full, 0, 5⟩",
+         b".ret ⟨{ zero with p := 1, ql := 1 }, 1, 0⟩")?;
+    edit(&mut c,&raw,b"wOverflow",151,load32(&raw,604) ^ 0x1000000,
+         b"false one 0 { zero with wh := top, wl := top } maint",
+         b".ret ⟨{ zero with wh := top, wl := top }, 0, 5⟩",
+         b".ret ⟨{ zero with m := 1, sl := 1 }, 1, 0⟩")?;
+    edit(&mut c,&raw,b"sOverflow",152,load32(&raw,608) ^ 0x1000000,
+         b"false one 0 { zero with sh := top, sl := top } maint",
+         b".ret ⟨{ zero with sh := top, sl := top }, 0, 5⟩",
+         b".ret ⟨{ zero with m := 1, wl := 1 }, 1, 0⟩")?;
+    edit(&mut c,&raw,b"cOverflow",154,load32(&raw,616) ^ 0x1000000,
+         b"false one 0 { zero with ch := top, cl := top } { maint with c := 1, w := 0 }",
+         b".ret ⟨{ zero with ch := top, cl := top }, 0, 5⟩",
+         b".ret ⟨{ zero with m := 1, sl := 1 }, 1, 0⟩")?;
+    Some(())
+}
+
+fn count(c: &mut Controls, raw: &[u8]) -> Option<()> uses alloc,io {
+    if raw.len() != 1196 { return None; }
+    edit(&mut c,&raw,b"fastRead",66,0x0,
+         b"true one 0 zero maint",b"",b"")?;
+    edit(&mut c,&raw,b"fastKind",67,0x0,
+         b"true one 0 zero maint",b"",b"")?;
+    edit(&mut c,&raw,b"slowRead",120,0x0,
+         b"false one 0 zero maint",b"",b"")?;
+    edit(&mut c,&raw,b"slowFlags",125,0x0,
+         b"false one 0 zero maint",b"",b"")?;
+    edit(&mut c,&raw,b"spill",143,0x0,
+         b"false one 0 zero maint",b"",b"")?;
+    edit(&mut c,&raw,b"recover",283,0x0,
+         b"false one 0 zero pay",b"",b"")?;
+    edit(&mut c,&raw,b"write",284,0x0,
+         b"true one 0 zero maint",b"",b"")?;
+    edit(&mut c,&raw,b"frame",297,0x0,
+         b"false one 0 zero pay",b"",b"")?;
+    edit(&mut c,&raw,b"wrongDifference",97,load32(&raw,388) ^ 0x10000,
+         b"true one 0 zero maint",
+         b".ret ⟨{ zero with m := 1, sl := 1, wl := 1 }, 1, 0⟩",
+         b".ret ⟨zero, 0, 1⟩")?;
+    edit(&mut c,&raw,b"wrongCondition",97,0xfa5b91c0,
+         b"true one 0 zero maint",
+         b".ret ⟨{ zero with m := 1, sl := 1, wl := 1 }, 1, 0⟩",
+         b".ret ⟨zero, 0, 1⟩")?;
+    edit(&mut c,&raw,b"wrappedBorrow",97,0xfa5b91c0,
+         b"true one 0 zero ⟨0,0,top,1,0,0,0,4⟩",
+         b".ret ⟨zero, 0, 1⟩",
+         b".ret ⟨{ zero with m := 1, cl := top, wl := 1 }, 1, 0⟩")?;
+    edit(&mut c,&raw,b"maintenanceCount",99,load32(&raw,396) ^ 0x1000000,
+         b"true one 0 zero maint",
+         b".ret ⟨{ zero with m := 1, sl := 1, wl := 1 }, 1, 0⟩",
+         b".ret ⟨zero, 0, 2⟩")?;
+    edit(&mut c,&raw,b"waived",108,load32(&raw,432) ^ 0x20,
+         b"true one 0 zero maint",
+         b".ret ⟨{ zero with m := 1, sl := 1, wl := 1 }, 1, 0⟩",
+         b".ret ⟨{ zero with m := 1, sl := 1 }, 1, 0⟩")?;
+    edit(&mut c,&raw,b"paymentOverflow",191,load32(&raw,764) ^ 0x1000000,
+         b"false one 0 full pay",
+         b".ret ⟨full, 0, 5⟩",
+         b".ret ⟨{ zero with p := 1, ql := 1 }, 1, 0⟩")?;
+    Some(())
+}
+
+pub fn generate(raw: &[u8], family: u8) -> Option<Examples> {
+    let mut c = Controls { source:writer(), faults:writer(), semantic:writer(), seen:false, changes:false };
+    if family == 3 { room(&mut c,&raw)?; }
+    else if family == 4 { grouped(&mut c,&raw)?; }
+    else if family == 5 { count(&mut c,&raw)?; }
+    else { return None; }
+    let faults = std::byte_writer::take(&mut c.faults)?;
+    let changes = std::byte_writer::take(&mut c.semantic)?;
+    let source = std::byte_writer::take(&mut c.source)?;
+    let report = std::template::render_two(b"{\"faults\":[@0@],\"semantic\":[@1@]}",&faults,&changes)?;
+    Some(Examples { source:source, report:report })
+}

@@ -5,8 +5,9 @@ Run the standalone audit from the repository root with the
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.94.1 CARGO_INCREMENTAL=0 LEAN_NUM_THREADS=2
-python3 -B formal/lean/audit/S1/loan_regions.py --release --jobs 1 \
-  --kamotsu target/release/kamotsu
+export KAMOTSU="$PWD/target/release/kamotsu"
+bash formal/lean/audit/S1/nested_loans.sh --regions --release --jobs 1 \
+  --kamotsu "$KAMOTSU"
 ```
 
 The audit checks 36 modules in a fresh directory, including nine new
@@ -14,6 +15,14 @@ proof modules and two generated modules. It replays each with
 `leanchecker` and checks the transitive assumptions of 96 conclusions.
 Omitting `--kamotsu` skips native coverage, release, verification and
 locked rebuilds. It still runs the Rust observer and Lean proofs.
+
+The [Makoto observer](nested_loan/observer/src/main.mkt) makes all six
+source variants, checks the [reviewed inventory hashes](nested_loan/observer/regions.json),
+binds them to the observed Core bytes, selects the exact vector-slice
+profile and emits both Lean modules. Its host builds it with a Kamotsu
+from this checkout. Set `S1_LOAN_OBSERVER` to an absolute path to reuse
+a matching `s1_loans` executable. The compiler supplied to `--kamotsu`
+is copied and checked independently during release qualification.
 
 ## General result
 
@@ -129,12 +138,12 @@ After building the NativeProof modules, run these additional checks
 from the repository root.
 
 ```sh
-python3 -B formal/lean/audit/NativeProof/vector_slice.py --mutations
-python3 -B formal/lean/audit/NativeProof/vector_slice_receipt.py \
+bash formal/lean/audit/NativeProof/lowering.sh vector_slice --mutations
+bash formal/lean/audit/NativeProof/vector_slice_receipt.sh \
   --kamotsu target/release/kamotsu
 ```
 
-The [receipt check](../NativeProof/vector_slice_receipt.py) builds a
+The [receipt check](../NativeProof/vector_slice_receipt.sh) builds a
 fresh package or accepts `--package PATH` to recheck an existing vector
 release. It compares the selected raw premises and claim against the
 observed Ukehi terms, recomputes all 18 goal identities and checks the

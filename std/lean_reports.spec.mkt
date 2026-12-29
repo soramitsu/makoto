@@ -1,0 +1,44 @@
+use std::byte_fields::Span;
+
+/// Byte spans in one Lean axiom report. The first span names the
+/// declaration. Dependencies retain their printed order and duplicates.
+pub struct AxiomReport {
+    pub declaration: Span,
+    pub dependencies: Vec<Span>,
+}
+
+/// Parse a single line printed by Lean's #print axioms. Use the dotted
+/// ASCII names recognized by lean_tokens::identifier. Omit the line
+/// ending. Accept either the explicit no-axioms message or a nonempty
+/// list with comma-space separators. The caller decides which names
+/// and dependencies are permitted.
+pub fn axiom_line(line: &[u8]) -> Option<AxiomReport> uses alloc
+    ensures match result {
+        Some(row) => row.declaration.start == 1 &&
+            row.declaration.start < row.declaration.end &&
+            row.declaration.end < row.declaration.next && row.declaration.next <= line.len(),
+        None => true,
+    };
+
+example axiom_line(b"'M.x' does not depend on any axioms") == Some(AxiomReport {
+    declaration: Span { start:1, end:4, next:6 }, dependencies:[],
+});
+example axiom_line(b"'x' depends on axioms: [a, B.c]") == Some(AxiomReport {
+    declaration: Span { start:1, end:2, next:4 },
+    dependencies:[Span { start:24,end:25,next:27 },Span { start:27,end:30,next:31 }],
+});
+example axiom_line(b"'x'' depends on axioms: [a]") == Some(AxiomReport {
+    declaration: Span { start:1, end:3, next:5 },
+    dependencies:[Span { start:25,end:26,next:27 }],
+});
+example axiom_line(b"warning: missing") == None;
+example axiom_line(b"'' does not depend on any axioms") == None;
+example axiom_line(b"'A..b' depends on axioms: [x]") == None;
+example axiom_line(b"'a' depends on axioms: []") == None;
+example axiom_line(b"'a' depends on axioms: [x,y]") == None;
+example axiom_line(b"'a' depends on axioms: [x, ]") == None;
+example axiom_line(b"'a' depends on axioms: [x, y.]") == None;
+example axiom_line(b"'a' depends on axioms: [x]\n") == None;
+example axiom_line(b"") != Some(AxiomReport {
+    declaration: Span { start:1, end:2, next:4 }, dependencies:[],
+});

@@ -1,28 +1,30 @@
 # Interpreter checks for the embedded arithmetic kernel
 
-[frame_replay.py](frame_replay.py) rechecks five source extractors
-against the current interpreter. The projected word arithmetic,
-bit operations, slots, entry checks and final outcome still yield
-the existing generated Lean modules. No kernel digest or generated
-Lean source changed.
+[frame_replay.sh](frame_replay.sh) runs five Makoto source readers, builds
+the 43 Lean modules reachable from `RuntimeRefinement` and checks each
+module again with `leanchecker`. The [Makoto replay package](frame_replay/src)
+collects the reviewed sources, orders their imports and validates both
+fresh and archived evidence. The source projections leave the generated
+Lean definitions and audited kernel digest unchanged.
 
-## What changed in the checks
+## Interpreter checks
 
-* [runtime_rvalues](../NativeProof/runtime_rvalues.py) follows the
+* [runtime_rvalues](../NativeProof/runtime_rvalues.sh) follows the
   lifetime-bearing slot type. Borrowed values are read through an
   immutable reference and are cloned before mutation.
-* [runtime_frames](../NativeProof/runtime_frames.py) checks that
+* [runtime_frames](../NativeProof/runtime_frames.sh) checks that
   taking a borrowed slot clears the old slot and clones its value,
   while a shared snapshot detaches on write. It checks the split
   between root lookup and projection, shared argument binding,
   writeback, the call path and the continuation stack.
-* [runtime_entry](../NativeProof/runtime_entry.py) checks the
+* [runtime_entry](../NativeProof/runtime_entry.sh) checks the
   complete validation work list and the shape and type-stripping
   functions. It checks how explicit depth limits reach the machine.
-* [runtime_refinement](../NativeProof/runtime_refinement.py) checks
+* [runtime_refinement](../NativeProof/runtime_refinement.sh) checks
   initial depth settings, explicit overrides and cache invalidation.
-  The [arithmetic extractor](../NativeProof/runtime_arithmetic.py)
-  is unchanged.
+* The [arithmetic reader](../NativeProof/runtime_arithmetic.sh) compares
+  symbolic word operations with the independent Rust harness. It checks
+  the optional comparison observer and its disabled initial state.
 
 A recursive child call can now reuse a frame for certain borrowed
 structs. The frame audit checks the eligibility guard, the initially
@@ -39,14 +41,14 @@ It does not verify the compact recursive implementation on trees.
 * All 43 modules imported by or including
   [RuntimeRefinement](../NativeProof/RuntimeRefinement.lean) compile
   with warnings as errors and pass `leanchecker`.
-* Frame checks reject 13 scheduling, projection and frame changes,
-  two slot-take changes and four fold changes. Five additional slot
-  changes and eleven entry controls are rejected. The arithmetic,
-  bounds, shift and tick controls still exercise the changed models.
-* The refinement extractor rejects 25 source changes. An extra
-  early rejection gives the same acceptance rule. Five changed
-  outcome conversions build their source module and then fail
-  the downstream `RuntimeRefinement` proof at the expected stage.
+* The frame reader rejects 17 frame changes and four fold changes.
+  The slot reader refuses nine slot changes and a changed carrier.
+  Entry checks reject 19 changes. Bounds, shifts and the step gate
+  also produce deliberately different models.
+* The current refinement reader refuses 31 source changes. An extra
+  early rejection gives the same acceptance rule. Each of five changed
+  outcome conversions builds its source module and then fails in
+  the downstream `RuntimeRefinement` proof.
 
 The theorem still assumes `RuntimeRefinement.Refines` about actual
 Rust calls. Source matching, the fragment argument above and
@@ -55,30 +57,38 @@ establish the assumption or a general interpreter simulation.
 
 ## Reproduction
 
-From the repository root, compare the current sources and the
-per-module proof records, extractor logs and mutation transcript
-without launching Rust or Lean.
-
-```sh
-python3.12 -OBS formal/lean/audit/S1/frame_replay.py \
-  --archive target/services-02/qualification-semantics-20261222/frames
-```
-
-For independent regeneration, place Rust with the 2024 edition,
-Lean 4.30.0, `leanchecker` and Lake on the tool path. Use a new
-working directory. The driver copies every reviewed input, checks
-it again afterward and builds all dependencies locally. Each
-proof mutation uses a fresh temporary directory.
+For a fresh run use Kamotsu built from this checkout, Rust with the
+2024 edition, Lean 4.30.0 and `leanchecker`. Run from the repository
+root using a new working directory.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS formal/lean/audit/S1/frame_replay.py \
-  --work "$work/replay" --jobs 2
+bash formal/lean/audit/S1/frame_replay.sh --work "$work/replay" --jobs 2
+bash formal/lean/audit/S1/frame_replay.sh --archive "$work/replay"
 ```
 
-The archive consists of `report.json` and `logs/`. The report binds
-the source bytes, including all interpreter and Core Rust source,
-the host kernel entry and the 43 proof modules. It also binds
-the review scripts and proof records. The portable check hashes
-these files and validates the recorded statuses. A fresh run
-executes the extractors and proof checks.
+The driver snapshots the 168 reviewed source files and its launcher,
+then compares them again after execution. These include the Rust files
+in Core and the interpreter, the kernel entry point, the 43 proof modules,
+the reader packages and their fixtures. The report binds the five reader
+logs, proof records and mutation transcript. Each changed proof gets a
+fresh temporary directory. The current report SHA-256 is in
+[current.sha256](frame_replay/current.sha256).
+
+To verify the original published recording, use the same archive mode.
+
+```sh
+bash formal/lean/audit/S1/frame_replay.sh \
+  --archive target/services-02/qualification-semantics-20261222/frames
+```
+
+The original digest is
+`ec933f3323306b8f5da0094b3832aec4dbf6976c78e2a4ab39455b15cd44da99`.
+It identifies 80 historical inputs, the normalized driver and four
+helper definitions, 25 extraction refusals and five changed proofs.
+The historical path reads source bytes from local Git revision
+`75826d8bebaf4d58fb26e4975809433e58be82864cdcf63fac33b1cf3953cb5f`.
+No archived program runs. Both archive paths check the recorded
+hashes, statuses and mutation counts without running Rust or Lean.
+Set `FRAME_REPLAY` to a previously checked executable to skip the
+local Makoto build as well.

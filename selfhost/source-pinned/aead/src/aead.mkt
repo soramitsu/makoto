@@ -1,0 +1,86 @@
+fn bounded_sum(used: usize, extra: usize, capacity: usize) -> Option<usize>
+    ensures match result {
+        Some(n) => n == used + extra && n <= capacity,
+        None => used + extra > capacity,
+    }
+{
+    if used > capacity || extra > capacity - used {
+        return None;
+    }
+    Some(used + extra)
+}
+
+pub fn postfix_len(geometry: &Geometry, message_len: usize, capacity: usize) -> Option<usize> {
+    bounded_sum(message_len, geometry.tag_bytes, capacity)
+}
+
+pub fn record_len(geometry: &Geometry, message_len: usize, capacity: usize) -> Option<usize> {
+    let sealed = match postfix_len(&geometry, message_len, capacity) {
+        Some(n) => n,
+        None => {
+            return None;
+        }
+    };
+    bounded_sum(sealed, geometry.nonce_bytes, capacity)
+}
+
+pub fn tag_offset(geometry: &Geometry, sealed_len: usize) -> Option<usize> {
+    if sealed_len < geometry.tag_bytes { None } else { Some(sealed_len - geometry.tag_bytes) }
+}
+
+pub fn extend_from_slice(storage: &mut [u8], used: usize, suffix: &[u8]) -> Option<usize> {
+    if used > storage.len() || suffix.len() > storage.len() - used {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < suffix.len()
+        invariant i <= suffix.len() && used + suffix.len() <= storage.len()
+        decreases suffix.len() - i
+    {
+        storage[used + i] = suffix[i];
+        i += 1;
+    }
+    Some(used + suffix.len())
+}
+
+pub fn truncate(used: usize, length: usize) -> usize {
+    if length < used { length } else { used }
+}
+
+#[test]
+fn tag_and_nonce_extents_include_empty_and_exact_fit() {
+    let g = Geometry { nonce_bytes: 12, tag_bytes: 16 };
+    let actual1 = postfix_len(&g, 0, 16);
+    assert actual1 == Some(16usize);
+    let actual2 = record_len(&g, 7, 35);
+    assert actual2 == Some(35usize);
+    let actual3 = record_len(&g, 7, 34);
+    assert actual3 == None;
+    let actual4 = tag_offset(&g, 15);
+    assert actual4 == None;
+    let actual5 = tag_offset(&g, 16);
+    assert actual5 == Some(0usize);
+    let max = u64::MAX as usize;
+    let actual6 = postfix_len(&g, max, max);
+    assert actual6 == None;
+    let actual7 = record_len(&g, max - 16, max);
+    assert actual7 == None;
+}
+
+#[test]
+fn bounded_buffer_preserves_prefix_and_unused_bytes() {
+    let mut buf = [11u8, 22, 33, 44];
+    let extra = [51u8, 61];
+    let n = extend_from_slice(&mut buf, 1, &extra);
+    assert n == Some(3usize);
+    let before = buf;
+    let failed = extend_from_slice(&mut buf, 3, &extra);
+    assert failed == None && buf == before;
+    let empty = [0u8; 0];
+    let exact = extend_from_slice(&mut buf, 4, &empty);
+    let invalid = extend_from_slice(&mut buf, 5, &empty);
+    assert exact == Some(4usize) && invalid == None;
+    let unchanged = truncate(3, 4);
+    let shortened = truncate(3, 1);
+    assert unchanged == 3 && shortened == 1;
+}

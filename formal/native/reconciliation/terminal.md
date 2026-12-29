@@ -13,7 +13,7 @@ about concurrency or the barrier events of a different interpretation.
 [TerminalStep](TerminalStep.lean) installs these 30 bodies in both
 machines. The reader first checks the body shape, ordered use of
 guards, local assignments, throw sites, return labels and the terminal
-call reduction. [The composition driver](terminal_calls.py) checks
+call reduction. [The terminal reader](terminal_group/src/calls.mkt) checks
 every position that consumes a condition parameter, the definition
 of `EndOfInstruction`, the three feature getter names, and the four
 exception tags. The latter helper throws `Error_ExceptionTaken`.
@@ -33,7 +33,7 @@ process state.
 
 ## Real boot trials
 
-[The trial driver](terminal_boot.py) fixes the required opcode bits of
+[The trial generator](terminal_group/src/decode.mkt) fixes the required opcode bits of
 each of the 30 rows and clears all unconstrained bits. It generates
 an example for each row. Several examples are selected by earlier
 rows. The operator writes only RAM. For 27 A32 or Thumb cases, a
@@ -74,7 +74,7 @@ wrapper with `SEE = -1`, stored condition 14, a nonhalted processor and
 the concrete instruction word. It records each ordered argument list
 and committed `SEE`. It stops at the last handler entry or the pending
 constrained outcome. In 18 cases an earlier T32 branch, T16 IT or A32
-immediate MSR decoder raises `Error_See` first. [The reader](terminal_retry.py)
+immediate MSR decoder raises `Error_See` first. [The reader](terminal_group/src/regions.mkt)
 checks the source and C prefixes through the jump and exception return,
 including the condition tests, assignments, error payload and location.
 The condition table admits code 14 at every flag setting. The actual
@@ -82,6 +82,36 @@ one-retry wrapper uses the changed `SEE`. The 89-module replay checks
 30 concrete paths. It leaves the effects of the final instruction
 to the corresponding body proof. It does not derive the boot state,
 model terminal process exits or prove C string ownership in a catch.
+
+## Native reader qualification
+
+The [Makoto package](terminal_group/) constructs the three Lean modules,
+the C entry driver and the trial plan. It checks the generated C bodies,
+the two predicate tables, the reset observations and the ordered theorem
+reports. The shared [launcher](terminal_boot.py) transports the parent
+archives, runs the independent Thumb interpreter and invokes the external
+compiler, emulator and kernel tools. Build Kamotsu and Makotoc from this
+checkout. The standalone fixture uses no Arm packet.
+
+```sh
+sh formal/native/reconciliation/terminal_group/test.sh
+```
+
+During the port, the complete masked selections and generated proof sources
+matched the earlier readers. Both accepted 45 positive comparisons and
+refused 276 edits. The 48 boot theorems, 30 retry theorems and six new
+composition declarations passed Lean and leanchecker using the controlled
+parents described in the [dispatch guide](dispatch.md). Both readers
+reproduced the published composition and retry report hashes.
+
+The archived fixed C input was unavailable locally. A separate comparison
+used the historical `d65d3d27…` emission with the two wrapper edits and
+three width edits adapted to its local names, two source location fixes
+and a null runtime coverage callback for Sail 0.19. Rebuilding and running
+both drivers gave the same 666,950 observation bytes across 435 processes.
+The resulting build report differs from the signed boot receipt. The
+archive commands below still require the original fixed C and object
+digests.
 
 ## Reproduction
 
@@ -96,12 +126,12 @@ the native run requires the same object bytes.
 a="$packet/arm64"
 c="$a/compiler"
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 65520; fi
-python3.12 -OBS "$d/terminal_calls.py" --packet "$prior" --arm "$a" \
+python3.12 -OBS "$d/terminal_boot.py" --calls --packet "$prior" --arm "$a" \
   --lean-bin "$leanbin" --jobs 3 --out "$work/terminal"
 python3.12 -OBS "$d/terminal_boot.py" --packet "$prior" --arm "$a" \
   --object "$work/variant-fixed/native/armv9.o" --gmp "$gmp" \
   --lean-bin "$leanbin" --jobs 3 --out "$work/terminal-boot"
-python3.12 -OBS "$d/terminal_retry.py" --packet "$prior" --arm "$a" \
+python3.12 -OBS "$d/terminal_boot.py" --retry --packet "$prior" --arm "$a" \
   --lean-bin "$leanbin" --jobs 3 --out "$work/retry"
 cmp "$work/terminal-boot/observed.json" "$c/terminal-boot/observed.json"
 cmp "$work/terminal/report.json" "$c/terminal/report.json"

@@ -1,0 +1,766 @@
+use std::little_endian::store32;
+use std::hex::append_u64;
+use std::json_string::encode;
+use std::little_endian::load32;
+use std::json::field;
+use std::json::is_value;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::item;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::bytes::find;
+
+struct Buffer {
+    data: Vec<u8>,
+    ok: bool,
+}
+
+fn buffer() -> Buffer
+    uses alloc
+{
+    Buffer { data: vec_new(), ok: true }
+}
+
+fn put(out: &mut Buffer, text: &[u8])
+    uses alloc
+{
+    let done = append(&mut out.data, &text);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn number(out: &mut Buffer, n: u64)
+    uses alloc
+{
+    let done = append_decimal(&mut out.data, n);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn num(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    parse_u64(&d[p..q])
+}
+
+fn field_num(d: &[u8], row: usize, index: usize) -> Option<u64> {
+    num(&d, item(&d, row, index))
+}
+fn text(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    decode(&d[p..q])
+}
+fn value(out: &mut Buffer, d: &[u8], p: usize) -> Option<bool>
+    uses alloc
+{
+    let q = end(&d, p);
+    if q <= p || q > d.len() {
+        return None;
+    }
+    put(&mut out, &d[p..q]);
+    Some(true)
+}
+fn ident(d: &[u8], row: usize, name: &[u8]) -> Option<u64> {
+    num(&d, field(&d, row, &name))
+}
+fn kind(c: &[u8], i: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    text(&c, field(&c, i, b"site"))
+}
+fn case_at(c: &[u8], d: &[u8], ix: usize) -> Option<usize>
+    uses alloc
+{
+    let group = text(&d, field(&d, 0, b"group"))?;
+    let row = item(&c, field(&c, 0, &group), ix);
+    if row >= c.len() || c[row] != 123 {
+        return None;
+    }
+    Some(row)
+}
+fn mapped(d: &[u8], t: usize, pc: u64) -> Option<usize> {
+    let base = field_num(&d, t, 1)?;
+    let offset = field_num(&d, t, 0)?;
+    let size = field_num(&d, t, 2)?;
+    if offset > 67108864
+        || size > 67108864
+        || pc < base
+        || pc - base > size
+        || size - (pc - base) < 4
+        || pc % 4 != 0 {
+        return None;
+    }
+    Some((offset + (pc - base)) as usize)
+}
+fn file_at(d: &[u8], pc: u64) -> Option<usize> {
+    mapped(&d, field(&d, 0, b"text"), pc)
+}
+fn instruction(data: &[u8], at: usize) -> Option<u64> {
+    if at > data.len() || data.len() - at < 4 {
+        return None;
+    }
+    Some(load32(&data, at) as u64)
+}
+fn search_word(data: &[u8], start: usize, size: usize, w: u64, unique: bool) -> Option<usize> {
+    if start > data.len() || size > data.len() - start || size % 4 != 0 || size > 67108864 {
+        return None;
+    }
+    let mut found = usize::MAX;
+    for i in 0usize..size / 4 {
+        if i >= 16777216 || start > 67108864 {
+            return None;
+        }
+        if instruction(&data, start + i * 4)? == w {
+            if !unique {
+                return Some(i * 4);
+            }
+            if found != usize::MAX {
+                return None;
+            }
+            found = i * 4;
+        }
+    }
+    if found == usize::MAX {
+        return None;
+    }
+    Some(found)
+}
+fn match_token(c: &[u8], i: usize, d: &[u8], j: usize) -> bool {
+    let e = end(&c, i);
+    i < e && e <= c.len() && is_value(&d, j, &c[i..e])
+}
+// Handoffs and CRC transfers come from independent scans. Select the
+// first matching static edge, as opposed to a similarly named symbol.
+fn handoff(c: &[u8], k: usize, d: &[u8]) -> Option<u64> {
+    let sites = field(&d, 0, b"sites");
+    for i in 0usize..d.len() {
+        let row = item(&d, sites, i);
+        if row >= d.len() {
+            return None;
+        }
+        if match_token(&c, field(&c, k, b"caller"), &d, item(&d, row, 0))
+            && match_token(&c, field(&c, k, b"callee"), &d, item(&d, row, 1)) {
+            return field_num(&d, row, 2);
+        }
+    }
+    None
+}
+fn locate(
+    c: &[u8],
+    k: usize,
+    d: &[u8],
+    data: &[u8],
+    caller: &[u8],
+    base: u64,
+    size: u64,
+) -> Option<u64>
+    uses alloc
+{
+    let site = kind(&c, k)?;
+    if base > 0xffffffff || size > 67108864 {
+        return None;
+    }
+    if equal(&site, b"unique") || equal(&site, b"first") {
+        let w = ident(&c, k, b"before")?;
+        let offset = search_word(
+            &data,
+            file_at(&d, base)?,
+            size as usize,
+            w,
+            equal(&site, b"unique"),
+        )?;
+        if offset > 67108864 {
+            return None;
+        }
+        return Some(base + offset as u64);
+    }
+    if equal(&site, b"offset") {
+        let offset = ident(&c, k, b"offset")?;
+        if offset >= size {
+            return None;
+        }
+        return Some(base + offset);
+    }
+    let mut pc = 0u64;
+    if equal(&site, b"handoff") {
+        pc = handoff(&c, k, &d)?;
+    } else if equal(&site, b"transfer") {
+        let t = field(&d, field(&d, 0, b"transfers"), &caller);
+        pc = field_num(&d, item(&d, t, 0), 0)?;
+    } else {
+        return None;
+    }
+    let back = ident(&c, k, b"back")?;
+    if pc < back {
+        return None;
+    }
+    Some(pc - back)
+}
+fn replace_word(c: &[u8], k: usize, d: &[u8], caller: &[u8], pc: u64, w: u64) -> Option<u64>
+    uses alloc, io
+{
+    let mask = field(&c, k, b"mask");
+    if mask < c.len() {
+        return Some(w ^ num(&c, mask)?);
+    }
+    let before = field(&c, k, b"before");
+    if is_value(&c, before, b"null") {
+        let t = field(&d, field(&d, 0, b"transfers"), &caller);
+        if field_num(&d, item(&d, t, 0), 1)? != w {
+            eprint_bytes(b"wrong mutation site\n");
+            return None;
+        }
+        return Some(w ^ 1);
+    }
+    if num(&c, before)? != w {
+        let group = text(&d, field(&d, 0, b"group"))?;
+        if equal(&group, b"forward") {
+            eprint_bytes(b"wrong negative control word\n");
+        } else if equal(&group, b"memory") {
+            let mut msg = buffer();
+            put(&mut msg, b"negative control changed at 0x");
+            let ok = append_u64(&mut msg.data, pc);
+            if ok && msg.ok {
+                eprint_bytes(&msg.data);
+            }
+        } else {
+            eprint_bytes(b"wrong mutation site\n");
+        }
+        return None;
+    }
+    let token = field(&c, k, b"after");
+    if token < c.len() && c[token] == 34 {
+        let name = text(&c, token)?;
+        let target = ident(&d, field(&d, 0, b"imports"), &name)?;
+        if target > 0xffffffff || pc > 0xffffffff || target % 4 != 0 || pc % 4 != 0 {
+            return None;
+        }
+        let imm = ((4294967296 + target - pc) / 4) % 67108864;
+        return Some(0x94000000 + imm);
+    }
+    num(&c, token)
+}
+// The first pair was handled by the ordinary single-word edit. Each
+// following pair contains one more odd entry in the little-endian table.
+fn change_odd_entries(data: &mut [u8], offset: usize) -> Option<bool> {
+    if offset > 67108864 || offset > data.len() || data.len() - offset < 512 {
+        return None;
+    }
+    for j in 1usize..128 {
+        let pos = offset + j * 4 + 2;
+        if pos >= data.len() { return None; }
+        data[pos] = data[pos] ^ 1;
+    }
+    Some(true)
+}
+
+fn edit(out: &mut Buffer, c: &[u8], d: &[u8], data: &mut [u8]) -> Option<bool>
+    uses alloc, io
+{
+    let index = ident(&d, 0, b"index")?;
+    if index >= 25 {
+        return None;
+    }
+    let k = case_at(&c, &d, index as usize)?;
+    let caller = text(&c, field(&c, k, b"caller"))?;
+    let f = field(&d, field(&d, 0, b"entries"), &caller);
+    let base = field_num(&d, f, 1)?;
+    let size = field_num(&d, f, 2)?;
+    let pc = match locate(&c, k, &d, &data, &caller, base, size) {
+        Some(address) => address,
+        None => {
+            let group = text(&d, field(&d, 0, b"group"))?;
+            if equal(&group, b"scalar") && caller.len() > 9 {
+                eprint_bytes(b"ambiguous ");
+                eprint_bytes(&caller[9..caller.len()]);
+                eprint_bytes(b" mutation site\n");
+            } else {
+                eprint_bytes(b"missing or ambiguous mutation site\n");
+            }
+            return None;
+        },
+    };
+    if pc < base || pc - base > size || size - (pc - base) < 4 {
+        return None;
+    }
+    let table = equal(&caller, b"_mk_ccitt_table");
+    let offset = if table {
+        mapped(&d, field(&d, 0, b"table"), pc)?
+    } else {
+        file_at(&d, pc)?
+    };
+    let w = instruction(&data, offset)?;
+    let changed = replace_word(&c, k, &d, &caller, pc, w)?;
+    if changed > 0xffffffff || changed == w {
+        return None;
+    }
+    let ok = store32(&mut data, offset, changed as u32);
+    if !ok {
+        return None;
+    }
+    // Changing the image of one CRC basis vector changes all odd table
+    // entries. This preserves linearity and exercises the transition proof.
+    if table && pc == base {
+        if size != 512 || changed != (w ^ 65536) {
+            return None;
+        }
+        change_odd_entries(&mut data, offset)?;
+    }
+    put(&mut out, b"{\"pc\":");
+    number(&mut out, pc);
+    put(&mut out, b",\"before\":");
+    number(&mut out, w);
+    put(&mut out, b",\"after\":");
+    number(&mut out, changed);
+    put(&mut out, b",\"index\":");
+    number(&mut out, index);
+    put(&mut out, b",\"fid\":");
+    number(&mut out, field_num(&d, f, 0)?);
+    put(&mut out, b"}\n");
+    put(&mut out, &data);
+    Some(out.ok)
+}
+fn word_count(group: &[u8]) -> Option<usize> {
+    if equal(&group, b"length_read") { return Some(20); }
+    if equal(&group, b"length_write") { return Some(19); }
+    if equal(&group, b"text_object") { return Some(16); }
+    if equal(&group, b"text_object-release") { return Some(18); }
+    if equal(&group, b"utf8") || equal(&group, b"utf8-release") { return Some(25); }
+    if equal(&group, b"crc16") { return Some(21); }
+    if equal(&group, b"crc16-release") { return Some(20); }
+    None
+}
+
+fn word_report(out: &mut Buffer, c: &[u8], d: &[u8]) -> Option<bool>
+    uses alloc, io
+{
+    let group = text(&d, field(&d, 0, b"group"))?;
+    let count = word_count(&group)?;
+    let results = field(&d, 0, b"results");
+    if count > 25 || item(&d, results, count) != d.len()
+        || item(&c, field(&c, 0, &group), count) != c.len() { return None; }
+    for i in 0usize..count {
+        let k = case_at(&c, &d, i)?;
+        let r = item(&d, results, i);
+        if r >= d.len() || ident(&d, r, b"index")? != i as u64 { return None; }
+        let label = text(&c, field(&c, k, b"label"))?;
+        let error = field(&d, r, b"error");
+        if is_value(&d, error, b"null") {
+            eprint_bytes(b"accepted mutation: ");
+            eprint_bytes(&label);
+            return None;
+        }
+        let message = text(&d, error)?;
+        if i == count - 1 {
+            if equal(&group, b"length_write")
+                && find(&message, b"omega could not prove", 0) == message.len() {
+                eprint_bytes(b"missing universal arithmetic counterexample\n");
+                return None;
+            }
+            if (equal(&group, b"crc16") || equal(&group, b"crc16-release"))
+                && find(&message, b"reduction", 0) == message.len()
+                && find(&message, b"transition", 0) == message.len() {
+                eprint_bytes(b"missing CRC transition rejection\n");
+                return None;
+            }
+        }
+        put(&mut out, b"Rejected ");
+        put(&mut out, &label);
+        put(&mut out, b"\n");
+    }
+    Some(out.ok)
+}
+fn judge(out: &mut Buffer, c: &[u8], d: &[u8]) -> Option<bool>
+    uses alloc, io
+{
+    let group = text(&d, field(&d, 0, b"group"))?;
+    let container = equal(&group, b"container");
+    let memory = equal(&group, b"memory");
+    let checksum = equal(&group, b"checksum");
+    let forward = equal(&group, b"forward");
+    if !container && !memory && !checksum && !forward {
+        return None;
+    }
+    let count: usize = if container { 8 } else if memory { 6 } else if checksum { 7 } else { 5 };
+    let results = field(&d, 0, b"results");
+    if item(&d, results, count) != d.len() || item(&c, field(&c, 0, &group), count) != c.len() {
+        return None;
+    }
+    put(&mut out, b"[");
+    for i in 0usize..count {
+        let k = case_at(&c, &d, i)?;
+        let r = item(&d, results, i);
+        if r >= d.len() || ident(&d, r, b"index")? != i as u64 {
+            return None;
+        }
+        let error = field(&d, r, b"error");
+        if is_value(&d, error, b"null") {
+            eprint_bytes(b"accepted release mutation\n");
+            return None;
+        }
+        let actual = text(&d, error)?;
+        let reason = field(&c, k, b"reason");
+        let expected = text(&c, reason)?;
+        if !container && (actual.len() == 0 || find(&actual, &expected, 0) == actual.len()) {
+            eprint_bytes(b"unrelated negative control rejection: ");
+            eprint_bytes(&actual);
+            return None;
+        }
+        if i > 0 {
+            put(&mut out, b",");
+        }
+        if container {
+            value(&mut out, &c, reason)?;
+        } else {
+            put(&mut out, b"{\"caller\":");
+            let name = field(&c, k, b"caller");
+            if checksum {
+                let full = text(&c, name)?;
+                if full.len() < 7 || !equal(&full[0..7], b"frame::") {
+                    return None;
+                }
+                let short = encode(&full[7..full.len()])?;
+                put(&mut out, &short);
+            } else {
+                value(&mut out, &c, name)?;
+            }
+            if forward {
+                put(&mut out, b",\"callee\":");
+                value(&mut out, &c, field(&c, k, b"callee"))?;
+            }
+            put(&mut out, b",\"pc\":");
+            number(&mut out, ident(&d, r, b"pc")?);
+            if memory {
+                put(&mut out, b",\"original\":");
+                number(&mut out, ident(&d, r, b"before")?);
+                put(&mut out, b",\"mutated\":");
+                number(&mut out, ident(&d, r, b"after")?);
+                put(&mut out, b",\"rejection\":");
+            } else {
+                put(&mut out, b",\"reason\":");
+            }
+            value(&mut out, &c, reason)?;
+            put(&mut out, b"}");
+        }
+    }
+    put(&mut out, b"]");
+    Some(out.ok)
+}
+// Reconstruct each occurrence of the CRC span dispatch from its actual
+// branch immediate. Lean evaluates decode on both the source and each edit.
+fn target(code: &[u8], pc: usize) -> Option<usize> {
+    if pc > 4 {
+        return None;
+    }
+    let w = instruction(&code, pc * 4)?;
+    let raw = ((w >> 5) & 0x7ffff) as usize;
+    if raw < 262144 {
+        return Some(pc + raw);
+    }
+    if raw >= 524288 || pc < 524288 - raw {
+        return None;
+    }
+    Some(pc - (524288 - raw))
+}
+fn crc_edit(
+    out: &mut Buffer,
+    code: &[u8],
+    addresses: &[u8],
+    label: &[u8],
+    i: usize,
+    mask: u64,
+) -> Option<bool>
+    uses alloc
+{
+    if i >= code.len() / 4 {
+        return None;
+    }
+    put(&mut out, b"theorem ");
+    put(&mut out, &label);
+    put(&mut out, b" : decode (code.set! ");
+    number(&mut out, i as u64);
+    put(&mut out, b" ");
+    number(&mut out, instruction(&code, 4 * i)? ^ mask);
+    put(&mut out, b") ");
+    number(&mut out, field_num(&addresses, 0, 0)?);
+    put(&mut out, b" \xe2\x89\xa0 some ");
+    number(&mut out, field_num(&addresses, 0, 1)?);
+    put(&mut out, b" := by decide +kernel\n");
+    Some(true)
+}
+fn crc(out: &mut Buffer, code: &[u8], d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    if code.len() % 4 != 0 || code.len() < 20 {
+        return None;
+    }
+    let empty = target(&code, 1)?;
+    let full = target(&code, 4)?;
+    if full >= code.len() / 4 {
+        return None;
+    }
+    put(&mut out, b"import CrcSpan\nopen Norito.Native.ReleaseCrc\ndef code := #[");
+    for i in 0usize..code.len() / 4 {
+        if i > 0 {
+            put(&mut out, b",");
+        }
+        number(&mut out, instruction(&code, 4 * i)?);
+    }
+    put(&mut out, b"]\ntheorem positive : decode code ");
+    number(&mut out, field_num(&d, 0, 0)?);
+    put(&mut out, b" = some ");
+    number(&mut out, field_num(&d, 0, 1)?);
+    put(&mut out, b" := by decide +kernel\n");
+    crc_edit(&mut out, &code, &d, b"spanLength", 0, 32)?;
+    crc_edit(&mut out, &code, &d, b"emptyCondition", 1, 1)?;
+    crc_edit(&mut out, &code, &d, b"boundsCondition", 4, 1)?;
+    crc_edit(&mut out, &code, &d, b"emptyReturn", empty, 32)?;
+    crc_edit(&mut out, &code, &d, b"inputPointer", full, 32)?;
+    crc_edit(&mut out, &code, &d, b"helperLength", full + 2, 65536)?;
+    crc_edit(&mut out, &code, &d, b"helperTarget", full + 3, 1)?;
+    Some(true)
+}
+fn string(out: &mut Buffer, d: &[u8], i: usize) -> Option<bool>
+    uses alloc
+{
+    let s = text(&d, i)?;
+    put(&mut out, &s);
+    Some(true)
+}
+fn frame_call(out: &mut Buffer, c: &[u8], k: usize, label: &[u8], projection: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let caller = text(&c, field(&c, k, b"caller"))?;
+    let args = field(&c, k, b"arguments");
+    if caller.len() <= 7 || !equal(&caller[0..7], b"frame::") {
+        return None;
+    }
+    put(&mut out, b"(");
+    put(&mut out, &label);
+    put(&mut out, b"_");
+    put(&mut out, &caller[7..caller.len()]);
+    put(&mut out, b" ");
+    number(&mut out, field_num(&c, args, 0)?);
+    put(&mut out, b" ");
+    number(&mut out, field_num(&c, args, 1)?);
+    put(&mut out, b").");
+    put(&mut out, &projection);
+    Some(true)
+}
+fn frame(out: &mut Buffer, c: &[u8], d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let pairs = field(&d, 0, b"pairs");
+    if item(&d, pairs, 2) != d.len() {
+        return None;
+    }
+    put(&mut out, b"import Lean\nnamespace Norito.Release.FramePrimitives.Mutations\n");
+    for i in 0usize..2 {
+        let k = case_at(&c, &d, i)?;
+        let caller = text(&c, field(&c, k, b"caller"))?;
+        let pair = item(&d, pairs, i);
+        for j in 0usize..2 {
+            string(&mut out, &d, item(&d, pair, j))?;
+            put(&mut out, b"\n");
+        }
+        if caller.len() <= 7 {
+            return None;
+        }
+        put(&mut out, b"theorem mutation_");
+        put(&mut out, &caller[7..caller.len()]);
+        put(&mut out, b" : ");
+        frame_call(&mut out, &c, k, b"original", b"1")?;
+        put(&mut out, b" = true \xe2\x88\xa7 ");
+        frame_call(&mut out, &c, k, b"changed", b"1")?;
+        put(&mut out, b" = true \xe2\x88\xa7 ");
+        frame_call(&mut out, &c, k, b"original", b"2")?;
+        put(&mut out, b" \xe2\x89\xa0 ");
+        frame_call(&mut out, &c, k, b"changed", b"2")?;
+        let expected = field(&c, k, b"expected");
+        if !is_value(&c, expected, b"null") {
+            put(&mut out, b" \xe2\x88\xa7 ");
+            frame_call(&mut out, &c, k, b"original", b"2")?;
+            put(&mut out, b" = ");
+            number(&mut out, num(&c, expected)?);
+        }
+        put(&mut out, b" := by decide +kernel\n");
+    }
+    put(&mut out, b"end Norito.Release.FramePrimitives.Mutations\n");
+    Some(true)
+}
+fn scalar_side(
+    out: &mut Buffer,
+    c: &[u8],
+    k: usize,
+    d: &[u8],
+    row: usize,
+    label: &[u8],
+    expected: &[u8],
+) -> Option<bool>
+    uses alloc
+{
+    put(&mut out, b"def ");
+    put(&mut out, &label);
+    put(&mut out, b" ");
+    string(&mut out, &d, field(&d, row, b"binders"))?;
+    put(&mut out, b" : Bool :=\n");
+    let lines = field(&d, row, b"lines");
+    if lines >= d.len() || d[lines] != 91 {
+        return None;
+    }
+    let mut at = lines + 1;
+    for j in lines + 1..d.len() {
+        if j == at {
+            if d[j] == 93 {
+                break;
+            }
+            put(&mut out, b"  let ");
+            string(&mut out, &d, item(&d, j, 0))?;
+            put(&mut out, b" := ");
+            string(&mut out, &d, item(&d, j, 1))?;
+            put(&mut out, b"\n");
+            let stop = end(&d, j);
+            if stop <= j || stop >= d.len() {
+                return None;
+            }
+            if d[stop] == 93 {
+                break;
+            }
+            if d[stop] != 44 {
+                return None;
+            }
+            at = stop + 1;
+        }
+    }
+    put(&mut out, b"  ");
+    string(&mut out, &d, field(&d, row, b"claim"))?;
+    put(&mut out, b"\ntheorem ");
+    put(&mut out, &label);
+    put(&mut out, b"Witness : ");
+    put(&mut out, &label);
+    let inputs = field(&c, k, b"values");
+    let vars = field(&d, row, b"vars");
+    for i in 0usize..d.len() {
+        let pair = item(&d, vars, i);
+        if pair == d.len() {
+            break;
+        }
+        let name = text(&d, item(&d, pair, 0))?;
+        let input_at = field(&c, inputs, &name);
+        let mut v = 0u64;
+        if input_at < c.len() {
+            v = num(&c, input_at)?;
+        }
+        put(&mut out, b" (");
+        number(&mut out, v);
+        put(&mut out, b" : BitVec ");
+        number(&mut out, field_num(&d, pair, 1)?);
+        put(&mut out, b")");
+    }
+    put(&mut out, b" (");
+    string(&mut out, &c, field(&c, k, b"memory"))?;
+    put(&mut out, b") = ");
+    put(&mut out, &expected);
+    put(&mut out, b" := by decide +kernel\n");
+    Some(true)
+}
+fn scalar(out: &mut Buffer, c: &[u8], d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let index = ident(&d, 0, b"index")?;
+    if index >= 3 {
+        return None;
+    }
+    let k = case_at(&c, &d, index as usize)?;
+    let sides = field(&d, 0, b"sides");
+    put(
+        &mut out,
+        b"import Std.Tactic.BVDecide\nset_option maxRecDepth 65536\nset_option maxHeartbeats 2000000\nset_option linter.unusedVariables false\n",
+    );
+    scalar_side(&mut out, &c, k, &d, item(&d, sides, 0), b"original", b"true")?;
+    scalar_side(&mut out, &c, k, &d, item(&d, sides, 1), b"mutated", b"false")?;
+    Some(true)
+}
+
+fn dispatch(out: &mut Buffer) -> Option<bool>
+    uses alloc, io, env, fs
+{
+    let mut cmd = [0u8; 16];
+    let n = os_arg(1, &mut cmd);
+    if n <= 0 {
+        return None;
+    }
+    let changing = equal(&cmd[0..n as usize], b"edit");
+    let mut extra = [0u8; 1];
+    let more = os_arg(if changing { 5 } else { 4 }, &mut extra);
+    if more != -2 {
+        return None;
+    }
+    let a = input(2)?;
+    let b = input(3)?;
+    let d = compact(&b)?;
+    if equal(&cmd[0..n as usize], b"crc") {
+        crc(&mut out, &a, &d)?;
+        return Some(out.ok);
+    }
+    let c = compact(&a)?;
+    if changing {
+        let mut data = input(4)?;
+        edit(&mut out, &c, &d, &mut data)?;
+    } else if equal(&cmd[0..n as usize], b"judge") {
+        judge(&mut out, &c, &d)?;
+    } else if equal(&cmd[0..n as usize], b"word-report") {
+        word_report(&mut out, &c, &d)?;
+    } else if equal(&cmd[0..n as usize], b"frame") {
+        frame(&mut out, &c, &d)?;
+    } else if equal(&cmd[0..n as usize], b"scalar") {
+        scalar(&mut out, &c, &d)?;
+    } else {
+        return None;
+    }
+    Some(out.ok)
+}
+fn main() -> u8
+    uses alloc, io, env, fs
+{
+    let mut output = buffer();
+    let accepted = dispatch(&mut output);
+    match accepted {
+        Some(ok) => {
+            if ok && output.ok {
+                print_bytes(&output.data);
+                return 0;
+            }
+            1
+        },
+        None => { 1 },
+    }
+}

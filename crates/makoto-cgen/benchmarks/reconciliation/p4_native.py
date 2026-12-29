@@ -12,16 +12,10 @@ import os
 from pathlib import Path
 import platform
 import subprocess
-import sys
 import tempfile
 
 import p4_build
-
-# The small standalone bundle places timing.py next to the runner.
-HERE = Path(__file__).resolve().parent
-if not (HERE / "timing.py").is_file():
-    sys.path.insert(0, str(HERE.parents[3] / "formal/native/reconciliation"))
-import timing
+from run import check_timing
 
 ORDER = ("original", "difference", "difference", "original")
 SAMPLES = 120
@@ -50,7 +44,7 @@ def record(folder, image, status):
         "format": 1, "samples": SAMPLES, "thread_cpu": True, "exit": status, "image": image,
         "files": {name: digest(folder / name) for name in ("measurement.log", "trials.csv")},
     }
-    timing.check(folder, run)
+    check_timing(folder, run)
     return run
 
 
@@ -108,7 +102,7 @@ def trials(root, data, images):
         require(not trial.is_symlink() and run["reference"] == name and run["image"] == images[name],
                 "wrong trial identity " + label)
         require(run["samples"] == SAMPLES and run["thread_cpu"] is True, "wrong trial parameters")
-        result = timing.check(trial, run)
+        result = check_timing(trial, run)
         raw = run["files"]["trials.csv"]
         require(raw not in seen, "duplicated trial file")
         seen.add(raw)

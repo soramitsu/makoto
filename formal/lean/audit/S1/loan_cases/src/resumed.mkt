@@ -1,0 +1,345 @@
+// The first build left 387 checked objects. The interrupted launch
+// belongs to the second batch. Keep the first two dependency closures
+// separate from the seven final acceptance modules.
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_fields::separated;
+use std::byte_index::compare;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::fs::read;
+use std::graph::topological;
+use std::json::field;
+use std::json::end;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::sha256::hex;
+
+struct Modules {
+    names: Pool,
+    stages: [u8;586],
+    files: Vec<usize>,
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let token = encode(&text)?;
+    put(&mut out,&token);
+    Some(())
+}
+
+fn value(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let stop = end(&doc,pos);
+    if stop <= pos || stop > doc.len() { return None; }
+    put(&mut out,&doc[pos..stop]);
+    Some(())
+}
+
+fn digest(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let tag = string(&doc,pos)?;
+    if tag.len() != 64 { return None; }
+    for k in 0usize..tag.len() {
+        if k >= tag.len() { return None; }
+        let c = tag[k];
+        if !(48 <= c && c <= 57 || 97 <= c && c <= 102) { return None; }
+    }
+    Some(tag)
+}
+
+fn record(plan: &[u8], out: &mut Writer, id: usize, expected: &[u8])
+    -> Option<Vec<u8>> uses alloc, env, fs
+{
+    if id >= 8 { return None; }
+    let names = field(&plan,0,b"records");
+    let name = string(&plan,item(&plan,names,id))?;
+    let data = read_argument(id+4,16*1024*1024)?;
+    let tag = hex(&data);
+    if expected.len() > 0 {
+        let wanted = digest(&plan,field(&plan,0,&expected))?;
+        if !equal(&tag,&wanted) { return None; }
+    }
+    if id > 0 { put(&mut out,b","); }
+    let key = quoted(&mut out,&name)?;
+    put(&mut out,b":");
+    let sha = quoted(&mut out,&tag)?;
+    Some(data)
+}
+
+fn stage(early: &Index, later: &Index, name: &[u8]) -> Option<u8> {
+    let first = match get(&early,&name) { Some(_) => true, None => false, };
+    let second = match get(&later,&name) { Some(_) => true, None => false, };
+    if first && second { return None; }
+    if first { return Some(0); }
+    if second { return Some(1); }
+    Some(2)
+}
+
+fn valid_name(name: &[u8]) -> bool {
+    for k in 0usize..name.len() {
+        let c = name[k];
+        if !(65 <= c && c <= 90 || 97 <= c && c <= 122 || 48 <= c && c <= 57
+             || c == 46 || c == 95) { return false; }
+    }
+    name.len() > 0
+}
+
+fn partition(doc: &[u8], prior: &[u8], later: &[u8], checked: &[u8]) -> Option<Modules> uses alloc {
+    let first = index(&prior,0)?;
+    let second = index(&later,0)?;
+    let files = array_offsets(&doc,field(&doc,0,b"files"))?;
+    let objects = index(&doc,field(&doc,0,b"objects"))?;
+    if first.keys.len() != 387 || second.keys.len() != 192
+       || files.len() != 586 || objects.keys.len() != 586 { return None; }
+    let mut names = pool();
+    let mut stages = [0u8;586];
+    let mut rows = writer();
+    put(&mut rows,b"[\n");
+    let mut n = 0usize;
+    let mut m = 0usize;
+    for i in 0usize..586 {
+        if i >= files.len() { return None; }
+        let name = string(&doc,item(&doc,files[i],0))?;
+        if !valid_name(&name) { return None; }
+        if i > 0 {
+            let previous = entry(&names,i-1)?;
+            if compare(&previous,&name) >= 0 { return None; }
+        }
+        let id = intern(&mut names,&name)?;
+        if id != i { return None; }
+        let s = stage(&first,&second,&name)?;
+        stages[i] = s;
+        let tag = digest(&doc,get(&objects,&name)?)?;
+        if s == 0 {
+            let wanted = digest(&prior,get(&first,&name)?)?;
+            if !equal(&tag,&wanted) || n >= 387 { return None; }
+            if n > 0 { put(&mut rows,b",\n"); }
+            put(&mut rows,b"  [\n    \"");
+            put(&mut rows,&name);
+            put(&mut rows,b"\",\n    \"");
+            put(&mut rows,&tag);
+            put(&mut rows,b"\",\n    \"\",\n    \"\"\n  ]");
+            n += 1;
+        }
+        if s == 1 {
+            if m >= 192 { return None; }
+            m += 1;
+        }
+    }
+    put(&mut rows,b"\n]\n");
+    let expected = finish(rows)?;
+    if n != 387 || m != 192 || !equal(&expected,&checked) { return None; }
+    Some(Modules { names: names, stages: stages, files: files })
+}
+
+fn launch(text: &[u8], prefix: &[u8], names: &Pool, seen: &mut [bool;586]) -> Option<()> {
+    if text.len() >= prefix.len() && equal(&text[0..prefix.len()],&prefix) {
+        let i = locate(&names,&text[prefix.len()..text.len()])?;
+        if i >= 586 || seen[i] { return None; }
+        seen[i] = true;
+    }
+    Some(())
+}
+
+fn launched(modules: &Modules, bytes: &[u8], batch: u8, prefix: &[u8], marker: &[u8]) -> Option<()> {
+    let retry = locate(&modules.names,b"BorrowCertStartGoal13")?;
+    if retry >= 586 || modules.stages[retry] != 1 { return None; }
+    let mut seen = [false;586];
+    let mut complete = false;
+    let mut pos = 0usize;
+    while pos < bytes.len()
+        decreases bytes.len()-pos
+    {
+        let part = line(&bytes,pos)?;
+        if equal(&bytes[part.start..part.end],&marker) {
+            if complete { return None; }
+            complete = true;
+        } else {
+            let done = launch(&bytes[part.start..part.end],&prefix,&modules.names,&mut seen)?;
+        }
+        pos = part.next;
+    }
+    if !complete { return None; }
+    for i in 0usize..586 {
+        let wanted = if batch == 2 { modules.stages[i] == 0 || i == retry }
+                     else { modules.stages[i] == batch };
+        if seen[i] != wanted { return None; }
+    }
+    Some(())
+}
+
+fn project(name: &[u8]) -> Option<bool> {
+    let part = separated(&name,0,46)?;
+    Some(!equal(&name[0..part.end],b"Lean") && !equal(&name[0..part.end],b"Init") && !equal(&name[0..part.end],b"Std"))
+}
+
+fn dependency(text: &[u8], names: &Pool) -> Option<Option<usize>> {
+    if text.len() <= 6 || !equal(&text[0..6],b"import") || text[6] != 32 && text[6] != 9 {
+        return Some(None);
+    }
+    let token = word(&text,6)?;
+    if !valid_name(&text[token.start..token.end]) { return None; }
+    for j in token.end..text.len() {
+        if text[j] != 9 && text[j] != 32 { return None; }
+    }
+    if !project(&text[token.start..token.end])? { return Some(None); }
+    let id = locate(&names,&text[token.start..token.end])?;
+    Some(Some(id))
+}
+
+// The independent scanner accepts whitespace-separated names. Here each
+// project import must occupy an entire line and agree with it in order.
+fn imports(modules: &Modules, edges: &mut Vec<[usize;2]>, i: usize, source: &[u8],
+           doc: &[u8], deps: usize) -> Option<()> uses alloc
+{
+    if i >= 586 { return None; }
+    let expected = array_offsets(&doc,deps)?;
+    let mut k = 0usize;
+    let mut pos = 0usize;
+    while pos < source.len()
+        decreases source.len()-pos
+    {
+        let part = line(&source,pos)?;
+        if k > expected.len() { return None; }
+        let child = dependency(&source[part.start..part.end],&modules.names)?;
+        match child {
+            Some(j) => {
+                if k >= expected.len() || j >= 586 || modules.stages[j] > modules.stages[i] { return None; }
+                let other = string(&doc,expected[k])?;
+                if locate(&modules.names,&other)? != j { return None; }
+                let ready = vec_try_reserve(&mut edges,1);
+                if !ready { return None; }
+                vec_push(&mut edges,[i,j]);
+                k += 1;
+            },
+            None => {},
+        }
+        pos = part.next;
+    }
+    if k != expected.len() { return None; }
+    Some(())
+}
+
+// In a finite acyclic graph every vertex is reached from some vertex
+// with no incoming edges. Require exactly one such vertex, the refusal
+// proof. Unresolved names fail before graph construction.
+fn connected(modules: &Modules, edges: &[[usize;2]]) -> Option<()> uses alloc {
+    let root = locate(&modules.names,b"LoanRecognizeRefuse")?;
+    let mut imported = [false;586];
+    for j in 0usize..edges.len() {
+        let child = edges[j][1];
+        if child >= 586 { return None; }
+        imported[child] = true;
+    }
+    for i in 0usize..586 {
+        if imported[i] == (i == root) { return None; }
+    }
+    let order = topological(586,&edges)?;
+    Some(())
+}
+
+fn graph(out: &mut Writer, doc: &[u8], modules: &Modules) -> Option<()> uses alloc, fs {
+    let inputs = field(&doc,0,b"inputs");
+    let parents = index(&doc,field(&doc,inputs,b"imports"))?;
+    let final_set = index(&doc,field(&doc,inputs,b"proof"))?;
+    if parents.keys.len() != 579 || final_set.keys.len() != 7 { return None; }
+    let mut edges: Vec<[usize;2]> = vec_new();
+    let mut kernel = writer();
+    let mut source = writer();
+    put(&mut out,b",\"imports\":{");
+    for i in 0usize..586 {
+        if i >= modules.files.len() { return None; }
+        let row = modules.files[i];
+        let name = entry(&modules.names,i)?;
+        let path = string(&doc,item(&doc,row,1))?;
+        let text = match read(&path,64*1024*1024) {
+            Ok(data) => data, Err(_) => { return None; },
+        };
+        let s = modules.stages[i];
+        let pos = if s == 2 { get(&final_set,&name)? } else { get(&parents,&name)? };
+        let wanted = digest(&doc,pos)?;
+        let actual = hex(&text);
+        if !equal(&wanted,&actual) { return None; }
+        let deps = item(&doc,row,2);
+        let scanned = imports(&modules,&mut edges,i,&text,&doc,deps)?;
+        if i > 0 {
+            put(&mut out,b",");
+            put(&mut kernel,b",");
+            put(&mut source,b",");
+        }
+        let key = encode(&name)?;
+        put(&mut out,&key);
+        put(&mut out,b":");
+        let copied = value(&mut out,&doc,deps)?;
+        put(&mut source,&key);
+        put(&mut source,b":");
+        let sha = quoted(&mut source,&actual)?;
+        put(&mut kernel,&key);
+        if s == 0 { put(&mut kernel,b":\"rechecked\""); }
+        else if s == 1 { put(&mut kernel,b":\"resumed\""); }
+        else { put(&mut kernel,b":\"acceptance\""); }
+    }
+    let done = connected(&modules,&edges)?;
+    let stages = finish(kernel)?;
+    let sources = finish(source)?;
+    put(&mut out,b"},\"kernel\":{");
+    put(&mut out,&stages);
+    put(&mut out,b"},\"source\":{");
+    put(&mut out,&sources);
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn resume(config: &[u8], metadata: &[u8]) -> Option<Vec<u8>> {
+    if config.len() == 0 || metadata.len() == 0 { return None; }
+    let plan = compact(&config)?;
+    let doc = compact(&metadata)?;
+    let mut out = writer();
+    put(&mut out,b"{\"records\":{");
+    if count(&plan,field(&plan,0,b"records"))? != 8 { return None; }
+    let script = record(&plan,&mut out,0,b"resume")?;
+    let fresh = record(&plan,&mut out,1,b"start")?;
+    let recheck = record(&plan,&mut out,2,b"")?;
+    let log = record(&plan,&mut out,3,b"")?;
+    let checked = record(&plan,&mut out,4,b"")?;
+    let prior = record(&plan,&mut out,5,b"prior")?;
+    let next = record(&plan,&mut out,6,b"later")?;
+    let original = record(&plan,&mut out,7,b"acceptance")?;
+    let first = compact(&prior)?;
+    let later = compact(&next)?;
+    let modules = partition(&doc,&first,&later,&checked)?;
+    let a = launched(&modules,&fresh,2,b"Checking ",b"579 parents and 7 new modules.")?;
+    let b = launched(&modules,&log,1,b"Checking ",b"completed parent compilation and kernel replay 192")?;
+    let c = launched(&modules,&recheck,0,b"Rechecked ",b"Rechecked prior 387")?;
+    put(&mut out,b"},\"acceptance\":");
+    let accepted = hex(&original);
+    let tag = quoted(&mut out,&accepted)?;
+    put(&mut out,b",\"headers\":");
+    let header = value(&mut out,&plan,field(&plan,0,b"headers"))?;
+    put(&mut out,b",\"objects\":");
+    let objects = value(&mut out,&doc,field(&doc,0,b"objects"))?;
+    put(&mut out,b",\"drivers\":");
+    let drivers = field(&doc,0,b"drivers");
+    let stop = end(&doc,drivers);
+    if stop <= drivers || stop > doc.len() || count(&doc,drivers)? != 3
+        || !is_value(&plan,field(&plan,0,b"drivers"),&doc[drivers..stop]) { return None; }
+    put(&mut out,&doc[drivers..stop]);
+    let ok = graph(&mut out,&doc,&modules)?;
+    put(&mut out,b"}\n");
+    finish(out)
+}

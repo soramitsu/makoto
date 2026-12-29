@@ -1,0 +1,155 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+pub fn fallback(d: &[u8], branches: usize, width: usize) -> Option<bool> {
+    if branches >= d.len() { return None; }
+    if count(&d,branches)? != 1 { return Some(false); }
+    let matrix = item(&d,branches,0);
+    if count(&d,matrix)? != 1 { return Some(false); }
+    let row = array_offsets(&d,item(&d,matrix,0))?;
+    if row.len() == 0 || row.len()-1 != width { return Some(false); }
+    for i in 0usize..row.len() {
+        if i >= row.len() { return None; }
+        if i == 0 {
+            if !is_value(&d,row[i],b"\"-1\"") { return Some(false); }
+        } else if !is_value(&d,row[i],b"\"0\"") { return Some(false); }
+    }
+    Some(true)
+}
+
+fn width(d: &[u8], g: usize, binders: usize, premises: usize) -> Option<usize> uses alloc {
+    let kept = array_offsets(&d,field(&d,g,b"included"))?;
+    if kept.len() != premises { return None; }
+    for i in 0usize..kept.len() {
+        if i >= kept.len() { return None; }
+        let _ = boolean(&d,kept[i])?;
+    }
+    let columns = array_offsets(&d,field(&d,g,b"columns"))?;
+    let mut prior = 0usize;
+    for j in 0usize..columns.len() {
+        if j >= columns.len() { return None; }
+        let col = unsigned(&d,columns[j])? as usize;
+        if col >= binders || (j > 0 && col <= prior) { return None; }
+        prior = col;
+    }
+    Some(columns.len())
+}
+
+fn record(out: &mut Writer, s: &[u8], goal: usize, d: &[u8], entry: usize, zero: bool, impossible: bool)
+    -> Option<()> uses alloc
+{
+    let graph = field(&d,entry,b"graph");
+    put(&mut out,b"{\"id\":");
+    put_json(&mut out,&s,item(&s,goal,0))?;
+    put(&mut out,b",\"evidence\":");
+    put_json(&mut out,&d,field(&d,entry,b"evidence"))?;
+    put(&mut out,b",\"claim\":");
+    put_json(&mut out,&s,item(&s,goal,3))?;
+    put(&mut out,b",\"premises\":");
+    put_json(&mut out,&s,item(&s,goal,2))?;
+    put(&mut out,b",\"binders\":");
+    put_json(&mut out,&s,item(&s,goal,1))?;
+    put(&mut out,b",\"supportedPremises\":");
+    put_json(&mut out,&d,field(&d,graph,b"included"))?;
+    put(&mut out,b",\"columns\":");
+    put_json(&mut out,&d,field(&d,graph,b"columns"))?;
+    put(&mut out,b",\"branches\":");
+    number(&mut out,count(&d,field(&d,graph,b"branches"))? as u64);
+    if zero {
+        put(&mut out,b",\"sentinel\":true,\"qualified\":true,\"inconsistentSupport\":");
+        if impossible { put(&mut out,b"true}"); } else { put(&mut out,b"false}"); }
+    } else {
+        put(&mut out,b",\"sentinel\":false,\"qualified\":false,\"inconsistentSupport\":null}");
+    }
+    Some(())
+}
+
+pub fn direct(archive: &[u8], directory: &[u8], syntax: &[u8], graphs: &released::Graphs) -> Option<Vec<Direct>> {
+    if archive.len() == 0 { return None; }
+    let goals = array_offsets(&syntax,field(&syntax,0,b"goals"))?;
+    let obligations = array_offsets(&archive,field(&archive,0,b"obligations"))?;
+    if goals.len() != obligations.len() { return None; }
+    let unique = std::json_array::index_by_string(&archive,field(&archive,0,b"obligations"),b"id")?;
+    if unique.keys.len() != goals.len() { return None; }
+    let mut rows: Vec<Direct> = vec_new();
+    for i in 0usize..goals.len() {
+        if i >= goals.len() || i >= obligations.len() { return None; }
+        let goal = goals[i];
+        let ob = obligations[i];
+        let name = string(&syntax,item(&syntax,goal,0))?;
+        let id = string(&archive,field(&archive,ob,b"id"))?;
+        if !equal(&name,&id) || count(&syntax,goal)? != 6 { return None; }
+        let address = string(&archive,field(&archive,ob,b"evidence"))?;
+        let data = std::makoto_digest::load_v1(b"evidence",&directory,&address,1073741824)?;
+        let cert = std::json_text::compact(&data)?;
+        let kind = string(&cert,field(&cert,0,b"translation"))?;
+        if equal(&kind,b"direct") {
+            let entry = std::json_object::get(&graphs.table,&name)?;
+            let observed = string(&graphs.data,field(&graphs.data,entry,b"evidence"))?;
+            if !equal(&address,&observed) { return None; }
+            let g = field(&graphs.data,entry,b"graph");
+            let row = Direct { index:i, goal:goal, ob:ob, entry:entry, graph:g, data:data };
+            let ok = vec_try_reserve(&mut rows,1);
+            if !ok { return None; }
+            vec_push(&mut rows,row);
+        }
+    }
+    if rows.len() != graphs.table.keys.len() { return None; }
+    Some(rows)
+}
+
+pub fn collect(archive: &[u8], directory: &[u8], syntax: &[u8], graphs: &released::Graphs) -> Option<Corpus> {
+    if archive.len() == 0 { return None; }
+    let rows = direct(&archive,&directory,&syntax,&graphs)?;
+    let mut out = writer();
+    let mut cases: Vec<Case> = vec_new();
+    let mut max = 0usize;
+    put(&mut out,b"[");
+    for j in 0usize..rows.len() {
+        if j >= rows.len() { return None; }
+        let goal = rows[j].goal;
+        let ob = rows[j].ob;
+        let g = rows[j].graph;
+        let entry = rows[j].entry;
+        let i = rows[j].index;
+        let columns = width(&graphs.data,g,count(&syntax,item(&syntax,goal,1))?,count(&syntax,item(&syntax,goal,2))?)?;
+        let zero = fallback(&graphs.data,field(&graphs.data,g,b"branches"),columns)?;
+        let mut inconsistent = false;
+        if zero {
+            let cert = std::json_text::compact(&rows[j].data)?;
+            if !is_value(&cert,field(&cert,0,b"weights"),b"[[1]]") { return None; }
+            let graph = ports::read(&graphs.data,g)?;
+            let choice = ports::support(&graph)?;
+            if !choice.closes { return None; }
+            inconsistent = choice.inconsistent;
+            if columns > max { max = columns; }
+            let c = Case { goal:goal, index:i, graph:g, ob:ob, width:columns, data:copy(&rows[j].data)?,
+                selected:copy(&choice.selected)?, inconsistent:inconsistent };
+            let room = vec_try_reserve(&mut cases,1);
+            if !room { return None; }
+            vec_push(&mut cases,c);
+        }
+        if j > 0 { put(&mut out,b","); }
+        record(&mut out,&syntax,goal,&graphs.data,entry,zero,inconsistent)?;
+    }
+    put(&mut out,b"]");
+    let compact = finish(out)?;
+    let pretty = std::json_text::spaced(&compact)?;
+    let report = std::bytes::concat(&pretty,b"\n")?;
+    if report.len() == 0 { return None; }
+    Some(Corpus { cases:cases, inventory:report, count:rows.len(), max_width:max })
+}

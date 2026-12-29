@@ -1,0 +1,177 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::template::render_one;
+use std::template::render_two;
+
+fn simple(name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    for i in 0usize..name.len() {
+        let c = name[i];
+        if !(c == 95 || (48 <= c && c <= 57) || (65 <= c && c <= 90) || (97 <= c && c <= 122)) { return false; }
+    }
+    true
+}
+
+fn carrier(s: &[u8], p: usize, fuel: usize) -> Option<Vec<u8>> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let arity = count(&s,p)?;
+    let k = string(&s,item(&s,p,0))?;
+    if arity == 1 && (equal(&k,b"Int") || equal(&k,b"Bool") || equal(&k,b"Prop") || equal(&k,b"Unit")) {
+        return Some(k);
+    }
+    if arity == 3 && equal(&k,b"Named") {
+        let m = string(&s,item(&s,p,1))?;
+        let t = string(&s,item(&s,p,2))?;
+        if !simple(&m) || !simple(&t) { return None; }
+        return render_two(b"MakotoPkg.m_@0@.T_@1@",&m,&t);
+    }
+    if arity == 2 && (equal(&k,b"List") || equal(&k,b"Option")) {
+        let sub = item(&s,p,1);
+        let ty = carrier(&s,sub,fuel-1)?;
+        if count(&s,sub)? == 2 { return render_two(b"@0@ (@1@)",&k,&ty); }
+        return render_two(b"@0@ @1@",&k,&ty);
+    }
+    None
+}
+
+fn column(name: &[u8], ty: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&ty,b"Int") { return copy(&name); }
+    if equal(&ty,b"Bool") { return render_one(b"(if @0@ then (0 : Int) else -1)",&name); }
+    if equal(&ty,b"Prop") { return render_one(b"(@@ite Int @0@ (Classical.propDecidable _) 0 (-1))",&name); }
+    if starts_with(&ty,b"List ") { return render_one(b"(Makoto.Seq.len @0@)",&name); }
+    None
+}
+
+fn premise(line: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let n = std::decimal::digits(i as u64)?;
+    let prefix = render_one(b"(h@0@ : ",&n)?;
+    let suffix = b") \xe2\x86\x92";
+    if !starts_with(&line,&prefix) || !ends_with(&line,&suffix) || suffix.len() > line.len() { return None; }
+    let stop = line.len()-suffix.len();
+    if prefix.len() >= stop || stop > line.len() { return None; }
+    copy(&line[prefix.len()..stop])
+}
+
+fn text(s: &[u8], offset: usize) -> Option<Vec<u8>> uses alloc {
+    let line = std::byte_fields::text_line(&s,offset)?;
+    if line.start > line.end || line.end > s.len() { return None; }
+    std::unicode::trim(&s[line.start..line.end])
+}
+
+pub fn source(s: &[u8], goal: usize, d: &[u8], graph: usize) -> Option<Form> {
+    if goal >= s.len() || graph >= d.len() || count(&s,goal)? != 6 { return None; }
+    let binders = array_offsets(&s,item(&s,goal,1))?;
+    let names = array_offsets(&s,item(&s,goal,5))?;
+    let included = array_offsets(&d,field(&d,graph,b"included"))?;
+    let positions = array_offsets(&d,field(&d,graph,b"columns"))?;
+    let printed = string(&s,item(&s,goal,4))?;
+    if binders.len() != names.len() || included.len() != count(&s,item(&s,goal,2))? { return None; }
+
+    let mut signature = writer();
+    let mut args = writer();
+    let mut intro = writer();
+    let mut columns: Vec<Vec<u8>> = vec_new();
+    let mut retained: Vec<usize> = vec_new();
+    let mut premises: Vec<Vec<u8>> = vec_new();
+    let mut index = 0usize;
+    if names.len() > 0 || included.len() > 0 { put(&mut intro,b"intro"); } else { put(&mut intro,b"skip"); }
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= binders.len() { return None; }
+        let name = string(&s,names[i])?;
+        if count(&s,binders[i])? != 2 { return None; }
+        let ty = carrier(&s,item(&s,binders[i],1),128)?;
+        if i > 0 { put(&mut signature,b" "); put(&mut args,b" "); }
+        put(&mut signature,b"(");
+        put(&mut signature,&name);
+        put(&mut signature,b" : ");
+        put(&mut signature,&ty);
+        put(&mut signature,b")");
+        put(&mut args,&name);
+        put(&mut intro,b" ");
+        put(&mut intro,&name);
+        if index < positions.len() && unsigned(&d,positions[index])? as usize == i {
+            let entry = column(&name,&ty)?;
+            let ok = vec_try_reserve(&mut columns,1);
+            if !ok { return None; }
+            vec_push(&mut columns,entry);
+            index += 1;
+        }
+    }
+    if index != positions.len() { return None; }
+    let mut offset = 0usize;
+    if names.len() > 0 { offset = std::byte_fields::text_line(&printed,offset)?.next; }
+    for i in 0usize..included.len() {
+        if i >= included.len() { return None; }
+        let j = included.len()-1-i;
+        if j >= included.len() { return None; }
+        if boolean(&d,included[j])? {
+            let ok = vec_try_reserve(&mut retained,1);
+            if !ok { return None; }
+            vec_push(&mut retained,j);
+        }
+        put(&mut intro,b" h");
+        number(&mut intro,(i+1) as u64);
+        let line = text(&printed,offset)?;
+        let raw = premise(&line,i+1)?;
+        let ok = vec_try_reserve(&mut premises,1);
+        if !ok { return None; }
+        vec_push(&mut premises,raw);
+        offset = std::byte_fields::text_line(&printed,offset)?.next;
+    }
+    let claim = text(&printed,offset)?;
+    if claim.len() == 0 || std::byte_fields::text_line(&printed,offset)?.next != printed.len() { return None; }
+    Some(Form { signature:finish(signature)?, args:finish(args)?, intro:finish(intro)?, original:printed,
+        columns:columns, retained:retained, premises:premises, claim:claim })
+}
+
+pub fn row(d: &[u8], p: usize, columns: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if p >= d.len() { return None; }
+    let xs = array_offsets(&d,p)?;
+    if xs.len() == 0 || xs.len()-1 != columns.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"(0 \xe2\x89\xa4 (");
+    let mut terms = false;
+    for i in 0usize..xs.len() {
+        if i >= xs.len() { return None; }
+        let k = string(&d,xs[i])?;
+        if !std::decimal::is_canonical_integer(&k) { return None; }
+        if !equal(&k,b"0") {
+            if terms { put(&mut out,b" + "); }
+            terms = true;
+            if i == 0 {
+                put(&mut out,b"(");
+                put(&mut out,&k);
+                put(&mut out,b" : Int)");
+            } else {
+                let j = i-1;
+                if j >= columns.len() { return None; }
+                if equal(&k,b"1") { put(&mut out,&columns[j]); }
+                else {
+                    put(&mut out,b"((");
+                    put(&mut out,&k);
+                    put(&mut out,b" : Int) * (");
+                    put(&mut out,&columns[j]);
+                    put(&mut out,b"))");
+                }
+            }
+        }
+    }
+    if !terms { put(&mut out,b"(0 : Int)"); }
+    put(&mut out,b"))");
+    let rendered = finish(out)?;
+    if rendered.len() == 0 { return None; }
+    Some(rendered)
+}

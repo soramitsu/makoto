@@ -11,9 +11,7 @@ import subprocess
 import mixes
 import paired_stats
 from mixes import arm, compile_commands, digest, require
-import driver
-import timing
-import wrapper
+from run import check_timing
 
 RUNS = ("first", "repeat")
 
@@ -35,8 +33,8 @@ def image(root, fixture, body, inputs):
 
 
 def harness(path):
-    adapter = wrapper.lift(path)
-    model, closure = driver.lift(path)
+    adapter = arm.adapter(path)
+    model, closure = arm.timing_lift(path)
     require(adapter["start"] == closure["wrapper"], "timing closure calls a different adapter")
     require(len(closure["calls"]) == 16, "expected sixteen calls")
     return adapter["expression"], model, closure["calls"]
@@ -76,7 +74,7 @@ def build(base, root, body, fixture, inputs, meta):
             "files": files(trial, ("measurement.log", "trials.csv")), "exit": result.returncode,
             "load_before": before, "load_after": after, "image": binary,
         }
-        timing.check(trial, record)
+        check_timing(trial, record)
         mixes.write(trial / "manifest.json", record)
     mixes.write(root / "manifest.json", {
         "primary_manifest": digest(base / "manifest.json"), "commands": commands,
@@ -91,7 +89,7 @@ def check(base, root, measure=False, *, fixture=None, seen=None):
         fixture = replace(mixes.room_fixture(base), reference=mixes.HEADROOM)
     body = mixes.check_inputs(base, fixture)
     meta = json.loads((base / "manifest.json").read_bytes())
-    timing.check(base, meta)
+    check_timing(base, meta)
     require(meta["thread_cpu"], "need primary CPU timings")
     inputs = {name: fixture.inputs[name] for name in mixes.SOURCES}
     inputs["main.rs"] = meta["files"]["main.rs"]
@@ -117,7 +115,7 @@ def check(base, root, measure=False, *, fixture=None, seen=None):
         run = json.loads((trial / "manifest.json").read_bytes())
         require(run["image"] == binary and run["samples"] == meta["samples"]
                 and run["thread_cpu"] is True, "different run parameters")
-        actual = timing.check(trial, run)
+        actual = check_timing(trial, run)
         raw = digest(trial / "trials.csv")
         require(raw not in unique, "duplicate trial data")
         unique.add(raw)

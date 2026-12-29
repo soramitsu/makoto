@@ -1,0 +1,99 @@
+use std::json::item;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::little_endian::store64;
+
+fn at(d: &[u8], row: usize, col: usize) -> Option<u64> {
+    unsigned(&d,item(&d,row,col))
+}
+
+fn named(d: &[u8], symbols: &[usize], name: &[u8]) -> Option<u64> uses alloc {
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let key = string(&d,item(&d,symbols[i],0))?;
+        if equal(&key,&name) { return at(&d,symbols[i],1); }
+    }
+    None
+}
+
+fn instructions(d: &[u8]) -> Option<Vec<Instruction>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"code"))?;
+    let mut code: Vec<Instruction> = vec_new();
+    let mut previous = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let pc = at(&d,row,0)?;
+        if (i > 0 && pc <= previous) || pc % 4 != 0 { return None; }
+        previous = pc;
+        let op = string(&d,item(&d,row,1))?;
+        let offsets = array_offsets(&d,item(&d,row,2))?;
+        let mut args: Vec<Vec<u8>> = vec_new();
+        for j in 0usize..offsets.len() {
+            if j >= offsets.len() { return None; }
+            let arg = string(&d,offsets[j])?;
+            let room = vec_try_reserve(&mut args,1);
+            if !room { return None; }
+            vec_push(&mut args,arg);
+        }
+        let room = vec_try_reserve(&mut code,1);
+        if !room { return None; }
+        vec_push(&mut code,Instruction { pc: pc, op: op, args: args });
+    }
+    Some(code)
+}
+
+fn address(blocks: &mut Vec<Block>, base: u64, ptr: u64) -> Option<()> uses alloc {
+    let mut data = [0u8;8];
+    let ok = store64(&mut data,0,ptr);
+    if !ok { return None; }
+    let bytes = copy(&data)?;
+    let room = vec_try_reserve(&mut blocks,1);
+    if !room { return None; }
+    vec_push(&mut blocks,Block { base: base, data: bytes });
+    Some(())
+}
+
+pub fn program(doc: &[u8], image: &[u8]) -> Option<Program> {
+    if doc.len() == 0 { return None; }
+    let symbols = array_offsets(&doc,field(&doc,0,b"symbols"))?;
+    let sections = array_offsets(&doc,field(&doc,0,b"constants"))?;
+    let mut blocks: Vec<Block> = vec_new();
+    for i in 0usize..sections.len() {
+        if i >= sections.len() { return None; }
+        let row = sections[i];
+        let base = at(&doc,row,0)?;
+        let size = at(&doc,row,1)? as usize;
+        let start = at(&doc,row,2)? as usize;
+        if start > image.len() || size > image.len()-start { return None; }
+        let data = copy(&image[start..start+size])?;
+        let room = vec_try_reserve(&mut blocks,1);
+        if !room { return None; }
+        vec_push(&mut blocks,Block { base: base, data: data });
+    }
+    let imports = array_offsets(&doc,field(&doc,0,b"imports"))?;
+    let mut hosts: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        if i >= 256 { return None; }
+        let name = string(&doc,item(&doc,imports[i],1))?;
+        let slot = at(&doc,imports[i],0)?;
+        let ptr = 0x300000000u64 + 16*(i as u64);
+        address(&mut blocks,slot,ptr)?;
+        if equal(&name,b"___stdoutp") { address(&mut blocks,ptr,0x300001000)?; }
+        let room = vec_try_reserve(&mut hosts,1);
+        if !room { return None; }
+        vec_push(&mut hosts,name);
+    }
+    Some(Program {
+        entry: unsigned(&doc,field(&doc,0,b"entry"))?,
+        show: named(&doc,&symbols,b"_mk_fn6")?,
+        node: named(&doc,&symbols,b"_mk_drop_mk_s0")?,
+        boxed: named(&doc,&symbols,b"_mk_drop_mk_box_mk_s0")?,
+        code: instructions(&doc)?, hosts: hosts, readonly: blocks,
+    })
+}

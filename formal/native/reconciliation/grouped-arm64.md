@@ -14,6 +14,53 @@ the first 96 instructions of a second instrumented run.
 
 ## Reproduction
 
+Run `sh formal/native/reconciliation/vector_checks/test.sh` with a
+Kamotsu built from this checkout. The [sparse inputs](vector_checks/fixtures/README.md)
+exercise 479 individual instruction edits, both Rust relocation layouts
+and all 146 caller accesses. The native driver also checks 36 recorded
+observations. With the [maintainer environment](README.md#reproduce-the-independent-checks),
+repeat the solver and architecture checks on the original inputs.
+
+The [independent scalar reference](vector_trials/README.md) checks the
+complete input and expected result streams for the grouped emulator and
+both Sail modes. It also reproduces the retail columns and all 17 prefix
+ledgers. Run its standalone replay and the live instruction controls with
+the same toolchain.
+
+```sh
+d=formal/native/reconciliation
+sh "$d/vector_trials/test.sh"
+"$py" -OB "$d/vector_isa.py" --controls
+"$py" -OB "$d/vector_caller.py" --controls
+"$py" -OB "$d/vector_result.py" --controls
+"$py" -OB "$d/vector_selector.py" --controls
+```
+
+The [entry, step and scalar checks](vector_paths/README.md) replay 89
+observations and 51 instruction edits. Repeat the first 33 edits with
+Capstone and Z3 on the pinned subranges. The remaining 18 require the
+two full scalar links for a live run.
+
+```sh
+sh "$d/vector_paths/test.sh"
+"$py" -OB "$d/vector_entry.py" --controls
+"$py" -OB "$d/vector_step.py" --controls
+"$py" -OB "$d/vector_scalar.py" --controls
+# With the grouped timing archives installed
+"$py" -OB "$d/vector_scalar.py" --controls target/services-02/niuepay-vector
+```
+
+The [Rust reader](vector_checks/src/rust.mkt) checks the loop, all
+eight cold calls, the source positions and the three formatters.
+With the collected and vector timing archives installed, repeat each
+whole-image comparison and its 11 controls, including a signed-page edit.
+
+```sh
+for kind in chain slices; do
+  "$py" -OB "$d/vector_control.py" --controls target/services-02 --kind "$kind"
+done
+```
+
 Use the [maintainer environment](README.md#reproduce-the-independent-checks).
 The two Sail files must be siblings from the same pinned revision. Use
 `py` from the Python 3.12 environment and `LEAN_BIN` from Lean 4.30.0.
@@ -22,6 +69,7 @@ is outside version control. Run from the repository root.
 
 ```sh
 d=formal/native/reconciliation
+export KAMOTSU="$PWD/target/release/kamotsu"
 e=target/services-02
 a="$e/niuepay-machine/vector"
 work=$(mktemp -d)
@@ -33,7 +81,7 @@ done
 sail="$work/instrs64.sail"
 "$py" -OB "$d/vector_verify.py" --evidence "$e" --output "$work/verify" \
   --sail "$sail" --proofs "$a/proofs" --lean-bin "$LEAN_BIN"
-"$py" -OB "$d/vector_studies.py" --evidence "$e" --output "$work/studies"
+"$py" -OB "$d/qualify_collected.py" --grouped --evidence "$e" --output "$work/studies"
 "$py" -OB "$d/vector_relink.py" --evidence "$e"
 ```
 
@@ -64,25 +112,37 @@ curl -fL "https://raw.githubusercontent.com/rems-project/sail-arm/$commit/arm-v9
 "$py" -OB "$d/vector_sail.py" --snapshot "$work/armv9.c.gz" \
   --runtime "$work/runtime/lib" --gmp "$(brew --prefix gmp)" \
   --evidence "$e" --extended-steps --retail > "$work/sail-retail.json"
-"$py" -OB "$d/vector_sail_tests.py"
+sh "$d/sail_results/test.sh"
+"$py" -OB "$d/vector_sail.py" --controls
 ```
 
 Omit `--extended-steps` for one deterministic trial per word. Adding
 `--extended-batches` runs a separate, longer corpus of 253 calls per
 link, including the length boundary. The figures below use 12 per link.
+The [report checker](sail_results/README.md) also replays retained
+reports without running a model. Supply the directory containing
+`sail-single.json` and any optional extended or independent reports.
+
+```sh
+SAIL_ARCHIVE="$e/niuepay-machine/vector" sh "$d/sail_results/test.sh"
+```
 
 For the [segmented retail run](#segmented-retail-run), keep the same
 snapshot, runtime and toolchain. Use a new output directory. The first
 command builds the upstream emulator, runs the 33 pieces and saves the
-raw outputs. Reduce `--jobs` to limit simultaneous model processes.
+raw outputs. Reduce `--jobs` to limit simultaneous model processes. The
+[standalone schedule replay](retail_schedule/fixtures/README.md) uses
+synthetic control words when `RETAIL_ARCHIVES` is unset. Supplying the
+archive root below checks the primary image and its rebuild when present.
 
 ```sh
 "$py" -OB "$d/vector_segmented.py" --evidence "$e" --lean-bin "$LEAN_BIN" \
   --output "$work/retail" --snapshot "$work/armv9.c.gz" \
   --runtime "$work/runtime/lib" --gmp "$(brew --prefix gmp)" --jobs 16
 segments="$work/retail/segments"
-"$py" -OB "$d/vector_schedule_tests.py"
-MAKOTO_SAIL_SEGMENTS="$segments" "$py" -OB "$d/vector_segmented_tests.py"
+RETAIL_ARCHIVES="$e" sh "$d/retail_schedule/test.sh"
+sh "$d/memory_footprint/test.sh"
+"$py" -OB "$d/vector_segmented.py" --controls --archive "$segments" --evidence "$e"
 ```
 
 To recheck a retained run without compiling or running Sail, point
@@ -133,7 +193,7 @@ cmp "$whole/checked.json" "$work/archive/checked.json"
   --archive "$whole/run" --snapshot "$work/armv9.c.gz" --sail-source "$sail" \
   --jobs 5 --output "$work/certified"
 cmp "$whole/certified/report.json" "$work/certified/report.json"
-"$py" -OB "$d/vector_replicas.py" --evidence "$e" --output "$work/studies-all"
+"$py" -OB "$d/qualify_collected.py" --replicas --evidence "$e" --output "$work/studies-all"
 cmp "$whole/timings/summary.json" "$work/studies-all/summary.json"
 ```
 
@@ -155,6 +215,17 @@ done
 ```
 
 ## What is checked
+
+The [native report reader](grouped_reports/README.md) checks the two
+measured links, their rebuilds and the joins between independently
+produced reports. Run its offline controls, the independent timing gate
+and the optional retained-report checks from the repository root.
+
+```sh
+sh "$d/grouped_reports/test.sh"
+python3.12 -BS "$d/qualify_collected.py" --controls
+GROUPED_ARCHIVE="$e/niuepay-machine/vector" sh "$d/grouped_reports/test.sh"
+```
 
 [The checker](vector_verify.py) regenerates the 147 checked Core sites
 for `add` and `record_one`. It checks the original release inventory,
@@ -318,11 +389,12 @@ caller execution. The following check includes the batch instructions.
 
 ### Segmented retail run
 
-[The schedule](vector_schedule.py) reconstructs the expected instruction
+[The Makoto predictor](retail_schedule/src/trace.mkt) reconstructs the expected instruction
 addresses from the measured chain image, the 16 call sites, the 116
 control words on the successful path and the receipt kinds in each
 scalar suffix. It verifies the input column identities, checks the
-row predicates and sums the seven quantities with Python integers.
+row predicates and bounds the seven cumulative quantities before
+checking the 17 published ledger snapshots.
 It predicts 3,891 complete groups of 256 and 3,904 scalar rows.
 The 15 full calls each handle 65,535 receipts. The last handles 16,975.
 
@@ -365,13 +437,14 @@ The [trace recorder](vector_trace.h) records each PC before `step_model`.
 During each step the pinned runtime's byte primitives record read and
 write counts and a two-bit mask per byte. A write to an input or page
 table, a data access outside the supplied objects, or a trap aborts
-execution. The [memory check](vector_footprint.py) compares these records
-with Unicorn and independently predicts the column byte sets. It derives
+execution. The [Makoto memory check](memory_footprint/README.md) compares
+these records with [Unicorn observations](vector_segments.py) and
+independently predicts the column byte sets. It derives
 the total transfer volume and number of descriptor reads from the linked
 load and store words, effective alignment and the snapshot's split rules.
 The observed masks and per-object totals do not establish the order of
 data accesses or the number of reads at each address. The
-[regressions](vector_segmented_tests.py) change 22 parts of the last
+[segment controls](vector_segmented.py) change 22 parts of the last
 batch evidence individually, including a high Q bit, PC offsets,
 read and write counts, a page-table count and access masks. All failed
 verification. Moving one step to the next segment, changing either of
@@ -390,7 +463,11 @@ values, with eager reads of a reached group.
 compose and gives a counterexample for a machine with hidden state.
 [SegmentRetail](SegmentRetail.lean) specializes it to the 34 full
 checkpoint projections and 33 exact durations generated by
-[the projection tool](segment_retail.py). [RetailResult](RetailResult.lean)
+[the Makoto projection tool](segment_frames/src/main.mkt). It packs the
+scalar and vector registers and both memory buffers in little-endian
+order, checks each endpoint and checks all 17 seeded prefix records
+against the Lean source. The host checks the generated source digest
+before submitting it to Lean. [RetailResult](RetailResult.lean)
 proves that a million valid rows starting at zero cannot overflow and
 connects the seven measured sums to the 96 physical result bytes.
 [RetailColumns](RetailColumns.lean) ties the row list to the initial
@@ -451,9 +528,10 @@ is local to this checkout.
 
 [RetailDraw](RetailDraw.lean) and [RetailSeed](RetailSeed.lean) define
 the receipt stream at seed `0x0123456789abcdef`. The
-[certificate generator](retail_seed_audit.py) pins both driver sources
-in both builds and checks all 50,000,000 generated column bytes. It
-proposes cursor and sum values. Lean recomputes the stream in 1,954
+[qualification driver](retail_seed_audit.py) pins both driver sources
+in both builds. The [Makoto generator](seed_chunks/src/main.mkt) checks
+all 50,000,000 column bytes, then proposes cursor and sum values.
+Lean recomputes the stream in 1,954
 kernel reductions of up to 512 rows and joins them across all 16 calls.
 It checks the final cursor `0xff8d2e91565dc952` and the 17 prefix
 ledgers, including the opening zero. [SeededRetail](SeededRetail.lean)
@@ -462,13 +540,26 @@ machine hypothesis. It still takes a premise that the entry memory
 contains those bytes and descriptors. Agreement between Rust driver
 semantics and the model of its draws is external.
 
-The [PC compressor](retail_pc.py) compares its expansion with every raw
-offset and extracts five 4 KiB executable pages. [RetailTrace](RetailTrace.lean)
+The [PC compressor](retail_trace/src/main.mkt) compares its expansion
+with every raw offset and extracts five 4 KiB executable pages.
+The [seed audit](retail_seed_audit.py) supplies the same image to the
+[control-word reader](retail_schedule/src/branches.mkt) and the PC
+compressor. The latter checks the image identity and the full trace
+digest, and reports all 33 segment durations and hashes in order.
+The portable test uses synthetic code pages and checks both a simplified
+schedule and the [original scalar suffixes](retail_trace/fixtures/README.md).
+To predict the full schedule from an archived measurement, run
+`sh formal/native/reconciliation/retail_schedule/audit.sh --image "$image"`. [RetailTrace](RetailTrace.lean)
 and [RetailFetch](RetailFetch.lean) check the compressed list, the exact
 durations, the 971 instruction addresses in twelve ranges and the
 little-endian words at those addresses. [SeededSupport](SeededSupport.lean)
 uses the write restrictions to preserve the loaded bytes through every
-fetch. [RetailMonitor](RetailMonitor.lean) checks disjointness of the
+fetch. The [boot projection](boot_monitor/src/main.mkt) checks all 89
+counter words and decodes the thirteen spans into a Lean module. Its
+standalone test compares the module and three changed versions against
+reference digests. With the local Lean dependencies below, the test
+also checks which theorems reject each edit.
+[RetailMonitor](RetailMonitor.lean) checks disjointness of the
 thirteen objects, reassembles twelve block descriptors, derives identity
 mapping and disjoint write and execute permissions in the specified range,
 and proves that the deviation counters cannot wrap. These claims concern
@@ -484,6 +575,8 @@ and assignments. A demand can select a fault or another branch. It
 proves equal visible steps for changes outside the dependencies of a
 faithfully decoded history. [The register reader](vector_hidden.py)
 indexes 1,391 named register objects and 14,632 generated functions.
+The [Makoto graph checker](hidden_graph/README.md) derives decoder
+literal masks, follows both call graphs and emits the Lean projections.
 It retains symbols with explicit address uses and references outside
 ordinary functions. [HiddenClosure](HiddenClosure.lean) checks the
 projected graph of 96,909 ordinary edges, 2,750 conditional edges and
@@ -491,7 +584,9 @@ projected graph of 96,909 ordinary edges, 2,750 conditional edges and
 objects fall outside the support.
 
 [HiddenDispatch](HiddenDispatch.lean) checks the necessary literal
-bits of the [projected decoder](hidden_dispatch.py). For the 808
+bits of the [projected decoder](hidden_dispatch.py). The
+[Makoto projection](dispatch_planes/README.md) checks the encoding
+guards and constructs the bit columns used by Lean. For the 808
 distinct instruction words at the 971 sites, 2,747 of the 2,812 A64
 clauses cannot match. The A64 mode rules out the other three encoding
 calls. This keeps all 65 candidate decoders, even where an earlier
@@ -507,7 +602,7 @@ every relevant effect to a projected reference. In particular they rely
 on the extraction from generated C, correct treatment of aliases, runtime
 storage, no undefined behavior and the link between the observations and
 the model. The bounds concern register objects, not all hidden memory.
-The [live controls](vector_hidden_tests.py) illustrate the difference.
+The [live controls](hidden_graph/controls.c) illustrate the difference.
 Flipping every bit of `TPIDR_EL0` preserved the first 96-step caller
 result. Outside the profile, setting `EDSCR.STATUS` to 19 kept the PC at
 `0x100177628` on the first step. The ordinary execution advanced to
@@ -516,8 +611,11 @@ claim about arbitrary hidden state would therefore be false.
 
 #### Register storage and the linked model
 
-The [storage check](vector_storage.py) inspects the generated model
-object and both linked adapters as data. The running model used an
+The [storage reader](vector_storage.py) inspects the generated model
+object and both linked adapters as data. The [Makoto checker](model_storage/README.md)
+reconstructs C layouts, checks symbol ranges, decodes linked address
+pairs and branches, and compares register and call edges with the C
+graph. The running model used an
 existing object. Its SHA-256 matched the new object compiled from the
 pinned snapshot. The links differ. There are 39,617 distinct model
 function bodies in the first link and 39,084 after duplicate folding
@@ -540,26 +638,46 @@ obj="$whole/model/armv9.o.bin"
   --link "$whole/model/original.bin" --link "$whole/model/rebuilt.bin" \
   --support "$whole/support.json" > "$work/storage.json"
 cmp "$whole/checks/storage.json" "$work/storage.json"
-"$py" -OB "$d/vector_storage_tests.py"
+sh "$d/model_storage/test.sh"
+"$py" -OB "$d/vector_storage.py" --controls
 for id in original rebuilt
 do
-  "$py" -OB "$d/vector_storage_tests.py" --object "$obj" \
+  "$py" -OB "$d/vector_storage.py" --controls --object "$obj" \
     --link "$whole/model/$id.bin" --support "$whole/support.json"
 done
-"$py" -OB "$d/vector_hidden_tests.py" --snapshot "$work/armv9.c.gz" \
+sh "$d/hidden_graph/test.sh"
+"$py" -OB "$d/vector_hidden.py" --controls --snapshot "$work/armv9.c.gz" \
   --runtime "$work/runtime/lib" --gmp "$(brew --prefix gmp)" \
   --image "$e/niuepay-vector/chain/measure"
 export MAKOTO_TEST_RETAIL_LEAN="$work/certified/lean" MAKOTO_TEST_LEAN_BIN="$LEAN_BIN"
 export MAKOTO_SAIL_SEGMENTS="$whole/run"
-"$py" -OB "$d/retail_monitor_tests.py" -v
-"$py" -OB "$d/hidden_dispatch_tests.py" -v
-"$py" -OB "$d/retail_seed_tests.py" -v
+sh "$d/boot_monitor/test.sh"
+sh "$d/retail_trace/test.sh"
+sh "$d/segment_frames/test.sh"
+sh "$d/seed_chunks/test.sh"
+sh "$d/seed_checks/test.sh"
+sh "$d/dispatch_planes/test.sh"
+"$py" -OB "$d/retail_seed_audit.py" --controls
 ```
 
-For the transport tests, build a local adapter and point the recording
-test at the unchecked files. The test first validates the recording and
-then changes six observations individually in memory. Keep the executable
-outside the archive.
+The [seed controls](seed_checks/README.md) check all eight columns,
+the million-row certificate and the first partial waiver. The linked
+trace controls exchange two scalar choices in a batch and require
+rejection even though the resulting PC stream retains its size.
+
+The [native packet reader](sail_packets/README.md) reconstructs the
+command and opening headers, checks all 89 control words and requires
+the 33 cumulative offsets to match the proposed schedule exactly.
+
+```sh
+sh "$d/sail_packets/test.sh"
+"$py" -OB "$d/vector_continuous.py" --controls
+```
+
+For live transport checks, build a local adapter and point the recording
+check at the unchecked files. It validates the recording before changing
+six observations individually in memory. Keep the executable outside the
+archive.
 
 ```sh
 "$py" -OB - "$d" "$work" "$(brew --prefix gmp)" <<'PY'
@@ -574,7 +692,7 @@ continuous.prepare(adapter, root/"armv9.c.gz", root/"runtime/lib")
 continuous.sail.build(adapter, gmp, continuous=True)
 PY
 MAKOTO_TEST_SAIL_ADAPTER="$work/adapter/sail-steps" MAKOTO_SAIL_RUN="$whole/run" \
-  "$py" -OB "$d/vector_continuous_tests.py" -v
+  "$py" -OB "$d/vector_continuous.py" --controls
 ```
 
 ### Guarded instruction replay
@@ -596,13 +714,26 @@ a program from the supplied directory.
   --sail-source "$sail" --archive "$work/steps/run" --lean-bin "$LEAN_BIN" \
   --jobs 5 --output "$work/rechecked"
 cmp "$work/steps/retail/checked.json" "$work/rechecked/retail/checked.json"
-"$py" -OB "$d/sail_heap_tests.py" --build "$work/steps/model" --run "$work/steps/run"
+sh "$d/heap_monitor/test.sh"
+"$py" -OB "$d/sail_heap.py" --controls
+"$py" -OB "$d/sail_heap.py" --controls --build "$work/steps/model" --run "$work/steps/run"
+MAKOTO_TEST_STEP_HISTORY=1 sh "$d/step_controls/test.sh"
 MAKOTO_TEST_STEP_RUNNER="$work/rechecked/retail/lean/check-steps" \
-  MAKOTO_TEST_STEP_RUN="$work/steps/run" "$py" -OB "$d/step_replay_tests.py"
+  MAKOTO_TEST_STEP_RUN="$work/steps/run" "$py" -OB "$d/step_replay.py" --controls
 ```
 
 Only use a locally built, trusted model and runner in these tests.
 Keep archive inputs outside the build directories.
+The [Makoto controls](step_controls/README.md) check the pinned observer
+sources, add the runtime hooks, reconstruct the 33-part schedule and
+check the independent executable's totals and result. They select twenty changes
+to the instruction stream. They require the runner to reject each
+prefix at the expected step for the expected reason without publishing
+a result.
+The [heap monitor checks](heap_monitor/README.md) exercise the source
+rewriter, two normal exits and 13 specific refusals. Makoto also checks
+the linked register placement and generates 44 changes to a complete
+capture for independent replay by the snapshot reader.
 
 The 2026-12-20 capture used the pinned generated model object built
 locally with the allocation guards. Regenerating the C sources and
@@ -670,11 +801,13 @@ implementation remain trusted.
 
 Add `--correspondence` to the archive command above, using a fresh output
 directory. Keep `v8_base.sail` beside the pinned `instrs64.sail`. To check the
-two readers directly, including changed inputs, run
+[Makoto reader](decoder_controls/README.md) and both source projections,
+including changed inputs, run
 
 ```sh
+sh "$d/decoder_controls/test.sh"
 MAKOTO_TEST_SAIL_SOURCE="$sail" MAKOTO_TEST_SAIL_SNAPSHOT="$work/armv9.c.gz" \
-  "$py" -OB "$d/sail_correspondence_tests.py"
+  "$py" -OB "$d/sail_correspondence.py" --controls
 ```
 
 The [readers](sail_correspondence.py) follow the positional arguments of
@@ -723,8 +856,10 @@ until the final 34 steps, when the output becomes writable. A bit-level
 proof covers the updated interval. The checker compares all 97 slots
 on every step, including both halves of each vector register.
 
-The [reader](sail_entry.py) walks the original packet lengths and emits
-the inputs and expected results. For each piece, the kernel checks
+The [Makoto reader](entry_pieces/README.md) walks the original packet
+lengths and emits the inputs and expected results. Run
+`sh "$d/entry_pieces/test.sh"` to exercise the framing and Lean renderer
+with synthetic packets. For each piece, the kernel checks
 the step offset, PC list, data-dependent branches, packet bytes,
 ending PC, register bank, stack, output buffer and byte counts.
 This accounts for 107,714 packet bytes, including 8,260 in the opening
@@ -749,7 +884,7 @@ remain outside these proofs. Comparison of the complete packet stream
 still uses native execution.
 
 The [standalone replay](../../../docs/native-proof-tasks.md#standalone-kernel-replay-on-2026-12-20)
-uses [retail_kernel.py](retail_kernel.py) to check the pinned Lean sources for
+uses [the Makoto source reader](kernel_bundle/src/main.mkt) and [Lean runner](retail_kernel.sh) to check the pinned Lean sources for
 this run and the two allocation captures in fresh directories. The bundle
 preserves the observation and checkpoint assumptions. Regenerating the
 inputs from the machine trace still requires the capture commands.
@@ -787,6 +922,8 @@ identifier cannot authorize an operation after an address is reused.
 The tables cover register storage. Temporary allocations in the C process
 are outside that proof.
 
+The [Makoto witness packer](heap_witnesses/README.md) orders the
+allocation records and emits the Lean witnesses and control inputs.
 The [isolated first instruction](sail_heap_epoch.py) additionally
 records allocator and runtime operations across a resize. This uses
 a separate process whose first instruction packet is compared to the
@@ -808,8 +945,9 @@ PY
   --output "$work/epoch" --mutations
 "$py" -OB "$d/heap_certificate.py" --heap "$work/epoch/heap.bin" --samples 2 \
   --epoch --lean-bin "$LEAN_BIN" --output "$work/epoch-proof"
+sh "$d/heap_witnesses/test.sh"
 MAKOTO_TEST_HEAP_LEAN="$work/epoch-proof/lean" MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" \
-  MAKOTO_TEST_EPOCH_RUN="$work/epoch" "$py" -OB "$d/heap_certificate_tests.py"
+  MAKOTO_TEST_EPOCH_RUN="$work/epoch" "$py" -OB "$d/heap_certificate.py" --controls
 ```
 
 The API and allocator observations do not expose GMP internals.
@@ -827,12 +965,13 @@ instruction. To recheck an existing capture, omit both `--build` and
 `--request` and choose a new proof directory. Archive mode only reads data.
 
 ```sh
+sh "$d/heap_guards/test.sh"
 "$py" -OB "$d/sail_heap_transient.py" --build "$work/steps/model" \
   --request "$work/request" --run "$work/transient" --output "$work/transient-proof" \
   --lean-bin "$LEAN_BIN"
 MAKOTO_TEST_TRANSIENT_RUN="$work/transient" \
   MAKOTO_TEST_TRANSIENT_LEAN="$work/transient-proof/lean" \
-  MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" "$py" -OB "$d/sail_heap_transient_tests.py"
+  MAKOTO_TEST_LEAN_BIN="$LEAN_BIN" "$py" -OB "$d/sail_heap_transient.py" --controls
 "$py" -OB "$d/sail_heap_gmp.py" --build "$work/steps/model" \
   --request "$work/request" --run "$work/gmp-resize" --output "$work/gmp-proof" \
   --lean-bin "$LEAN_BIN" --mutations
@@ -840,8 +979,11 @@ MAKOTO_TEST_TRANSIENT_RUN="$work/transient" \
 
 The [transient observer](sail_heap_transient.h) records allocations,
 retirements, both halves of a resize and the vector and long-bit guards
-between samples. The [reader](sail_heap_transient.py) reconstructs the
-whole allocation table at the second boundary. [HeapTransient](HeapTransient.lean)
+between samples. The [Makoto checker](heap_guards/README.md) checks both
+allocation tables and their address-independent digests. It chooses 21
+changes and checks each diagnostic from the [reader](sail_heap_transient.py),
+which reconstructs the whole allocation table at the second boundary.
+[HeapTransient](HeapTransient.lean)
 checks the register rows and lifetimes touched by the probes. It checks
 both directions of the event index, disjoint storage, access bounds and
 freshness through reuse. A header with zero capacity grants no limb
@@ -871,14 +1013,16 @@ transient coverage.
 ## Whole executions and limits
 
 [Batch execution](vector_execution.py) runs 246 complete calls per
-driver against a Python integer reference. Cases reach all seven failure
+driver against a [Makoto integer reference](vector_trials/src/ledger.mkt).
+It checks counter and amount overflow before publishing each row.
+Cases reach all seven failure
 codes and success. They include a maximum-length batch, invalid lengths,
 every overflow field, failures inside the first and later groups and
 the actual scalar call and return. [Full-width chain execution](vector_chain.py)
 checks 35 ledger snapshots, all five high-word carries, a million-row
 return and refusals after 0, 65,535 and 999,999 accepted rows.
-[Retail execution](vector_retail.py) rebuilds the million rows from
-the Rust seed and checks every slice descriptor and incoming ledger
+[Retail execution](vector_retail.py) uses the [native fixture generator](vector_trials/src/retail.mkt)
+to rebuild the million rows from the Rust seed and checks every slice descriptor and incoming ledger
 at a nonzero image slide. Two further runs enter the real assertion
 handler. They check counter transitions 0 → 1 and 2⁶⁴−1 → 0 and stop
 at the resolver or diagnostic callee. The resolver is a supplied address.

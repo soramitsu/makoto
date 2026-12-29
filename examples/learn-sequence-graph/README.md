@@ -13,7 +13,7 @@ values regardless of how many vertices it has.
 
 ## Learn and replay
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and jq.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -66,13 +66,13 @@ The finite proof alone makes no claim outside the enumerated domain.
 ## Native benchmarks
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph.json"
-python3 -B "$pkg/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph-all.json"
 ```
 
-The [driver](benchmark.py) checks all 65,536 combinations of two
+The [driver](benchmark.sh) checks all 65,536 combinations of two
 byte-valued senders and eight invalid or oversized inputs, including an
 invalid destination after saturation. It then times both implementations
 on 256 graphs across eight workloads with up to 4,096 vertices and 4,096
@@ -80,8 +80,9 @@ edges. An independent calculation checks the length and every output
 byte. Each timed batch includes allocation, length checks, copying and
 freeing the vectors.
 
-Both this example and the [tree example](../learn-sequence-tree/README.md)
-use the [same fit and proof checks](sequence.py). The reports include
+The [Makoto driver](bench/README.md) also checks training lengths and
+finite coverage. See the [tree example](../learn-sequence-tree/README.md)
+for a decoder with two output channels. The reports include
 proof replay time, the selected implementation and 16 randomized timing
 pairs per workload. A median teacher-to-candidate time ratio above one
 indicates a faster learned function.

@@ -1,6 +1,6 @@
 # AdvSIMD immediate expansion in the decoder
 
-[The qualification](inner_expand.py) covers the 27 early
+[The qualification](operand_proofs.py) covers the 27 early
 `AdvSIMDExpandImm` events in [the inner path inventory](inner-paths.md).
 It handles the result and control transfer of this helper at the
 existing coordinates. These are 22 A32 or Thumb calls and five A64
@@ -50,7 +50,7 @@ check.
 
 ## Evidence and limits
 
-[The binding reader](inner_expand_rows.py) reads the raw Sail argument
+[The binding reader](expand_requests/src/main.mkt) reads the raw Sail argument
 expressions and C shift-and-OR temporaries, validates the corresponding
 field positions at dispatch and follows the pending check to the
 exceptional return. It compares each reconstruction with the committed
@@ -72,16 +72,19 @@ function.
 
 ## Reproduction
 
+Use `kamotsu` and `makotoc` built from this checkout on PATH. See the
+[decoder regression commands](README.md#decoder-and-operand-regressions) for generated inputs.
+
 Use the common variables for [the inner path replay](inner-paths.md).
 Set `guarded` and `requests` to the corresponding extracted directories
 and `out` to a new directory.
 
 ```sh
 ulimit -S -s 65520
-python3.12 -OBS "$d/inner_expand.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/operand_proofs.py" --run-expand --packet "$packet" --arm "$arm" \
     --root "$root" --operands "$operands" --paths "$paths" \
     --guarded "$guarded" --requests "$requests" --lean-bin "$leanbin" --out "$out"
-python3.12 -OBS "$d/inner_expand.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/operand_proofs.py" --run-expand --packet "$packet" --arm "$arm" \
     --root "$root" --operands "$operands" --paths "$paths" \
     --guarded "$guarded" --requests "$requests" --archive "$out"
 ```

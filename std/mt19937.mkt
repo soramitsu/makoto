@@ -1,0 +1,210 @@
+fn mix(previous: u32, factor: u32) -> u32 {
+    (previous ^ (previous >> 30)) *% factor
+}
+
+pub fn seed(state: &mut [u32; 624], key: u32) {
+    let words = [key];
+    seed_words(&mut state, &words);
+}
+
+pub fn seed_words(state: &mut [u32; 624], words: &[u32]) {
+    state[0] = 19650218;
+    let mut i: usize = 1;
+    while i < 624
+        invariant 1 <= i
+        decreases 624usize - i
+    {
+        state[i] = mix(state[i - 1], 1812433253) +% (i as u32);
+        i += 1;
+    }
+    // The two mixing passes share the same circular cursor. At each
+    // wrap, position zero holds the previous word for position one.
+    i = 1;
+    let mut j = 0usize;
+    let mut left = if words.len() > 624 { words.len() } else { 624usize };
+    while left > 0
+        invariant j < words.len()
+        invariant 1 <= i && i < 624
+        decreases left
+    {
+        state[i] = (state[i] ^ mix(state[i - 1], 1664525)) +% words[j] +% ((j % 4294967296) as u32);
+        j += 1;
+        if j == words.len() {
+            j = 0;
+        }
+        i += 1;
+        if i == 624 {
+            state[0] = state[623];
+            i = 1;
+        }
+        left -= 1;
+    }
+    left = 623;
+    while left > 0
+        invariant 1 <= i && i < 624
+        decreases left
+    {
+        state[i] = (state[i] ^ mix(state[i - 1], 1566083941)) -% (i as u32);
+        i += 1;
+        if i == 624 {
+            state[0] = state[623];
+            i = 1;
+        }
+        left -= 1;
+    }
+    state[0] = 0x80000000;
+}
+
+// Twist one word in place, then temper only the returned copy.
+pub fn next_word(state: &mut [u32; 624], i: usize) -> u32 {
+    let joined = (state[i] & 0x80000000) | (state[(i + 1) % 624] & 0x7fffffff);
+    let mut x = state[(i + 397) % 624] ^ (joined >> 1);
+    if (joined & 1) != 0 {
+        x = x ^ 0x9908b0df;
+    }
+    state[i] = x;
+    x = x ^ (x >> 11);
+    x = x ^ ((x <<% 7) & 0x9d2c5680);
+    x = x ^ ((x <<% 15) & 0xefc60000);
+    return x ^ (x >> 18);
+}
+
+pub fn fraction53(state: &mut [u32; 624], cursor: &mut [usize; 1]) -> u64 {
+    let i = cursor[0];
+    if i >= 624 { return 9007199254740992; }
+    let j = (i + 1) % 624;
+    let a = next_word(&mut state, i);
+    let b = next_word(&mut state, j);
+    cursor[0] = (j + 1) % 624;
+    let value = (((a >> 5) as u64) <<% 26) | ((b >> 6) as u64);
+    if value >= 9007199254740992 { return 9007199254740992; }
+    value
+}
+
+// CPython uses upper.bit_length(), even for exact powers of two.
+fn shift_for(upper: usize) -> u32
+    requires 0 < upper && upper <= 4294967295
+    ensures result < 32
+{
+    let mut n = upper;
+    let mut shift = 31u32;
+    while n > 1 && shift > 0
+        invariant shift <= 31
+        decreases shift
+    {
+        n = n / 2;
+        shift -= 1;
+    }
+    shift
+}
+
+pub fn below(state: &mut [u32; 624], cursor: &mut [usize; 1], upper: usize) -> usize {
+    if upper == 0 || upper > 4294967295 || cursor[0] >= 624 {
+        return upper;
+    }
+    let shift = shift_for(upper);
+    let mut left = 128usize;
+    while left > 0
+        invariant cursor[0] < 624
+        decreases left
+    {
+        let i = cursor[0];
+        let word = next_word(&mut state, i);
+        cursor[0] = (i + 1) % 624;
+        let n = (word >> shift) as usize;
+        if n < upper {
+            return n;
+        }
+        left -= 1;
+    }
+    upper
+}
+
+pub fn below64(state: &mut [u32;624], cursor: &mut [usize;1], upper: u64) -> Option<u64> {
+    if upper == 0 || cursor[0] >= 624 { return None; }
+    if upper <= 4294967295 {
+        let n = below(&mut state,&mut cursor,upper as usize);
+        if n >= (upper as usize) { return None; }
+        return Some(n as u64);
+    }
+    // Keep the low word intact. Only the last word is truncated.
+    let high = upper >> 32;
+    if high == 0 || high > 4294967295 { return None; }
+    let shift = shift_for(high as usize);
+    for attempt in 0usize..128usize {
+        let i = cursor[0];
+        if i >= 624 { return None; }
+        let lo = next_word(&mut state,i);
+        let j = (i+1) % 624;
+        let hi = next_word(&mut state,j);
+        cursor[0] = (j+1) % 624;
+        let n = ((hi >> shift) as u64) <<% 32 | (lo as u64);
+        if n < upper { return Some(n); }
+    }
+    None
+}
+
+pub fn below_power_of_two(state: &mut [u32; 624], cursor: &mut [usize; 1], bits: u32) -> Option<u128> {
+    if bits > 128 || cursor[0] >= 624 { return None; }
+    // CPython draws bits+1, least significant word first. The final
+    // word always contains the rejection bit, even for a 128-bit range.
+    let whole = (bits / 32) as usize;
+    let shift = 31 - (bits % 32);
+    for attempt in 0usize..128usize {
+        let mut x = 0u128;
+        for j in 0usize..whole {
+            let i = cursor[0];
+            if i >= 624 || j >= 4 { return None; }
+            let word = next_word(&mut state,i);
+            cursor[0] = (i + 1) % 624;
+            x = x | ((word as u128) <<% ((j as u32) * 32));
+        }
+        let i = cursor[0];
+        if i >= 624 { return None; }
+        let high = next_word(&mut state,i);
+        cursor[0] = (i + 1) % 624;
+        if high < 0x80000000 {
+            if whole == 4 { return Some(x); }
+            if whole > 3 || shift >= 32 { return None; }
+            return Some(x | (((high >> shift) as u128) <<% ((whole as u32) * 32)));
+        }
+    }
+    None
+}
+
+pub fn shuffle(state: &mut [u32; 624], cursor: &mut [usize; 1], values: &mut [u32]) -> bool {
+    let mut n = values.len();
+    while n > 1
+        invariant n <= values.len()
+        decreases n
+    {
+        let j = below(&mut state, &mut cursor, n);
+        if j >= n {
+            return false;
+        }
+        n -= 1;
+        slice_swap(&mut values, n, j);
+    }
+    true
+}
+
+pub fn sample_indices(state: &mut [u32;624], cursor: &mut [usize;1], size: usize, selected: &mut [usize]) -> bool {
+    if selected.len() > size || size > 4294967295 || cursor[0] >= 624 { return false; }
+    if selected.len() == 0 { return true; }
+    let mut pool: Vec<usize> = vec_new();
+    let fits = vec_try_reserve(&mut pool,size);
+    if !fits { return false; }
+    for i in 0usize..size {
+        if pool.len() >= vec_capacity(&pool) { return false; }
+        vec_push(&mut pool,i);
+    }
+    for i in 0usize..selected.len() {
+        if i >= size || i >= selected.len() { return false; }
+        let n = size-i;
+        let j = below(&mut state,&mut cursor,n);
+        if j >= n || n > pool.len() { return false; }
+        selected[i] = pool[j];
+        pool[j] = pool[n-1];
+    }
+    true
+}

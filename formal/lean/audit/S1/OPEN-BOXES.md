@@ -94,23 +94,28 @@ edits and three sequence mismatches. It also refuses all seven
 canonical witnesses after zeroing their weights individually, for
 46 negative checks in total.
 
-[Production controls](open_boxes_controls.py) exercise the six false
+[Production controls](open_cases/README.md) exercise the six false
 goals from the previous linear examples and one corrupted evidence
 file per release. Each false edit failed for the expected obligation.
 The matching verifier rejected all three damaged releases with
 `O0804`. The frontend refused three uses after move with `E0650`
 and a repeated argument with `E0652`.
+The [source edit helper](render/src/main.mkt) builds with the current
+`KAMOTSU` or the `kamotsu` on PATH. The `--kamotsu` argument still selects
+the pinned compiler for all frontend and release verdicts.
 
 ## Reproduction
 
 From the repository root, set `evidence` to the directory containing
 this archive's `boxes/` and the preceding `s1/` OpenLoans packet.
-The offline comparison uses Python 3.12. It reconstructs the source
-and evidence inventories and compares the pinned report without Lean.
+The offline comparison uses Kamotsu built from this
+checkout for the [sample and audit drivers](open_cases/README.md).
+It reconstructs the source and evidence inventories and compares the
+pinned report without Lean.
 
 ```sh
 check_open_boxes() {
-  python3.12 -OBS formal/lean/audit/S1/open_boxes.py \
+  bash formal/lean/audit/S1/combined.sh --stage boxes \
     --bundle target/services-02/qualification-sail-20261221/s1 \
     --parent target/services-02/qualification-inner-20261221/s1 \
     --loans "$evidence/s1" "$@"
@@ -134,15 +139,15 @@ cmp "$work/checked/report.json" "$evidence/boxes/report.json"
 ```
 
 To repeat the production controls and byte comparisons use the frozen
-executables pinned by [loan_counter.py](loan_counter.py). Each fixture
+executables pinned by [the release checks](open_cases/src/actions.mkt). Each fixture
 was built, verified, rebuilt with its lock and verified again using
 the unreviewed native release mode, with Lean and elan hidden.
 
 ```sh
-python3.12 -OBS formal/lean/audit/S1/open_boxes_release.py \
+bash formal/lean/audit/S1/open_loans_release.sh --family boxes \
   --kamotsu "$kamotsu" --observer "$observer" --out "$work/releases"
 diff -qr "$work/releases" "$evidence/boxes/releases"
-python3.12 -OBS formal/lean/audit/S1/open_boxes_controls.py \
+bash formal/lean/audit/S1/open_loans_release.sh --family boxes \
   --kamotsu "$kamotsu" --releases "$work/releases"
 ```
 

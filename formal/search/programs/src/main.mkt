@@ -1,0 +1,551 @@
+mod compiled;
+mod collections;
+mod arithmetic;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::mt19937::seed_words;
+use std::mt19937::below;
+use std::mt19937::fraction53;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+// Keep the scopes of match bindings, vector places and pending stores
+// separate. A store freezes its destination while its value is generated.
+struct Gen {
+    state: [u32;624],
+    cursor: [usize;1],
+    serial: u64,
+    binds: Vec<Vec<u8>>,
+    vectors: Vec<Vec<u8>>,
+    frozen: Vec<Vec<u8>>,
+}
+
+fn draw(g: &mut Gen, upper: usize) -> Option<usize> {
+    let n = below(&mut g.state,&mut g.cursor,upper);
+    if n >= upper { return None; }
+    Some(n)
+}
+
+fn roll(g: &mut Gen, upper: usize) -> Option<Vec<u8>> uses alloc {
+    let n = draw(&mut g,upper)?;
+    digits(n as u64)
+}
+
+// The cutoffs are ceil(p * 2^53) for the original binary64 constants.
+// Keep both draws even when the first alternative will be discarded.
+fn chance(g: &mut Gen, threshold: u64) -> Option<bool> {
+    let n = fraction53(&mut g.state,&mut g.cursor);
+    if n >= 9007199254740992 { return None; }
+    Some(n < threshold)
+}
+
+fn fresh(g: &mut Gen, prefix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if g.serial == u64::MAX { return None; }
+    g.serial += 1;
+    let id = digits(g.serial)?;
+    concat(&prefix,&id)
+}
+
+fn push(stack: &mut Vec<Vec<u8>>, item: &[u8]) -> Option<()> uses alloc {
+    let value = copy(&item)?;
+    let ok = vec_try_reserve(&mut stack,1);
+    if !ok { return None; }
+    vec_push(&mut stack,value);
+    Some(())
+}
+
+fn pop(stack: &mut Vec<Vec<u8>>) -> Option<()> uses alloc {
+    if stack.len() == 0 { return None; }
+    let last = stack.len()-1;
+    let removed = vec_remove(&mut stack,last);
+    Some(())
+}
+
+fn index(g: &mut Gen) -> Option<Vec<u8>> uses alloc {
+    let i = draw(&mut g,6)?;
+    if i >= 6 { return None; }
+    let choices = b"ijk012";
+    copy(&choices[i..i+1])
+}
+
+fn array_place(g: &mut Gen) -> Option<Vec<u8>> uses alloc {
+    let i = draw(&mut g,2)?;
+    if i == 0 { copy(b"a") } else { copy(b"s.z") }
+}
+
+fn optional(g: &mut Gen) -> Option<Vec<u8>> uses alloc {
+    let i = draw(&mut g,3)?;
+    if i < 2 { copy(b"o") } else { copy(b"m") }
+}
+
+fn vector(g: &mut Gen, scoped: bool) -> Option<Vec<u8>> uses alloc {
+    let n = g.vectors.len();
+    let mut selected = false;
+    if scoped && n > 0 { selected = chance(&mut g,3602879701896397)?; }
+    if selected {
+        let at = draw(&mut g,n)?;
+        if at >= g.vectors.len() { return None; }
+        return copy(&g.vectors[at]);
+    }
+    let v = draw(&mut g,5)?;
+    if v < 3 { return copy(b"v"); }
+    if v == 3 { return copy(b"s.x"); }
+    copy(b"u")
+}
+
+fn loose(g: &mut Gen) -> Option<Vec<u8>> uses alloc {
+    for attempt in 0usize..9usize {
+        let v = vector(&mut g,true)?;
+        let mut occupied = false;
+        for i in 0usize..g.frozen.len() {
+            if i >= g.frozen.len() { return None; }
+            if equal(&v,&g.frozen[i]) { occupied = true; break; }
+        }
+        if !occupied { return Some(v); }
+        let keep = chance(&mut g,720575940379280)?;
+        if keep { return Some(v); }
+    }
+    copy(b"a_")
+}
+
+fn read_value(g: &mut Gen, looping: bool) -> Option<Vec<u8>> uses alloc {
+    let k = draw(&mut g,9)?;
+    let i = index(&mut g)?;
+    let n = g.binds.len();
+    let mut selected = false;
+    if n > 0 { selected = chance(&mut g,3602879701896397)?; }
+    if selected {
+        let at = draw(&mut g,n)?;
+        if at >= g.binds.len() { return None; }
+        return copy(&g.binds[at]);
+    }
+    if k < 4 || (k == 8 && !looping) {
+        let v = vector(&mut g,true)?;
+        let x = roll(&mut g,9)?;
+        if k == 8 {
+            return render_three(b"(if @0@ < @1@.len() { @1@[@0@] } else { return @2@; })",&i,&v,&x);
+        }
+        return render_three(b"(if @0@ < @1@.len() { @1@[@0@] } else { @2@ })",&i,&v,&x);
+    }
+    if k == 4 {
+        let a = array_place(&mut g)?;
+        return render_two(b"(if @0@ < @1@.len() { @1@[@0@] } else { 3 })",&i,&a);
+    }
+    if k == 5 || k == 6 {
+        let v = vector(&mut g,true)?;
+        if k == 5 { return render_one(b"first(&@0@)",&v); }
+        return render_one(b"(@0@.len() as u64)",&v);
+    }
+    roll(&mut g,9)
+}
+
+fn condition(g: &mut Gen, looping: bool) -> Option<Vec<u8>> uses alloc {
+    let i = index(&mut g)?;
+    let j = index(&mut g)?;
+    let v = vector(&mut g,true)?;
+    let x = read_value(&mut g,looping)?;
+    let test = draw(&mut g,9)?;
+    if test == 0 { return render_two(b"@0@ < @1@.len()",&i,&v); }
+    if test == 1 { return render_two(b"@0@ < @1@",&i,&j); }
+    if test == 2 { return render_two(b"@0@ != @1@",&i,&j); }
+    if test == 3 { return render_two(b"@0@ == @1@",&i,&j); }
+    if test == 4 { return copy(b"c"); }
+    if test == 5 { return copy(b"!c"); }
+    if test == 6 { return render_one(b"@0@.len() > 0",&v); }
+    if test == 7 { return render_one(b"@0@.len() == 2",&v); }
+    render_one(b"@0@ > 3",&x)
+}
+
+fn assertion(g: &mut Gen, looping: bool) -> Option<Vec<u8>> uses alloc {
+    let mut selected = false;
+    if !looping { selected = chance(&mut g,3602879701896397)?; }
+    if selected {
+        let cond = condition(&mut g,looping)?;
+        let x = read_value(&mut g,looping)?;
+        return render_two(b"if @0@ { return @1@; }",&cond,&x);
+    }
+    let v = vector(&mut g,false)?;
+    let i = index(&mut g)?;
+    let j = index(&mut g)?;
+    let x = roll(&mut g,9)?;
+    let length = roll(&mut g,3)?;
+    let slot = roll(&mut g,4)?;
+    let y = roll(&mut g,9)?;
+    let n = draw(&mut g,6)?;
+    if n == 0 { return render_one(b"assert @0@.len() >= 0;",&v); }
+    if n == 1 { return render_two(b"assert @0@ < @1@.len() ==> @0@ <= @1@.len();",&i,&v); }
+    if n == 2 { return render_three(b"assert @0@ < @1@.len() ==> @1@[@0@] == @2@;",&i,&v,&x); }
+    if n == 3 { return render_two(b"assert @0@.len() == @1@;",&v,&length); }
+    if n == 4 { return render_two(b"assert a[@0@] == @1@;",&slot,&y); }
+    render_two(b"assert @0@ < @1@;",&i,&j)
+}
+
+const STMT: u8 = 0;
+const RHS: u8 = 1;
+const BLOCK: u8 = 2;
+
+// Match the evaluation order of the seeded fixtures. In particular a
+// choice consumes draws for all of its arguments before choosing one.
+// Statements may nest without a new block, so bound recursion separately
+// from the source nesting depth and reject exhaustion.
+fn generate(g: &mut Gen, mode: u8, depth: usize, looping: bool, fuel: usize) -> Option<Vec<u8>> uses alloc
+    decreases fuel
+{
+    if fuel == 0 || depth > 4 { return None; }
+    if mode == BLOCK {
+        let n = draw(&mut g,2)?;
+        let a = generate(&mut g,STMT,depth+1,looping,fuel-1)?;
+        if n == 0 { return render_one(b"{ @0@ }",&a); }
+        let b = generate(&mut g,STMT,depth+1,looping,fuel-1)?;
+        return render_two(b"{ @0@ @1@ }",&a,&b);
+    }
+    if mode == RHS {
+        let simple = chance(&mut g,3152519739159347)?;
+        if simple || depth > 2 {
+            let value = read_value(&mut g,looping)?;
+            return Some(value);
+        }
+        let cond = condition(&mut g,looping)?;
+        let count = draw(&mut g,3)?;
+        if count > 2 { return None; }
+        let mut first = writer();
+        for t in 0usize..count+1 {
+            let line = generate(&mut g,STMT,depth+1,looping,fuel-1)?;
+            if t > 0 { put(&mut first,b" "); }
+            put(&mut first,&line);
+        }
+        let body = finish(first)?;
+        let extra = draw(&mut g,2)?;
+        let other = if extra == 0 { copy(b"")? } else {
+            let line = generate(&mut g,STMT,depth+1,looping,fuel-1)?;
+            line
+        };
+        let x = read_value(&mut g,looping)?;
+        let y = read_value(&mut g,looping)?;
+        let args = [cond,body,x,other,y];
+        return render(b"if @0@ { @1@ @2@ } else { @3@ @4@ }",&args);
+    }
+    if depth > 3 {
+        let place = array_place(&mut g)?;
+        let at = roll(&mut g,3)?;
+        let value = roll(&mut g,9)?;
+        return render_three(b"@0@[@1@] = @2@;",&place,&at,&value);
+    }
+    let k = draw(&mut g,27)?;
+    let i = index(&mut g)?;
+    let j = index(&mut g)?;
+    if k <= 5 {
+        let v = if k == 5 {
+            let a = array_place(&mut g)?;
+            a
+        } else {
+            let a = vector(&mut g,true)?;
+            push(&mut g.frozen,&a)?;
+            a
+        };
+        let value = generate(&mut g,RHS,depth,looping,fuel-1)?;
+        if k < 5 { pop(&mut g.frozen)?; }
+        if k == 4 {
+            return render_three(b"if @0@ < @1@.len() { @1@[@0@] ^= @2@; }",&i,&v,&value);
+        }
+        return render_three(b"if @0@ < @1@.len() { @1@[@0@] = @2@; }",&i,&v,&value);
+    }
+    if k == 6 {
+        let v = loose(&mut g)?;
+        let pick = draw(&mut g,2)?;
+        if pick == 0 { return render_one(b"@0@ = empty();",&v); }
+        return render_one(b"cut(&mut @0@);",&v);
+    }
+    if k == 7 || k == 25 {
+        let v = loose(&mut g)?;
+        let t = if k == 7 {
+            let name = fresh(&mut g,b"t")?;
+            name
+        } else {
+            let name = fresh(&mut g,b"w")?;
+            name
+        };
+        let value = generate(&mut g,RHS,depth,looping,fuel-1)?;
+        let w = if k == 7 {
+            let place = loose(&mut g)?;
+            place
+        } else { copy(&v)? };
+        let args = [t,v,i,value,w];
+        return render(b"let mut @0@: Vec<u64> = mem_replace(&mut @1@, empty()); if @2@ < @0@.len() { @0@[@2@] = @3@; } @4@ = @0@;",&args);
+    }
+    if k == 8 || k == 9 {
+        let v = loose(&mut g)?;
+        let t = fresh(&mut g,b"t")?;
+        if k == 9 { return render_two(b"if 0 < @0@.len() { let @1@ = vec_remove(&mut @0@, 0); }",&v,&t); }
+        let line = generate(&mut g,STMT,depth,looping,fuel-1)?;
+        let args = [i,v,t,line];
+        return render(b"if @0@ < @1@.len() { let @2@: u64 = vec_remove(&mut @1@, @0@); @3@ }",&args);
+    }
+    if k <= 12 {
+        let o = if k == 12 { copy(b"s.y")? } else {
+            let a = optional(&mut g)?;
+            a
+        };
+        let x = fresh(&mut g,b"x")?;
+        let field = concat(&x,b".n")?;
+        push(&mut g.binds,&field)?;
+        let body = generate(&mut g,BLOCK,depth,looping,fuel-1)?;
+        let value = generate(&mut g,RHS,depth,looping,fuel-1)?;
+        let pick = draw(&mut g,5)?;
+        let some = if pick == 0 { render_two(b"@0@.n = @1@;",&x,&value)? }
+            else if pick == 1 { copy(b"")? }
+            else if pick == 2 { render_one(b"bump(&mut @0@.n, &a[0]);",&x)? }
+            else if pick == 3 { render_one(b"set(&mut @0@, a[2]);",&x)? }
+            else { render_one(b"a[0] = peek(&@0@);",&x)? };
+        pop(&mut g.binds)?;
+        let no = generate(&mut g,STMT,depth,looping,fuel-1)?;
+        let value_name = if k == 12 { copy(&o)? } else { render_two(b"@0@[@1@]",&o,&i)? };
+        if body.len() < 2 { return None; }
+        let args = [value_name,x,copy(&body[1..body.len()-1])?,some,no];
+        let pattern = render(b"match @0@ { Some(@1@) => { @2@ @3@ }, None => { @4@ } }",&args)?;
+        if k == 12 { return Some(pattern); }
+        return render_three(b"if @0@ < @1@.len() { @2@ }",&i,&o,&pattern);
+    }
+    if k == 13 || k == 14 {
+        let o = optional(&mut g)?;
+        if k == 13 {
+            let x = read_value(&mut g,looping)?;
+            let pick = draw(&mut g,2)?;
+            let rhs = if pick == 0 { copy(b"None")? } else { render_one(b"Some(Word { n: @0@ })",&x)? };
+            return render_three(b"if @0@ < @1@.len() { @1@[@0@] = @2@; }",&i,&o,&rhs);
+        }
+        let pick = draw(&mut g,2)?;
+        if pick == 0 { return render_two(b"if @0@ < @1@.len() { clear(&mut @1@[@0@]); }",&i,&o); }
+        return render_two(b"if @0@ < @1@.len() { fill(&mut @1@[@0@], a[1]); }",&i,&o);
+    }
+    if k == 15 {
+        let choice = draw(&mut g,2)?;
+        let pick = draw(&mut g,4)?;
+        if pick == 0 { return copy(b"wipe(&mut o);"); }
+        if pick == 1 { return render_two(b"if @0@ <= @1@ && @1@ <= o.len() { wipe(&mut o[@0@..@1@]); }",&i,&j); }
+        if pick == 3 { return copy(b"clear(&mut s.y);"); }
+        if choice == 0 { return copy(b"s.y = None;"); }
+        return copy(b"s.y = Some(Word { n: 4 });");
+    }
+    if k <= 18 {
+        let v = vector(&mut g,true)?;
+        if k == 16 {
+            let pick = draw(&mut g,3)?;
+            let op = if pick == 0 { copy(b"!=")? } else if pick == 1 { copy(b"<")? } else { copy(b">")? };
+            let args = [i,j,v,op];
+            return render(b"if @0@ < @2@.len() && @1@ < @2@.len() && @0@ @3@ @1@ { bump(&mut @2@[@0@], &@2@[@1@]); }",&args);
+        }
+        if k == 17 {
+            return render_three(b"if @0@ <= @1@ && @1@ <= @2@.len() { both(&mut @2@[0..@0@], &mut @2@[@1@..@2@.len()]); }",&i,&j,&v);
+        }
+        let a = array_place(&mut g)?;
+        return render_three(b"if @0@ <= @1@.len() { both(&mut @1@[@0@..@1@.len()], &mut @2@); }",&i,&v,&a);
+    }
+    if k == 19 {
+        let t = fresh(&mut g,b"n")?;
+        let stop = condition(&mut g,true)?;
+        let skip = condition(&mut g,true)?;
+        let pick = draw(&mut g,3)?;
+        let exit = if pick == 0 { copy(b"")? }
+            else if pick == 1 { render_one(b"if @0@ { break; }",&stop)? }
+            else { render_two(b"if @0@ { @1@ += 1; continue; }",&skip,&t)? };
+        let body = generate(&mut g,BLOCK,depth,true,fuel-1)?;
+        if body.len() < 2 { return None; }
+        return render_three(b"let mut @0@: usize = 0; while @0@ < 3 decreases 3 - (@0@ as int) { @1@ @2@ @0@ += 1; }",&t,&body[1..body.len()-1],&exit);
+    }
+    if k == 20 {
+        let v = vector(&mut g,true)?;
+        let t = fresh(&mut g,b"n")?;
+        let body = generate(&mut g,BLOCK,depth,true,fuel-1)?;
+        push(&mut g.frozen,&v)?;
+        let value = generate(&mut g,RHS,depth,looping,fuel-1)?;
+        pop(&mut g.frozen)?;
+        if body.len() < 2 { return None; }
+        let args = [t,v,value,copy(&body[1..body.len()-1])?];
+        return render(b"for @0@ in 0..@1@.len() { if @0@ < @1@.len() { @1@[@0@] = @2@; } @3@ }",&args);
+    }
+    if k == 21 {
+        let cond = condition(&mut g,looping)?;
+        let yes = generate(&mut g,BLOCK,depth,looping,fuel-1)?;
+        let no = generate(&mut g,BLOCK,depth,looping,fuel-1)?;
+        return render_three(b"if @0@ @1@ else @2@",&cond,&yes,&no);
+    }
+    if k == 22 {
+        let x = fresh(&mut g,b"x")?;
+        let y = fresh(&mut g,b"x")?;
+        let z = fresh(&mut g,b"x")?;
+        let w = fresh(&mut g,b"x")?;
+        push(&mut g.binds,&x)?;
+        let one = generate(&mut g,BLOCK,depth,looping,fuel-1)?;
+        pop(&mut g.binds)?;
+        push(&mut g.vectors,&y)?;
+        let many = generate(&mut g,BLOCK,depth,looping,fuel-1)?;
+        pop(&mut g.vectors)?;
+        let field = concat(&z,b".n")?;
+        push(&mut g.vectors,&w)?;
+        push(&mut g.binds,&field)?;
+        let two = generate(&mut g,BLOCK,depth,looping,fuel-1)?;
+        pop(&mut g.binds)?;
+        pop(&mut g.vectors)?;
+        let nil = generate(&mut g,STMT,depth,looping,fuel-1)?;
+        let args = [x,one,y,many,z,w,two,nil];
+        return render(b"match e { Shape::One(@0@) => @1@, Shape::Many(@2@) => @3@, Shape::Two(@4@, @5@) => @6@, Shape::Nil => { @7@ } }",&args);
+    }
+    if k == 23 {
+        let x = roll(&mut g,6)?;
+        let pick = draw(&mut g,5)?;
+        if pick == 0 { return copy(b"e = Shape::Nil;"); }
+        if pick == 1 { return copy(b"e = Shape::One(3);"); }
+        if pick == 2 { return copy(b"e = Shape::Many(empty());"); }
+        if pick == 3 { return copy(b"e = Shape::Two(Word { n: 1 }, empty());"); }
+        return render_one(b"change(&mut e, @0@);",&x);
+    }
+    if k == 24 {
+        let v = vector(&mut g,true)?;
+        push(&mut g.frozen,&v)?;
+        let w = loose(&mut g)?;
+        pop(&mut g.frozen)?;
+        let args = [i,v,w,j];
+        return render(b"if @0@ < @1@.len() { @1@[@0@] = cut_all(&mut @2@, @3@); }",&args);
+    }
+    let value = assertion(&mut g,looping)?;
+    Some(value)
+}
+
+fn program(words: &[u32], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if words.len() == 0 { return None; }
+    let mut g = Gen { state:[0u32;624], cursor:[0usize;1], serial:0, binds:vec_new(), vectors:vec_new(), frozen:vec_new() };
+    seed_words(&mut g.state,&words);
+    let mut code = writer();
+    let count = draw(&mut g,2)?;
+    if count >= 2 { return None; }
+    for i in 0usize..count+1 {
+        let line = generate(&mut g,STMT,0,false,256)?;
+        if i > 0 { put(&mut code,b"\n    "); }
+        put(&mut code,&line);
+    }
+    let lines = finish(code)?;
+    let x = read_value(&mut g,false)?;
+    let y = read_value(&mut g,false)?;
+    render_three(&template,&lines,&x,&y)
+}
+
+fn seed_argument() -> Option<Vec<u32>> uses alloc, env {
+    let mut text = [0u8;16384];
+    let n = os_arg(2,&mut text);
+    if n <= 0 { return None; }
+    std::decimal_field::magnitude_words(&text[0..n as usize],4300)
+}
+
+fn fixture(text: &[u8], family: &[u8], count: usize, keep: u64, tokens: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let contracts = equal(&family,b"contracts");
+    let collection = equal(&family,b"collections");
+    let words = if contracts || collection {
+        let seed = std::decimal_field::canonical(&text,4300)?;
+        let token = render_two(b"@0@ @1@",&family,&seed)?;
+        std::random_seed::version_two(&token)?
+    } else {
+        std::decimal_field::magnitude_words(&text,4300)?
+    };
+    if collection { return collections::program(&words,count,&tokens); }
+    if equal(&family,b"compiled") { return compiled::program(&words,count,keep); }
+    arithmetic::program(&words,count,keep,contracts)
+}
+
+fn unit_sources(range: bool, family: &[u8]) -> Option<()> uses alloc, env, io {
+    let offset = if range { 4usize } else { 3usize };
+    let count = std::decimal::argument(offset,64)?;
+    let collection = equal(&family,b"collections");
+    let tokens = if collection { std::file_args::path_argument(offset+1)? } else { copy(b"")? };
+    let keep = if collection { 0u64 } else { std::decimal::argument(offset+1,u64::MAX)? };
+    let mut extra = [0u8;1];
+    let next = os_arg(offset+2,&mut extra);
+    if next != -2 || count > 64 { return None; }
+    if !range {
+        let mut raw = [0u8;16384];
+        let n = os_arg(2,&mut raw);
+        if n <= 0 { return None; }
+        let source = fixture(&raw[0..n as usize],&family,count as usize,keep,&tokens)?;
+        print_bytes(&source);
+        return Some(());
+    }
+    let start = std::decimal::argument(2,4294967296)?;
+    let end = std::decimal::argument(3,4294967296)?;
+    if start > end || end > 4294967296 { return None; }
+    for i in start..end {
+        let seed = digits(i)?;
+        let source = fixture(&seed,&family,count as usize,keep,&tokens)?;
+        print_bytes(&source);
+        print_bytes(b"\x00");
+    }
+    Some(())
+}
+
+fn run() -> Option<()> uses alloc, fs, env, io {
+    let mode = std::file_args::path_argument(1)?;
+    let mut extra = [0u8;1];
+    if equal(&mode,b"collections") || equal(&mode,b"collections-range") {
+        return unit_sources(equal(&mode,b"collections-range"),b"collections");
+    }
+    if equal(&mode,b"compiled") || equal(&mode,b"compiled-range") {
+        return unit_sources(equal(&mode,b"compiled-range"),b"compiled");
+    }
+    if equal(&mode,b"blame") || equal(&mode,b"claims") {
+        let doc = std::file_args::read_argument(2,16777216)?;
+        let next = os_arg(3,&mut extra);
+        if next != -2 { return None; }
+        if equal(&mode,b"blame") {
+            let tokens = collections::blame(&doc)?;
+            print_bytes(&tokens);
+        } else {
+            let n = collections::claims(&doc)?;
+            print_uint(n as u64);
+            println();
+        }
+        return Some(());
+    }
+    if equal(&mode,b"arithmetic") || equal(&mode,b"arithmetic-range") {
+        return unit_sources(equal(&mode,b"arithmetic-range"),b"arithmetic");
+    }
+    if equal(&mode,b"contracts") || equal(&mode,b"contracts-range") {
+        return unit_sources(equal(&mode,b"contracts-range"),b"contracts");
+    }
+    if equal(&mode,b"data") {
+        let limbs = seed_argument()?;
+        let template = std::file_args::read_argument(3,1048576)?;
+        let next = os_arg(4,&mut extra);
+        if next != -2 { return None; }
+        let data = program(&limbs,&template)?;
+        print_bytes(&data);
+        return Some(());
+    }
+    // For corpus comparison stream one NUL-terminated source per seed.
+    if !equal(&mode,b"data-range") { return None; }
+    let start = std::decimal::argument(2,4294967296)?;
+    let end = std::decimal::argument(3,4294967296)?;
+    let template = std::file_args::read_argument(4,1048576)?;
+    let next = os_arg(5,&mut extra);
+    if next != -2 || start > end || end > 4294967296 { return None; }
+    for i in start..end {
+        if i > 4294967295 { return None; }
+        let seed = [i as u32];
+        let data = program(&seed,&template)?;
+        print_bytes(&data);
+        print_bytes(b"\x00");
+    }
+    Some(())
+}
+
+fn main() -> u8 uses alloc, fs, env, io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"Invalid program generation request\n"); 1 },
+    }
+}

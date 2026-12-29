@@ -1,0 +1,209 @@
+struct Visit {
+    seen: bool,
+    redirect: usize,
+    index: usize,
+    event: Event,
+}
+
+fn push(v: &mut Vec<usize>, item: usize) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut v,1);
+    if !ok { return None; }
+    vec_push(&mut v,item);
+    Some(())
+}
+
+// Jump-only cycles have no event at which the transition system can stop.
+fn follow(nodes: &[Step], labels: &[usize], at: usize) -> Option<usize> {
+    let mut i = at;
+    for n in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        match nodes[i] {
+            Step::Jump(k) => {
+                if k >= labels.len() { return None; }
+                i = labels[k];
+            },
+            _ => { return Some(i); },
+        }
+    }
+    None
+}
+
+fn terminal(nodes: &[Step], labels: &[usize], at: usize) -> Option<()> {
+    let i = follow(&nodes,&labels,at)?;
+    if i >= nodes.len() { return None; }
+    match nodes[i] {
+        Step::Exit => Some(()),
+        _ => None,
+    }
+}
+
+fn stop(k: usize) -> Event {
+    Event { op: k, yes: 0, no: 0, checked: false }
+}
+
+fn observe(nodes: &[Step], labels: &[usize], i: usize, c: bool,
+           protocol: &mut Vec<u8>) -> Option<Event>
+{
+    if i >= nodes.len() { return None; }
+    match nodes[i] {
+        Step::Exit => Some(stop(0)),
+        Step::Fault => Some(stop(1)),
+        Step::Throw(next) => {
+            terminal(&nodes,&labels,next)?;
+            Some(stop(1))
+        },
+        Step::Decide(x,y) => {
+            let a = follow(&nodes,&labels,x)?;
+            let b = follow(&nodes,&labels,y)?;
+            Some(Event { op: 2, yes: a, no: b, checked: false })
+        },
+        Step::Act(k,n) => {
+            if k < 3 || k >= protocol.len() { return None; }
+            let mut dest = follow(&nodes,&labels,n)?;
+            if dest >= nodes.len() { return None; }
+            let mut checked = false;
+            match nodes[dest] {
+                Step::Pending(y,z) => {
+                    if !c { return None; }
+                    terminal(&nodes,&labels,y)?;
+                    checked = true;
+                    dest = follow(&nodes,&labels,z)?;
+                },
+                _ => (),
+            }
+            if c {
+                let tag = if checked { 2u8 } else { 1u8 };
+                if protocol[k] != 0 && protocol[k] != tag { return None; }
+                protocol[k] = tag;
+            }
+            Some(Event { op: k, yes: dest, no: 0, checked: checked })
+        },
+        _ => None,
+    }
+}
+
+// Depth-first traversal, exploring the second successor first. At most
+// two edges are added per newly visited node. The stack has a separate
+// cursor so a reused slot cannot change traversal order.
+fn trace(nodes: &[Step], labels: &[usize], first: usize, c: bool,
+         protocol: &mut Vec<u8>, visits: &mut Vec<Visit>) -> Option<Vec<usize>> uses alloc
+{
+    let mut order: Vec<usize> = vec_new();
+    let mut stack: Vec<[usize;2]> = vec_new();
+    let ok = vec_try_reserve(&mut stack,1);
+    if !ok || nodes.len() > 9223372036854775807usize { return None; }
+    vec_push(&mut stack,[first,0]);
+    let mut cursor = 1usize;
+    for t in 0usize..(nodes.len()*2+1) {
+        if cursor == 0 { break; }
+        if cursor > stack.len() { return None; }
+        let pair = stack[cursor-1];
+        cursor = pair[1];
+        let i = pair[0];
+        if i >= visits.len() { return None; }
+        if visits[i].seen { continue; }
+        push(&mut order,i)?;
+        let e = observe(&nodes,&labels,i,c,&mut protocol)?;
+        if e.op >= 2 {
+            let room = vec_try_reserve(&mut stack,1);
+            if !room { return None; }
+            vec_push(&mut stack,[e.yes,cursor]);
+            cursor = stack.len();
+            if e.op == 2 {
+                let more = vec_try_reserve(&mut stack,1);
+                if !more { return None; }
+                vec_push(&mut stack,[e.no,cursor]);
+                cursor = stack.len();
+            }
+        }
+        visits[i].seen = true;
+        visits[i].event = e;
+    }
+    if cursor != 0 { return None; }
+    Some(order)
+}
+
+fn resolve(v: &[Visit], at: usize) -> Option<usize> {
+    let mut n = at;
+    for i in 0usize..v.len() {
+        if n >= v.len() || !v[n].seen { return None; }
+        if v[n].redirect == n { return Some(n); }
+        n = v[n].redirect;
+    }
+    None
+}
+
+fn same(x: &Event, y: &Event) -> bool {
+    x.op == y.op && x.yes == y.yes && x.no == y.no && x.checked == y.checked
+}
+
+// Compare the immediate observations, including their original children.
+// Redirect only silent choices. A self-edge remains a genuine loop.
+fn simplify(v: &mut Vec<Visit>, order: &[usize]) -> Option<()> {
+    for pass in 0usize..order.len() {
+        let mut changed = false;
+        for i in 0usize..order.len() {
+            let n = order[i];
+            if n >= v.len() { return None; }
+            if v[n].event.op == 2 && v[n].redirect == n {
+                let x = resolve(&v,v[n].event.yes)?;
+                let y = resolve(&v,v[n].event.no)?;
+                if x >= v.len() || y >= v.len() { return None; }
+                if x != n && (x == y || same(&v[x].event,&v[y].event)) {
+                    v[n].redirect = x;
+                    changed = true;
+                }
+            }
+        }
+        if !changed { return Some(()); }
+    }
+    None
+}
+
+fn enqueue(v: &mut Vec<Visit>, q: &mut Vec<usize>, n: usize) -> Option<usize> uses alloc {
+    let i = resolve(&v,n)?;
+    if i >= v.len() { return None; }
+    if v[i].index == usize::MAX {
+        v[i].index = q.len();
+        push(&mut q,i)?;
+    }
+    Some(v[i].index)
+}
+
+// Number nodes in breadth-first order, visiting yes before no.
+pub fn normalize(nodes: &[Step], labels: &[usize], start: usize, c: bool,
+                 protocol: &mut Vec<u8>) -> Option<Vec<Event>>
+{
+    if start >= nodes.len() { return None; }
+    for i in 0usize..labels.len() {
+        if labels[i] >= nodes.len() { return None; }
+    }
+    let mut v: Vec<Visit> = vec_new();
+    for i in 0usize..nodes.len() {
+        let ok = vec_try_reserve(&mut v,1);
+        if !ok { return None; }
+        vec_push(&mut v,Visit { seen: false, redirect: i, index: usize::MAX, event: stop(0) });
+    }
+    let first = follow(&nodes,&labels,start)?;
+    let order = trace(&nodes,&labels,first,c,&mut protocol,&mut v)?;
+    simplify(&mut v,&order)?;
+    let mut out: Vec<Event> = vec_new();
+    let mut q: Vec<usize> = vec_new();
+    enqueue(&mut v,&mut q,first)?;
+    for j in 0usize..order.len() {
+        if j >= q.len() { break; }
+        let n = q[j];
+        if n >= v.len() { return None; }
+        let k = v[n].event.op;
+        let checked = v[n].event.checked;
+        let x = v[n].event.yes;
+        let y = v[n].event.no;
+        let yes = if k >= 2 { enqueue(&mut v,&mut q,x)? } else { 0usize };
+        let no = if k == 2 { enqueue(&mut v,&mut q,y)? } else { 0usize };
+        let ok = vec_try_reserve(&mut out,1);
+        if !ok { return None; }
+        vec_push(&mut out,Event { op: k, yes: yes, no: no, checked: checked });
+    }
+    if q.len() != out.len() { return None; }
+    Some(out)
+}

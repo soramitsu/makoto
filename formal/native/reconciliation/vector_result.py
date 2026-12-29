@@ -15,6 +15,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import struct
+import sys
 
 import z3 as z
 
@@ -227,7 +228,7 @@ def controls(proof):
 
 def audit(image: Path, kind: str, *, mutations=False):
     linked, start, batch, depth = scalar.vector_entry.load_image(image, kind)
-    base, raw = scalar.driver.unique(linked, "_mk_fn7")
+    base, raw = scalar.arm.unique(linked, "_mk_fn7")
     check(depth == scalar.FRAME+scalar.CALLER, "wrong joint frame")
     scalar.check_call(batch, start, base)
     scalar.spans()
@@ -242,7 +243,44 @@ def audit(image: Path, kind: str, *, mutations=False):
     return result
 
 
+def observe(op, *args):
+    """Return Z3 observations for the native scalar result checks."""
+    if op == "row":
+        fields, full = args
+        bindings = [(v, const(n, v.size())) for v, n in zip(ROW, fields, strict=True)]
+        bindings += [(v, const(-1 if i in full else 0)) for i, v in enumerate(LIVE)]
+        return mem.evaluate(equation(CHECKED)[0], bindings).as_long()
+    proof = Result([], 0)
+    root = MIXED if op == "kind" else REGULAR
+    state = proof.initial(root)
+    if op == "slots":
+        return all(z.eq(read(state, key), limb) for key, limb in slots(root, LIVE).items())
+    if op == "prefix":
+        state.facts += (scalar.ROW + args[0] == scalar.N,)
+        claim = scalar.N == scalar.ROW + args[1]
+    elif op == "kind":
+        claim = z.Or(*(ROW[0] == v for v in args))
+    elif op == "carries":
+        a, b, c = (LIVE[i] for i in args[:3])
+        first = z.If(z.ULT(b+c, b), const(1), const(0))
+        second = z.If(z.ULT(b+c+a, b+c), const(1), const(0))
+        claim = z.ULE(first+second, args[3])
+    else:
+        raise ValueError("unknown result control")
+    try:
+        proof.equate(state, root, root if root == MIXED else -1, [claim])
+    except Counterexample:
+        return "counterexample"
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--controls"]:
+        if __package__:
+            from .vector_control import exercise
+        else:
+            from vector_control import exercise
+        print(exercise("result", observe))
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True)
     parser.add_argument("--kind", choices=scalar.vector_entry.PINS, required=True)

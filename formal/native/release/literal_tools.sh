@@ -1,0 +1,118 @@
+# Shared process adapter for the native word observers. The calling
+# script supplies native, work, image and core with a private work tree.
+release=$native/release
+formal=$native/../lean
+
+literal_copy() {
+    if [ ! -d "$work/build/$1" ]; then
+        mkdir -p "$work/build/$1"
+        cp -R "$native/$1/Kamotsu.toml" "$native/$1/src" "$work/build/$1/"
+    fi
+}
+
+literal_build() {
+    case "$1" in
+        frame_obligations) literal_copy frame_distance ;;
+        frame_trace)
+            literal_copy frame_distance
+            literal_copy frame_machine
+            literal_copy word_terms ;;
+        release/literal_machine)
+            literal_copy word_terms
+            literal_copy frame_machine
+            literal_copy release/term_bindings ;;
+        release/slot_claims) literal_copy release/term_bindings ;;
+    esac
+    literal_copy "$1"
+    "${KAMOTSU:-kamotsu}" --package "$work/build/$1" build >&2
+    printf '%s\n' "$work/build/$1/target/debug/${1##*/}"
+}
+
+literal_prepare() {
+    reader=${MAKOTO_IMAGE_READER:-$(literal_build image)}
+    tables=${MAKOTO_CORE_TABLES:-$(literal_build core_tables)}
+    machine=${MAKOTO_LITERAL_MACHINE:-$(literal_build release/literal_machine)}
+    cp "$image" "$work/image"
+    cp "$core" "$work/core"
+    "$reader" ranges "$work/image" "$work/core" > "$work/ranges"
+    "$reader" linkage "$work/image" > "$work/linkage"
+    "$tables" select "$work/core" "$release/literal_machine/${selection:-codec}.json" \
+        "$work/ranges" "$work/image" > "$work/selection"
+    "$machine" symbols "$work/selection" > "$work/keys"
+    "$reader" code "$work/image" "$work/keys" > "$work/bodies"
+}
+
+literal_run() {
+    action=$1
+    shift
+    "$machine" "$action" "$work/selection" "$work/bodies" "$work/linkage" "$@"
+}
+
+literal_audit() (
+    mkdir -p "$1/audit/Norito"
+    export LEAN_PATH="$1"
+    cd "$formal"
+    lean -DwarningAsError=true -o "$1/audit/Norito/$2.olean" "audit/Norito/$2.lean"
+    leanchecker "audit.Norito.$2"
+)
+
+# Return only the proof accepted for these exact regenerated DIMACS bytes.
+# Retain the independent streaming checker for large proof inputs.
+literal_rup() (
+    cnf=$1/problem.cnf
+    proof=$1/refutation.lrat
+    if [ "$(wc -c < "$proof")" -ge 1048576 ] || [ "$(wc -c < "$cnf")" -gt 134217728 ]; then
+        checker=${MAKOTO_STREAM_RUP:-$work/rup}
+        if [ ! -x "$checker" ]; then
+            c++ -std=c++17 -O3 -Wall -Wextra -Werror "$native/rup.cpp" -o "$work/rup"
+        fi
+    else
+        checker=${MAKOTO_RUP_CHECK:-$work/build/rup_check/target/debug/rup_check}
+        if [ ! -x "$checker" ]; then checker=$(literal_build rup_check); fi
+    fi
+    "$checker" "$cnf" "$proof" >/dev/null
+)
+
+literal_lean() (
+    folder=$1
+    module=$2
+    replay=$3
+    export LEAN_PATH="$folder"
+    cd "$formal"
+    if [ "$replay" != plain ]; then
+        export MAKOTO_CORE_LRAT_DIR="$folder"
+        unset MAKOTO_CORE_REPLAY_DIR
+        if [ -n "$replay" ]; then
+            export MAKOTO_CORE_REPLAY_DIR="$replay"
+        else
+            MAKOTO_CORE_CADICAL=$(lake env which cadical)
+            export MAKOTO_CORE_CADICAL
+        fi
+        set -- "-Dsat.solver=$native/core_lrat.sh"
+    else
+        set --
+    fi
+    lean "$@" -DwarningAsError=true -R "$folder" -o "$folder/$module.olean" "$folder/$module.lean"
+    leanchecker "$module"
+    if [ "$replay" != plain ]; then literal_rup "$folder"; fi
+)
+
+# Replay one theorem and its complete generated axiom audit. Never load a
+# proof from the release archive in place of regenerating the statement.
+frame_theorem() (
+    folder=$1
+    module=$2
+    theorem=$3
+    index=$4
+    mkdir -p "$folder"
+    jq -erj ".[$index]" "$work/packet" > "$work/theorem"
+    printf '{"module":"%s","theorem":"%s"}\n' "$module" "$theorem" > "$work/obligation"
+    "$renderer" theorem "$work/obligation" "$work/theorem" "$native/core_axioms.lean.inc" > "$work/module"
+    case "$(head -n 1 "$work/module")" in
+        plain) ;;
+        distance) literal_audit "$folder" SliceDistance ;;
+        *) exit 1 ;;
+    esac
+    sed '1d' "$work/module" > "$folder/$module.lean"
+    literal_lean "$folder" "$module" ''
+)

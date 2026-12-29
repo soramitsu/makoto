@@ -11,7 +11,7 @@ gives an empty sequence. A single leaf with supply 255 emits 255 pairs.
 
 ## Learn and replay
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and `jq`.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -61,20 +61,21 @@ covers the enumerated domain under successful allocation.
 ## Native benchmarks
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree.json"
-python3 -B "$pkg/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree-all.json"
 ```
 
-The [driver](benchmark.py) checks all 65,536 possible leaves, covering
+The [driver](benchmark.sh) checks all 65,536 possible leaves, covering
 every starting pair and all 256 output lengths. Six timing workloads
 include 124 trees, from single leaves to zigzag chains of depth 262,144.
 Both implementations also run on a 64 KiB worker stack. The independent
-calculation uses unbounded totals and computes each pair directly.
+calculation clips the totals once and computes each pair directly.
 
-The [shared checks](../learn-sequence-graph/sequence.py) verify native
-selection and replay the proof. Reports preserve 16 randomized timing
+The [Makoto validator](../learn-fold/bench/src/validation.mkt) checks
+the decoder and proof scope. The launcher also verifies native selection
+and replays the proof. Reports preserve 16 randomized timing
 pairs per workload, including allocation, length checks, copying and
 freeing the result. A median teacher-to-candidate time ratio above one
 indicates a faster learned function.

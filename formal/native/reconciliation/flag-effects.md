@@ -1,9 +1,10 @@
 # Three A64 flag updates
 
-[The reader](flag_effects.py) starts from the pinned Sail sources and
+[The Sail reader](flag_group/src/sail.mkt) starts from the pinned Sail sources and
 the repaired compiler emission. It compares the complete feature guards
 and wrappers, reads the four source equations or the single carry
-assignment, and symbolically executes the C bodies in statement order.
+assignment, and [symbolically executes](flag_group/src/execute.mkt) the C bodies
+in statement order.
 It accepts unsigned 64-bit loads, stores, bitwise operations and the
 masked complement on this path. A local must be initialized before use.
 An unrecognized operation or a different store order fails the check.
@@ -23,7 +24,7 @@ exception exit. The second test raises `Error_See("XAFLAG")`. The
 wrapper consumes that error and selects the final handler. The retry
 model observes the exception kind and abstracts its message.
 
-The generated `FlagWrite.lean` proves three results per word. The two
+The [generated](flag_group/src/emit.mkt) `FlagWrite.lean` proves three results per word. The two
 selectors reach the same ordered calls. The emitted stores to NZCV agree
 with the Sail equations for every tuple of one-bit inputs. The composed
 outcome is undefined with unchanged flags if the required feature is
@@ -34,7 +35,7 @@ edited C expressions and a missing retry.
 
 ## Native observations
 
-The driver starts a fresh process and calls the system initializer.
+The [driver](flag_group/src/reset.mkt) starts a fresh process and calls the system initializer.
 It executes MOVZ, MOVK and MSR NZCV to establish each of the 16 inputs
 before each word. All 48 runs of the repaired object returned normally.
 All 56 fields before and after the update were checked, including
@@ -48,14 +49,18 @@ dispatch packet's `arm64` directory, `root` to the current packet and
 `work` to an empty directory. For a fresh check, build `fixed_object`
 as in [the register guide](register-access.md), set `leanbin` to the
 Lean 4.30.0 bin directory and `gmp` to the GMP prefix. Use the matching
-Apple toolchain. The first command validates saved data with Python
-alone. The second rebuilds the proof and native driver.
+Apple toolchain. Use Kamotsu and Makotoc built from this checkout.
+The Python 3.12 launcher stages files, invokes the shared C parser
+and runs the requested processes. The local test exercises small
+fixtures. Archive mode checks the saved evidence without running Lean
+or the emulator. The final command rebuilds the proof and native driver.
 
 ```sh
 d=formal/native/reconciliation
-python3.12 -OBS "$d/flag_effects.py" --packet "$packet" --arm "$arm" \
+sh "$d/flag_group/test.sh"
+python3.12 -OBS "$d/terminal_boot.py" --flags --packet "$packet" --arm "$arm" \
   --archive "$root/flag-effects"
-python3.12 -OBS "$d/flag_effects.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/terminal_boot.py" --flags --packet "$packet" --arm "$arm" \
   --lean-bin "$leanbin" --object "$fixed_object" --gmp "$gmp" \
   --out "$work/flag-effects"
 ```
@@ -64,6 +69,21 @@ The measured run added `--checked DIR` to reuse the 89 local parent
 objects from the cold [barrier build](barrier-effects.md) after matching
 their regenerated source files. The two new modules passed Lean and
 `leanchecker`. A fresh check without that option recompiles every parent.
+
+## Port comparison
+
+The original and Makoto readers agreed on the flag cases and rejected
+70 edits to source and generated code, 78 edits to expression inputs
+and 116 changes to observations or reports. Lean and `leanchecker`
+rechecked both modules using the 89 parent objects. The fresh builds
+matched on all three output files, including the 48 native observations.
+The comparison used a private derivative of the historical C emission
+described in the [barrier comparison](barrier-effects.md), with further
+source location corrections. Both drivers refused that build and its
+report under the published pins. The exact archived inputs were
+unavailable.
+
+## Limits
 
 The statement concerns projection through the handler, with feature
 queries that return normally and without side effects on NZCV. The

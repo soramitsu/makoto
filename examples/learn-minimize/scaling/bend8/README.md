@@ -300,7 +300,7 @@ From `examples/learn-minimize/scaling`, check the compressed measurements
 without COCO or a Rust build.
 
 ```sh
-python3 -S bend8.py
+./study.sh bend8
 ```
 
 To re-evaluate the eight changed paths, restore both solvers in a
@@ -313,7 +313,7 @@ work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 unset PYTHONPATH
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -325,11 +325,12 @@ patch -d "$src" -F0 -p1 < regions/previous.patch
 patch -d "$src" -F0 -p1 < ridge6/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -F0 -p1 < bend8/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R bend8 trough7 horizon5 range14 reconsider crossing "$runner/"
 cp plateau/target.rs "$runner/plateau/"
-python "$runner/bend8.py" --replay "$old"
-python "$runner/overhead.py" --previous "$old" --check-inputs
+"$runner/study.sh" bend8 --replay "$old"
+"$runner/overhead.sh" --previous "$old" --check-inputs
 ```
 
 To regenerate all 80 CSVs, run [`bash bend8/reproduce.sh`](reproduce.sh)

@@ -1,0 +1,656 @@
+use std::byte_pool::intern;
+use std::byte_pool::pool;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json::item;
+use std::json::member;
+use std::json::count;
+use std::json::end;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+use std::sha256::hex;
+
+fn valid(name: &[u8], modules: bool) -> bool {
+    let mut start = true;
+    for j in 0usize..name.len() {
+        let c = name[j];
+        if !modules && c == 46 && !start { start = true; }
+        else {
+            if !(c == 95 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+                  || !start && c >= 48 && c <= 57) { return false; }
+            start = false;
+        }
+    }
+    !start
+}
+
+fn names(doc: &[u8], array: usize, modules: bool, separator: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let refs = array_offsets(&doc,array)?;
+    let mut seen = pool();
+    let mut out = writer();
+    for i in 0usize..refs.len() {
+        if i >= refs.len() { return None; }
+        let name = string(&doc,refs[i])?;
+        if !valid(&name,modules) { return None; }
+        let id = intern(&mut seen,&name)?;
+        if id != i { return None; }
+        if i != 0 { put(&mut out,&separator); }
+        put(&mut out,b"\x60");
+        put(&mut out,&name);
+    }
+    finish(out)
+}
+
+// Expand the shared namespaces before checking uniqueness. A qualified
+// name and its abbreviation must denote one and the same dependency.
+fn expand(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact(&raw)?;
+    if find(&doc,b"@",0) == doc.len() { return Some(doc); }
+    if field(&doc,0,b"endpoints") < doc.len() {
+        let a = replace_all(&doc,b"@LOpen.",b"@S1.Mutable.OpenLoans.")?;
+        let b = replace_all(&a,b"@Boxes.",b"@S1.Linear.OpenBoxes.")?;
+        let c = replace_all(&b,b"@Agree.",b"@S1.Linear.Agreement.")?;
+        let d = replace_all(&c,b"@Combined.",b"@S1.Linear.Combined.")?;
+        let e = replace_all(&d,b"@Native.",b"@S1.CoreVC.Native.")?;
+        return replace_all(&e,b"@S1.",b"Makoto.S1.");
+    }
+    let issued = replace_all(&doc,b"@Issuance.",b"@Canonical.Recognize.Issuance.")?;
+    let third = replace_all(&issued,b"@Third.",b"@Borrow.Sequence.Certificates.Link.Combined.Third.")?;
+    let math = replace_all(&third,b"@Math.",b"@Borrow.Sequence.Certificates.NestedReceipt.")?;
+    let released = replace_all(&math,b"@Released.",b"@Weights.Released.")?;
+    let sparse = replace_all(&released,b"@Sparse.",b"@Weights.Sparse.")?;
+    let loop_ns = replace_all(&sparse,b"@Loop.",b"@Canonical.LoopCheck.")?;
+    let a = replace_all(&loop_ns,b"@Receipt.",b"@Canonical.LoopCheck.Receipt.")?;
+    let b = replace_all(&a,b"@Canonical.",b"@Borrow.Joint.Combined.Structured.Nested.Canonical.")?;
+    let c = replace_all(&b,b"@Borrow.",b"Makoto.S1.Loans.Nested.Borrow.")?;
+    replace_all(&c,b"@Weights.",b"Makoto.S1.Bridge.LoanGoals.LoanWeights.")
+}
+
+fn imports(plan: &[u8], root: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let path = field(&plan,0,b"endpoints");
+    let n = count(&plan,path)?;
+    let first = string(&plan,item(&plan,path,0))?;
+    if n == 1 && (equal(&root,b"BoxAgreement") && equal(&first,b"BoxAgreementSample")
+        || equal(&root,b"OpenCore") && equal(&first,b"OpenCore")
+        || equal(&root,b"CounterPacket") && equal(&first,b"CounterPacket")
+        || equal(&root,b"CounterGoalPacket") && equal(&first,b"CounterGoalPacket")
+        || equal(&root,b"Unified") && equal(&first,b"Unified")) {
+        return Some(first);
+    }
+    if n != 2 { return None; }
+    let last = string(&plan,item(&plan,path,1))?;
+    if !(equal(&root,b"OpenLoans") && equal(&first,b"OpenLoansEntry") && equal(&last,b"OpenLoansNegative")
+        || equal(&root,b"OpenBoxes") && equal(&first,b"OpenBoxesSelect") && equal(&last,b"OpenBoxesNegative")
+        || equal(&root,b"Combined") && equal(&first,b"CombinedNegative") && equal(&last,b"CombinedCore")
+        || equal(&root,b"Aggregate") && equal(&first,b"AggregateBoundary") && equal(&last,b"AggregateRaw")) {
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,&first);
+    put(&mut out,b"\nimport ");
+    put(&mut out,&last);
+    finish(out)
+}
+
+// Select all module names and required conclusions in the order of the
+// independent assumption audit. Receipt plans sort modules separately
+// from the named import at the head of their proof closure.
+pub fn audit(mode: &[u8], raw: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || template.len() == 0 { return None; }
+    let plan = expand(&raw)?;
+    let modules = field(&plan,0,b"modules");
+    let targets = field(&plan,0,b"targets");
+    let n = count(&plan,modules)?;
+    let m = count(&plan,targets)?;
+    if !(equal(&mode,b"direct") && n == 5 && m == 13
+        || equal(&mode,b"control") && n == 6 && m == 11
+        || equal(&mode,b"frames") && n == 1 && m == 6
+        || equal(&mode,b"rules") && n == 3 && m == 18
+        || equal(&mode,b"recognize") && n == 7 && m == 34
+        || equal(&mode,b"combined") && n == 14 && m == 52
+        || equal(&mode,b"step") && n == 8 && m == 22
+        || equal(&mode,b"caller") && n == 35 && m == 66
+        || equal(&mode,b"borrower") && n == 9 && m == 29
+        || equal(&mode,b"vacancy") && n == 5 && m == 18
+        || equal(&mode,b"inner") && n == 7 && m == 21
+        || equal(&mode,b"order") && n == 5 && m == 18
+        || equal(&mode,b"frame") && n == 9 && m == 50
+        || equal(&mode,b"weights") && n == 13 && m == 28
+        || equal(&mode,b"summaries") && n == 16 && m == 96
+        || equal(&mode,b"forward") && n == 11 && m == 49
+        || equal(&mode,b"traced") && n == 12 && m == 43
+        || equal(&mode,b"main") && n == 4 && m == 13
+        || equal(&mode,b"nested") && n == 7 && m == 27
+        || equal(&mode,b"final") && n == 4 && m == 15
+        || equal(&mode,b"sparse") && n == 16 && m == 53
+        || equal(&mode,b"issuance") && n == 57 && m == 169
+        || equal(&mode,b"loops") && n == 12 && m == 51
+        || equal(&mode,b"canonical") && n == 11 && m == 74
+        || equal(&mode,b"receipts") && n == 4 && m == 77
+        || equal(&mode,b"binding") && n == 25 && m == 52
+        || equal(&mode,b"flow") && n == 6 && m == 24
+        || equal(&mode,b"aggregate") && n == 12 && m == 30
+        || equal(&mode,b"counter") && n == 9 && m == 36
+        || equal(&mode,b"counter_goals") && n == 6 && m == 8
+        || equal(&mode,b"unified") && n == 1 && m == 5
+        || equal(&mode,b"open_core") && n == 19 && m == 65
+        || equal(&mode,b"open_loans") && n == 24 && m == 68
+        || equal(&mode,b"open_boxes") && n == 16 && m == 38
+        || equal(&mode,b"agreement") && n == 8 && m == 25
+        || equal(&mode,b"open_combined") && n == 27 && m == 58) { return None; }
+    if n == 0 { return None; }
+    let root = field(&plan,0,b"root");
+    let last = if root < plan.len() { string(&plan,root)? } else { string(&plan,item(&plan,modules,n-1))? };
+    if !valid(&last,true) { return None; }
+    if equal(&mode,b"summaries") && !equal(&last,b"LoanSummaryInterface")
+       || equal(&mode,b"forward") && !equal(&last,b"LoanForwardEvaluate")
+       || equal(&mode,b"combined") && !equal(&last,b"LoanLoopsReceiptPaired")
+       || equal(&mode,b"loops") && !equal(&last,b"LoanLoopsControls")
+       || equal(&mode,b"issuance") && !equal(&last,b"LoanRecognizeReleaseControls")
+       || equal(&mode,b"sparse") && !equal(&last,b"LoanNestedPackage")
+       || equal(&mode,b"step") && !equal(&last,b"LoanStep")
+       || equal(&mode,b"caller") && !equal(&last,b"LoanCaller")
+       || equal(&mode,b"borrower") && !equal(&last,b"LoanCallerBorrow")
+       || equal(&mode,b"main") && !equal(&last,b"LoanCallerMain") { return None; }
+    let files = names(&plan,modules,true,b", ")?;
+    let required = names(&plan,targets,false,b",\n               ")?;
+    let a = if equal(&mode,b"open_core") || equal(&mode,b"open_loans") || equal(&mode,b"open_boxes")
+       || equal(&mode,b"aggregate") || equal(&mode,b"counter")
+       || equal(&mode,b"counter_goals") || equal(&mode,b"unified")
+        || equal(&mode,b"agreement") || equal(&mode,b"open_combined") {
+        if equal(&mode,b"open_core") && !equal(&last,b"OpenCore")
+           || equal(&mode,b"aggregate") && !equal(&last,b"Aggregate")
+           || equal(&mode,b"counter") && !equal(&last,b"CounterPacket")
+           || equal(&mode,b"counter_goals") && !equal(&last,b"CounterGoalPacket")
+           || equal(&mode,b"unified") && !equal(&last,b"Unified")
+           || equal(&mode,b"open_loans") && !equal(&last,b"OpenLoans")
+           || equal(&mode,b"open_boxes") && !equal(&last,b"OpenBoxes")
+           || equal(&mode,b"agreement") && !equal(&last,b"BoxAgreement")
+           || equal(&mode,b"open_combined") && !equal(&last,b"Combined") { return None; }
+        let names = imports(&plan,&last)?;
+        replace_unique(&template,b"TOPLEVEL",&names)?
+    } else if equal(&mode,b"inner") || equal(&mode,b"vacancy") || equal(&mode,b"nested")
+              || equal(&mode,b"weights") || equal(&mode,b"receipts") {
+        let check = string(&plan,field(&plan,0,b"check"))?;
+        let controls = string(&plan,field(&plan,0,b"controls"))?;
+        if !valid(&check,true) || !valid(&controls,true) || equal(&check,&controls) { return None; }
+        let mut top = writer();
+        put(&mut top,&check);
+        put(&mut top,b"\nimport ");
+        put(&mut top,&controls);
+        let imports = finish(top)?;
+        replace_unique(&template,b"TOPLEVEL",&imports)?
+    } else { replace_unique(&template,b"TOPLEVEL",&last)? };
+    let b = replace_unique(&a,b"MODULES",&files)?;
+    replace_unique(&b,b"TARGETS",&required)
+}
+
+pub fn stack(mode: &[u8], raw: &[u8], template: &[u8], extension: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || extension.len() == 0 { return None; }
+    let header = audit(&mode,&raw,&template)?;
+    let plan = expand(&raw)?;
+    let roots = field(&plan,0,b"roots");
+    let need = field(&plan,0,b"need");
+    let n = count(&plan,roots)?;
+    let m = count(&plan,need)?;
+    if equal(&mode,b"final") {
+        let skip = field(&plan,0,b"exclude");
+        if n != 2 || m != 14 || count(&plan,skip)? != 4 { return None; }
+        let target = names(&plan,roots,false,b", ")?;
+        let required = names(&plan,need,false,b", ")?;
+        let blocked = names(&plan,skip,false,b", ")?;
+        let a = replace_unique(&extension,b"TARGETS",&target)?;
+        let b = replace_unique(&a,b"NEEDED",&required)?;
+        let c = replace_unique(&b,b"FORBIDDEN",&blocked)?;
+        let mut out = writer();
+        put(&mut out,&header);
+        put(&mut out,&c);
+        return finish(out);
+    }
+    if !(equal(&mode,b"vacancy") && n == 1 && m == 15
+        || equal(&mode,b"inner") && n == 1 && m == 20
+        || equal(&mode,b"order") && n == 3 && m == 10
+        || equal(&mode,b"frame") && n == 2 && m == 13) { return None; }
+    let start = names(&plan,roots,false,b", ")?;
+    let required = names(&plan,need,false,b",\n      ")?;
+    let a = replace_unique(&extension,b"ROOTS",&start)?;
+    let b = replace_unique(&a,b"NEED",&required)?;
+    let scan = if n == 1 {
+        let avoid = field(&plan,0,b"exclude");
+        if count(&plan,avoid)? != 39 { return None; }
+        let excluded = names(&plan,avoid,false,b",\n      ")?;
+        replace_unique(&b,b"EXCLUDE",&excluded)?
+    } else if n == 3 { replace_unique(&b,b"LABEL",b"schedule")? }
+    else { replace_unique(&b,b"LABEL",b"frame")? };
+    let mut out = writer();
+    put(&mut out,&header);
+    put(&mut out,&scan);
+    finish(out)
+}
+
+struct Dependencies {
+    root: Vec<u8>,
+    need: Vec<u8>,
+    exclude: Vec<u8>,
+}
+
+fn group(plan: &[u8], row: usize, required: usize, excluded: usize) -> Option<Dependencies>
+    uses alloc
+{
+    let name = string(&plan,field(&plan,row,b"root"))?;
+    if !valid(&name,false) { return None; }
+    let a = field(&plan,row,b"need");
+    let b = field(&plan,row,b"exclude");
+    if count(&plan,a)? != required || count(&plan,b)? != excluded { return None; }
+    let need = names(&plan,a,false,b",")?;
+    let exclude = names(&plan,b,false,b",")?;
+    let mut root = writer();
+    put(&mut root,b"\x60");
+    put(&mut root,&name);
+    Some(Dependencies { root: finish(root)?, need: need, exclude: exclude })
+}
+
+fn dependency(plan: &[u8], row: usize, n: usize, i: usize) -> Option<Dependencies> uses alloc {
+    let key = field(&plan,0,b"root");
+    if key == plan.len() && n == 2 {
+        if i == 0 { return group(&plan,row,19,20); }
+        return group(&plan,row,25,11);
+    }
+    let root = string(&plan,key)?;
+    if equal(&root,b"Aggregate") && n == 6 && i < 6 {
+        let need = [3usize,5,13,24,35,2];
+        let skip = [7usize,4,7,7,3,3];
+        return group(&plan,row,need[i],skip[i]);
+    }
+    if equal(&root,b"CounterPacket") && n == 5 && i < 5 {
+        let need = [5usize,8,23,5,28];
+        let skip = [5usize,5,5,6,1];
+        return group(&plan,row,need[i],skip[i]);
+    }
+    if equal(&root,b"CounterGoalPacket") && n == 3 && i < 3 {
+        let need = [11usize,12,19];
+        let skip = [6usize,0,0];
+        return group(&plan,row,need[i],skip[i]);
+    }
+    if equal(&root,b"Unified") && n == 3 && i < 3 {
+        let need = [5usize,12,12];
+        let skip = [1usize,0,0];
+        return group(&plan,row,need[i],skip[i]);
+    }
+    if n == 6 && i < 6 {
+        if equal(&root,b"OpenCore") {
+            let need = [43usize,11,12,23,13,12];
+            let skip = [12usize,19,19,4,2,2];
+            return group(&plan,row,need[i],skip[i]);
+        }
+        if equal(&root,b"OpenLoans") {
+            let need = [19usize,33,10,39,11,11];
+            let skip = [14usize,7,6,1,7,7];
+            return group(&plan,row,need[i],skip[i]);
+        }
+        if equal(&root,b"OpenBoxes") {
+            let need = [8usize,20,28,3,38,10];
+            let skip = [14usize,14,7,5,2,7];
+            return group(&plan,row,need[i],skip[i]);
+        }
+        if equal(&root,b"BoxAgreement") {
+            let need = [9usize,7,19,25,30,2];
+            let skip = [10usize,10,10,5,1,10];
+            return group(&plan,row,need[i],skip[i]);
+        }
+    }
+    if equal(&root,b"Combined") && n == 9 && i < 9 {
+        let need = [7usize,8,33,39,3,44,50,46,2];
+        let skip = [11usize,11,11,7,13,6,6,5,2];
+        return group(&plan,row,need[i],skip[i]);
+    }
+    if equal(&root,b"LoanLoopsReceiptPaired") && n == 4 {
+        if i == 0 { return group(&plan,row,28,56); }
+        if i == 3 { return group(&plan,row,76,4); }
+        return group(&plan,row,11,13);
+    }
+    if equal(&root,b"LoanRecognizeReleaseControls") && n == 4 {
+        if i == 0 { return group(&plan,row,12,5); }
+        if i == 1 { return group(&plan,row,22,13); }
+        if i == 2 { return group(&plan,row,11,15); }
+        return group(&plan,row,41,15);
+    }
+    if equal(&root,b"LoanLoopsControls") && n == 2 {
+        if i == 0 { return group(&plan,row,32,14); }
+        return group(&plan,row,35,8);
+    }
+    if equal(&root,b"LoanStep") && n == 2 {
+        if i == 0 { return group(&plan,row,33,27); }
+        return group(&plan,row,43,15);
+    }
+    if equal(&root,b"LoanCaller") && n == 4 {
+        if i == 0 { return group(&plan,row,53,107); }
+        if i == 1 { return group(&plan,row,55,107); }
+        if i == 2 { return group(&plan,row,121,37); }
+        return group(&plan,row,127,34);
+    }
+    if equal(&root,b"LoanCallerBorrow") && n == 3 {
+        if i == 0 { return group(&plan,row,47,35); }
+        if i == 1 { return group(&plan,row,55,25); }
+        return group(&plan,row,63,19);
+    }
+    if equal(&root,b"LoanCallerMain") && n == 2 {
+        if i == 0 { return group(&plan,row,29,13); }
+        return group(&plan,row,34,7);
+    }
+    None
+}
+
+fn sparse_walk(plan: &[u8], cases: usize, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..2 {
+        let n = if i == 0 { 35usize } else { 47usize };
+        let rules = group(&plan,item(&plan,cases,i),n,15)?;
+        let a = replace_unique(&template,b"ROOT",&rules.root)?;
+        let b = replace_unique(&a,b"REQUIRED",&rules.need)?;
+        let code = replace_unique(&b,b"EXCLUDED",&rules.exclude)?;
+        let quoted = encode(&code)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&quoted);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// The compatibility interface is audited separately. The dependency
+// walk starts at the original 92 summary declarations and all terms
+// from the other 15 modules. The forwarding walk includes every module.
+fn seeds(plan: &[u8], key: &[u8], total: usize, selected: usize) -> Option<Vec<u8>> uses alloc {
+    let members = array_offsets(&plan,field(&plan,0,&key))?;
+    if members.len() != total { return None; }
+    let mut out = writer();
+    let mut seen = pool();
+    let mut n = 0usize;
+    for j in 0usize..members.len() {
+        if j >= members.len() { return None; }
+        let name = string(&plan,members[j])?;
+        let id = intern(&mut seen,&name)?;
+        if !valid(&name,false) || id != j { return None; }
+        if !equal(&name,b"LoanSummaryInterface") && n < selected {
+            if n > 0 { put(&mut out,b",\n      "); }
+            put(&mut out,b"\x60");
+            put(&mut out,&name);
+            n += 1;
+        }
+    }
+    if n != selected { return None; }
+    finish(out)
+}
+
+fn semantic(plan: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let root = string(&plan,field(&plan,0,b"root"))?;
+    let summary = equal(&root,b"LoanSummaryInterface");
+    if !summary && !equal(&root,b"LoanForwardEvaluate") { return None; }
+    let blocked = seeds(&plan,b"exclude",12,12)?;
+    let modules = if summary { seeds(&plan,b"modules",16,15)? } else { seeds(&plan,b"modules",11,11)? };
+    let roots = if summary { seeds(&plan,b"targets",96,92)? } else { seeds(&plan,b"targets",49,49)? };
+    let a = replace_unique(&template,b"ROOTS",&roots)?;
+    let b = replace_unique(&a,b"BLOCKED",&blocked)?;
+    let c = replace_unique(&b,b"MODULES",&modules)?;
+    if summary {
+        let d = replace_unique(&c,b"TOPLEVEL",b"LoanSummaryControls\nimport LoanSummaryFamily")?;
+        return replace_unique(&d,b"CONTROL",b"\x60Makoto.S1.Loans.Nested.Borrow.Lengths.Merged.total");
+    }
+    let d = replace_unique(&c,b"TOPLEVEL",&root)?;
+    replace_unique(&d,b"CONTROL",b"\x60Makoto.S1.Loans.Nested.Borrow.Lengths.Calls.residual")
+}
+
+pub fn walk(raw: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || template.len() == 0 { return None; }
+    let plan = expand(&raw)?;
+    if field(&plan,0,b"semantic") < plan.len() { return semantic(&plan,&template); }
+    if field(&plan,0,b"need") < plan.len() && field(&plan,0,b"trace") < plan.len() {
+        let a = field(&plan,0,b"need");
+        let b = field(&plan,0,b"exclude");
+        if count(&plan,a)? != 27 || count(&plan,b)? != 45 { return None; }
+        let need = names(&plan,a,false,b",\n      ")?;
+        let skip = names(&plan,b,false,b",\n      ")?;
+        let text = replace_unique(&template,b"NEEDED",&need)?;
+        return replace_unique(&text,b"FORBIDDEN",&skip);
+    }
+    let cases = field(&plan,0,b"dependencies");
+    let n = count(&plan,cases)?;
+    if field(&plan,0,b"traced") < plan.len() {
+        if n != 2 { return None; }
+        let mut scans = writer();
+        for j in 0usize..2 {
+            let row = item(&plan,cases,j);
+            let entry = if j == 0 { group(&plan,row,26,3)? } else { group(&plan,row,19,5)? };
+            let need = replace_all(&entry.need,b",",b",\n      ")?;
+            let skip = replace_all(&entry.exclude,b",",b",\n      ")?;
+            let a = replace_unique(&template,b"ROOT",&entry.root)?;
+            let b = replace_unique(&a,b"REQUIRED",&need)?;
+            let c = replace_unique(&b,b"EXCLUDED",&skip)?;
+            put(&mut scans,&c);
+        }
+        return finish(scans);
+    }
+    if field(&plan,0,b"sparse") < plan.len() {
+        if n != 2 { return None; }
+        return sparse_walk(&plan,cases,&template);
+    }
+    if n == 1 {
+        let rules = if field(&plan,0,b"grouped") < plan.len() {
+            group(&plan,item(&plan,cases,0),33,11)?
+        } else { group(&plan,item(&plan,cases,0),15,9)? };
+        let a = replace_unique(&template,b"ROOT",&rules.root)?;
+        let b = replace_unique(&a,b"REQUIRED",&rules.need)?;
+        return replace_unique(&b,b"EXCLUDED",&rules.exclude);
+    }
+    if n < 2 || n > 9 { return None; }
+    let mut out = writer();
+    for i in 0usize..n {
+        let r = item(&plan,cases,i);
+        let entry = dependency(&plan,r,n,i)?;
+        if i != 0 { put(&mut out,b",\n    "); }
+        put(&mut out,b"(");
+        put(&mut out,&entry.root);
+        put(&mut out,b", #[");
+        put(&mut out,&entry.need);
+        put(&mut out,b"], #[");
+        put(&mut out,&entry.exclude);
+        put(&mut out,b"])");
+    }
+    let rows = finish(out)?;
+    let key = field(&plan,0,b"root");
+    if key < plan.len() {
+        let root = string(&plan,key)?;
+        let header = if n > 4 { imports(&plan,&root)? } else { root };
+        let body = replace_unique(&template,b"TOPLEVEL",&header)?;
+        return replace_unique(&body,b"CASES",&rows);
+    }
+    replace_unique(&template,b"CASES",&rows)
+}
+
+// The four open-program stages use the same control summary
+// per package. Their VM prints the receipt count for each file order
+// and invalidates each witness separately.
+pub fn verdicts(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let plan = compact(&raw)?;
+    let root = string(&plan,field(&plan,0,b"root"))?;
+    let combined = equal(&root,b"Combined");
+    let scalar = equal(&root,b"OpenCore");
+    let cases = field(&plan,0,b"cases");
+    let n = count(&plan,cases)?;
+    if cases >= plan.len() || plan[cases] != 123 || n > 26 { return None; }
+    let mut p = cases + 1;
+    let mut out = writer();
+    let mut seen = pool();
+    let mut total = 0u64;
+    put(&mut out,b"{");
+    for i in 0usize..n {
+        let row = member(&plan,p)?;
+        let name = string(&plan,row.key)?;
+        let id = intern(&mut seen,&name)?;
+        if id != i { return None; }
+        let size = unsigned(&plan,row.value)?;
+        if size == 0 || size > 13 || total > 152 { return None; }
+        total += size;
+        let key = encode(&name)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&key);
+        if scalar {
+            let steps = if equal(&name,b"Count") && size == 8 { [4785u64,4814] }
+                else if equal(&name,b"Guarded") && size == 8 { [4795u64,4830] }
+                else if equal(&name,b"Nested") && size == 12 { [10593u64,10644] }
+                else { return None; };
+            put(&mut out,b":[\"Replayed ");
+            number(&mut out,size);
+            put(&mut out,b" receipts in both orders. Rejected 10 edits and two exhausted bounds.\",\"Ran ");
+            number(&mut out,steps[0]);
+            put(&mut out,b" main steps and ");
+            number(&mut out,steps[1]);
+            put(&mut out,b" procedure steps through the translated operation.\",\"Observed the false assertion fault and 4 longer programs.\"]");
+            p = row.next;
+            continue;
+        }
+        put(&mut out,b":[\"Checked ");
+        number(&mut out,size);
+        if combined {
+            if find(&name,b"scalar/",0) == 0 { put(&mut out,b" scalar"); }
+            else if find(&name,b"loans/",0) == 0 || find(&name,b"boxes/",0) == 0
+                 || find(&name,b"combined/",0) == 0 { put(&mut out,b" ownership"); }
+            else { return None; }
+        }
+        put(&mut out,b" receipts in both file orders. Rejected 10 package edits, 3 sequence edits and ");
+        number(&mut out,size);
+        put(&mut out,b" zeroed witnesses.\"]");
+        p = row.next;
+    }
+    if !(scalar && n == 3 && total == 28
+        || equal(&root,b"OpenLoans") && n == 11 && total == 75
+        || (equal(&root,b"OpenBoxes") || equal(&root,b"BoxAgreement")) && n == 3 && total == 7
+        || combined && n == 26 && total == 152) { return None; }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn messages(doc: &[u8], key: &[u8], n: usize, prefix: &[u8]) -> Option<()> uses alloc {
+    let lines = field(&doc,0,&key);
+    if count(&doc,lines)? != n { return None; }
+    for i in 0usize..n {
+        let value = string(&doc,item(&doc,lines,i))?;
+        if value.len() < prefix.len() || find(&value,&prefix,0) != 0 { return None; }
+    }
+    Some(())
+}
+
+pub fn report(raw: &[u8], expected: &[u8], observed: &[u8], archive: bool) -> Option<Vec<u8>> {
+    if expected.len() == 0 || observed.len() == 0 { return None; }
+    let plan = compact(&raw)?;
+    if archive {
+        let pin = string(&plan,field(&plan,0,b"pin"))?;
+        let actual = hex(&observed);
+        if !equal(&pin,&actual) { return None; }
+    }
+    let doc = compact(&observed)?;
+    let inputs = compact(&expected)?;
+    if !is_value(&doc,field(&doc,0,b"inputs"),&inputs) { return None; }
+    if field(&plan,0,b"sparse") < plan.len() {
+        let audit = messages(&doc,b"axioms",1,b"Audited ")?;
+        let deps = messages(&doc,b"closure",2,b"Visited ")?;
+    } else {
+        let assumptions = messages(&doc,b"assumptions",1,b"Audited ")?;
+    }
+    let altered = field(&plan,0,b"altered");
+    if altered < plan.len() {
+        if !is_value(&plan,altered,b"[1,16,17,18,19,27]")
+            || !is_value(&doc,field(&doc,0,b"refused"),b"[1,16,17,18,19,27]") { return None; }
+    }
+    let receipts = field(&plan,0,b"receipts") < plan.len();
+    if altered < plan.len() || field(&plan,0,b"flow") < plan.len() || receipts {
+        let files = if receipts { field(&inputs,0,b"modules") }
+            else if altered < plan.len() { field(&inputs,0,b"new") }
+            else { field(&inputs,0,b"extra") };
+        let logs = field(&doc,0,b"logs");
+        let n = count(&inputs,files)?;
+        if n != count(&doc,logs)? || files >= inputs.len() || inputs[files] != 123 { return None; }
+        let mut p = files+1;
+        for i in 0usize..n {
+            let row = member(&inputs,p)?;
+            let name = string(&inputs,row.key)?;
+            if field(&doc,logs,&name) >= doc.len() { return None; }
+            p = row.next;
+        }
+    }
+    let vm = field(&plan,0,b"vm");
+    let stack = field(&plan,0,b"exercise") < plan.len();
+    let opened = field(&plan,0,b"endpoints") < plan.len();
+    if opened {
+        let count = count(&plan,field(&plan,0,b"dependencies"))?;
+        if count != 6 && count != 9 { return None; }
+        let deps = messages(&doc,b"dependencies",count,b"Verified ")?;
+        let wanted = verdicts(&plan)?;
+        if !is_value(&doc,field(&doc,0,b"vm"),&wanted) { return None; }
+    }
+    if vm < plan.len() || stack {
+        let stop = end(&plan,vm);
+        if stop <= vm || stop > plan.len() { return None; }
+        if stack {
+            let line = string(&doc,item(&doc,field(&doc,0,b"assumptions"),0))?;
+            let suffix = b" theorem declarations.";
+            if line.len() < suffix.len() || !equal(&line[line.len()-suffix.len()..line.len()],&suffix) {
+                return None;
+            }
+            if count(&plan,vm)? != 3 { return None; }
+        } else {
+            let size = count(&plan,field(&plan,0,b"dependencies"))?;
+            if size == 0 || size > 4 { return None; }
+            let deps = messages(&doc,b"dependencies",size,b"Verified ")?;
+        }
+        if !is_value(&doc,field(&doc,0,b"vm"),&plan[vm..stop]) { return None; }
+    }
+    let summary = field(&plan,0,b"semantic") < plan.len();
+    if summary {
+        let deps = messages(&doc,b"dependencies",1,b"Visited ")?;
+        let text = string(&doc,item(&doc,field(&doc,0,b"dependencies"),0))?;
+        let suffix = b" declarations. Excluded 12 dependencies. Control detected.";
+        if text.len() < suffix.len() || !equal(&text[text.len()-suffix.len()..text.len()],&suffix) { return None; }
+        let first = string(&doc,item(&doc,field(&doc,0,b"assumptions"),0))?;
+        let tail = b" theorem declarations.";
+        if first.len() < tail.len() || !equal(&first[first.len()-tail.len()..first.len()],&tail) { return None; }
+    }
+    if stack || field(&plan,0,b"root") < plan.len() || field(&plan,0,b"roots") < plan.len() {
+        let logs = if stack || summary { field(&doc,0,b"replay") } else { field(&doc,0,b"reports") };
+        let modules = array_offsets(&plan,field(&plan,0,b"modules"))?;
+        let extra = if opened { count(&plan,field(&plan,0,b"linear"))? } else { 0usize };
+        let actual = count(&doc,logs)?;
+        if modules.len() == 0 || extra > actual || modules.len() != actual-extra { return None; }
+        if opened {
+            let linear = field(&plan,0,b"linear");
+            for i in 0usize..extra {
+                let name = string(&plan,item(&plan,linear,i))?;
+                if field(&doc,logs,&name) >= doc.len() { return None; }
+            }
+        }
+        for i in 0usize..modules.len() {
+            if i >= modules.len() { return None; }
+            let name = string(&plan,modules[i])?;
+            let entry = field(&doc,logs,&name);
+            if entry >= doc.len() || (stack || summary) && !is_value(&doc,entry,b"[]") { return None; }
+        }
+    }
+    let mut out = writer();
+    put(&mut out,b"ok\n");
+    finish(out)
+}

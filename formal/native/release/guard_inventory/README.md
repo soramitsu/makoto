@@ -1,0 +1,75 @@
+# Release guard inventory
+
+Run `sh formal/native/release/guard_inventory/test.sh` with a matching
+Kamotsu, jq, xxd and shasum. The fixture checks the exact Lean source
+against hashes produced by the previous generators. It exercises a linked
+routine, all eight body families, and four kinds of saved-register loan.
+Changed function bounds, a missing failure site, incorrect stack offsets,
+incomplete or repeated claims and a missing compressor call must fail.
+
+[The guard host](../guard_package.py) binds the image to its Core and
+supplies the independent instruction decoder's observations. The Makoto
+scanner partitions functions into blocks of up to 80 instructions and
+checks each failure site against the complete code stream. The generated
+package theorem combines the observed save and reload words with the
+frame and write-window claims in entry order. The original hypotheses
+remain part of every constituent statement.
+
+[The saved return slot host](../link_slot_memory_package.py) checks the
+module and report hashes and extracts the footprint theorem signatures.
+Makoto constructs the specializations and rejects duplicate theorem names.
+Both hosts submit the generated modules to Lean and leanchecker before
+writing reports. Use the root of the existing guard proof directory as
+`guards` for these commands.
+
+```sh
+python3 -B formal/native/release/guard_package.py "$image" "$core" "$work/bodies" --mode bodies --proofs "$guards"
+python3 -B formal/native/release/link_slot_memory_package.py --loans-only "$image" "$guards" "$work/loans"
+```
+
+The loan command expects `bodies` inside the guard archive. The complete
+`guard_package.py IMAGE CORE OUT` run produces that layout automatically.
+
+## Failure exclusion
+
+The `flow` mode consumes the complete text section, the decoded entries,
+imports and stack probes, and the independent guard observations. It
+matches each gate to a normal-return proof and checks each failure call's
+actual instruction and target. The gate model excludes transfers into
+the middle of a comparison or directly into a fatal call. The generated
+Lean modules check up to eight blocks of 64 instructions each and join
+their proofs in a balanced tree.
+
+With the control bounds in `control` and all eight body groups, reload
+proofs and normal-return proofs in `guards`, run these commands.
+
+```sh
+python3 -B formal/native/release/failure_flow.py --mode flow "$image" "$work/flow" "$control" "$guards"
+python3 -B formal/native/release/failure_flow.py --mode linked "$work/flow" "$guards" "$control" "$work/linked"
+python3 -B formal/native/release/failure_flow.py --mode typed "$work/flow" "$work/linked" "$guards" "$control" "$work/typed"
+```
+
+The `protected` mode joins the body, reload, normal, flow, linked and
+typed reports in reload order. The host hashes the actual Lean modules,
+checks the corresponding compiled files exist, and supplies the linked
+failure words and image and Core identities. Makoto reconciles the reports,
+including the signed spill displacements, branch sites and every typed
+variant. Lean independently checks the emitted entry, gate and failure
+tables against the imported whole-image theorem.
+
+A composition manifest that includes `protected_guards` names each of
+those six reports by file and SHA-256. Put the index output beside the
+manifest for the mutation replay.
+
+```sh
+python3 -B formal/native/release/composition.py --index-replays "$index" --image "$image" --core "$core" --out "$(dirname "$index")"
+sh formal/native/release/composition_mutations.sh --index-replays "$index" --image "$image" --core "$core"
+```
+
+On image `2b1150f4de4057b829f617219b8e24a08ff7dfcab16d70d21ad49e19c3a84e89`,
+the flow proof covers 156 entries and 11,288 instructions. The six
+reports agree on 33 guarded entries and 43 typed variants. The result
+assumes normal execution, the specified ABI and memory observations,
+and a valid saved guard at each comparison. The small fixture
+[protected.json](protected.json) projects the observations to one routine
+for the renderer tests. The full proof still requires all linked entries.

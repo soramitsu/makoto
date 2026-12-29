@@ -1,0 +1,184 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::member;
+use std::json::count;
+use std::json::end;
+use std::json::is_value;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::sha256::hex;
+
+fn same(a: &[u8], i: usize, b: &[u8], j: usize) -> bool {
+    let stop = end(&a,i);
+    stop > i && stop <= a.len() && is_value(&b,j,&a[i..stop])
+}
+
+fn copy(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let stop = end(&doc,pos);
+    if stop <= pos || stop > doc.len() { return None; }
+    put(&mut out,&doc[pos..stop]);
+    Some(())
+}
+
+fn clean(doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let lines = array_offsets(&doc,pos)?;
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let text = string(&doc,lines[i])?;
+        if find(&text,b"sorryAx",0) < text.len() || find(&text,b"error:",0) < text.len() { return None; }
+    }
+    Some(())
+}
+
+// Every occurrence of a module, including one repeated in an unrelated
+// earlier proof, must match the regenerated source in the union.
+fn merge(known: &mut Pool, out: &mut Writer, regenerated: &[u8], sources: &Index,
+         doc: &[u8], pos: usize, prior: &Index, diagnostics: &Index, added: bool)
+    -> Option<()> uses alloc
+{
+    if pos >= doc.len() || doc[pos] != 123 { return None; }
+    let n = count(&doc,pos)?;
+    if n > 516 || added && n != diagnostics.keys.len() || !added && n != prior.keys.len() { return None; }
+    let mut at = pos+1;
+    for i in 0usize..n {
+        let row = member(&doc,at)?;
+        let name = string(&doc,row.key)?;
+        let wanted = get(&sources,&name)?;
+        if !same(&doc,row.value,&regenerated,wanted) { return None; }
+        let id = intern(&mut known,&name)?;
+        if added {
+            match get(&prior,&name) { Some(_) => { return None; }, None => {}, }
+            let lines = get(&diagnostics,&name)?;
+            let valid = clean(&doc,lines)?;
+            let key = encode(&name)?;
+            put(&mut out,&key);
+            put(&mut out,b":");
+            let copied = copy(&mut out,&doc,lines)?;
+            if i+1 != n { put(&mut out,b","); }
+        }
+        at = row.next;
+    }
+    Some(())
+}
+
+fn stage(known: &mut Pool, out: &mut Writer, regenerated: &[u8], sources: &Index,
+         raw: &[u8], name: &[u8]) -> Option<()> uses alloc
+{
+    let doc = compact(&raw)?;
+    let inputs = field(&doc,0,b"inputs");
+    let machine = equal(&name,b"machine");
+    let frame = equal(&name,b"frame");
+    if (machine || frame) && !same(&doc,inputs,&regenerated,field(&regenerated,0,&name)) { return None; }
+    let initial = field(&doc,inputs,b"prior");
+    let modules = field(&doc,inputs,b"modules");
+    let added = if modules < doc.len() { modules } else { field(&doc,inputs,b"extension") };
+    let outputs = if machine { field(&doc,0,b"outputs") } else { 0usize };
+    let reports = field(&doc,outputs,b"reports");
+    let logs = if reports < doc.len() { reports } else { field(&doc,outputs,b"replay") };
+    let prior = index(&doc,initial)?;
+    let extra = index(&doc,added)?;
+    let diagnostics = index(&doc,logs)?;
+    if diagnostics.keys.len() == 0 || diagnostics.keys.len() != extra.keys.len() { return None; }
+    if machine && (prior.keys.len() != 401 || extra.keys.len() != 21) { return None; }
+    if frame && (prior.keys.len() != 502 || extra.keys.len() != 9) { return None; }
+    let parent_set = merge(&mut known,&mut out,&regenerated,&sources,&doc,initial,&prior,&diagnostics,false)?;
+    merge(&mut known,&mut out,&regenerated,&sources,&doc,added,&prior,&diagnostics,true)
+}
+
+pub fn join(config: &[u8], regenerated: &[u8]) -> Option<Vec<u8>> {
+    if config.len() == 0 || regenerated.len() == 0 { return None; }
+    let plan = compact(&config)?;
+    let data = compact(&regenerated)?;
+    let sources = index(&data,field(&data,0,b"sources"))?;
+    let incremental = field(&plan,0,b"incremental");
+    let pins = index(&plan,incremental)?;
+    if sources.keys.len() != 516 || pins.keys.len() != 7 || incremental >= plan.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"{");
+    let mut known = pool();
+    let mut at = incremental+1;
+    for i in 0usize..7 {
+        let row = member(&plan,at)?;
+        let name = string(&plan,row.key)?;
+        let pin = string(&plan,row.value)?;
+        let raw = read_argument(i+4,16*1024*1024)?;
+        let tag = hex(&raw);
+        if !equal(&pin,&tag) { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let checked = stage(&mut known,&mut out,&data,&sources,&raw,&name)?;
+        at = row.next;
+    }
+    if size(&known) != 516 { return None; }
+    put(&mut out,b"}");
+    let entries = finish(out)?;
+    let unique = index(&entries,0)?;
+    if unique.keys.len() != 72 { return None; }
+    Some(entries)
+}
+
+fn compare_logs(doc: &[u8], pos: usize, report: &[u8], logs: &Index, total: usize) -> Option<()> uses alloc {
+    let table = index(&doc,pos)?;
+    if pos >= doc.len() || table.keys.len() != total { return None; }
+    let mut at = pos+1;
+    for i in 0usize..total {
+        let row = member(&doc,at)?;
+        let name = string(&doc,row.key)?;
+        let verdict = get(&logs,&name)?;
+        if !same(&doc,row.value,&report,verdict) { return None; }
+        at = row.next;
+    }
+    Some(())
+}
+
+pub fn replay(config: &[u8], reference: &[u8], report: &[u8], parent: &[u8]) -> Option<Vec<u8>> {
+    if report.len() == 0 || parent.len() == 0 { return None; }
+    let plan = compact(&config)?;
+    let expected = compact(&reference)?;
+    let data = compact(&report)?;
+    let base = compact(&parent)?;
+    let wanted = string(&plan,field(&plan,0,b"parent"))?;
+    let actual = hex(&parent);
+    if !equal(&wanted,&actual) { return None; }
+    let inputs = field(&data,0,b"inputs");
+    let results = field(&data,0,b"reports");
+    if !same(&data,inputs,&expected,field(&expected,0,b"inputs")) { return None; }
+    let names = index(&data,inputs)?;
+    let logs = index(&data,results)?;
+    if names.keys.len() != 516 || logs.keys.len() != 516 || inputs >= data.len() { return None; }
+    let mut at = inputs+1;
+    for i in 0usize..516 {
+        let row = member(&data,at)?;
+        let name = string(&data,row.key)?;
+        let checked = clean(&data,get(&logs,&name)?)?;
+        at = row.next;
+    }
+    let parent_inputs = compare_logs(&base,field(&base,0,b"inputs"),&data,&names,401)?;
+    let parent_logs = compare_logs(&base,field(&base,0,b"reports"),&data,&logs,401)?;
+    let incremental = compare_logs(&expected,field(&expected,0,b"reports"),&data,&logs,72)?;
+    let mut out = writer();
+    put(&mut out,b"{\"inputs\":");
+    let source = copy(&mut out,&data,inputs)?;
+    put(&mut out,b",\"reports\":");
+    let records = copy(&mut out,&data,results)?;
+    put(&mut out,b",\"parent\":\"");
+    put(&mut out,&actual);
+    put(&mut out,b"\",\"incremental\":");
+    let tags = copy(&mut out,&plan,field(&plan,0,b"incremental"))?;
+    put(&mut out,b"}");
+    finish(out)
+}

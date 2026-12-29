@@ -1,0 +1,106 @@
+use std::byte_fields::identifier;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+// The independent evaluator emits ASCII names. Match whole tokens only,
+// so retaining v17 cannot also retain v1, or a numeric literal.
+fn names(p: &mut Pool, expr: &[u8]) -> Option<bool> uses alloc {
+    let mut i = 0usize;
+    while i < expr.len()
+        invariant i <= expr.len()
+        decreases expr.len()-i
+    {
+        match identifier(&expr, i) {
+            None => { return Some(true); },
+            Some(tok) => {
+                let a = tok.start;
+                let b = tok.end;
+                if a < i || a >= b || b > expr.len() { return None; }
+                if expr[a] < 48 || expr[a] > 57 { intern(&mut p, &expr[a..b])?; }
+                i = b;
+            },
+        }
+    }
+    Some(true)
+}
+
+fn needed(p: &Pool, text: &[u8]) -> bool {
+    match locate(&p, &text) { Some(_) => true, None => false, }
+}
+
+pub fn render(trace: &[u8], variables: &[usize], lines: &[usize], claim: usize,
+              fixture: bool, id: u64) -> Option<Vec<u8>> {
+    let assertion = string(&trace, claim)?;
+    let mut deps = pool();
+    names(&mut deps, &assertion)?;
+    let mut live: Vec<usize> = vec_new();
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let k = lines.len()-1-i;
+        if k >= lines.len() { return None; }
+        let line = lines[k];
+        if count(&trace, line)? != 3 { return None; }
+        let name = string(&trace, item(&trace, line, 0))?;
+        if needed(&deps, &name) {
+            let expr = string(&trace, item(&trace, line, 2))?;
+            names(&mut deps, &expr)?;
+            let ok = vec_try_reserve(&mut live, 1);
+            if !ok { return None; }
+            vec_push(&mut live, line);
+        }
+    }
+    let mut out = writer();
+    if fixture { put(&mut out, b"theorem fixture"); } else { put(&mut out, b"theorem site"); }
+    number(&mut out, id);
+    put(&mut out, b" ");
+    let mut first = true;
+    for i in 0usize..variables.len() {
+        if i >= variables.len() { return None; }
+        let row = variables[i];
+        if count(&trace, row)? != 2 { return None; }
+        let name = string(&trace, item(&trace, row, 0))?;
+        if !needed(&deps, &name) { continue; }
+        if !first { put(&mut out, b" "); }
+        first = false;
+        put(&mut out, b"(");
+        put(&mut out, &name);
+        put(&mut out, b" : BitVec ");
+        number(&mut out, unsigned(&trace, item(&trace, row, 1))?);
+        put(&mut out, b")");
+    }
+    put(&mut out, b" :\n  ");
+    for i in 0usize..live.len() {
+        if i >= live.len() { return None; }
+        let k = live.len()-1-i;
+        if k >= live.len() { return None; }
+        let line = live[k];
+        let name = string(&trace, item(&trace, line, 0))?;
+        let width = unsigned(&trace, item(&trace, line, 1))?;
+        let expr = string(&trace, item(&trace, line, 2))?;
+        put(&mut out, b"let ");
+        put(&mut out, &name);
+        if width == 0 { put(&mut out, b" : Bool"); }
+        else {
+            put(&mut out, b" : BitVec ");
+            number(&mut out, width);
+        }
+        put(&mut out, b" := ");
+        put(&mut out, &expr);
+        put(&mut out, b"\n  ");
+    }
+    put(&mut out, &assertion);
+    put(&mut out, b" = true := by\n  first | rfl | (simp +zetaDelta <;> grind)\n\n");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

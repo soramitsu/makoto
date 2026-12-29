@@ -4,21 +4,28 @@ Witnesses select instruction paths. Every selected branch, access, call argument
 returned length, output byte and ABI restoration is a universal proof obligation.
 """
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 import argparse
 import hashlib
 import json
 import os
 import subprocess
+import sys
+import tempfile
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from core_expr import Terms, boolean, num
-from core_lrat import replay
-from flow import bound_pointer, signed, words
-from macho import Image, require
+from core_source import Core
+from core_binding import encoded, replay, run_checker
+from macho import Image, bound_pointer, require, signed, words
 
 HERE = Path(__file__).resolve().parent
 FORMAL = HERE.parent / "lean"
 MASK = 2**64-1
+PUBLIC_ENCODER = "_makoto_13norito_string_7strings_encode"
 
 
 @dataclass(frozen=True)
@@ -34,6 +41,112 @@ class Stack:
 
 def lit(n):
     return Word(num(n,64), n & MASK)
+
+
+@lru_cache(maxsize=128)
+def _distance_plan(guarded, block):
+    mode = "guarded" if guarded else "branch"
+    return json.loads(run_checker("frame_obligations", [mode], [encoded(block)]))
+
+
+def distance_branch(state, symbol, pc, code, src, dest, size, cap, off, src_len, eq_guard):
+    """Apply the checked instruction projection to this path's live symbolic values."""
+    count = 7 if eq_guard else 5
+    plan = _distance_plan(eq_guard, tuple(code[pc:pc + count]))
+    for reg, actual in zip(plan["inputs"], (src, dest, size), strict=True):
+        state.eq(state.reg[reg], actual)
+    values = [lit(0), off, cap, size, src_len]
+    for left, op, right in plan["terms"]:
+        values.append(state.op(values[left], op, values[right]))
+    state.goals.extend(values[i].term for i in plan["premises"])
+    for reg in plan["discard"]:
+        state.reg.pop(reg, None)
+    state.c = state.z = None
+    state.seen.update((symbol, i) for i in range(pc, pc + plan["count"]))
+    return pc + plan["delta"]
+
+
+def preflight_obligation(image, core, symbol, *, mode="plan", theorem=False):
+    """Interpret Makoto's lifted terms alongside the existing independent Core evaluator."""
+    addr, code = image.symbol(symbol)
+    entry = [symbol, addr, image.text.offset + addr - image.text.addr, len(code)]
+    if mode == "plan":
+        entry.insert(2, image.export_address(symbol))
+    package = "release/public_preflight"
+    ids, ops, receipt = json.loads(run_checker(package, [mode], [encoded(core), image.data, encoded(entry)]))
+    start, width, compact = ids
+    terms = Terms()
+    align, cap, length = (terms.var(k, 64) for k in ("alignment", "capacity", "length"))
+    source = Core(core, terms)
+    start_ok, prefix = terms.outcomes(source.run(start, {0: num(compact, 32), 1: align}, boolean(True)), 64)
+    width_ok, size = terms.outcomes(source.run(width, {0: length}, boolean(True)), 64)
+    # The seed order is the public_preflight/lift operand table. Zero marks an undefined register.
+    values = [None, align, cap, length, start_ok, prefix, width_ok, size, source.unfinished,
+              boolean(False), boolean(True), num(0, 64), num(1, 64), num(65536, 64)]
+    for op, a, b, c in ops:
+        if op == "num":
+            term = num(a, 64)
+        elif op == "wide":
+            term = terms.resize(values[a], 66)
+        elif op == "!":
+            term = terms.no(values[a])
+        elif op == "if":
+            term = terms.select(values[a], values[b], values[c])
+        else:
+            term = terms.op(values[a], op, values[b])
+        values.append(term)
+    require(ops and values[-1].width == 0, "expected a preflight proposition")
+    args = [terms.binders().encode(), terms.proposition(values[-1]).encode()]
+    if theorem:
+        proof = run_checker(package, ["goal"], args)
+        info = {k: receipt[k] for k in ("symbol", "entry", "checked_words", "max_steps_to_partition")}
+        return proof.decode(), info
+    args.append((HERE / "core_axioms.lean.inc").read_bytes())
+    return run_checker(package, ["render"], args).decode(), receipt
+
+
+def prepared_obligation(image, core, *, release=False):
+    return preflight_obligation(image, core, "_makoto_encode_prepared",
+                                mode="release" if release else "checked", theorem=True)
+
+
+def verify_preflight(image, core, out, symbol, *, mode="plan"):
+    module, receipt = preflight_obligation(image, core, symbol, mode=mode)
+    out = out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    source = out / "Prepared.lean"
+    source.write_text(module)
+    cadical = subprocess.check_output(["lake", "env", "which", "cadical"], cwd=FORMAL, text=True).strip()
+    env = dict(os.environ, LEAN_PATH=str(out), MAKOTO_CORE_LRAT_DIR=str(out), MAKOTO_CORE_CADICAL=cadical)
+    subprocess.run(["lake", "env", "lean", f"-Dsat.solver={HERE / 'core_lrat.sh'}", "-DwarningAsError=true",
+                    "-R", out, "-o", source.with_suffix(".olean"), source], cwd=FORMAL, check=True, env=env)
+    subprocess.run(["lake", "env", "leanchecker", "Prepared"], cwd=FORMAL, check=True, env=env)
+    replay(out / "problem.cnf", out / "refutation.lrat")
+    return receipt
+
+
+def prepared_preflight(imagefile, corefile, out, *, release=False):
+    return verify_preflight(Image(imagefile), json.loads(corefile.read_bytes()), out, "_makoto_encode_prepared",
+                            mode="release" if release else "checked")
+
+
+def guard_mutations(source, core, *, release=False):
+    image = Image(source)
+    mode = "guards-release" if release else "guards"
+    metadata = {"symbols": image.instruction_symbols()}
+    for control, data in image.controls(mode, metadata, checker="encoder_controls"):
+        with tempfile.TemporaryDirectory(prefix="norito-guard-control-") as folder:
+            out = Path(folder)
+            candidate = out / "candidate"
+            candidate.write_bytes(data)
+            try:
+                prepared_preflight(candidate, core, out, release=release)
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1 or "lean" not in error.cmd:
+                    raise
+                print("Rejected", control["label"], flush=True)
+            else:
+                raise ValueError("accepted mutation: " + control["label"])
 
 
 class FramePath:
@@ -416,6 +529,186 @@ class FramePath:
         return t.theorem("frame",claim,tactic)
 
 
+@lru_cache(maxsize=128)
+def _release_plan(mode, *parts):
+    return json.loads(run_checker("release/frame_effects", [mode], parts))
+
+
+@lru_cache(maxsize=128)
+def _public_plan(mode, *parts):
+    return json.loads(run_checker("release/public_frame", [mode], parts))
+
+
+@dataclass(frozen=True)
+class Descriptor:
+    fields: tuple
+    offset: int = 0
+
+
+class ReleaseFrame(FramePath):
+    """Expose live frame values to the Makoto store and effect projections."""
+    requires = ["the timed read/copy CRC64 helper"]
+
+    def __init__(self, *args, public=None):
+        super().__init__(*args)
+        self.caller_instructions = self.crc_calls = self.zero_calls = 0
+        self._stores = {}
+        self._public = public
+        self._decoded = {}
+        self._plan = {}
+        if public is not None:
+            self._plan = _public_plan("partition", encoded(public))
+            self.observe(self._plan["domain"])
+            self.reg = dict(self.saved)
+            for i, value in enumerate(self._plan["arguments"]):
+                self.reg[i] = Descriptor(tuple(value)) if isinstance(value, list) else getattr(self, value)
+
+    def op(self, left, operator, right):
+        if isinstance(left, Descriptor):
+            require(operator == "+" and right.term.literal is not None, "nonconstant descriptor address")
+            return Descriptor(left.fields, left.offset + signed(right.sample, 64))
+        return super().op(left, operator, right)
+
+    def access(self, addr, size, value=None):
+        if isinstance(addr, Descriptor):
+            index = _public_plan("descriptor", encoded([addr.offset, size, value is not None]))
+            return getattr(self, addr.fields[index])
+        return super().access(addr, size, value)
+
+    def nested_target(self, dest):
+        if dest == self.image.address("_mk_crc64_update") or dest not in self.image.starts:
+            return None
+        name, _ = self.image.function(dest)
+        require(name.startswith("_mk_"), "unrecognized local frame callee")
+        return name
+
+    def call(self, dest):
+        if "copy_stub" in self._plan:
+            stubs = self.image._section("__TEXT", "__stubs")
+            if stubs.addr <= dest <= stubs.addr + stubs.size - 12 and (dest - stubs.addr) % 12 == 0:
+                adrp, ldr, br = words(self.image.read(dest, 12))
+                name = self.image.bind_names[bound_pointer(dest, adrp, ldr)]
+                if [br, self.image.dylibs[0], list(name)] == self._plan["copy_stub"]:
+                    out = self.reg[0]
+                    self.events.append(("copy", out, self.reg[1], self.reg[2]))
+                    self.clobber()
+                    self.reg[0] = out
+                    return
+        self.checksum_or_zero(dest)
+        if dest == self.image.address("_mk_crc64_update"):
+            self.crc_calls += 1
+        else:
+            self.zero_calls += 1
+
+    def eq(self, a, b):
+        if isinstance(a, Word) and isinstance(b, Word):
+            require(a.sample == b.sample, "release frame path violates its contract")
+        super().eq(a, b)
+
+    def expression(self, node):
+        if isinstance(node, int):
+            return lit(node)
+        if isinstance(node, str):
+            return getattr(self, node)
+        op, a, *args = node
+        if op == "reg":
+            return self.reg[a]
+        if op == "saved":
+            return self.saved[a]
+        if op == "opaque":
+            return object()
+        if op == "get":
+            return self.get(a, *args)
+        if op == "stack":
+            return Stack(self.sp.offset + a)
+        if op == "event":
+            return self.events[a][args[0]]
+        if op == "array":
+            return [self.expression(item) for item in (a, *args)]
+        if op == "at":
+            return getattr(self, a)[args[0]]
+        if op == "resize":
+            return self.resize(self.expression(a), *args)
+        if op == "read":
+            return self.access(self.expression(a), *args)
+        return self.op(self.expression(a), op, self.expression(*args))
+
+    def observe(self, actions):
+        """Apply actions from the locally built checker to the independent symbolic state."""
+        for op, key, *args in actions:
+            if op == "assume":
+                self.domain.append(self.expression(key))
+            elif op == "drop":
+                self.domain.remove(self.expression(key))
+            elif op == "var":
+                setattr(self, key, Word(self.terms.var(args[0], 64), args[1]))
+            elif op == "sample":
+                setattr(self, key, Word(getattr(self, key).term, args[0]))
+            elif op == "set":
+                setattr(self, key, self.expression(*args))
+            elif op == "put":
+                self.reg[key] = self.expression(*args)
+            elif op == "write":
+                self.access(self.expression(key), args[0], self.expression(args[1]))
+            elif op == "eq":
+                self.eq(self.expression(key), self.expression(*args))
+            elif op == "branch":
+                require(self.branch(self.expression(key)), "unproved frame branch")
+            elif op == "zero":
+                require(any(self.get(i).term.literal == 0 for i in (key, *args)), "nonzero MSUB product")
+            elif op == "reject":
+                raise ValueError(key)
+            else:
+                raise ValueError("unknown frame action")
+
+    def summarize_block(self, symbol, pc, code):
+        self.caller_instructions += 1
+        if self._public is not None:
+            if symbol not in self._decoded:
+                self._decoded[symbol] = _public_plan("decode", bytes(self.image.symbol(symbol)[1]))
+            actions = self._decoded[symbol][pc]
+            if actions and actions[0][0] == "descriptor":
+                actions = actions[1:] if isinstance(self.get(actions[0][1], True), Descriptor) else None
+            if actions is not None:
+                self.observe(actions)
+                self.seen.add((symbol, pc))
+                return pc + 1
+        if symbol not in self._stores:
+            self._stores[symbol] = _release_plan("decode", bytes(self.image.symbol(symbol)[1]))
+        actions = self._stores[symbol][pc]
+        if actions is None:
+            return None
+        self.observe(actions)
+        self.seen.add((symbol, pc))
+        return pc + 1
+
+    def finish(self):
+        self.trace(PUBLIC_ENCODER if self._public is not None else "_makoto_encode_prepared")
+        require(self.sp == Stack(0) and all(self.reg.get(i) == v for i, v in self.saved.items()),
+                "release frame ABI mismatch")
+        if "effects" in self._plan:
+            events = [[kind, len(args), args[1] if kind == "store" else 0] for kind, *args in self.events]
+            self.observe(_public_plan("refusal", encoded([self._public, events])))
+            return self.obligation()
+        # The projection sees only the effect shape and sample offsets.
+        # Equations use the actual addresses, values, seeds and lengths.
+        rows = [[kind, args[0].sample - self.out.sample, args[1], args[2].term.width]
+                if kind == "store" else [kind, len(args)] for kind, *args in self.events]
+        self.observe(_release_plan("project", encoded([self.width, self.nonempty, self.padded, rows])))
+        return self.obligation()
+
+    def failed_return(self, direct):
+        pc, actions = _release_plan("bad-alignment" if direct else "short")
+        self.reg = dict(self.saved)
+        self.observe(actions)
+        self.domain = []
+        self.trace("_makoto_encode_prepared", pc)
+        require(self.sp == Stack(0) and not self.events and all(self.reg.get(i) == v for i, v in self.saved.items()),
+                "release rejection modified memory or caller state")
+        self.eq(self.reg[0], lit(0))
+        return self.obligation("rfl")
+
+
 def verify_case(image,out,cadical,case,archive=None, path_type=FramePath, on_verified=None):
     name,n,width,padded,failure=case
     s=path_type(image,n,width,padded)
@@ -432,7 +725,7 @@ def verify_case(image,out,cadical,case,archive=None, path_type=FramePath, on_ver
     if archive is not None and failure is None:
         env["MAKOTO_CORE_REPLAY_DIR"]=str((archive/name).resolve())
         env.pop("MAKOTO_CORE_CADICAL",None)
-    subprocess.run(["lean",f"-Dsat.solver={HERE/'core_lrat.py'}","-DwarningAsError=true","-R",folder,
+    subprocess.run(["lean",f"-Dsat.solver={HERE/'core_lrat.sh'}","-DwarningAsError=true","-R",folder,
                     "-o",src.with_suffix(".olean"),src],cwd=FORMAL,env=env,check=True)
     subprocess.run(["leanchecker","FrameCandidate"],cwd=FORMAL,env=env,check=True)
     if failure is None: replay(folder/"problem.cnf",folder/"refutation.lrat")
@@ -459,7 +752,117 @@ def run(imagepath,out,archive=None, *, path_type=FramePath, on_verified=None):
             "property":"returns the exact compact String frame including padding and CRC64-XZ on success; returns zero with unchanged caller memory on rejection"}
 
 
-if __name__=="__main__":
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("image",type=Path);p.add_argument("out",type=Path)
-    a=p.parse_args();print(json.dumps(run(a.image,a.out)))
+def check_mutations(source, *, release=False):
+    image = Image(source)
+    cadical = subprocess.check_output(["lake", "env", "which", "cadical"], cwd=FORMAL, text=True).strip()
+    metadata = {"symbols": image.instruction_symbols()}
+    if release:
+        traced = ReleaseFrame(image, 300, 2, False)
+        traced.finish()
+        metadata["seen"] = [symbol for symbol, _ in traced.seen]
+    mode = "frame-release" if release else "frame"
+    for control, data in image.controls(mode, metadata, checker="encoder_controls"):
+        with tempfile.TemporaryDirectory(prefix="norito-frame-control-") as folder:
+            out = Path(folder)
+            candidate = out / "candidate"
+            candidate.write_bytes(data)
+            changed = Image(candidate)
+            try:
+                verify_case(changed, out, cadical, control["case"],
+                            path_type=ReleaseFrame if release else FramePath)
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1 or "lean" not in error.cmd:
+                    raise
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("accepted changed " + control["label"])
+            print("Rejected", control["label"], flush=True)
+
+
+def public_case(image, length, width, align, valid):
+    return ReleaseFrame(image, length, width, align != 8, public=[length, width, align, align != 8, valid])
+
+
+def public_observations(work, stage, archive):
+    """Supply independent live terms and compiled proof observations to public_frame."""
+    from concurrent.futures import ThreadPoolExecutor
+    from crc64_edges import check_machine
+    from release.checksum_domains import crc_progress
+
+    request = json.loads((work / "request").read_bytes())
+    binary = stage / "libnorito_string.dylib"
+    image = Image(binary)
+    core = json.loads((stage / "library.core.json").read_bytes())
+    rejected = []
+    for name, _, _, kind in request["controls"]:
+        changed = Image(work / (name + ".dylib"))
+        try:
+            if kind == "preflight":
+                preflight_obligation(changed, core, PUBLIC_ENCODER)
+            else:
+                public_case(changed, 23, 1, 8, kind == "admitted").finish()
+        except (ValueError, KeyError, StopIteration):
+            rejected.append(name)
+        else:
+            raise ValueError("accepted altered native operation " + name)
+    prefix = verify_preflight(image, core, stage / "preflight", PUBLIC_ENCODER)
+    cadical = subprocess.check_output(["lake", "env", "which", "cadical"], cwd=FORMAL, text=True).strip()
+
+    def verify(task):
+        name, n, width, align, valid = task
+        state = public_case(image, n, width, align, valid)
+        verify_case(image, stage / "frame", cadical, (name, n, width, align != 8, None),
+                    archive, lambda *_: state)
+        return name, dict(caller_instructions=state.caller_instructions, crc_calls=state.crc_calls,
+                          darwin_bzero_calls=state.zero_calls)
+    with ThreadPoolExecutor(max_workers=request["jobs"]) as pool:
+        counts = dict(pool.map(verify, request["tasks"]))
+    checksum = check_machine(binary, "_mk_crc64_update", True, stage / "crc")
+    progress = crc_progress(binary, None, stage / "crc-progress")
+    (work / "observations").write_bytes(encoded(dict(preflight=prefix, counts=counts, rejected=rejected,
+                                                     crc64=checksum, crc64_progress=progress)))
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--public-preflight"]:
+    image, core, output = map(Path, sys.argv[2:])
+    print(json.dumps(verify_preflight(Image(image), json.loads(core.read_bytes()), output, PUBLIC_ENCODER),
+                     sort_keys=True))
+    sys.exit(0)
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--public-replay"]:
+    work, stage, *replay_dir = map(Path, sys.argv[2:])
+    public_observations(work, stage, replay_dir[0] if replay_dir else None)
+    sys.exit(0)
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--guards"]:
+    p = argparse.ArgumentParser(prog="prepared.sh", description="Verify the timed encoder preflight.")
+    p.add_argument("--release", action="store_true")
+    for key in ("image", "core"):
+        p.add_argument("--" + key, required=True, type=Path)
+    action = p.add_mutually_exclusive_group(required=True)
+    action.add_argument("--output", type=Path)
+    action.add_argument("--mutations", action="store_true")
+    args = p.parse_args(sys.argv[2:])
+    if args.mutations:
+        guard_mutations(args.image, args.core, release=args.release)
+    else:
+        print(json.dumps(prepared_preflight(args.image, args.core, args.output.resolve(), release=args.release)))
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("image", type=Path)
+    p.add_argument("out", type=Path, nargs="?")
+    p.add_argument("--mutations", action="store_true")
+    p.add_argument("--release", action="store_true")
+    a = p.parse_args()
+    if a.mutations and a.out is None:
+        check_mutations(a.image, release=a.release)
+    elif not a.mutations and a.out is not None and not a.release:
+        print(json.dumps(run(a.image, a.out)))
+    else:
+        p.error("supply an output directory or --mutations [--release]")

@@ -1,0 +1,264 @@
+// Expected Windows probe observations. The independent io_cases and
+// diagnostic_cases programs generate controls and Lean examples from them.
+use std::byte_fields::separated;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn text(d: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&d, field(&d, 0, &key))
+}
+
+fn quoted(out: &mut Writer, data: &[u8]) -> Option<()> uses alloc {
+    let escaped = encode(&data)?;
+    put(&mut out, &escaped);
+    Some(())
+}
+
+fn probe(out: &mut Writer, name: &[u8], source: &[u8], denied: &[u8], status: u64, error: &[u8]) -> Option<()> uses alloc {
+    put(&mut out, b"[");
+    quoted(&mut out, &name)?;
+    put(&mut out, b",");
+    quoted(&mut out, &source)?;
+    put(&mut out, b",");
+    if denied.len() == 0 { put(&mut out, b"null"); }
+    else { quoted(&mut out, &denied)?; }
+    put(&mut out, b",[");
+    number(&mut out, status);
+    put(&mut out, b",\"\",");
+    quoted(&mut out, &error)?;
+    put(&mut out, b"]]");
+    Some(())
+}
+
+fn read_cases(out: &mut Writer, name: &[u8], status: u64, error: &[u8]) -> Option<()> uses alloc {
+    probe(&mut out, &name, b"empty", b"", status, b"")?;
+    put(&mut out, b",");
+    probe(&mut out, &name, b"closed", b"", status, b"")?;
+    put(&mut out, b",");
+    probe(&mut out, &name, b"write-only", b"", 1, &error)?;
+    put(&mut out, b",");
+    probe(&mut out, &name, b"write-only", b"stderr", 1, b"")
+}
+
+fn native_cases(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
+    let error = text(&d, b"read")?;
+    let names = array_offsets(&d, field(&d, 0, b"fixtures"))?;
+    if error.len() == 0 || names.len() == 0 { return None; }
+    put(&mut out, b"[");
+    read_cases(&mut out, b"octet", 77, &error)?;
+    put(&mut out, b",");
+    read_cases(&mut out, b"pair", 16, &error)?;
+    put(&mut out, b",");
+    probe(&mut out, b"pair", b"byte-then-closed", b"", 249, b"")?;
+    put(&mut out, b",");
+    probe(&mut out, b"workspace", b"write-only", b"stdout", 36, b"")?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&d, names[i])?;
+        if !equal(&name, b"octet") && !equal(&name, b"pair") && !equal(&name, b"workspace") {
+            put(&mut out, b",");
+            probe(&mut out, &name, b"empty", b"stdout", 0, b"")?;
+        }
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+// The root releases the worker for join at any point during pending.
+// Preserve both semaphore operations and the first WSAStartup suspension.
+fn history(out: &mut Writer, name: &[u8], prefix: &[u8], pending: &[u8], suffix: &[u8],
+           stopped: bool) -> Option<()> uses alloc {
+    if pending.len() > 64 { return None; }
+    put(&mut out, b"[");
+    quoted(&mut out, &name)?;
+    put(&mut out, b",[");
+    for i in 0usize..pending.len()+1 {
+        if i > pending.len() { return None; }
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"\"");
+        put(&mut out, &prefix);
+        put(&mut out, &pending[0..i]);
+        put(&mut out, b"l");
+        put(&mut out, &pending[i..pending.len()]);
+        put(&mut out, &suffix);
+        put(&mut out, b"\"");
+    }
+    if stopped { put(&mut out, b"],true]"); }
+    else { put(&mut out, b"],false]"); }
+    Some(())
+}
+
+fn histories() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"[");
+    history(&mut out, b"blocked read", b"lELRQec", b"ADFX", b"ELELe", true)?;
+    put(&mut out, b",");
+    history(&mut out, b"read with close", b"lELRQec", b"ADFX", b"ELELe", true)?;
+    put(&mut out, b",");
+    history(&mut out, b"before submit", b"lELReC", b"QADFX", b"ELELe", true)?;
+    put(&mut out, b",");
+    history(&mut out, b"successful race", b"lELRQec", b"ADFX", b"ELELe", true)?;
+    put(&mut out, b",");
+    history(&mut out, b"write with close", b"lELRQec", b"ADFX", b"ELELe", true)?;
+    put(&mut out, b",");
+    history(&mut out, b"refused cancellation", b"lELRQec", b"ADFX", b"ELELe", true)?;
+    put(&mut out, b",");
+    history(&mut out, b"wait failure", b"lELRQe", b"ADFX", b"ELELe", false)?;
+    put(&mut out, b",");
+    history(&mut out, b"direct completion", b"lELRQe", b"DFX", b"ELELe", false)?;
+    put(&mut out, b",");
+    history(&mut out, b"DNS cancellation", b"lELELSec", b"ADFX", b"ELe", true)?;
+    put(&mut out, b",");
+    history(&mut out, b"DNS successful race", b"lELSec", b"ADFX", b"ELe", true)?;
+    put(&mut out, b",");
+    history(&mut out, b"DNS wait failure", b"lELSe", b"ADFX", b"ELe", false)?;
+    put(&mut out, b",");
+    history(&mut out, b"DNS direct completion", b"lELSe", b"FX", b"ELe", false)?;
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn check_wire(expected: &[u8], wire: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&expected, 0)?;
+    let mut pos = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let line = separated(&wire, pos, 10)?;
+        if line.start > line.end || line.end >= line.next || line.next > wire.len() { return None; }
+        let cases = array_offsets(&expected, item(&expected, rows[i], 1))?;
+        let mut found = false;
+        for j in 0usize..cases.len() {
+            if j >= cases.len() { return None; }
+            let candidate = string(&expected, cases[j])?;
+            if equal(&wire[line.start..line.end], &candidate) { found = true; }
+        }
+        if !found { return None; }
+        pos = line.next;
+    }
+    if pos != wire.len() { return None; }
+    Some(())
+}
+
+// At step 8 the file sync fails. At step 9 directory sync fails after link.
+// Keep keys sorted to compare the exact parent observation after termination.
+fn files(out: &mut Writer, step: u64) uses alloc {
+    let tmp = step != 6 && step != 7;
+    let live = (step >= 4 && step <= 7) || step == 9;
+    put(&mut out, b"{");
+    if live {
+        put(&mut out, b"\"live\":");
+        decimal_bytes(&mut out, b"makoto", false);
+    }
+    if tmp {
+        if live { put(&mut out, b","); }
+        put(&mut out, b"\"tmp\":");
+        if step == 0 { decimal_bytes(&mut out, b"ma", false); }
+        else { decimal_bytes(&mut out, b"makoto", false); }
+    }
+    put(&mut out, b"}");
+}
+
+fn publication(d: &[u8]) -> Option<()> uses alloc {
+    let step = unsigned(&d, field(&d, 0, b"step"))?;
+    let status = unsigned(&d, field(&d, 0, b"status"))?;
+    let linked = boolean(&d, field(&d, 0, b"linked"))?;
+    if step >= 10 || status != 20000 + step { return None; }
+    if linked != (step == 4 || step == 5 || step == 9) { return None; }
+    let mut out = writer();
+    files(&mut out, step);
+    let expected = finish(out)?;
+    if !is_value(&d, field(&d, 0, b"files"), &expected) { return None; }
+    Some(())
+}
+
+fn path_case(out: &mut Writer, base: &[u8], suffix: &[u8], statuses: &[u8]) -> Option<()> uses alloc {
+    let mut path = writer();
+    put(&mut path, &base);
+    put(&mut path, &suffix);
+    let label = finish(path)?;
+    put(&mut out, b",[");
+    quoted(&mut out, &label)?;
+    put(&mut out, b",");
+    put(&mut out, &statuses);
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn walk(out: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
+    let base = text(&d, b"base")?;
+    let native = text(&d, b"native")?;
+    if base.len() < 3 || native.len() == 0 { return None; }
+    put(&mut out, b"[[\"/\",-22,1]");
+    path_case(&mut out, &base[0..3], b"", b"-22,1")?;
+    path_case(&mut out, &base, b"/real/雪", b"1,-20")?;
+    path_case(&mut out, &native, b"", b"1,-20")?;
+    path_case(&mut out, &base[2..base.len()], b"/real/雪", b"1,-20")?;
+    path_case(&mut out, &base, b"/real", b"-22,1")?;
+    path_case(&mut out, &base, b"/real/雪/missing", b"-20,-20")?;
+    path_case(&mut out, &base, b"/missing", b"-2,-2")?;
+    path_case(&mut out, &base, b"/junction", b"-40,-40")?;
+    path_case(&mut out, &base, b"/junction/雪", b"-40,-40")?;
+    path_case(&mut out, &base, b"/junction/missing", b"-40,-40")?;
+    path_case(&mut out, b"", b"real/雪", b"-22,-22")?;
+    path_case(&mut out, b"", b"C:real", b"-22,-22")?;
+    path_case(&mut out, b"", b"//./pipe/p", b"-22,-22")?;
+    path_case(&mut out, &base, b"/real/", b"-22,-22")?;
+    path_case(&mut out, &base, b"//real", b"-22,-22")?;
+    path_case(&mut out, &base, b"/real/../real", b"-22,-22")?;
+    path_case(&mut out, &base, b"/./real", b"-22,-22")?;
+    path_case(&mut out, &base, b"/missing/..", b"-22,-22")?;
+    path_case(&mut out, &base, b"/real/雪:stream", b"-22,-22")?;
+    path_case(&mut out, &base, b"/real\\雪", b"-22,-22")?;
+    path_case(&mut out, &base, b"/real.", b"-22,-22")?;
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let request = read_argument(1, 1048576)?;
+    let d = compact(&request)?;
+    let mode = text(&d, b"mode")?;
+    let mut out = writer();
+    if equal(&mode, b"native") { native_cases(&mut out, &d)?; }
+    else if equal(&mode, b"histories") { return histories(); }
+    else if equal(&mode, b"check") {
+        let wire = read_argument(2, 1048576)?;
+        let expected = histories()?;
+        check_wire(&expected, &wire)?;
+        put(&mut out, b"true");
+    } else if equal(&mode, b"files") {
+        put(&mut out, b"[");
+        for i in 0u64..10 {
+            if i > 0 { put(&mut out, b","); }
+            files(&mut out, i);
+        }
+        put(&mut out, b"]");
+    } else if equal(&mode, b"publication") {
+        publication(&d)?;
+        put(&mut out, b"true");
+    } else if equal(&mode, b"walk") { walk(&mut out, &d)?; }
+    else { return None; }
+    finish(out)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"unexpected Windows I/O observation\n"); 1 },
+    }
+}

@@ -96,7 +96,14 @@ reject model-empty "$head spec fn f(x: u64) -> u64 { let n = x; }"
 reject model-nested "$head spec fn f(x: u64) -> u64 { if true { x } else { let b = false; b } }"
 reject model-escape "$head spec fn f(x: u64) -> u64 { if true { let y = x; y } else { y } }"
 reject model-subexpression "$head spec fn f(x: u64) -> u64 { (let y = x; y) }"
-reject ordinary-shadow 'fn main() { let x = 1u64; let y = if true { 2u64 } else { let x = 2u64; x }; }'
+# A branch-local may hide an outer variable. Its initializer still
+# sees the outer binding and the outer value survives the branch.
+printf '%s\n' 'fn main() { let x = 1u64; let y = if false { 2u64 } else { let x = 3u64; x }; assert x == 1; assert y == 3; }' > "$tmp/shadow"
+for tool in "$compiler" "$checked"; do
+    build "$tool" "$tmp/shadow" -Werror=return-type
+    "$tmp/test" || fail 'branch shadow'
+done
+reject ordinary-shadow 'fn main() { let x = true; let y = if true { 2u64 } else { let x = x + 2u64; x }; }'
 reject ordinary-width 'fn main() { let x = if true { 0u64 } else { let y = 1u32; y }; }'
 reject ordinary-escape 'fn main() { let x = if true { 0u64 } else { let y = 1u64; y }; assert y == x; }'
 echo 'UTF-8 package passed 2 tests, 4 examples, all single bytes and pairs, 6 contract mutations and 12 rejection controls'

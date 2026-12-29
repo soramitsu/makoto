@@ -1,0 +1,89 @@
+use schedule::pc;
+use std::bytes::copy;
+use std::little_endian::load32;
+use std::bytes::equal;
+use std::sha256::hex;
+use std::hex::decode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn reject(reason: &[u8]) uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+}
+
+// The lifted effect and its decoded target both come from Capstone.
+// Direct jumps may reach a nonadjacent block. A call to PC+4 still
+// writes LR, and even a not-taken conditional must have its exact target.
+fn edge(offset: usize, mnemonic: &[u8], target: Option<u64>) -> bool {
+    let next = if offset == 0x45b98 { 0x4457cu64 }
+        else if offset == 0x4458c { 0x45fd0u64 }
+        else if offset == 0x45ff4 { 0x4602cu64 }
+        else if offset == 0x46028 { 0x46070u64 }
+        else if offset == 0x46078 { 0x4607cu64 }
+        else if offset == 0x460a0 { 0x40ddcu64 }
+        else if offset == 0x40df8 { 0x408a8u64 }
+        else if offset == 0x408b0 { 0x408b4u64 }
+        else if offset == 0x408cc { 0x408fcu64 }
+        else if offset == 0x408f4 { 0x21494u64 }
+        else { return true; };
+    if next > 0x460a4 || target != Some(0x100000000+next) { return false; }
+    if offset == 0x45ff4 { return equal(&mnemonic,b"cbnz"); }
+    if offset == 0x408cc { return equal(&mnemonic,b"tbnz"); }
+    if offset == 0x4458c || offset == 0x46028 { return equal(&mnemonic,b"b"); }
+    equal(&mnemonic,b"bl")
+}
+
+pub fn bind(image: &[u8], observations: &[u8]) -> Option<Vec<u8>> {
+    let doc = compact(&observations)?;
+    let top = array_offsets(&doc,0)?;
+    if top.len() != 2 { return None; }
+    let boundary = unsigned(&doc,top[0]);
+    let entries = array_offsets(&doc,top[1])?;
+    if entries.len() != 91 { reject(b"handler coverage"); return None; }
+    let mut body = writer();
+    for i in 0usize..91usize {
+        let offset = pc(i)?;
+        for prior in 0usize..i {
+            if pc(prior)? == offset { reject(b"handler coverage"); return None; }
+        }
+        if i >= entries.len() { return None; }
+        let fields = array_offsets(&doc,entries[i])?;
+        if fields.len() != 6 { return None; }
+        if unsigned(&doc,fields[0]) != Some(0x100000000+(offset as u64)) {
+            reject(b"handler pc"); return None;
+        }
+        let spelling = string(&doc,fields[1])?;
+        let raw = decode(&spelling)?;
+        if offset+4 > image.len() || !equal(&raw,&image[offset..offset+4]) {
+            reject(b"handler word"); return None;
+        }
+        put(&mut body,&raw);
+        let mnemonic = string(&doc,fields[2])?;
+        if !edge(offset,&mnemonic,unsigned(&doc,fields[3])) {
+            reject(b"handler edge"); return None;
+        }
+        if boolean(&doc,fields[4]) != Some(offset == 0x45ff4 || offset == 0x408cc) {
+            reject(b"handler predicate"); return None;
+        }
+        if boolean(&doc,fields[5]) != Some(equal(&mnemonic,b"bl")) {
+            reject(b"handler link write"); return None;
+        }
+    }
+    let words = finish(body)?;
+    let hash = hex(&words);
+    if !equal(&hash,b"7aa5f546de07ca4d8a2a86604b6aa3ff5cf4105959d5f448038960408d10ba92") {
+        reject(b"handler digest"); return None;
+    }
+    if boundary != Some(0x214c8) || image.len() < 0x214cc || load32(&image,0x214c8) != 0xf82a0129 {
+        reject(b"handler boundary"); return None;
+    }
+    if image.len() < 0x460a4 || hash.len() != 64 { return None; }
+    copy(&hash)
+}

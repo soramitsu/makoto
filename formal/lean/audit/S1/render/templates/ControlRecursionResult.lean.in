@@ -1,0 +1,21 @@
+
+theorem result {q : Mutable.Table} (read : CoreBytes.Projected bytes Mutable.decode q)
+    (x : Int) (wx : wf x) :
+    let p := Mutable.program q
+    let s := initial [x]
+    Terminates p (p.lookup 5).body s ∧
+    (∃ t g, Run p (p.lookup 5).body s t (.ret 0) g ∧ g ∧ t 0 = some 0) ∧
+    ∀ t v g, Run p (p.lookup 5).body s t (.ret v) g → g ∧ v = 0 ∧ t 0 = some 0 := by
+  cases projected.unique read
+  have ready : ((Mutable.program ds).lookup 5).pre (initial [x]) := by
+    change ∃ xs, initial [x] = initial xs ∧ xs.length = 1 ∧
+      (∀ x ∈ xs, wf x) ∧ clauses (initial [x]) none []
+    exact ⟨[x],rfl,rfl,by simpa using wx,by simp [clauses]⟩
+  refine answer 5 (frame := fun t => t 0 = some 0) (accepted ds projected) ready (by core_refl) ?_
+  intro t v h
+  have live : ∀ i, i < 1 → (t i).isSome = true := h.1.live
+  have spec : clauses (pair (initial [x]) t) (some v)
+      [.binary .eq (.reg 0) (.num 0),.binary .eq .result (.reg 0)] := h.2.2
+  obtain ⟨a,ha⟩ := Option.isSome_iff_exists.mp (live 0 (by decide))
+  simp [clauses,holds,eval,compute,pair,ha] at spec
+  exact ⟨spec.2.2.trans spec.1.2,ha.trans (congrArg some spec.1.2)⟩

@@ -134,6 +134,63 @@ def audit(image, mutations=False):
     return result
 
 
+
+class Reader:
+    """Run native memory requests in order against the symbolic state."""
+
+    def observe(self, command, *args):
+        if command == "heads":
+            return mem.HEADS
+        if command == "spans":
+            return spans()
+        if command == "empty":
+            self.state = mem.State({}, {}, ())
+        elif command == "write":
+            self.state.write(args[0], mem.const(*args[1:]))
+        elif command == "read":
+            return self.state.read(*args).as_long()
+        elif command == "cut":
+            self.state = mem.cut(*args)
+            self.analysis = mem.Analysis([])
+        elif command == "live":
+            return args[0] in self.state.memory
+        elif command == "step":
+            pc, word = args
+            self.analysis.pc = pc
+            op, = mem.decode(struct.pack("<I", word), mem.BATCH + 4*pc)
+            self.analysis.step(self.state, op)
+        elif command == "edge":
+            head, phase = args
+            state = mem.cut(head)
+            analysis = mem.Analysis([])
+            analysis.pc = head
+            if phase >= 1:
+                state.regs["x8"] += 1
+            if phase == 2:
+                state = state.fork(state.regs["x8"] != mem.N)
+            analysis.edge(state, head, head)
+        elif command == "backedge":
+            self.analysis.pc = args[0]
+            self.analysis.edge(self.state, args[0], args[0])
+        elif command == "spill":
+            self.state.write(args[0], mem.SAVED[args[1]])
+        elif command == "drop":
+            del self.state.regs[args[0]]
+        elif command == "at_end":
+            self.state = self.state.fork(mem.INDEX == mem.N)
+        elif command == "minimum":
+            self.state = self.state.fork(z.UGE(mem.N, args[0]))
+        elif command == "invalid_shape":
+            self.state = mem.interface().fork(z.Not(mem.VALID))
+            self.analysis = mem.Analysis([])
+        elif command == "finish":
+            self.analysis.pc, x0, x1, self.state.written = args
+            self.state.regs.update(x0=mem.const(x0), x1=mem.const(x1))
+            self.analysis.finish(self.state, 0, mem.SAVED["x30"])
+        else:
+            raise ValueError("unknown memory request")
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--image", type=Path, required=True)

@@ -1,0 +1,171 @@
+// Require the replayed report and the complete, ordered object digest from
+// the independently checked signed cf2f34d6 release. These identities cannot
+// be supplied by the reference directory or the symbolic observer.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::ordered_object;
+use std::json_object::checked;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_order::sorted_ascii;
+use std::sha256::hex;
+
+fn path(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&file) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let name = path(&dir,&file)?;
+    match std::file_snapshot::read(&name,134217728) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn reference_id() -> Option<Vec<u8>> uses alloc {
+    copy(b"e02d2fd789ec56e6538955dc25f0ed1bb62e4826169bed9e58e4ae209a1bb2ad")
+}
+
+fn check_report(reference: &[u8], names: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let raw = read(&reference,b"scalar-progress.json")?;
+    let digest = hex(&raw);
+    let expected = reference_id()?;
+    if !equal(&digest,&expected) { return None; }
+    let report = checked(&raw)?;
+    let entries = field(&report,0,b"entries");
+    let saved = member_offsets(&report,entries)?;
+    let leaves = array_offsets(&names,field(&names,0,b"leaves"))?;
+    if saved.len() != leaves.len() || leaves.len() == 0 { return None; }
+    for i in 0usize..leaves.len() {
+        if i >= leaves.len() { return None; }
+        let name = string(&names,leaves[i])?;
+        if field(&report,entries,&name) >= report.len() { return None; }
+    }
+    Some(report)
+}
+
+fn hash_file(m: &mut Vec<u8>, dir: &[u8], key: &[u8]) -> Option<()> uses fs,alloc {
+    let file = path(&dir,&key)?;
+    match std::file_snapshot::digest(&file,0x1fffffffffffffffu64) {
+        Ok(snapshot) => add(&mut m,&key,&snapshot.hash,true),
+        Err(_) => None,
+    }
+}
+
+fn check_obligation(dir: &[u8], trace: &[u8], code: &[u8], previous: &[u8], entry: usize, pc: u64)
+    -> Option<Vec<u8>> uses fs,alloc
+{
+    if unsigned(&previous,field(&previous,entry,b"pc"))? != pc { return None; }
+    let recorded = string(&previous,field(&previous,entry,b"machine_sha256"))?;
+    let hash = hex(&code);
+    if !equal(&hash,&recorded) { return None; }
+    let data = checked(&trace)?;
+    if unsigned(&data,field(&data,0,b"pc"))? != pc || !is_value(&data,field(&data,0,b"bound"),b"null")
+        || !is_value(&data,field(&data,0,b"witness"),b"null") { return None; }
+    let packet = progress::obligation(&data,&code)?;
+    let theorem = string(&packet,item(&packet,0,0))?;
+    let regenerated = encoded(&packet,item(&packet,0,1))?;
+    let saved = encoded(&previous,entry)?;
+    let now = sorted_ascii(&regenerated)?;
+    let then = sorted_ascii(&saved)?;
+    let original = read(&dir,b"ScalarProgress.lean")?;
+    if !equal(&then,&now) || !equal(&original,&theorem) { return None; }
+    let mut m: Vec<u8> = vec_new();
+    hash_file(&mut m,&dir,b"ScalarProgress.olean")?;
+    hash_file(&mut m,&dir,b"problem.cnf")?;
+    hash_file(&mut m,&dir,b"refutation.lrat")?;
+    ordered_object(&m)
+}
+
+// The image reader supplies the retained Core slot, start address, file
+// offset and length. Read the bytes directly from the frozen image.
+fn objects(report: &[u8], reference: &[u8], folder: &[u8], image: &[u8], core: &[u8], ranges: &[u8])
+    -> Option<Vec<u8>> uses fs,alloc
+{
+    let entries = field(&report,0,b"entries");
+    let leaves = member_offsets(&report,entries)?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let slots = array_offsets(&ranges,0)?;
+    let mut proofs: Vec<u8> = vec_new();
+    let mut count = 0usize;
+    for i in 0usize..slots.len() {
+        if i >= slots.len() { return None; }
+        let row = slots[i];
+        let fid = unsigned(&ranges,item(&ranges,row,0))? as usize;
+        if fid >= fns.len() { return None; }
+        let key = field(&core,fns[fid],b"name");
+        let module = string(&core,field(&core,key,b"module"))?;
+        let function = string(&core,field(&core,key,b"name"))?;
+        let name = std::template::render_two(b"@0@::@1@",&module,&function)?;
+        let entry = field(&report,entries,&name);
+        if entry >= report.len() { continue; }
+        let pc = unsigned(&ranges,item(&ranges,row,1))?;
+        let offset = unsigned(&ranges,item(&ranges,row,2))? as usize;
+        let size = unsigned(&ranges,item(&ranges,row,3))? as usize;
+        if offset >= image.len() || size == 0 || size > image.len()-offset { return None; }
+        let file = std::decimal::digits(fid as u64)?;
+        let trace = read(&folder,&file)?;
+        let leaf = std::source_text::replace_all(&name,b"::",b"-")?;
+        let dir = path(&reference,&leaf)?;
+        let record = check_obligation(&dir,&trace,&image[offset..offset+size],&report,entry,pc)?;
+        add(&mut proofs,&name,&record,false)?;
+        if count >= leaves.len() { return None; }
+        count += 1;
+    }
+    if count != leaves.len() { return None; }
+    let result_doc = ordered_object(&proofs)?;
+    if !std::json_object::unique_names(&result_doc) { return None; }
+    sorted_ascii(&result_doc)
+}
+
+fn transfer(report: &[u8], reference: &[u8], folder: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let image = read(&folder,b"image")?;
+    let raw = read(&folder,b"core")?;
+    let core = checked(&raw)?;
+    let slots = read(&folder,b"ranges")?;
+    let ranges = std::json_text::compact(&slots)?;
+    let proofs = objects(&report,&reference,&folder,&image,&core,&ranges)?;
+    let digest = hex(&proofs);
+    if !equal(&digest,b"d26f8441a42e981357e9fbd4d60db0685fc76dc294008b06b55cdfcfde8bf29d") { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    let image_id = hex(&image);
+    let core_id = hex(&raw);
+    let pinned = reference_id()?;
+    add(&mut fields,b"image_sha256",&image_id,true)?;
+    add(&mut fields,b"core_sha256",&core_id,true)?;
+    add_value(&mut fields,b"reference_image_sha256",&report,field(&report,0,b"image_sha256"))?;
+    add(&mut fields,b"reference_report_sha256",&pinned,true)?;
+    add(&mut fields,b"reference_proofs",&reference,true)?;
+    add(&mut fields,b"retained_evidence",&proofs,false)?;
+    add(&mut fields,b"reference_objects_sha256",&digest,true)?;
+    add(&mut fields,b"method",b"equality of each complete reconstructed symbolic obligation, return-path accounting, entry address and instruction sequence with the kernel-checked reference",true)?;
+    let patch = ordered_object(&fields)?;
+    let combined = std::json_edit::overlay(&report,&patch)?;
+    let sorted = sorted_ascii(&combined)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    std::bytes::concat(&pretty,b"\n")
+}
+
+pub fn replay(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() != 7 && mode.len() != 8 { return None; }
+    if !equal(&mode,b"--match") && !equal(&mode,b"--pinned") { return None; }
+    let mut extra = [0u8;1];
+    let reference = path_argument(2)?;
+    let catalog = archive::receipt(b"--catalog",b"",b"",b"")?;
+    let report = check_report(&reference,&catalog)?;
+    if equal(&mode,b"--pinned") {
+        let n = os_arg(3,&mut extra);
+        if n != -2 { return None; }
+        return Some(catalog);
+    }
+    let n = os_arg(4,&mut extra);
+    if n != -2 || !equal(&mode,b"--match") { return None; }
+    let folder = path_argument(3)?;
+    transfer(&report,&reference,&folder)
+}

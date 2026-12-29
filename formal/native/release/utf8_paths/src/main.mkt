@@ -1,0 +1,313 @@
+mod lanes;
+mod evidence;
+mod tables;
+use tables::rows;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::bytes::find;
+use std::source_text::replace_unique;
+use std::unicode::trim;
+use std::utf8::valid;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::little_endian::load32;
+use std::decimal::digits;
+use std::makoto_digest::v1;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+mod contracts;
+use contracts::scanner;
+use contracts::validators;
+use std::bytes::equal;
+use std::json_text::compact;
+use std::file_args::read_argument;
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut arg = [0u8;16];
+    let n = os_arg(1, &mut arg);
+    if n <= 0 { return None; }
+    let mut extra = [0u8;1];
+    if equal(&arg[0..n as usize], b"samples") {
+        let second = os_arg(2, &mut extra);
+        if second != -2 { return None; }
+        return samples();
+    }
+    let raw = read_argument(2, 16777216)?;
+    if equal(&arg[0..n as usize],b"lanes") {
+        let more = os_arg(4,&mut extra);
+        if more != -2 { return None; }
+        let data = std::json_object::checked(&raw)?;
+        let audit = read_argument(3,1048576)?;
+        return lanes::theorem(&data,&audit);
+    }
+    if equal(&arg[0..n as usize],b"modules") {
+        let more = os_arg(4,&mut extra);
+        if more != -2 { return None; }
+        let root = std::file_args::path_argument(3)?;
+        return compilation(&root,&raw);
+    }
+    if equal(&arg[0..n as usize],b"receipt") {
+        let image = read_argument(3,67108864)?;
+        let core = read_argument(4,67108864)?;
+        return evidence::receipt(&raw,&image,&core);
+    }
+    if equal(&arg[0..n as usize],b"edit") {
+        let more=os_arg(4,&mut extra);
+        if more != -2 { return None; }
+        let change=read_argument(3,4096)?;
+        return evidence::edit(&raw,&change);
+    }
+    if equal(&arg[0..n as usize], b"rows") {
+        let third = os_arg(3, &mut extra);
+        if third != -2 { return None; }
+        return rows(&raw);
+    }
+    if equal(&arg[0..n as usize], b"block") {
+        let fourth = os_arg(4, &mut extra);
+        if fourth != -2 || !valid(&raw) { return None; }
+        let record = read_argument(3, 67108864)?;
+        let ofuda = compact(&record)?;
+        let expected = string(&ofuda, field(&ofuda, 0, b"definitions"))?;
+        let actual = v1(b"definitions", &raw)?;
+        if !equal(&expected, &actual) { return None; }
+        return block(&raw);
+    }
+    let full = equal(&arg[0..n as usize], b"audit-word");
+    if full || equal(&arg[0..n as usize], b"audit-result") {
+        let fourth = os_arg(4, &mut extra);
+        if fourth != -2 { return None; }
+        let check = read_argument(3, 1048576)?;
+        return audited(&raw, &check, full);
+    }
+    let doc = compact(&raw)?;
+    if equal(&arg[0..n as usize], b"assign") {
+        let sixth = os_arg(6, &mut extra);
+        if sixth != -2 { return None; }
+        let code = read_argument(3, 16777216)?;
+        let template = read_argument(4, 16777216)?;
+        let control = read_argument(5, 16777216)?;
+        return assignment(&doc, &code, &template, &control);
+    }
+    if equal(&arg[0..n as usize], b"validators") {
+        let third = os_arg(3, &mut extra);
+        if third != -2 { return None; }
+        return validators(&doc);
+    }
+    if equal(&arg[0..n as usize], b"words") {
+        let fourth = os_arg(4, &mut extra);
+        if fourth != -2 { return None; }
+        let code = read_argument(3, 65536)?;
+        return scanner(&doc, &code);
+    }
+    None
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid UTF-8 result check\n"); 1 },
+    }
+}
+
+// One group is evaluated for every possible input byte. Each entry
+// names the initial PC, cutpoints, input pointer register, live numeric
+// registers and registers observed when the independent evaluator stops.
+fn samples() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"[");
+    for n in 1usize..16 {
+        if n != 1 { put(&mut out, b","); }
+        put(&mut out, b"[872,[868,1048,924],1,[[2,");
+        number(&mut out, n as u64);
+        put(&mut out, b"]],[1,2,9]]");
+    }
+    for b in 194usize..245 {
+        put(&mut out, b",[924,[1048,1012],1,[[9,");
+        if b >= 240 { put(&mut out, b"3"); }
+        else if b >= 224 { put(&mut out, b"2"); }
+        else { put(&mut out, b"1"); }
+        put(&mut out, b"],[10,");
+        number(&mut out, b as u64);
+        put(&mut out, b"]],[]]");
+    }
+    for count in 1usize..4 {
+        put(&mut out, b",[1012,[1048,1012,864],10,[[12,");
+        number(&mut out, count as u64);
+        put(&mut out, b"]],[10,12]]");
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+// Keep the signed declaration byte-for-byte except for exactly one mask.
+// Each changed predicate accepts a continuation that the original rejects.
+fn mask(value: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"(");
+    number(&mut out, value);
+    put(&mut out, b" : Int)");
+    finish(out)
+}
+
+fn pair(out: &mut Writer, word: u64, previous: u64) uses alloc {
+    put(&mut out, b" ");
+    number(&mut out, word);
+    put(&mut out, b" ");
+    number(&mut out, previous);
+}
+
+fn control(out: &mut Writer, original: &[u8], name: &[u8], word: u64, previous: u64,
+           before: u64, after: u64) -> Option<()> uses alloc {
+    let target = mask(before)?;
+    let replacement = mask(after)?;
+    let body = replace_unique(&original, &target, &replacement)?;
+    put(&mut out, b"def ");
+    put(&mut out, &name);
+    put(&mut out, b" ");
+    put(&mut out, &body);
+    put(&mut out, b"\ntheorem ");
+    put(&mut out, &name);
+    put(&mut out, b"Changed : ¬ MakotoPkg.m_simdutf8.sf_block_ok");
+    pair(&mut out, word, previous);
+    put(&mut out, b" ∧ ");
+    put(&mut out, &name);
+    pair(&mut out, word, previous);
+    put(&mut out, b" := by\n  unfold MakotoPkg.m_simdutf8.sf_block_ok ");
+    put(&mut out, &name);
+    put(&mut out, b" MakotoPkg.m_simdutf8.sf_equal_mask\n  decide +kernel\n");
+    Some(())
+}
+
+fn block(definitions: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let marker = b"def m_simdutf8.sf_block_ok ";
+    let index = find(&definitions, &marker, 0);
+    if index >= definitions.len() || marker.len() > definitions.len() - index { return None; }
+    let start = index + marker.len();
+    let stop = find(&definitions, b"\ndef ", start);
+    if start >= stop || stop > definitions.len() { return None; }
+    let original = trim(&definitions[start..stop])?;
+    let mut out = writer();
+    put(&mut out, b"import MakotoPkg.Defs\nnamespace Norito.Release.Utf8BlockControls\n");
+    put(&mut out, b"set_option maxRecDepth 8192\nset_option maxHeartbeats 2000000\n");
+    control(&mut out, &original, b"overlong", 0x8080, 0xe000000000000000,
+            0xe0e0e0e0e0e0e0e0, 0xe2e2e2e2e2e2e2e2)?;
+    control(&mut out, &original, b"maximumScalar", 0x808090, 0xf400000000000000,
+            0x0c0c0c0c0c0c0c0c, 0x0b0b0b0b0b0b0b0b)?;
+    put(&mut out, b"end Norito.Release.Utf8BlockControls\n");
+    finish(out)
+}
+
+// Reflection is allowed for the full-word bit-vector proof only.
+fn audited(body: &[u8], check: &[u8], full: bool) -> Option<Vec<u8>> uses alloc {
+    if body.len() == 0 || check.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out, b"import Lean\nimport Std.Tactic.BVDecide\n");
+    put(&mut out, &body);
+    if full { put(&mut out, b"\nnamespace Utf8FullWord.Audit\n"); }
+    else { put(&mut out, b"\nnamespace Utf8Result.Audit\n"); }
+    put(&mut out, &check);
+    put(&mut out, b"\nrun_cmd checkCoreAxioms `Norito.Release.");
+    if full { put(&mut out, b"Utf8Pack.full true\nend Utf8FullWord.Audit\n"); }
+    else { put(&mut out, b"Utf8Result.returned false\nend Utf8Result.Audit\n"); }
+    finish(out)
+}
+
+// Reconstruct the assignment threshold and length-store offset from the
+// observed immediates. The instruction evaluator checks the opcodes and
+// branch targets independently, including each changed instruction.
+fn assignment(d: &[u8], code: &[u8], template: &[u8], control: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if code.len() < 0x15c || code.len()%4 != 0 { return None; }
+    let shift = (load32(&code, 0x1c) >> 16) & 63;
+    let immediate = load32(&code, 0x140);
+    let used = (((immediate >> 5) & 65535) as u64) <<% (16 * ((immediate >> 21) & 3));
+    if unsigned(&d, field(&d, 0, b"shift"))? != shift as u64
+        || unsigned(&d, field(&d, 0, b"used"))? != used
+        || unsigned(&d, field(&d, 0, b"words"))? != 40 { return None; }
+    let signed = string(&d, field(&d, 0, b"signed"))?;
+    let altered = string(&d, field(&d, 0, b"altered"))?;
+    if signed.len() == 0 || altered.len() == 0 || equal(&signed, &altered) { return None; }
+    let post = replace_unique(&template, b"SIGNED_POST", &signed)?;
+    let amount = digits(shift as u64)?;
+    let offset = digits(used)?;
+    let step = replace_unique(&post, b"MACHINE_SHIFT", &amount)?;
+    let body = replace_unique(&step, b"MACHINE_OFFSET", &offset)?;
+    let wrong = replace_unique(&control, b"SIGNED_POST", &altered)?;
+    let positive = encode(&body)?;
+    let negative = encode(&wrong)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &positive);
+    put(&mut out, b",");
+    put(&mut out, &negative);
+    put(&mut out, b",[");
+    let offsets = [0x10usize,0x18,0x1c,0x20,0x3c,0x40,0x44,0x48,0x4c,0x50,0x54,0x68,0x70,0xa8,0x140,0x144,0x148];
+    let bits = [5u32,10,16,24,10,0,5,0,0,0,5,12,0,0,5,5,5];
+    for i in 0usize..17 {
+        let pc = offsets[i];
+        if pc > code.len()-4 || bits[i] >= 32 { return None; }
+        let original = load32(&code, pc);
+        let new = original ^ (1u32 <<% bits[i]);
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        number(&mut out, pc as u64);
+        put(&mut out, b",");
+        number(&mut out, original as u64);
+        put(&mut out, b",");
+        number(&mut out, new as u64);
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]]");
+    finish(out)
+}
+
+// Replay the public validator in dependency order. Only Utf8FullWord
+// receives a reflected bit-vector proof and a separate RUP replay.
+fn model(root: &[u8], leaf: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let path = match std::path::join(&root,&leaf) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::read(&path,1048576) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn unit(out: &mut Writer, name: &[u8], source: &[u8]) -> Option<()> uses alloc {
+    if source.len() == 0 { return None; }
+    let content = encode(&source)?;
+    put(&mut out,b"[\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",");
+    put(&mut out,&content);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn include_model(out: &mut Writer, root: &[u8], name: &[u8], file: &[u8]) -> Option<()> uses alloc, fs {
+    let content = model(&root,&file)?;
+    put(&mut out,b",");
+    unit(&mut out,&name,&content)
+}
+
+fn compilation(root: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc, fs {
+    let scalar = rows(&data)?;
+    let validator = model(&root,b"utf8_result.lean.inc")?;
+    let word = model(&root,b"utf8_fullword.lean.inc")?;
+    let check = model(&root,b"../core_axioms.lean.inc")?;
+    let audited_source = audited(&validator,&check,false)?;
+    let reflected = audited(&word,&check,true)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    unit(&mut out,b"Utf8ScalarRows",&scalar)?;
+    put(&mut out,b",");
+    unit(&mut out,b"Utf8Result",&audited_source)?;
+    include_model(&mut out,&root,b"Utf8Pack",b"utf8_pack.lean.inc")?;
+    put(&mut out,b",");
+    unit(&mut out,b"Utf8FullWord",&reflected)?;
+    include_model(&mut out,&root,b"Utf8ScanBytes",b"utf8_scan_bytes.lean.inc")?;
+    include_model(&mut out,&root,b"Utf8Scan",b"utf8_scan.lean.inc")?;
+    include_model(&mut out,&root,b"Utf8WalkSource",b"utf8_walk_source.lean.inc")?;
+    include_model(&mut out,&root,b"Utf8Vector",b"utf8_vector_result.lean.inc")?;
+    include_model(&mut out,&root,b"Utf8Dispatch",b"utf8_dispatch.lean.inc")?;
+    include_model(&mut out,&root,b"Utf8Complete",b"utf8_complete.lean.inc")?;
+    put(&mut out,b"]");
+    finish(out)
+}

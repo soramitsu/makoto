@@ -3,7 +3,7 @@ import Std
 /- The value returned by check_mod_256 in blst's two Win64 assembler
    implementations. Model the four loaded little-endian limbs. The x64
    carry flag records a borrow and the ARM64 carry flag records no borrow.
-   bls_scalar.py checks the routine and the order loaded by its caller. -/
+   provider_cases/src/scalar.mkt checks the routine and the order loaded by its caller. -/
 namespace Windows.BlsScalar
 
 abbrev Limb := BitVec 64

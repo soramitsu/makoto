@@ -1,0 +1,225 @@
+mod controls;
+mod chain;
+mod fixups;
+mod symbols;
+mod stream;
+mod lean;
+mod layout;
+mod failure;
+mod signature;
+mod reports;
+use failure::Failure;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::decimal::argument;
+use std::bytes::equal;
+use std::sha256::hex;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+
+fn reject(error: Failure) -> Option<Vec<u8>> uses alloc,io {
+    let why = failure::message(error)?;
+    eprint_bytes(&why);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn checked(report: Result<Vec<u8>,Failure>) -> Option<Vec<u8>> uses alloc,io {
+    match report { Ok(data) => Some(data), Err(reason) => reject(reason), }
+}
+
+fn read(index: usize, limit: usize) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    match read_argument(index,limit) {
+        Some(data) => {
+            if data.len() > 0 { return Some(data); }
+        },
+        None => {},
+    }
+    eprint_bytes(b"file size or type\n");
+    None
+}
+
+// The first eight lines name the chain links, the last eight the
+// corresponding slice links. Each line has a fixed 64-byte digest.
+fn matches_link(pins: &[u8], index: usize, data: &[u8]) -> bool {
+    if pins.len() != 1040 || index >= 16 { return false; }
+    let hash = hex(&data);
+    equal(&hash,&pins[65*index..65*index+64])
+}
+
+fn slices(pins: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..8usize {
+        let image = read(3+i,444904)?;
+        let report = checked(reports::slice_image(&image))?;
+        if !matches_link(&pins,8+i,&image) { return reject(Failure::SlicePin); }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&report);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn region(out: &mut Writer, name: &[u8], body: &[u8]) uses alloc {
+    let hash = hex(&body);
+    put(&mut out,b",\"");
+    put(&mut out,&name);
+    put(&mut out,b"_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\"");
+}
+
+fn same_runtime(image: &[u8], other: &[u8]) -> bool {
+    image.len() >= 412600 && other.len() >= 412600 && equal(&image[2056..412600],&other[2056..412600])
+}
+
+fn region_hashes(out: &mut Writer, image: &[u8]) -> Option<()> uses alloc {
+    if image.len() < 412600 { return None; }
+    region(&mut out,b"closure",&image[0x3080..0x3080+4*281]);
+    region(&mut out,b"adapter",&image[0x1098c..0x1098c+4*77]);
+    region(&mut out,b"batch",&image[0x449d0..0x449d0+4*989]);
+    region(&mut out,b"panic",&image[0x45b78..0x45b78+4*9]);
+    Some(())
+}
+
+fn audit(pins: &[u8], replicas: usize, mutate: bool) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let source = read(5,1200000)?;
+    let image = read(6,0x84000)?;
+    let report = checked(reports::chain_image(&image))?;
+    if !matches_link(&pins,0,&image) { return reject(Failure::Primary); }
+    let pages = match chain::module_pages(&source,&image) {
+        Ok(n) => n,
+        Err(reason) => { return reject(reason); },
+    };
+    if replicas > 6 { return reject(Failure::Replica); }
+    let hash = hex(&image);
+    let mut out = writer();
+    put(&mut out,b"{\"image_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"images\":[");
+    put(&mut out,&report);
+    for i in 1usize..replicas+2 {
+        let other = read(6+i,0x84000)?;
+        let checks = checked(reports::chain_image(&other))?;
+        if !matches_link(&pins,i,&other) { return reject(Failure::Repeat); }
+        // This byte range includes every byte of all four named regions.
+        if !same_runtime(&image,&other) {
+            return reject(Failure::Runtime);
+        }
+        put(&mut out,b",");
+        put(&mut out,&checks);
+    }
+    put(&mut out,b"],\"literal_pages\":");
+    number(&mut out,pages as u64);
+    let module_hash = hex(&source);
+    put(&mut out,b",\"module_sha256\":\"");
+    put(&mut out,&module_hash);
+    put(&mut out,b"\"");
+    region_hashes(&mut out,&image)?;
+    if mutate {
+        let rejected = match controls::check(&image,&source) {
+            Some(bytes) => bytes, None => { return reject(Failure::Control); },
+        };
+        put(&mut out,b",\"rejected\":");
+        put(&mut out,&rejected);
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn short_stream(bytes: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    let mut pos = 0usize;
+    put(&mut out,b"[");
+    if bytes.len() == 0 { return reject(Failure::Truncated); }
+    while pos < bytes.len() decreases bytes.len()-pos {
+        if pos > 0 { put(&mut out,b","); }
+        let read_value = stream::uleb(&bytes,&mut pos);
+        let value = match read_value {
+            Ok(n) => n, Err(reason) => { return reject(reason); },
+        };
+        number(&mut out,value as u64);
+        if pos >= bytes.len() { break; }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn terminals(bytes: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let entries = match stream::exports(&bytes) {
+        Ok(table) => table, Err(reason) => { return reject(reason); },
+    };
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..entries.keys.len() {
+        if i > 0 { put(&mut out,b","); }
+        if i >= entries.keys.len() { return None; }
+        let a = entries.keys[i].start;
+        let b = entries.keys[i].end;
+        if a > b || b > entries.names.len() { return None; }
+        put(&mut out,b"[\"");
+        hex_bytes(&mut out,&entries.names[a..b],false);
+        put(&mut out,b"\",");
+        number(&mut out,entries.keys[i].value as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"audit") || equal(&mode,b"slices") {
+        let pins = read(2,1040)?;
+        if !reports::authentic(&pins) { eprint_bytes(b"wrong link pins\n"); return None; }
+        if equal(&mode,b"slices") { return slices(&pins); }
+        let count = argument(3,7)?;
+        let mutations = argument(4,1)?;
+        return audit(&pins,count as usize,mutations == 1);
+    }
+    if equal(&mode,b"verify") {
+        let data = read_argument(2,0x84000)?;
+        return checked(reports::chain_image(&data));
+    }
+    if equal(&mode,b"slice") {
+        let data = read_argument(2,444904)?;
+        return checked(reports::slice_image(&data));
+    }
+    if equal(&mode,b"source") {
+        let source = read_argument(2,1200000)?;
+        let data = read_argument(3,16777216)?;
+        let closure = read_argument(4,16777216)?;
+        let adapter = read_argument(5,16777216)?;
+        let batch = read_argument(6,16777216)?;
+        return checked(reports::linked_module(&source,&data,&closure,&adapter,&batch));
+    }
+    if equal(&mode,b"mutations") {
+        let image = read_argument(2,540672)?;
+        let source = read_argument(3,1200000)?;
+        return controls::check(&image,&source);
+    }
+    if equal(&mode,b"signature") {
+        let limit = argument(2,0xffffffff)?;
+        let size = argument(3,u64::MAX)?;
+        let data = read_argument(4,16777216)?;
+        return checked(reports::signed_pages(&data,limit as usize,size));
+    }
+    if equal(&mode,b"uleb") {
+        let data = read_argument(2,4096)?;
+        return short_stream(&data);
+    }
+    if equal(&mode,b"exports") {
+        let data = read_argument(2,288)?;
+        return terminals(&data);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(output) => { print_bytes(&output); 0 }, None => 1, }
+}

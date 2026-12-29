@@ -1,0 +1,346 @@
+use std::source_text::replace_unique;
+use std::little_endian::load32;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+use std::json_text::compact;
+use std::byte_writer::hexadecimal;
+use std::decimal::parse_u64;
+use std::fs::read;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 16 * 1024 * 1024) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn json_input(i: usize) -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    let data = input(i)?;
+    compact(&data)
+}
+
+fn num(data: &[u8], i: usize) -> Option<u64> {
+    let stop = end(&data, i);
+    if i >= stop || stop > data.len() { return None; }
+    parse_u64(&data[i..stop])
+}
+
+fn integer(d: &[u8], name: &[u8]) -> Option<u64> {
+    num(&d, field(&d, 0, &name))
+}
+
+fn addr(out: &mut Writer, n: u64)
+    uses alloc
+{
+    put(&mut out, b"\"0x");
+    hexadecimal(&mut out, n, 1);
+    put(&mut out, b"\"");
+}
+
+fn emit_bytes(out: &mut Writer, text: &[u8], comma: bool)
+    uses alloc
+{
+    for i in 0usize..text.len() {
+        if comma || i > 0 { put(&mut out, b","); }
+        number(&mut out, text[i] as u64);
+    }
+}
+
+// Zero denotes the successful run. Each failure is the one-based
+// allocation number in the fixed execution. Only reached reads can print.
+fn transcript(out: &mut Writer, failure: u64, completed: usize)
+    uses alloc
+{
+    put(&mut out, b"[");
+    if completed >= 1 {
+        if failure == 16 || failure == 17 {
+            emit_bytes(&mut out, b"out of memory\n", false);
+        } else if failure == 0 || failure > 17 {
+            emit_bytes(&mut out, b"green\n", false);
+        }
+    }
+    if completed >= 2 {
+        if failure == 21 {
+            emit_bytes(&mut out, b"out of memory\n", true);
+        } else if failure == 0 || failure > 21 {
+            emit_bytes(&mut out, b"-\n", true);
+        }
+    }
+    if completed >= 3 {
+        if failure == 27 || failure == 28 {
+            emit_bytes(&mut out, b"out of memory\n", true);
+        } else if failure == 0 {
+            emit_bytes(&mut out, b"green\n", true);
+        }
+    }
+    put(&mut out, b"]");
+}
+
+fn runs() -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..29 {
+        if i == 0 {
+            put(&mut out, b"{\"allocations\":28,\"fail_at\":null,\"status\":0");
+        } else {
+            put(&mut out, b",{\"allocations\":");
+            number(&mut out, i as u64);
+            put(&mut out, b",\"fail_at\":");
+            number(&mut out, i as u64);
+            put(&mut out, b",\"status\":1");
+        }
+        put(&mut out, b",\"stderr\":[],\"stdout\":");
+        transcript(&mut out, i as u64, 3);
+        put(&mut out, b"}");
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+struct Site {
+    pc: u64,
+    stop: u64,
+    hit: u64,
+    before: u64,
+    last: u64,
+}
+
+fn site(base: u64, i: usize) -> Option<Site> {
+    if base > u64::MAX - 0x800 { return None; }
+    if i == 0 {
+        return Some(Site { pc: base + 0xe4, stop: base + 0x90, hit: 1, before: 15, last: 17 });
+    }
+    if i == 1 {
+        return Some(Site { pc: base + 0x2a8, stop: base + 0x4c0, hit: 0, before: 20, last: 21 });
+    }
+    Some(Site { pc: base + 0x44c, stop: 0, hit: 1, before: 26, last: 28 })
+}
+
+fn instruction(show: u64, stop: u64) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    put(&mut out, b"[[\"bl\",[");
+    addr(&mut out, show);
+    if stop == 0 {
+        put(&mut out, b"]],[\"eor\",[\"w19\",\"w0\",\"#0x1\"]]]");
+    } else {
+        put(&mut out, b"]],[\"tbz\",[\"w0\",\"#0x0\",");
+        addr(&mut out, stop);
+        put(&mut out, b"]]]");
+    }
+    finish(out)
+}
+
+fn event(out: &mut Writer, tag: &[u8], pc: u64, target: u64, depth: u64, value: u64,
+         allocations: u64, failure: u64, flushes: usize)
+    uses alloc
+{
+    put(&mut out, b"[\"");
+    put(&mut out, &tag);
+    put(&mut out, b"\",");
+    number(&mut out, pc);
+    put(&mut out, b",");
+    number(&mut out, target);
+    put(&mut out, b",");
+    number(&mut out, depth);
+    put(&mut out, b",");
+    number(&mut out, value);
+    put(&mut out, b",");
+    number(&mut out, allocations);
+    put(&mut out, b",");
+    transcript(&mut out, failure, flushes);
+    put(&mut out, b",");
+    number(&mut out, flushes as u64);
+    put(&mut out, b"]");
+}
+
+fn record(out: &mut Writer, s: &Site, i: usize, failure: u64, after: u64, guard: u64, target: u64, ok: bool)
+    uses alloc
+    requires i < 3
+{
+    put(&mut out, b"{\"call_pc\":");
+    addr(&mut out, s.pc);
+    put(&mut out, b",\"expect_hit\":");
+    if s.hit == 1 { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+    put(&mut out, b",\"allocations_before\":");
+    number(&mut out, s.before);
+    put(&mut out, b",\"allocations_after\":");
+    number(&mut out, after);
+    put(&mut out, b",\"stdout_before\":");
+    transcript(&mut out, failure, i);
+    put(&mut out, b",\"stdout_after\":");
+    transcript(&mut out, failure, i + 1);
+    put(&mut out, b",\"w0\":");
+    number(&mut out, if ok { 1u64 } else { 0u64 });
+    put(&mut out, b",\"guard_pc\":");
+    addr(&mut out, guard);
+    if s.stop == 0 { put(&mut out, b",\"guard\":\"eor\""); }
+    else { put(&mut out, b",\"guard\":\"tbz\""); }
+    put(&mut out, b",\"next_pc\":");
+    addr(&mut out, target);
+    if s.stop == 0 {
+        put(&mut out, b",\"w19\":");
+        number(&mut out, if ok { 0u64 } else { 1u64 });
+    } else if ok { put(&mut out, b",\"taken\":false"); }
+    else { put(&mut out, b",\"taken\":true"); }
+    put(&mut out, b"}");
+}
+
+fn reads(d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let base = integer(&d, b"main")?;
+    let show = integer(&d, b"show")?;
+    if show > u64::MAX - 0x800 { return None; }
+    let f = field(&d, 0, b"failure");
+    let q = end(&d, f);
+    if f >= q || q > d.len() || !is_value(&d, field(&d, 0, b"observed"), &d[f..q]) { return None; }
+    let failure = if is_value(&d, f, b"null") { 0u64 } else {
+        let n = num(&d, f)?;
+        if n == 0 || n > 28 { return None; }
+        n
+    };
+    if !is_value(&d, field(&d, 0, b"ret"), b"[\"ret\",[]]") { return None; }
+    let sites = field(&d, 0, b"sites");
+    let mut out = writer();
+    let mut expected = writer();
+    put(&mut out, b"[");
+    put(&mut expected, b"[");
+    for i in 0usize..3 {
+        let s = site(base, i)?;
+        if failure != 0 && failure <= s.before { break; }
+        let code = instruction(show, s.stop)?;
+        if !is_value(&d, item(&d, sites, i), &code) || s.pc > u64::MAX - 8 { return None; }
+        let guard = s.pc + 4;
+        let ok = failure == 0 || failure > s.last;
+        let after = if ok { s.last } else { failure };
+        let target = if s.stop == 0 || ok { guard + 4 } else { s.stop };
+        let reply = if ok { 1u64 } else { 0u64 };
+        let status = if ok { 0u64 } else { 1u64 };
+        if i != 0 { put(&mut out, b","); put(&mut expected, b","); }
+        event(&mut expected, b"call", s.pc, show, 2, s.hit, s.before, failure, i);
+        put(&mut expected, b",");
+        event(&mut expected, b"return", show + 0x240, guard, 1, reply, after, failure, i + 1);
+        put(&mut expected, b",");
+        event(&mut expected, b"guard", guard, target, 1, if s.stop == 0 { status } else { reply }, after, failure, i + 1);
+        record(&mut out, &s, i, failure, after, guard, target, ok);
+        if !ok || s.stop == 0 {
+            if integer(&d, b"status")? != status { return None; }
+            break;
+        }
+    }
+    put(&mut expected, b"]");
+    let events = finish(expected)?;
+    if !is_value(&d, field(&d, 0, b"events"), &events) { return None; }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+// Offsets into the text section are relative to the Mach-O entry.
+// Neither the listing nor its decoded operands provide instruction bytes.
+fn words(out: &mut Writer, data: &[u8], start: usize, count: usize) -> bool
+    uses alloc
+{
+    if count > 7 || start > data.len() || data.len() - start < count * 4 { return false; }
+    if count != 1 { put(&mut out, b"["); }
+    for i in 0usize..count {
+        if i >= 7 || start > data.len() || data.len() - start < i * 4 + 4 { return false; }
+        if i != 0 { put(&mut out, b", "); }
+        put(&mut out, b"0x");
+        hexadecimal(&mut out, load32(&data, start + i * 4) as u64, 1);
+    }
+    if count != 1 { put(&mut out, b"]"); }
+    true
+}
+
+fn delta(out: &mut Writer, target: u64, entry: u64)
+    uses alloc
+{
+    if target < entry {
+        put(&mut out, b"-");
+        number(&mut out, entry - target);
+    } else { number(&mut out, target - entry); }
+}
+
+fn sites(layout: &[u8], image: &[u8], template: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let entry = integer(&layout, b"entry")?;
+    let address = integer(&layout, b"addr")?;
+    let offset = integer(&layout, b"offset")?;
+    let size = integer(&layout, b"size")?;
+    let show = integer(&layout, b"show")?;
+    let drop_pc = integer(&layout, b"drop")?;
+    if entry < address || offset > image.len() as u64 || size > image.len() as u64 - offset { return None; }
+    let relative = entry - address;
+    if relative > size || size - relative < 0x4cc { return None; }
+    let start = (offset + relative) as usize;
+    if start > image.len() || image.len() - start < 0x4cc { return None; }
+    let mut defs = writer();
+    put(&mut defs, b"def first : List Word := ");
+    let a = words(&mut defs, &image, start + 0xe0, 3);
+    put(&mut defs, b"\ndef second : List Word := ");
+    let b = words(&mut defs, &image, start + 0x2a4, 3);
+    put(&mut defs, b"\ndef lastRead : List Word := ");
+    let c = words(&mut defs, &image, start + 0x448, 7);
+    put(&mut defs, b"\ndef cleanup : List Word := ");
+    let e = words(&mut defs, &image, start + 0x4c0, 3);
+    put(&mut defs, b"\ndef failure : Word := ");
+    let f = words(&mut defs, &image, start + 0xb0, 1);
+    if !a || !b || !c || !e || !f { return None; }
+    put(&mut defs, b"\ndef showOffset : Int := ");
+    delta(&mut defs, show, entry);
+    put(&mut defs, b"\ndef dropOffset : Int := ");
+    delta(&mut defs, drop_pc, entry);
+    let bindings = finish(defs)?;
+    let source = replace_unique(&template, b"@image@", &bindings)?;
+    let mut out = writer();
+    put(&mut out, &bindings);
+    put(&mut out, b"\n\n");
+    put(&mut out, &source);
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    if equal(&mode, b"runs") { return runs(); }
+    let d = json_input(2)?;
+    if equal(&mode, b"reads") { return reads(&d); }
+    if equal(&mode, b"sites") {
+        let image = input(3)?;
+        let template = input(4)?;
+        return sites(&d, &image, &template);
+    }
+    None
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    let mut mode = [0u8; 32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid linked read observation or text section\n"); 1 },
+    }
+}

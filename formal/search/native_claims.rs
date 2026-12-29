@@ -1,6 +1,6 @@
 //! Compare the emitted C with the reference interpreter, one function call at a time.
 //!
-//! `native.py` builds and runs this program. For every function on values of its own it makes
+//! `native.sh` builds and runs this program. For every function on values of its own it makes
 //! inputs, runs the interpreter, and calls the same function in three C programs: checked,
 //! release and library release. Each is compiled with full optimization and again with the
 //! address and undefined behavior sanitizers. The returned value, every `&mut` argument

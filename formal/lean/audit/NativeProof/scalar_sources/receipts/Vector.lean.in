@@ -1,0 +1,47 @@
+import Matched
+import audit.NativeProof.VectorSliceBounds
+open NativeProof NativeProof.EvidenceReplay NativeProof.VectorSlice.Bounds
+set_option maxRecDepth 65536
+set_option maxHeartbeats 8000000
+private def kernel : DirectAffineGoal.Kernel := @PROGRAM@
+private def expected : Expected := ⟨EvidenceSource.vectorSlice,@BASE@,
+  @ID@,@GOAL@⟩
+private def bytes : Bytes := @BYTES@
+private def cert : Cert := ⟨expected,.bounds,[],[],[],[[1]],true⟩
+deriving instance DecidableEq for Cert
+private theorem readReceipt : EvidenceRead.read bytes = some cert := by decide +kernel
+private theorem routed : prepared bytes = some cert := by
+  unfold prepared
+  rw [readReceipt]
+  decide +kernel
+theorem accepted_bytes : replay facts kernel expected bytes = some () := by
+  unfold replay accept
+  rw [routed,sufficient]
+  decide +kernel
+theorem wrong_id : replay facts kernel {expected with id := "main::fan#s5.precondition.1"} bytes = none := by
+  unfold replay accept
+  rw [routed]
+  decide +kernel
+theorem changed_bytes : replay facts kernel expected (bytes ++ [32]) = none := by decide +kernel
+theorem missing_length : replay [(.equal,1,4),(.equal,2,5)] kernel expected bytes = none := by
+  unfold replay accept
+  rw [routed,missing_or_empty.1]
+  decide +kernel
+theorem empty_window :
+    replay [(.equal,3,6),(.equal,1,4),(.equal,2,4)] kernel expected bytes = none := by
+  unfold replay accept
+  rw [routed,missing_or_empty.2.2.2]
+  decide +kernel
+theorem original_claim : @STATEMENT@ := by
+  intro @NAMES@
+  have valid := fromPremises @INPUTS@ h3 h10 h12
+  have certificate := checked facts kernel expected bytes accepted_bytes @INPUTS@ valid
+  exact certificate.2
+run_cmd checkNativeProofAxioms `readReceipt
+run_cmd checkNativeProofAxioms `routed
+run_cmd checkNativeProofAxioms `accepted_bytes
+run_cmd checkNativeProofAxioms `wrong_id
+run_cmd checkNativeProofAxioms `changed_bytes
+run_cmd checkNativeProofAxioms `missing_length
+run_cmd checkNativeProofAxioms `empty_window
+run_cmd checkNativeProofAxioms `original_claim

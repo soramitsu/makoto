@@ -1,0 +1,304 @@
+use payload::Layout;
+
+/// Location and declared payload layout of a checked Norito frame.
+#[derive(Copy)]
+pub struct Frame {
+    pub start: usize,
+    pub layout: Layout,
+}
+
+// Four reflected CRC64-XZ steps for each of the sixteen possible low nibbles.
+// Start each entry at its nibble value and apply polynomial 0xc96c5795d7870f42 four times.
+const CRC_NIBBLE: [u64; 16] = [
+    0x0,
+    0x7d9ba13851336649,
+    0xfb374270a266cc92,
+    0x86ace348f355aadb,
+    0x64b62bcaebc387a1,
+    0x192d8af2baf0e1e8,
+    0x9f8169ba49a54b33,
+    0xe21ac88218962d7a,
+    0xc96c5795d7870f42,
+    0xb4f7f6ad86b4690b,
+    0x325b15e575e1c3d0,
+    0x4fc0b4dd24d2a599,
+    0xadda7c5f3c4488e3,
+    0xd041dd676d77eeaa,
+    0x56ed3e2f9e224471,
+    0x2b769f17cf112238,
+];
+
+// The CRC model records the finalized checksum of each prefix. Continuing
+// from zero therefore gives CRC64-XZ with the standard all-ones initial state.
+spec fn nibble(word: u64) -> u64 {
+    (word >> 4) ^ CRC_NIBBLE[(word & 15) as int]
+}
+
+spec fn step(previous: u64, byte: u8) -> u64 {
+    !nibble(nibble((!previous) ^ (byte as u64)))
+}
+
+spec fn checksum(data: Seq<u8>, start: int, end: int) -> u64
+    requires 0 <= start <= end <= data.len()
+    decreases end - start
+{
+    if end == start { 0 } else { step(checksum(data, start, end - 1), data[end - 1]) }
+}
+
+spec fn continued(previous: u64, data: Seq<u8>, start: int, end: int) -> u64
+    requires 0 <= start <= end <= data.len()
+    decreases end - start
+{
+    if end == start {
+        previous
+    } else {
+        step(continued(previous, data, start, end - 1), data[end - 1])
+    }
+}
+
+// The frame model shares the wire constants with the implementation. All offsets
+// are mathematical integers until a successful parse returns a machine offset.
+pub spec fn offset(layout: Layout, alignment: usize) -> int {
+    if alignment == 0 || (alignment & (alignment -% 1)) != 0 {
+        0
+    } else if layout == Layout::Dense || alignment <= 8 {
+        40
+    } else if alignment == 16 {
+        48
+    } else if alignment == 32 {
+        64
+    } else {
+        alignment as int
+    }
+}
+
+spec fn word(data: Seq<u8>, at: int, count: int) -> u64
+    requires 0 <= at && 0 <= count <= 8 && at + count <= data.len()
+    decreases count
+{
+    if count == 0 {
+        0
+    } else {
+        let last = count - 1;
+        word(data, at, last) | ((data[at + last] as u64) <<% ((last * 8) as u32))
+    }
+}
+
+spec fn magic(data: Seq<u8>) -> bool {
+    data.len() >= 40
+        && data[0] == 78
+        && data[1] == 82
+        && data[2] == 84
+        && data[3] == 48
+        && data[4] == 0
+}
+
+spec fn declared(data: Seq<u8>) -> Layout
+    requires data.len() >= 40
+{
+    if data[5] == 1 {
+        Layout::Dense
+    } else if data[39] == 2 {
+        Layout::Compact
+    } else {
+        Layout::Fixed
+    }
+}
+
+spec fn metadata(data: Seq<u8>, schema: Seq<u8>) -> bool {
+    bounded_metadata(data, schema, 67108864)
+}
+
+spec fn bounded_metadata(data: Seq<u8>, schema: Seq<u8>, maximum: usize) -> bool {
+    data.len() >= 40
+        && schema.len() == 16
+        && magic(data)
+        && data[22] == 0
+        && ((data[5] == 0 && (data[39] == 0 || data[39] == 2)) || (data[5] == 1 && data[39] == 0))
+        && (forall |i in 0..16| data[6 + i] == schema[i])
+        && word(data, 23, 8) <= maximum as u64
+}
+
+spec fn fits(cap: int, schema_len: int, start: int, used: int) -> bool {
+    schema_len == 16 && 40 <= start <= used <= cap && used - start <= 67108864
+}
+
+spec fn padded(data: Seq<u8>, start: int) -> bool {
+    40 <= start <= data.len() && forall |i in 40..start| data[i] == 0
+}
+
+spec fn valid(data: Seq<u8>, used: int, schema: Seq<u8>, alignment: usize) -> bool {
+    if used < 40 || used > data.len() || !metadata(data, schema) {
+        false
+    } else {
+        let start = offset(declared(data), alignment);
+        40 <= start <= used
+            && word(data, 23, 8) == used - start
+            && padded(data, start)
+            && word(data, 31, 8) == checksum(data, start, used)
+    }
+}
+
+/// First payload byte for the declared layout. Zero denotes an invalid alignment.
+pub fn payload_start(layout: Layout, alignment: usize) -> usize
+    ensures result == 0 || result >= 40
+    ensures result == offset(layout, alignment);
+
+/// Seal a payload already encoded in its final position within the output.
+pub fn seal_frame(
+    out: &mut [u8],
+    schema: &[u8],
+    layout: Layout,
+    alignment: usize,
+    used: usize,
+) -> Option<usize>
+    ensures match result {
+        Some(n) => n == used
+            && 40 <= n <= out.len()
+            && schema.len() == 16
+            && valid(out, n as int, schema, alignment)
+            && declared(out) == layout
+            && payload::wrote(old(out), out, 0, offset(layout, alignment)),
+        None => out == old(out)
+            && !fits(out.len(), schema.len(), offset(layout, alignment), used as int),
+    }
+    ensures match result {
+        Some(n) => 40 <= offset(layout, alignment) <= n <= out.len()
+            && (forall |j in 0..8|
+                out[23 + j]
+                    == ((((n as int - offset(layout, alignment)) as u64)
+                        >> ((j * 8) as u32)) as% u8))
+            && (forall |j in 0..8|
+                out[31 + j]
+                    == ((checksum(old(out), offset(layout, alignment), n as int)
+                        >> ((j * 8) as u32)) as% u8)),
+        None => true,
+    };
+
+/// Write an uncompressed NRT0 frame for the supplied 16-byte root schema digest.
+/// Pass the layout actually emitted. Fixed and compact use minor 0, dense uses minor 1.
+/// Alignment is the Rust archived type's alignment. Returns the number of bytes written.
+pub fn write_frame(
+    out: &mut [u8],
+    schema: &[u8],
+    layout: Layout,
+    alignment: usize,
+    payload: &[u8],
+    payload_len: usize,
+) -> Option<usize>
+    ensures match result {
+        Some(n) => 40 + payload_len <= n <= out.len()
+            && schema.len() == 16
+            && payload_len <= payload.len()
+            && payload_len <= 67108864
+            && n == offset(layout, alignment) + payload_len
+            && valid(out, n as int, schema, alignment)
+            && declared(out) == layout
+            && payload::wrote(old(out), out, 0, n as int)
+            && (forall |j in 0..payload_len| out[offset(layout, alignment) + j] == payload[j])
+            && (forall |j in 0..8|
+                out[23 + j] == (((payload_len as u64) >> ((j * 8) as u32)) as% u8))
+            && (forall |j in 0..8|
+                out[31 + j]
+                    == ((checksum(payload, 0, payload_len as int) >> ((j * 8) as u32)) as% u8)),
+        None => out == old(out)
+            && (payload_len > payload.len()
+                || !fits(
+                    out.len(),
+                    schema.len(),
+                    offset(layout, alignment),
+                    offset(layout, alignment) + payload_len,
+                )),
+    };
+
+/// Verify one entire uncompressed typed frame in the first `used` bytes, enforcing the
+/// default Rust 64 MiB archive limit. The verified payload runs from `start` to `used`.
+pub fn open_frame(input: &[u8], used: usize, schema: &[u8], alignment: usize) -> Option<Frame>
+    ensures match result {
+        Some(f) => 40 <= f.start <= used
+            && used <= input.len()
+            && schema.len() == 16
+            && used - f.start <= 67108864
+            && valid(input, used as int, schema, alignment)
+            && f.layout == declared(input)
+            && f.start == offset(f.layout, alignment),
+        None => !valid(input, used as int, schema, alignment),
+    };
+
+/// Declared metadata only. The caller still has to check padding, extent and CRC.
+#[derive(Copy)]
+pub struct Header {
+    pub layout: Layout,
+    pub size: usize,
+    pub checksum: u64,
+}
+
+/// Inspect the first 40 bytes of an uncompressed typed frame before receiving its body.
+pub fn inspect_header(input: &[u8], schema: &[u8]) -> Option<Header>
+    ensures match result {
+        Some(h) => input.len() >= 40
+            && schema.len() == 16
+            && h.size <= 67108864
+            && input[0] == 78
+            && input[1] == 82
+            && input[2] == 84
+            && input[3] == 48
+            && input[4] == 0
+            && input[22] == 0
+            && (forall |i in 0..16| input[6 + i] == schema[i])
+            && metadata(input, schema)
+            && h.layout == declared(input)
+            && h.size == word(input, 23, 8)
+            && h.checksum == word(input, 31, 8),
+        None => !metadata(input, schema),
+    };
+
+/// Inspect a streamed frame against the payload limit of its owning protocol.
+pub fn inspect_header_bounded(input: &[u8], schema: &[u8], maximum: usize) -> Option<Header>
+    ensures match result {
+        Some(h) => bounded_metadata(input, schema, maximum)
+            && h.size <= maximum
+            && h.layout == declared(input)
+            && h.size == word(input, 23, 8)
+            && h.checksum == word(input, 31, 8),
+        None => !bounded_metadata(input, schema, maximum),
+    };
+
+/// Update a finalized CRC64-XZ with one byte. Start with zero.
+pub fn extend_crc(previous: u64, byte: u8) -> u64
+    ensures result == step(previous, byte);
+
+/// Continue CRC64-XZ from a previous finalized CRC across a caller-owned segment.
+pub fn extend_crc_range(previous: u64, data: &[u8], start: usize, end: usize) -> Option<u64>
+    ensures match result {
+        Some(value) => start <= end <= data.len()
+            && value == continued(previous, data, start as int, end as int),
+        None => end < start || end > data.len(),
+    };
+
+const STREAMED_HEADER: [u8; 40] = [
+    78, 82, 84, 48, 0, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0,
+    3, 0, 0, 0, 0, 0, 0, 0,
+    7, 0, 0, 0, 0, 0, 0, 0,
+    0,
+];
+const STREAMED_METADATA: Header = Header { layout: Layout::Dense, size: 3, checksum: 7 };
+
+example payload_start(Layout::Fixed, 16) == 48;
+example payload_start(Layout::Dense, 16) != 48;
+example seal_frame([1] => [1], [], Layout::Fixed, 1, 1) == None;
+example seal_frame([1] => [2], [], Layout::Fixed, 1, 1) != None;
+example write_frame([1] => [1], [], Layout::Compact, 8, [], 0) == None;
+example write_frame([1] => [2], [], Layout::Compact, 8, [], 0) != None;
+example open_frame([], 0, [], 1) == None;
+example open_frame([], 0, [], 1) != Some(Frame { start: 40, layout: Layout::Fixed });
+example inspect_header([], []) == None;
+example inspect_header([], []) != Some(Header { layout: Layout::Compact, size: 0, checksum: 0 });
+example inspect_header_bounded(STREAMED_HEADER, [0u8; 16], 3) == Some(STREAMED_METADATA);
+example inspect_header_bounded(STREAMED_HEADER, [0u8; 16], 2) != Some(STREAMED_METADATA);
+example extend_crc(u64::MAX, 0) == u64::MAX;
+example extend_crc(u64::MAX, 0) != 0;
+example extend_crc_range(u64::MAX, [153, 0, 85], 1, 2) == Some(u64::MAX);
+example extend_crc_range(u64::MAX, [153, 0, 85], 1, 2) != Some(0);

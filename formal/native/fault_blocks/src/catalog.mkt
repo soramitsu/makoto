@@ -1,0 +1,169 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+
+fn qualified(raw: &[u8], cert: &[u8]) -> Option<()> uses alloc {
+    let digest = std::makoto_digest::v1(b"core",&raw)?;
+    let id = string(&cert,field(&cert,0,b"core"))?;
+    if !equal(&id,&digest) || !is_value(&cert,field(&cert,0,b"assumptions"),b"[]") { return None; }
+    let summary = field(&cert,0,b"summary");
+    let total = unsigned(&cert,field(&cert,summary,b"total"))?;
+    if unsigned(&cert,field(&cert,summary,b"proved"))? != total { return None; }
+    let caps = member_offsets(&cert,field(&cert,0,b"capabilities"))?;
+    for i in 0usize..caps.len() {
+        if i >= caps.len() || !is_value(&cert,caps[i].value,b"[]") { return None; }
+    }
+    Some(())
+}
+
+struct Statements {
+    names: Pool,
+    sites: Vec<[usize;2]>,
+}
+
+fn collect(core: &[u8], fns: &[usize], graph: &mut Vec<[usize;2]>) -> Option<Statements> uses alloc {
+    let mut names = pool();
+    let mut sites: Vec<[usize;2]> = vec_new();
+    for fid in 0usize..fns.len() {
+        if fid >= fns.len() { return None; }
+        let name = field(&core,fns[fid],b"name");
+        let owner = string(&core,field(&core,name,b"module"))?;
+        let method = string(&core,field(&core,name,b"name"))?;
+        let nodes = std::json_filter::object_offsets(&core,field(&core,fns[fid],b"body"))?;
+        for j in 0usize..nodes.len() {
+            if j >= nodes.len() { return None; }
+            let node = nodes[j];
+            let site = field(&core,node,b"site");
+            if site >= core.len() { continue; }
+            let kind = field(&core,node,b"kind");
+            let span = field(&core,node,b"span");
+            if kind >= core.len() || span >= core.len() || member_offsets(&core,node)?.len() != 3 { continue; }
+            let call = field(&core,kind,b"Call");
+            if call < core.len() {
+                let callee = field(&core,call,b"callee");
+                let dest = unsigned(&core,field(&core,callee,b"Fn"))? as usize;
+                if dest >= fns.len() { return None; }
+                let ok = vec_try_reserve(&mut graph,1);
+                if !ok { return None; }
+                vec_push(&mut graph,[fid,dest]);
+            }
+            let mut key = writer();
+            put(&mut key,&owner);
+            put(&mut key,b"::");
+            put(&mut key,&method);
+            put(&mut key,b"#s");
+            number(&mut key,unsigned(&core,site)?);
+            let tag = finish(key)?;
+            let idx = intern(&mut names,&tag)?;
+            if idx != sites.len() { return None; }
+            let ok = vec_try_reserve(&mut sites,1);
+            if !ok { return None; }
+            vec_push(&mut sites,[fid,span]);
+        }
+    }
+    Some(Statements { names:names,sites:sites })
+}
+
+fn status(class: &[u8]) -> usize {
+    if equal(&class,b"bounds") { return 101; }
+    if equal(&class,b"overflow") { return 102; }
+    if equal(&class,b"div_zero") { return 103; }
+    if equal(&class,b"shift") { return 104; }
+    if equal(&class,b"unreachable") { return 105; }
+    0
+}
+
+fn message(core: &[u8], files: &[usize], span: usize, id: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let file = unsigned(&core,field(&core,span,b"file"))? as usize;
+    if file >= files.len() { return None; }
+    let path = string(&core,files[file])?;
+    let mut out = writer();
+    put(&mut out,&id);
+    put(&mut out,b" ");
+    put(&mut out,&path);
+    put(&mut out,b":");
+    number(&mut out,unsigned(&core,field(&core,span,b"lo"))?);
+    put(&mut out,b"..");
+    number(&mut out,unsigned(&core,field(&core,span,b"hi"))?);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+pub fn build(raw: &[u8], core: &[u8], cert: &[u8]) -> Option<Catalog> {
+    if raw.len() == 0 { return None; }
+    qualified(&raw,&cert)?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let files = array_offsets(&core,field(&core,0,b"files"))?;
+    let mut graph: Vec<[usize;2]> = vec_new();
+    let nodes = collect(&core,&fns,&mut graph)?;
+    let obligations = array_offsets(&cert,field(&cert,0,b"obligations"))?;
+    let mut records: Vec<[usize;3]> = vec_new();
+    let mut unique = pool();
+    let mut messages: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..obligations.len() {
+        if i >= obligations.len() { return None; }
+        let ob = obligations[i];
+        let class = string(&cert,field(&cert,ob,b"class"))?;
+        let code = status(&class);
+        if code == 0 { continue; }
+        let ident = field(&cert,ob,b"id");
+        let id = string(&cert,ident)?;
+        // Contracts can carry safety conditions outside executable sites.
+        let tag = find(&id,b"#s",0);
+        let dot = find(&id,b".",tag);
+        if dot >= id.len() || dot <= tag || !std::bytes::ends_with(&id,b".1") { continue; }
+        let node = match locate(&nodes.names,&id[0..dot]) {
+            Some(n) => n,
+            None => { continue; },
+        };
+        let suffix = std::template::render_one(b".@0@.1",&class)?;
+        if !equal(&id[dot..id.len()],&suffix) || !is_value(&cert,field(&cert,ob,b"status"),b"\"proved\"") { return None; }
+        if node >= nodes.sites.len() { return None; }
+        let text = message(&core,&files,nodes.sites[node][1],&id)?;
+        let slot = intern(&mut unique,&text)?;
+        let room = vec_try_reserve(&mut messages,1);
+        if !room { return None; }
+        vec_push(&mut messages,text);
+        if slot != records.len() { return None; }
+        let ok = vec_try_reserve(&mut records,1);
+        if !ok { return None; }
+        vec_push(&mut records,[nodes.sites[node][0],ident,code]);
+    }
+    if records.len() != messages.len() { return None; }
+    Some(Catalog { graph:graph,vertices:fns.len(),messages:messages,records:records })
+}
+
+pub fn lookup(table: &Catalog, function: usize, text: &[u8]) -> Option<[usize;2]> {
+    if function >= table.vertices { return None; }
+    let mut slot = table.records.len();
+    for j in 0usize..table.messages.len() {
+        if j >= table.messages.len() { return None; }
+        if equal(&table.messages[j],&text) { slot = j; break; }
+    }
+    if slot >= table.records.len() {
+        eprint_bytes(b"emitted diagnostic differs from every certified Core record\n");
+        return None;
+    }
+    let record = table.records[slot];
+    let starts = [function];
+    let reached = std::graph::preorder(table.vertices,&table.graph,&starts)?;
+    for i in 0usize..reached.len() {
+        if i >= reached.len() { return None; }
+        if reached[i] == record[0] { return Some([record[1],record[2]]); }
+    }
+    eprint_bytes(b"diagnostic outside source call graph\n");
+    None
+}

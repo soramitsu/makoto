@@ -1,0 +1,134 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::template::render_one;
+use std::template::render_two;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+fn correspond(expect: &[u8], code: &[u8]) -> Option<()> uses alloc {
+    let names = b"zcbz3 zgsz3 zgaz3 zghz3 zuz3 case_ cleanup_ end_cleanup_ end_function_ end_block_exception_ finish_match_ for_start_ for_end_ loop_start_ loop_end_";
+    let count = std::c_tokens::numbered_bindings(&expect,&code,&names)?;
+    if count == 0 { return None; }
+    Some(())
+}
+
+fn feature(source: &[u8], code: &[u8], key: &[u8], tag: &[u8]) -> Option<()> uses alloc {
+    let needle = render_two(b"function @0@ () = {\n    return(IsFeatureImplemented(FEAT_@1@))\n}",&key,&tag)?;
+    if find(&source,&needle,0) == source.len() { return None; }
+    let body = string(&code,field(&code,0,&key))?;
+    let mut out = writer();
+    let head = render_one(b"bool z@0@(unit zgsz31) {",&key)?;
+    put(&mut out,&head);
+    put(&mut out,b"__label__ cleanup_1,end_cleanup_2,end_function_3,end_block_exception_4;");
+    put(&mut out,b"bool zcbz31; zcbz31=zIsFeatureImplemented(zFEAT_");
+    put(&mut out,&tag);
+    put(&mut out,b"); goto cleanup_1; goto end_cleanup_2; cleanup_1: ; goto end_function_3;");
+    put(&mut out,b"end_cleanup_2: ; end_function_3: ; return zcbz31; end_block_exception_4: ; return false; }");
+    let expected = finish(out)?;
+    correspond(&expected,&body)
+}
+
+pub fn features(source: &[u8], code: &[u8]) -> Option<()> {
+    if source.len() == 0 || code.len() == 0 { return None; }
+    feature(&source,&code,b"HaveSBExt",b"SB")?;
+    feature(&source,&code,b"HaveSelfHostedTrace",b"TRF")?;
+    feature(&source,&code,b"HaveFeatCLRBHB",b"CLRBHB")?;
+    let end = b"function EndOfInstruction () = {\n    throw(Error_ExceptionTaken())\n}";
+    if find(&source,&end,0) == source.len() { return None; }
+    let body = string(&code,field(&code,0,b"EndOfInstruction"))?;
+    let mut out = writer();
+    put(&mut out,b"unit zEndOfInstruction(unit zgsz31) { __label__ end_function_1, end_block_exception_2;");
+    put(&mut out,b"unit zcbz31; struct zexception zgaz31; CREATE(zexception)(&zgaz31);");
+    put(&mut out,b"zError_ExceptionTaken(&zgaz31,UNIT); COPY(zexception)(current_exception,zgaz31); have_exception=true;");
+    put(&mut out,b"COPY(sail_string)(throw_location,\"src/builtins.sail:52.4-52.33\");");
+    put(&mut out,b"KILL(zexception)(&zgaz31); goto end_block_exception_2; KILL(zexception)(&zgaz31);");
+    put(&mut out,b"end_function_1: ; return zcbz31; end_block_exception_2: ; return UNIT; }");
+    let expected = finish(out)?;
+    correspond(&expected,&body)
+}
+
+fn clause(body: &[u8], pos: usize, expected: &[u8]) -> Option<usize> uses alloc {
+    let line = std::byte_fields::text_line(&body,pos)?;
+    let text = std::unicode::trim(&body[line.start..line.end])?;
+    if !equal(&text,&expected) { return None; }
+    Some(line.next)
+}
+
+fn branch(doc: &[u8], key: &[u8], params: &[u8], guard: &[u8], start: u64, conditional: bool) -> Option<()> uses alloc {
+    let row = field(&doc,item(&doc,0,0),&key);
+    let body = string(&doc,item(&doc,row,0))?;
+    let file = string(&doc,item(&doc,row,1))?;
+    let line = std::json_value::unsigned(&doc,item(&doc,row,2))?;
+    if key.len() == 0 || !equal(&file,b"src/instrs32.sail") || line != start { return None; }
+    let head = render_two(b"function @0@ (@1@) = {",&key[1..key.len()],&params)?;
+    let mut pos = clause(&body,0,&head)?;
+    if conditional {
+        pos = clause(&body,pos,b"if ConditionPassed() then {")?;
+        pos = clause(&body,pos,b"assert(cond != 0b1111);")?;
+    }
+    let test = render_one(b"if @0@ then {",&guard)?;
+    pos = clause(&body,pos,&test)?;
+    pos = clause(&body,pos,b"throw(Error_See(\"Related encodings\"))")?;
+    let end = clause(&body,pos,b"};")?;
+    if pos >= end { return None; }
+    Some(())
+}
+
+fn early_exit(doc: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let code = string(&doc,field(&doc,item(&doc,0,1),&key))?;
+    let jump = std::byte_pattern::search(&code,b"goto end_block_exception_@d@;",0)?;
+    if jump.captures.len() != 1 { return None; }
+    let target = render_one(b"end_block_exception_@0@:",&jump.captures[0])?;
+    let label = find(&code,&target,0);
+    if label <= jump.end || label >= code.len() || !std::source_text::unique(&code,&target) { return None; }
+    std::source_text::replace_span(&code,jump.end,label,b"\n")
+}
+
+fn prefix(doc: &[u8], key: &[u8], decl: &[u8], test: &[u8], site: &[u8], assertion: &[u8]) -> Option<()> uses alloc {
+    let code = early_exit(&doc,&key)?;
+    let head = render_two(b"unit @0@(@1@) {",&key,&decl)?;
+    let mut out = writer();
+    put(&mut out,&head);
+    put(&mut out,b"__label__ end_function_1,end_block_exception_2;unit zcbz31; { bool zgaz31;");
+    if assertion.len() != 0 {
+        put(&mut out,b"zgaz31=zConditionPassed(UNIT);unit zgsz31;if (zgaz31) {");
+        put(&mut out,b"{ bool zgaz32; zgaz32=(zcond!=UINT64_C(0xF)); unit zgsz32;");
+        put(&mut out,b"zgsz32=sail_assert(zgaz32,\"src/instrs32.sail:");
+        put(&mut out,&assertion);
+        put(&mut out,b"\"); } { bool zgaz33;");
+    }
+    put(&mut out,&test);
+    put(&mut out,b"unit zgsz33;if (");
+    if assertion.len() == 0 { put(&mut out,b"zgaz31"); } else { put(&mut out,b"zgaz33"); }
+    put(&mut out,b") { struct zexception zgaz35;CREATE(zexception)(&zgaz35);");
+    put(&mut out,b"zError_See(&zgaz35,\"Related encodings\");");
+    put(&mut out,b"COPY(zexception)(current_exception,zgaz35);have_exception=true;");
+    put(&mut out,b"COPY(sail_string)(throw_location,\"src/instrs32.sail:");
+    put(&mut out,&site);
+    put(&mut out,b"\"); KILL(zexception)(&zgaz35);goto end_block_exception_2;");
+    put(&mut out,b"end_block_exception_2:; return UNIT;}");
+    let expected = finish(out)?;
+    correspond(&expected,&code)
+}
+
+pub fn paths(regions: &[u8]) -> Option<Vec<u8>> {
+    let it = b"zdecode_aarch32_instrs_IT_T1enc_A_txt";
+    let b = b"zdecode_aarch32_instrs_B_T3enc_A_txt";
+    let msr = b"zdecode_aarch32_instrs_MSR_i_A1enc_AS_txt";
+    branch(&regions,&it,b"firstcond, mask",b"mask == 0b0000",3392,false)?;
+    branch(&regions,&b,b"S, cond, imm6, J1, J2, imm11",b"cond[3 .. 1] == 0b111",1463,true)?;
+    branch(&regions,&msr,b"cond, R, mask, imm12",b"mask == 0b0000 & R == 0b0",41461,true)?;
+    prefix(&regions,&it,b"uint64_t zfirstcond, uint64_t zmask",
+           b"zgaz31=(zmask==UINT64_C(0x0));",b"3394.8-3394.45",b"")?;
+    prefix(&regions,&b,b"uint64_t zS, uint64_t zcond, uint64_t zimm6, uint64_t zJ1, uint64_t zJ2, uint64_t zimm11",
+           b"{uint64_t zgaz34;zgaz34=(safe_rshift(UINT64_MAX,64-3)&(zcond>>INT64_C(1)));zgaz33=(zgaz34==UINT64_C(0b111));}",
+           b"1467.12-1467.49",b"1465.29-1465.30")?;
+    prefix(&regions,&msr,b"uint64_t zcond, uint64_t zR, uint64_t zmask, uint64_t zimm12",
+           b"{bool zgaz34;zgaz34=(zmask==UINT64_C(0x0));bool zgsz34;if(zgaz34){zgsz34=(zR==UINT64_C(0b0));}else{zgsz34=false;} zgaz33=zgsz34;}",
+           b"41465.12-41465.49",b"41463.29-41463.30")?;
+    std::bytes::copy(b"ok")
+}

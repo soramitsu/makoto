@@ -1,4 +1,9 @@
-"""Check ghost blocks, execution erasure and ordered Ukehi rows on compiled Core."""
+"""Check ghost blocks, execution erasure and ordered Ukehi rows on compiled Core.
+
+Use the pinned Lean and an offline Cargo cache. Set KAMOTSU to the matching
+compiler driver, or supply prebuilt S1_PACKAGE and S1_CALLS. Without --proof,
+the audit replays all DataBytes dependencies from source.
+"""
 
 import argparse
 import copy
@@ -8,13 +13,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import data_goal
-import host_box
-import host_reserve
-import real_goals as real
-
-machine = host_reserve.machine
-ROOT = "DataErasedMatchCalls"
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+PROOF = "DataErasedMatchCalls"
 TARGETS = (
     "joined",
     "checked",
@@ -69,42 +70,157 @@ TARGETS = (
     "Interleaved.fromBytes",
 )
 
+MANIFEST = """[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
+
+[capabilities]
+alloc = true
+time = true
+"""
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def fragment(file, start, stop):
+    text = (HERE / file).read_text(encoding="utf-8")
+    require(
+        text.count(start) == text.count(stop) == 1,
+        f"changed printer boundaries in {file}",
+    )
+    return text[text.index(start) : text.index(stop, text.index(start))]
+
+
+def prepare_core_stack():
+    """Give Lean's main thread room for Raw.little to recurse over the Core bytes."""
+    try:
+        import resource
+    except ImportError:
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+    wanted = 128 * 1024 * 1024
+    limit = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
+    if soft != resource.RLIM_INFINITY and soft < limit:
+        resource.setrlimit(resource.RLIMIT_STACK, (limit, hard))
+
+
+def driver(name, tree):
+    return os.environ.get(name.upper()) or subprocess.check_output(
+        ["sh", HERE / "service_build.sh", name, tree], encoding="utf-8"
+    ).strip()
+
+
+def write_names(path, items):
+    path.write_text("".join(item + "\n" for item in items), encoding="utf-8")
+    return path
+
 
 def replay(tree, proof, jobs):
-    sources = host_reserve.sources(ROOT)
-    prior = machine.closure(sources, ["DataBytes"])
-    machine.load_dependencies(tree, [proof], prior)
-    pending = {key: text for key, text in sources.items() if key not in prior}
-    machine.replay(tree, pending, jobs)
-    targets = ["Makoto.S1.Raw.Full.Goal.Erased." + name for name in TARGETS]
-    audit = machine.scalar.verified.theorem_audit(list(pending), targets, [ROOT])
-    print(*machine.execute(tree, ["--stdin"], audit), sep="\n")
+    package = driver("s1_package", tree)
+    calls = driver("s1_calls", tree)
+    logs = tree / "logs"
+    logs.mkdir()
+    roots = write_names(logs / "parents", ["DataBytes"])
+    listing = subprocess.check_output(
+        [package, "collect", roots, HERE, tree], encoding="utf-8"
+    )
+    parents = dict(line.split() for line in listing.splitlines())
+    if proof is not None:
+        # A trusted object is usable only with its entire unchanged import tree.
+        for rel in parents.values():
+            path = proof / rel
+            require(
+                path.read_bytes() == (tree / rel).read_bytes(), "changed parent " + rel
+            )
+            obj = path.with_suffix(".olean").resolve(strict=True)
+            (tree / rel).with_suffix(".olean").symlink_to(obj)
+
     printer = (
         "import DataGoalGen\n"
         + "open Makoto.S1.Schema Makoto.S1.Raw Makoto.S1.Raw.Full Makoto.S1.Raw.Full.Goal\n"
-        + real.fragment(
+        + fragment(
             "DataGoalVM.lean", "private def spelled ", "private def functions "
         )
         + "def erasedRows := shown\n"
     )
-    machine.replay(tree, {"ErasedPrinter": printer}, 1)
+    (tree / "ErasedPrinter.lean").write_text(printer, encoding="utf-8")
+    schedule = write_names(logs / "schedule", [PROOF, "ErasedPrinter"])
+    layers = subprocess.check_output(
+        [package, "layers", schedule, HERE, tree], encoding="utf-8"
+    ).splitlines()
+    fresh = []
+    modules = []
+    for layer in layers:
+        batch = []
+        for name in layer.split():
+            if name not in parents or proof is None:
+                batch.append(name)
+            if name not in parents and name != "ErasedPrinter":
+                modules.append(name)
+        if batch:
+            fresh.append(" ".join(batch))
+    write_names(logs / "layers", fresh)
+    roots = write_names(logs / "roots", [PROOF])
+    selected = write_names(logs / "modules", modules)
+    targets = write_names(
+        logs / "targets", ("Makoto.S1.Raw.Full.Goal.Erased." + name for name in TARGETS)
+    )
+    audit = subprocess.check_output([calls, "theorems", roots, selected, targets])
+    (logs / "check.lean").write_bytes(audit)
+    sources = {p: p.read_bytes() for p in tree.rglob("*.lean")}
+    subprocess.run(
+        ["sh", ROOT / "formal/native/s1_package/replay.sh", tree, logs, str(jobs)],
+        check=True,
+    )
+    for path, data in sources.items():
+        require(path.read_bytes() == data, f"changed Lean input {path}")
+    print((logs / "audit").read_text(encoding="utf-8"), end="", flush=True)
 
 
-def compile_package(tree, compiler, folder):
-    root = real.ROOT / folder
-    package = tree / root.name
-    files = {}
-    for path in [root / "Kamotsu.toml", *(root / "src").rglob("*.mkt")]:
-        target = package / path.relative_to(root)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        files[target] = path.read_text(encoding="utf-8").encode("utf-8")
-        target.write_bytes(files[target])
+def execute(tree, probe, *inputs):
+    args = ["--run", HERE / probe, *inputs]
+    result = subprocess.run(
+        ["lean", "-j1", "-s131072", "-M6800", "-DwarningAsError=true", *args],
+        cwd=tree,
+        env=dict(os.environ, LEAN_PATH=str(tree), LEAN_NUM_THREADS="1"),
+        encoding="utf-8",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    require(result.returncode == 0, f"failed {args}\n{result.stdout[-3500:]}")
+    return result.stdout.splitlines()
+
+
+def compile_package(tree, compiler, folder, module=None):
+    package = tree / Path(folder).name
+    if module is None:
+        root = ROOT / folder
+        files = {
+            package / p.relative_to(root): p.read_text(encoding="utf-8").encode("utf-8")
+            for p in [root / "Kamotsu.toml", *(root / "src").rglob("*.mkt")]
+        }
+    else:
+        files = {
+            package / "Kamotsu.toml": MANIFEST.format(name=folder).encode("utf-8"),
+            package / "src/main.mkt": (HERE / (module + ".mkt")).read_bytes(),
+        }
+    for path, data in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
     raw = subprocess.check_output([compiler, "emit-core", package], cwd=tree)
-    real.require(
+    require(
         all(path.read_bytes() == data for path, data in files.items()),
         f"source changed during compilation of {folder}",
     )
-    core = tree / (root.name + ".json")
+    core = tree / (package.name + ".json")
     core.write_bytes(raw.removesuffix(b"\r\n").removesuffix(b"\n"))
     return core
 
@@ -189,11 +305,24 @@ def interleaved_edits(tree, compiled):
 
 def production(tree, jobs, prost, echo, fixture, branch, amount, mixed):
     source = tree / "source"
-    data_goal.prepare(source)
+    source.mkdir()
+    for rel in (
+        "Cargo.toml",
+        "Cargo.lock",
+        "formal/lean/Makoto/Prelude.lean",
+        "formal/lean/Makoto/V2.lean",
+    ):
+        (source / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, source / rel)
+    for rel in ("crates", "std"):
+        shutil.copytree(
+            ROOT / rel, source / rel, ignore=shutil.ignore_patterns(".git", "target")
+        )
     examples = source / "crates/ukehi/examples"
-    shutil.copyfile(real.HERE / "data_erased.rs", examples / "data_erased.rs")
+    examples.mkdir(exist_ok=True)
+    shutil.copyfile(HERE / "data_erased.rs", examples / "data_erased.rs")
     (examples / "erased_printer.inc").write_text(
-        real.fragment("data_goal.rs", "fn carrier(", "fn check("), encoding="utf-8"
+        fragment("data_goal.rs", "fn carrier(", "fn check("), encoding="utf-8"
     )
     env = dict(os.environ, CARGO_TARGET_DIR=str(source / "target"))
     cmd = [
@@ -228,17 +357,21 @@ def production(tree, jobs, prost, echo, fixture, branch, amount, mixed):
 
 
 def check(args):
+    require(args.jobs > 0, "expected a positive worker count")
     tree = args.work.resolve()
+    for rel in ("crates", "std"):
+        require(not tree.is_relative_to(ROOT / rel), f"work inside {rel}")
     tree.mkdir()
-    replay(tree, args.proof.resolve(strict=True), args.jobs)
-    host_box.prepare_core_stack()
+    proof = args.proof.resolve(strict=True) if args.proof else None
+    replay(tree, proof, args.jobs)
+    prepare_core_stack()
     compiler = args.compiler.resolve(strict=True)
     prost = compile_package(tree, compiler, "libraries/prost")
     amount = compile_package(tree, compiler, "examples/0.2/amount")
     echo = args.echo.resolve(strict=True)
-    fixture = host_box.sample(tree, compiler, "DataErased", "ghostarms")
-    branch = host_box.sample(tree, compiler, "DataErasedRuntime", "ghostruntime")
-    mixed = host_box.sample(tree, compiler, "DataErasedMatch", "ghostmatch")
+    fixture = compile_package(tree, compiler, "ghostarms", "DataErased")
+    branch = compile_package(tree, compiler, "ghostruntime", "DataErasedRuntime")
+    mixed = compile_package(tree, compiler, "ghostmatch", "DataErasedMatch")
     original = (prost, amount, echo, fixture)
     changes = list(edits(tree, fixture))
     mixed_changes = list(interleaved_edits(tree, mixed))
@@ -246,45 +379,26 @@ def check(args):
         p: p.read_bytes() for p in (*original, branch, mixed, *changes, *mixed_changes)
     }
     expected = production(tree, args.jobs, prost, echo, fixture, branch, amount, mixed)
-    rows = machine.execute(
-        tree, ["--run", real.HERE / "DataErasedProbe.lean", *original]
-    )
-    runtime = machine.execute(
-        tree,
-        [
-            "--run",
-            real.HERE / "DataErasedRuntimeProbe.lean",
-            fixture,
-            branch,
-            amount,
-            *changes,
-        ],
+    rows = execute(tree, "DataErasedProbe.lean", *original)
+    runtime = execute(
+        tree, "DataErasedRuntimeProbe.lean", fixture, branch, amount, *changes
     )
     summary = (
         "196 returns, 1316 budget limits, 75 digit counts and 14 decoded edits rejected"
     )
-    real.require(runtime and runtime[-1] == summary, "runtime results changed")
-    interleaved = machine.execute(
-        tree,
-        [
-            "--run",
-            real.HERE / "DataErasedMatchProbe.lean",
-            mixed,
-            prost,
-            *mixed_changes,
-        ],
+    require(runtime and runtime[-1] == summary, "runtime results changed")
+    interleaved = execute(
+        tree, "DataErasedMatchProbe.lean", mixed, prost, *mixed_changes
     )
     paired = (
         "27 matched returns, 81 matched limits, 8 rejected edits and 16 edited runs"
     )
-    real.require(
-        interleaved and interleaved[-1] == paired, "projected execution changed"
-    )
-    real.require(
+    require(interleaved and interleaved[-1] == paired, "projected execution changed")
+    require(
         rows + runtime[:-1] + interleaved[:-1] == expected and len(expected) == 108,
         "ordered Ukehi obligations changed",
     )
-    real.require(
+    require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
@@ -305,7 +419,7 @@ if __name__ == "__main__":
         "--compiler", type=Path, required=True, help="makotoc executable"
     )
     parser.add_argument(
-        "--proof", type=Path, required=True, help="trusted data_package.py output"
+        "--proof", type=Path, help="reuse trusted DataBytes objects from data_package.sh"
     )
     parser.add_argument(
         "--echo", type=Path, required=True, help="Windows echo canonical Core"

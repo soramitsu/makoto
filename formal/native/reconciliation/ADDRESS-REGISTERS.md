@@ -15,10 +15,15 @@ unit, the Sail 0.19 build directory and the extracted evidence. Set
 `bundle` to the base proof bundle, `packet` to the directory containing
 `arm64/replay`, and `leanbin` to the directory with Lean 4.30.0 and
 leanchecker. Use the Python 3.12 environment for the emulator comparison
-as `py`. Both output directories must be new.
+as `py`. Both output directories must be new. The register-mode and
+runtime readers require Kamotsu and Makotoc from this checkout.
+The portable test needs jq and also accepts `SAIL_RUNTIME` set to the
+absolute directory containing `sail.c`, `sail_failure.c` and `sail.h`.
 
 ```sh
 d=formal/native/reconciliation
+export KAMOTSU="$PWD/target/release/kamotsu"
+SAIL_RUNTIME="$build/lib" sh "$d/register_paths/test.sh"
 "$py" -OB "$d/regenerated_projection.py" --old "$old" --new "$new" \
   --snapshot "$snapshot" --model "$c" --library "$build/lib" --bundle "$bundle" \
   --step-inputs "$packet/arm64/replay" --complete --out "$work/projection"
@@ -32,7 +37,7 @@ The 162,046,875-byte C file has SHA-256
 The canonical JSON for the `registers` entry in `observations.json` has
 SHA-256 `9519c2e3913b2b46c26520354a7793e01d7d61f0df8e7d711cf3171fc0c569ab`.
 The entry contains 67 Sail sections,
-169 generated C sections and the [GMP runtime checks](register_runtime.py).
+169 generated C sections and the [GMP runtime checks](register_paths/src/runtime.mkt).
 Sections include declarations and storage management. The C inventory
 contains 41 register-path functions, including 20 field getters. Four
 caller hashes per language bind the 14 direct getter sites and the VMID
@@ -43,6 +48,30 @@ declarations. The projection exercises 22 Sail, 31 generated C and nine
 runtime mutations. The two register modules report 32 and 10 conclusions
 in `reports.json`.
 
+## Reader comparison
+
+The [mode templates](register_paths/modes.json) describe five Sail and
+six generated C routines. The Makoto reader checks each function in
+full. It requires a bijection within each class of C labels and
+temporaries and returns the three scratch names used by `zSCR_GEN_read`.
+Only the line number of its single-line assertion location may vary.
+The runtime check uses `std::c_tokens::canonical` to hash all 19 functions
+and runs the nine edits on the raw definitions before comparing tokens.
+The [runtime templates](register_paths/library.json) include the three
+upstream file digests. See the [source notices](REGISTER-SOURCE-NOTICES.txt).
+
+The former and new readers agreed in 121 focused comparisons, including
+95 rejections. Both checked the same pinned Sail and GMP runtime inputs.
+For a complete comparison the historical emitted C file was unavailable.
+The test used a private copy of the [accessor comparison model](register-access.md)
+with the two enum equality definitions spelled as macros, the extra
+match failures removed from `ELIsInHost` and `num_of_Feature`, and the
+last exhaustive feature arm unguarded. Both projections matched all
+67 Sail and 169 C sections, 93 scratch names, 53 source edits and the
+11,133 bytes of the generated `RegisterTables.lean`. The four context
+links for witness generation came from these same body hashes. This
+comparison leaves replay of the historical packet open.
+
 ## Values and effects
 
 | Observation | Origin |
@@ -52,7 +81,7 @@ in `reports.json`.
 | EL3 CnP | TTBR0_EL3 bit 0. |
 | Selectors | TCR A1 bit 22, AS bit 36, VA bit 55 and FEAT_TTCNP slot 82. A narrow ASID retains bits 55–48. |
 | VMID | Zero if EL2 is disabled. If enabled, use VTTBR bits 63–48 when EL2 uses AArch64, FEAT_VMID16 is set and VTCR_EL2 bit 19 is set. Otherwise zero-extend bits 55–48. |
-| Host | The [mode paths](register_modes.py) test FEAT_VHE, EL2 execution state, EL2 enablement and HCR_EL2 bit 34. EL0 additionally tests bit 27. EL2 enablement uses the selected SCR NS bit and the secure EL2 extension path through SCR_EL3 bit 18. |
+| Host | The [mode paths](register_paths/src/modes.mkt) test FEAT_VHE, EL2 execution state, EL2 enablement and HCR_EL2 bit 34. EL0 additionally tests bit 27. EL2 enablement uses the selected SCR NS bit and the secure EL2 extension path through SCR_EL3 bit 18. |
 
 The default implementation fixes HaveEL at true. This discharges the
 SCR reader assertion and rules out the secure-only fallback. The

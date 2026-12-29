@@ -17,11 +17,8 @@ from unittest.mock import patch
 
 import diagnostic_schedules
 import core_link
-import pair_controls
-import pair_sweep
 import receipt
 import refine
-import terminal
 import write_schedules
 
 
@@ -30,20 +27,20 @@ class RefinementTests(unittest.TestCase):
         frames = ["root", "failure", "stall", "full"]
         links = [[1, 2, 3], [], [], []]
         for arch in ("aarch64", "x86_64"):
-            code = terminal.terminal_source(arch, frames, links)
+            code = diagnostic_schedules.terminal_source(arch, frames, links)
             self.assertEqual(code.count("theorem terminal"), 3)
             for bad in ([[1, 2, 2], [], [], []], [[1, 2, 0], [], [], []], links[:-1], []):
                 with self.subTest(arch=arch, links=bad), self.assertRaises(ValueError):
-                    terminal.terminal_source(arch, frames, bad)
+                    diagnostic_schedules.terminal_source(arch, frames, bad)
 
     @patch("refine.compile_module")
     def test_pair_error_proofs_require_the_actual_conclusion(self, compile_module):
-        for case in pair_controls.FAILURES:
+        for case in diagnostic_schedules.FAILURES:
             module = "".join(part.capitalize() for part in case.split("_"))
             for result in ([], [refine.axioms("stable_graph")], ["'pair_normal' depends on axioms: [sorryAx]"]):
                 compile_module.return_value = result
                 with self.assertRaisesRegex(ValueError, case):
-                    pair_controls.conclude(Path("."), case, module, 494)
+                    diagnostic_schedules.conclude(Path("."), case, module, 494)
 
     def test_writer_indices_are_bounded_and_counted(self):
         graph = ["2 3", "1 1 1\tfirst", "\tlast"]
@@ -89,7 +86,7 @@ class RefinementTests(unittest.TestCase):
                         write_schedules.split_output(name, changed)
 
     @patch.dict(write_schedules.CHUNKS, {"mask": [6, 6]}, clear=True)
-    @patch("write_schedules.pe.parse")
+    @patch("write_schedules.receipt.parse_image")
     def test_writer_report_binding(self, parse):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -125,7 +122,7 @@ class RefinementTests(unittest.TestCase):
                 with patch.dict(report, {field: changed}), self.assertRaises(ValueError):
                     args.report.write_text(json.dumps(report))
                     diagnostic_schedules.run(args, directory)
-            with patch("pe.parse"):
+            with patch("receipt.parse_image"):
                 for name in entries:
                     with patch.dict(entries[name], artifact="changed"), self.assertRaisesRegex(ValueError, name):
                         args.report.write_text(json.dumps(report))
@@ -139,8 +136,8 @@ class RefinementTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "workspace"):
                 diagnostic_schedules.prove_controls(Path("."), "aarch64", {}, entries)
 
-    @patch("diagnostic_schedules.pe.parse")
-    @patch("pair_controls.symbolic.parsed", return_value="")
+    @patch("diagnostic_schedules.receipt.parse_image")
+    @patch("refine.parsed_image", return_value="")
     @patch("refine.compile_module")
     def test_arbitrary_read_errors_require_the_expected_proof(self, compile_module, parsed, parse):
         for case in ("octet_read", "pair_first_read"):
@@ -161,16 +158,16 @@ class RefinementTests(unittest.TestCase):
         for bad in ([], [refine.axioms("pair_controls")], ["'pair_all' depends on axioms: [sorryAx]"]):
             compile_module.side_effect = [[], bad]
             with self.assertRaisesRegex(ValueError, "combined pair"):
-                pair_controls.verify_cases(Path("."), controls)
+                diagnostic_schedules.verify_cases(Path("."), controls)
             self.assertNotIn("pair_all", controls)
         compile_module.side_effect = [[], [refine.axioms("pair_all")]]
-        pair_controls.verify_cases(Path("."), controls)
+        diagnostic_schedules.verify_cases(Path("."), controls)
         _, module, code = compile_module.call_args.args
         self.assertEqual(module, "PairAll")
         self.assertEqual(controls["pair_all"], "pair_all")
         self.assertIn("pair_controls (file := program)", code)
-        for case in pair_controls.FAILURES:
-            namespace = pair_controls.scope(case)
+        for case in diagnostic_schedules.FAILURES:
+            namespace = diagnostic_schedules.scope(case)
             self.assertIn(f"import {namespace}All\n", code)
             self.assertIn(f"@{namespace}.{controls[case]}\n", code)
 
@@ -193,42 +190,42 @@ class RefinementTests(unittest.TestCase):
     def test_pair_sweep_has_no_gaps(self):
         for jobs in (1, 2, 3, 6, 11):
             cursor = 0
-            for start, stop in pair_sweep.ranges(jobs):
+            for start, stop in refine.pair_ranges(jobs):
                 self.assertEqual(start, cursor)
                 self.assertGreater(stop, start)
                 cursor = stop
             self.assertEqual(cursor, 65793)
 
     def test_pair_status_transcripts(self):
-        statuses = bytes(pair_sweep.COUNT)
-        pair_sweep.compare_statuses(statuses, statuses)
+        statuses = bytes(refine.PAIR_COUNT)
+        refine.compare_statuses(statuses, statuses)
         for bad in (statuses[:-1], statuses + b"!"):
             with self.assertRaisesRegex(ValueError, "incomplete"):
-                pair_sweep.compare_statuses(bad, statuses)
+                refine.compare_statuses(bad, statuses)
         for i, label in ((0, "0000"), (0x102, "0102"), (65535, "ffff"),
                          (65536, "00"), (65791, "ff"), (65792, "EOF")):
             changed = bytearray(statuses)
             changed[i] = 1
             with self.assertRaisesRegex(ValueError, f"input {label}: Core 0, PE 1"):
-                pair_sweep.compare_statuses(statuses, changed)
+                refine.compare_statuses(statuses, changed)
 
-    @patch("pair_sweep.compile_sweep")
-    @patch("pair_sweep.pe.parse")
+    @patch("refine.compile_sweep")
+    @patch("refine.receipt.parse_image")
     def test_pair_sweep_binds_report(self, parse, compile_sweep):
         with tempfile.TemporaryDirectory() as tmp:
             binary, report = Path(tmp) / "pair.exe", Path(tmp) / "results.json"
             binary.write_bytes(b"test executable")
             artifact = receipt.digest("artifact", binary.read_bytes())
-            args = ["pair_sweep.py", "aarch64", str(binary), "--report", str(report)]
+            args = ["refine.py", "pair-sweep", "aarch64", str(binary), "--report", str(report)]
             for arch, digest in [("aarch64", "other"), ("x86_64", artifact), ("aarch64", artifact)]:
                 report.write_text(json.dumps(dict(architecture=arch, entries=dict(pair=dict(artifact=digest)))))
                 with patch("sys.argv", args), self.assertRaisesRegex(ValueError, "differs from"):
-                    pair_sweep.main()
+                    refine.main()
             compile_sweep.assert_not_called()
 
-    @patch("pair_sweep.pe.parse")
-    @patch("pair_sweep.compile_sweep")
-    @patch("pair_sweep.subprocess.check_output")
+    @patch("refine.receipt.parse_image")
+    @patch("refine.compile_sweep")
+    @patch("refine.subprocess.check_output")
     def test_core_suite_must_succeed_before_model_comparison(self, check_output, compile_sweep, parse):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -237,10 +234,10 @@ class RefinementTests(unittest.TestCase):
             entry = dict(artifact=receipt.digest("artifact", exe.read_bytes()))
             report.write_text(json.dumps(dict(architecture="x86_64", entries=dict(pair=entry),
                                               source_sha256=self.model_hashes())))
-            args = ["pair_sweep.py", "x86_64", str(exe), "--report", str(report), "--core-runner", str(runner)]
+            args = ["refine.py", "pair-sweep", "x86_64", str(exe), "--report", str(report), "--core-runner", str(runner)]
             check_output.side_effect = RuntimeError("wrong unread suffix")
             with patch("sys.argv", args), self.assertRaisesRegex(RuntimeError, "unread suffix"):
-                pair_sweep.main()
+                refine.main()
             self.assertEqual(check_output.call_args.args[0], [runner.resolve(), "--suite", report.resolve()])
             env = check_output.call_args.kwargs["env"]
             self.assertEqual((env["PATH"], env["KAMOTSU_EVIDENCE_CACHE"]), ("", "off"))
@@ -293,6 +290,25 @@ class RefinementTests(unittest.TestCase):
                 refine.reference(Path("kamotsu"), name, "core")
                 self.assertEqual(seen, [data for data, _ in samples])
 
+    def test_receipt_reads_only_regular_specifications_without_newline_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            here = root / "formal/native/windows"
+            with patch.object(receipt, "__file__", str(here / "receipt.py")):
+                for name, parent in (("codec", root / "examples"), ("pair", here / "fixtures")):
+                    src = parent / name / "src"
+                    src.mkdir(parents=True)
+                    (src / "main.mkt").write_bytes(b"// implementation\n")
+                    spec = src / "main.spec.mkt"
+                    with self.assertRaisesRegex(ValueError, "missing or invalid"):
+                        receipt.specifications(name)
+                    spec.write_bytes(b"// boundary\r\n")
+                    self.assertEqual(receipt.specifications(name), {"src/main.spec.mkt": b"// boundary\r\n"})
+                    spec.unlink()
+                    spec.mkdir()
+                    with self.assertRaisesRegex(ValueError, "missing or invalid"):
+                        receipt.specifications(name)
+
     def test_receipt_binds_environment_and_review_status(self):
         image = b"fixture"
         artifact = receipt.digest("artifact", image)
@@ -344,7 +360,7 @@ class RefinementTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 refine.check_entries(log, scenarios)
 
-    @patch("receipt.subprocess.run")
+    @patch("receipt.interpret")
     def test_status_requires_same_core_and_completed_run(self, run):
         source = Path("source")
         status = dict(kind="status", component="Makotoc", message="front end checked package (S0; Core id)")
@@ -412,7 +428,7 @@ class RefinementTests(unittest.TestCase):
                            "CoreWriterTests", "WriteTests",
                            "DiagnosticPrefix", "DiagnosticGraph",
                            "DiagnosticProof", "ControlRun", "ReadControl", "RegisterUpdates", "DiagnosticTests",
-                           *pair_controls.PATCH, "PairFailures", "PairCoverage", "StackUpdates", "HandleCalls", "PatchTests"):
+                           *diagnostic_schedules.PATCH, "PairFailures", "PairCoverage", "StackUpdates", "HandleCalls", "PatchTests"):
                 source = write_schedules.source(module)
                 self.assertEqual(refine.compile_module(Path(tmp), module, source), [], module)
             checks = ("Windows.Source.Returns.remaining", "Windows.Writer.execute_appends",

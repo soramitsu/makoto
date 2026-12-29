@@ -1,0 +1,1593 @@
+// Audit paired costs and time observations against independent versions.
+// The host transports CSV bytes. All grouping and arithmetic are native.
+mod number;
+mod trial;
+mod stats;
+mod pool;
+use trial::Trial;
+use std::statistics::median_bits;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::binary64::from_u64;
+use std::binary64::sub;
+use std::binary64::div;
+use std::binary64::mul;
+use std::float_parse::ratio;
+use std::fs::read;
+
+const ONE: u64 = 0x3ff0000000000000;
+const SIGN: u64 = 0x8000000000000000;
+const CAPS: [u64; 5] = [64, 128, 256, 512, 1024];
+const TARGETS: [u64; 3] = [50, 90, 99];
+const FOCUS: [u64; 3] = [16, 19, 24];
+
+// Indices into one append-only row vector. Twice the median maintains
+// half-microsecond precision even when the number of repeats is even.
+struct Pair {
+    previous: usize,
+    current: usize,
+    before: [u64; 5],
+    after: [u64; 5],
+}
+
+fn data(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 134217728) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn push(out: &mut Vec<u64>, x: u64) -> bool
+    uses alloc
+{
+    let room = vec_try_reserve(&mut out, 1);
+    if !room {
+        return false;
+    }
+    vec_push(&mut out, x);
+    true
+}
+
+fn member(xs: &[u64], v: u64) -> bool {
+    if xs.len() == 0 {
+        return true;
+    }
+    for i in 0usize..xs.len() {
+        if xs[i] == v {
+            return true;
+        }
+    }
+    false
+}
+
+fn select_arg(i: usize) -> Option<Vec<u64>>
+    uses env, alloc
+{
+    let mut raw = [0u8; 32768];
+    let length = os_arg(i, &mut raw);
+    if length <= 0 {
+        return None;
+    }
+    let mut out: Vec<u64> = vec_new();
+    let n = length as usize;
+    if n == 1 && raw[0] == 45 {
+        return Some(out);
+    }
+    let mut start = 0usize;
+    let mut lower = 0u64;
+    for j in 0usize..n + 1 {
+        if j == n || raw[j] == 44 || raw[j] == 45 {
+            if start >= j || j > 32768 {
+                return None;
+            }
+            let v = parse_u64(&raw[start..j])?;
+            if v == 0 || v > 1000000000 {
+                return None;
+            }
+            start = j + 1;
+            if j < n && raw[j] == 45 {
+                if lower != 0 {
+                    return None;
+                }
+                lower = v;
+            } else {
+                let a = if lower == 0 { v } else { lower };
+                if a > v || v - a > 100000 {
+                    return None;
+                }
+                for k in a as usize..(v as usize) + 1 {
+                    if out.len() != 0 && member(&out, k as u64) {
+                        return None;
+                    }
+                    let ok = push(&mut out, k as u64);
+                    if !ok {
+                        return None;
+                    }
+                }
+                lower = 0;
+            }
+        }
+    }
+    if out.len() == 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn same_key(a: &Trial, b: &Trial) -> bool {
+    a.dimension == b.dimension && a.function == b.function && a.instance == b.instance
+}
+
+fn precedes(a: &Trial, b: &Trial) -> bool {
+    if a.dimension != b.dimension {
+        return a.dimension < b.dimension;
+    }
+    if a.function != b.function {
+        return a.function < b.function;
+    }
+    if a.instance != b.instance {
+        return a.instance < b.instance;
+    }
+    if a.side != b.side {
+        return a.side < b.side;
+    }
+    a.repeat < b.repeat
+}
+
+fn ordered_index(rows: &[Trial], order: &mut Vec<usize>, index: usize) -> bool
+    uses alloc
+{
+    if index >= rows.len() {
+        return false;
+    }
+    let mut lo = 0usize;
+    let mut hi = order.len();
+    while lo < hi
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        if mid < lo || mid >= hi || mid >= order.len() || order[mid] >= rows.len() {
+            return false;
+        }
+        if precedes(&rows[order[mid]], &rows[index]) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut cursor = order.len();
+    let room = vec_try_reserve(&mut order, 1);
+    if !room {
+        return false;
+    }
+    vec_push(&mut order, index);
+    while cursor > lo
+        decreases cursor
+    {
+        if cursor >= order.len() {
+            return false;
+        }
+        order[cursor] = order[cursor - 1];
+        cursor -= 1;
+    }
+    if lo >= order.len() {
+        return false;
+    }
+    order[lo] = index;
+    true
+}
+
+fn load(bytes: &[u8], paired: bool, rows: &mut Vec<Trial>, order: &mut Vec<usize>) -> Option<usize>
+    uses alloc
+{
+    let h = trial::header(&bytes, paired)?;
+    let mut pos = h.next;
+    let start = rows.len();
+    while pos < bytes.len()
+        decreases bytes.len() - pos
+    {
+        let row = trial::read(&bytes, pos, &h)?;
+        if row.next <= pos || (paired && row.solver != 2) {
+            return None;
+        }
+        pos = row.next;
+        let index = rows.len();
+        let room = vec_try_reserve(&mut rows, 1);
+        if !room {
+            return None;
+        }
+        let keep = row.solver == 2;
+        vec_push(&mut rows, row);
+        if keep {
+            let sorted = ordered_index(&rows, &mut order, index);
+            if !sorted {
+                return None;
+            }
+        }
+    }
+    if start >= rows.len() {
+        return None;
+    }
+    Some(start)
+}
+
+fn elapsed(row: &Trial, field: usize) -> u64 {
+    if field == 0 {
+        return row.duration;
+    }
+    if field == 1 {
+        return if row.hits[0] == 0 { row.duration } else { row.times[0] };
+    }
+    if field > 4 {
+        return 0;
+    }
+    row.times[field - 2]
+}
+
+fn repeats(bytes: &[u8], rows: &[Trial], order: &[usize], side: usize) -> Option<[u64; 5]>
+    uses alloc
+{
+    if order.len() == 0 || order[0] >= rows.len() {
+        return None;
+    }
+    let first = order[0];
+    for j in 0usize..order.len() {
+        let k = order[j];
+        if k >= rows.len()
+            || rows[k].side != side
+            || rows[k].repeat != (j + 1) as u64
+            || rows[k].worse != 0 {
+            return None;
+        }
+        if j > 0 && !trial::same(&bytes, &rows[first], &bytes, &rows[k], 2) {
+            return None;
+        }
+    }
+    let mut times = [0u64; 5];
+    for field in 0usize..5 {
+        let hits = rows[first].hits;
+        if field >= 2 && hits[field - 2] == 0 {
+            continue;
+        }
+        let mut measured: Vec<u64> = vec_new();
+        for j in 0usize..order.len() {
+            let k = order[j];
+            if k >= rows.len() {
+                return None;
+            }
+            let ok = push(&mut measured, elapsed(&rows[k], field));
+            if !ok {
+                return None;
+            }
+        }
+        let n = measured.len();
+        if n == 0 {
+            return None;
+        }
+        let a = stats::select(&measured, (n - 1) / 2);
+        let b = stats::select(&measured, n / 2);
+        if a > u64::MAX - b {
+            return None;
+        }
+        times[field] = a + b;
+    }
+    Some(times)
+}
+
+fn pair(bytes: &[u8], rows: &[Trial], order: &[usize], n: usize, budget: u64) -> Option<Pair>
+    uses alloc
+{
+    if n == 0 || n >= order.len() || order[0] >= rows.len() || order[n] >= rows.len() {
+        return None;
+    }
+    let a = order[0];
+    let b = order[n];
+    if !same_key(&rows[a], &rows[b])
+        || !trial::same(&bytes, &rows[a], &bytes, &rows[b], 0)
+        || rows[a].budget != rows[b].budget
+        || rows[a].better != rows[b].better {
+        return None;
+    }
+    let d = rows[a].dimension;
+    if d > u64::MAX / 16 {
+        return None;
+    }
+    let expected = if budget == 0 { 16 * d / 5 } else { budget };
+    if budget != u64::MAX && rows[a].budget != expected {
+        return None;
+    }
+    let left = repeats(&bytes, &rows, &order[0..n], 0)?;
+    let right = repeats(&bytes, &rows, &order[n..order.len()], 1)?;
+    Some(Pair { previous: a, current: b, before: left, after: right })
+}
+
+fn validate(
+    bytes: &[u8],
+    rows: &mut Vec<Trial>,
+    pairs: &mut Vec<Pair>,
+    count: u64,
+    budget: u64,
+    dimensions: &[u64],
+    functions: &[u64],
+    instances: &[u64],
+) -> Option<usize>
+    uses alloc
+{
+    let mut order: Vec<usize> = vec_new();
+    let first = load(&bytes, true, &mut rows, &mut order)?;
+    if first >= rows.len() || count == 0 || count > 100000 {
+        return None;
+    }
+    let width = 2 * (count as usize);
+    if width == 0 || order.len() % width != 0 {
+        return None;
+    }
+    let length = order.len() / width;
+    if dimensions.len() > 1000000 || functions.len() > 1000000 || instances.len() > 1000000 {
+        return None;
+    }
+    if dimensions.len() != 0
+        && functions.len() != 0
+        && instances.len() != 0
+        && length != (dimensions.len() *% functions.len() *% instances.len()) {
+        return None;
+    }
+    let mut pos = 0usize;
+    for j in 0usize..length {
+        if pos > order.len() || width > order.len() - pos {
+            return None;
+        }
+        let item = pair(&bytes, &rows, &order[pos..pos + width], count as usize, budget)?;
+        let k = item.previous;
+        if k >= rows.len()
+            || !member(&dimensions, rows[k].dimension)
+            || !member(&functions, rows[k].function)
+            || !member(&instances, rows[k].instance) {
+            return None;
+        }
+        let room = vec_try_reserve(&mut pairs, 1);
+        if !room {
+            return None;
+        }
+        vec_push(&mut pairs, item);
+        pos += width;
+    }
+    Some(length)
+}
+
+fn reference(
+    bytes: &[u8],
+    source: &[u8],
+    rows: &[Trial],
+    pairs: &[Pair],
+    side: usize,
+    complete: bool,
+) -> Option<usize>
+    uses alloc
+{
+    let mut base: Vec<Trial> = vec_new();
+    let mut order: Vec<usize> = vec_new();
+    let start = load(&source, false, &mut base, &mut order)?;
+    if start != 0 || (complete && order.len() != pairs.len()) {
+        return None;
+    }
+    if order.len() == 0 {
+        return None;
+    }
+    for i in 1usize..order.len() {
+        if i == 0 || i >= order.len() {
+            return None;
+        }
+        let a = order[i - 1];
+        let b = order[i];
+        if a >= base.len() || b >= base.len() || same_key(&base[a], &base[b]) {
+            return None;
+        }
+    }
+    let mut pos = 0usize;
+    for i in 0usize..pairs.len() {
+        let k = if side == 0 { pairs[i].previous } else { pairs[i].current };
+        if k >= rows.len() {
+            return None;
+        }
+        while pos < order.len()
+            decreases order.len() - pos
+        {
+            let j = order[pos];
+            if j >= base.len() {
+                return None;
+            }
+            if !precedes(&base[j], &rows[k]) || same_key(&base[j], &rows[k]) {
+                break;
+            }
+            pos += 1;
+        }
+        if pos >= order.len() {
+            return None;
+        }
+        let index = order[pos];
+        if index >= base.len() || !trial::same(&source, &base[index], &bytes, &rows[k], 1) {
+            return None;
+        }
+        pos += 1;
+    }
+    Some(pos)
+}
+
+fn subset(row: &Trial, group: usize) -> bool {
+    if group == 0 {
+        return true;
+    }
+    let f = row.function;
+    let d = row.dimension;
+    if f < 15 {
+        return false;
+    }
+    if group == 1 {
+        return true;
+    }
+    if group == 2 {
+        return d == 320;
+    }
+    if group == 3 {
+        return d == 640;
+    }
+    if d < 320 {
+        return false;
+    }
+    if group == 4 {
+        return true;
+    }
+    if group == 5 {
+        return f == 16 || f == 19 || f == 24;
+    }
+    if group > 8 {
+        return false;
+    }
+    f == FOCUS[group - 6]
+}
+
+fn group_label(n: usize)
+    uses io
+{
+    if n == 0 {
+        print_str("all");
+    } else if n == 1 {
+        print_str("f15-24");
+    } else if n == 2 {
+        print_str("multi320");
+    } else if n == 3 {
+        print_str("multi640");
+    } else if n == 4 {
+        print_str("multi320+");
+    } else if n == 5 {
+        print_str("focus320+");
+    } else if n == 6 {
+        print_str("f16_320+");
+    } else if n == 7 {
+        print_str("f19_320+");
+    } else {
+        print_str("f24_320+");
+    }
+}
+
+fn field_label(n: usize)
+    uses io
+{
+    if n == 0 {
+        print_str("duration_us");
+    } else if n == 1 {
+        print_str("stop50");
+    } else if n == 2 {
+        print_str("us50");
+    } else if n == 3 {
+        print_str("us90");
+    } else {
+        print_str("us99");
+    }
+}
+
+fn space()
+    uses io
+{
+    print_str(" ");
+}
+fn count(n: u64)
+    uses io
+{
+    space();
+    print_uint(n);
+}
+
+fn decimal(bits: u64, places: usize) -> bool
+    uses io
+{
+    space();
+    stats::write(bits, places, 0, 0)
+}
+
+fn timings(rows: &[Trial], pairs: &[Pair], field: usize, group: usize) -> Option<usize>
+    uses alloc, io
+{
+    if field >= 5 {
+        return None;
+    }
+    let mut quotients: Vec<u64> = vec_new();
+    let mut faster = 0usize;
+    let mut total_a = 0u64;
+    let mut total_b = 0u64;
+    for i in 0usize..pairs.len()
+        invariant faster <= i
+    {
+        let a = pairs[i].previous;
+        let b = pairs[i].current;
+        if a >= rows.len() || b >= rows.len() {
+            return None;
+        }
+        if !subset(&rows[a], group) {
+            continue;
+        }
+        let ah = rows[a].hits;
+        let bh = rows[b].hits;
+        if field >= 2 && (ah[field - 2] == 0 || bh[field - 2] == 0) {
+            continue;
+        }
+        let before = pairs[i].before;
+        let after = pairs[i].after;
+        let x = before[field];
+        let y = after[field];
+        if x == 0 || total_a > u64::MAX - x || total_b > u64::MAX - y {
+            return None;
+        }
+        let r = ratio(y as u128, x as u128);
+        if r < ONE {
+            faster += 1;
+        }
+        let ok = push(&mut quotients, r);
+        if !ok {
+            return None;
+        }
+        total_a += x;
+        total_b += y;
+    }
+    let n = quotients.len();
+    if n == 0 {
+        return Some(0usize);
+    }
+    let r = median_bits(&mut quotients)?;
+    let x = div(ratio(total_a as u128, 2 * (n as u128)), from_u64(1000))?;
+    let y = div(ratio(total_b as u128, 2 * (n as u128)), from_u64(1000))?;
+    field_label(field);
+    space();
+    group_label(group);
+    count(n as u64);
+    let ratio_ok = decimal(r, 4);
+    count(faster as u64);
+    let earlier = decimal(x, 3);
+    let later = decimal(y, 3);
+    println();
+    if !ratio_ok || !earlier || !later {
+        return None;
+    }
+    Some(n)
+}
+
+fn time_report(rows: &[Trial], pairs: &[Pair], mode: u64) -> Option<usize>
+    uses alloc, io
+{
+    for field in 0usize..5 {
+        for group in 0usize..9 {
+            if mode != 4
+                && (field > 1
+                    || group == 1
+                    || group == 4
+                    || group == 5
+                    || (group > 5 && mode != 8)) {
+                continue;
+            }
+            if mode == 7 && (field != 1 || group != 0) {
+                continue;
+            }
+            if mode == 12 && field != 0 {
+                continue;
+            }
+            let n = timings(&rows, &pairs, field, group)?;
+            if n > pairs.len() {
+                return None;
+            }
+        }
+    }
+    Some(pairs.len())
+}
+
+// A checkpoint and a final recomputed gap can differ by a few ulps.
+// Use the recorded checkpoint at a fixed intermediate cap and the
+// independently recomputed value at the full budget.
+fn closed(row: &Trial, step: usize) -> Option<u64> {
+    if step >= 6 {
+        return None;
+    }
+    let v = row.gaps[step];
+    if v < -0x7fefffffffffffffi128 || v > 0x7fefffffffffffffi128 {
+        return None;
+    }
+    let bits = if v < 0 { SIGN | ((-v) as u64) } else { v as u64 };
+    let x = sub(ONE, bits)?;
+    if x == 0 {
+        return Some(0u64);
+    }
+    // A binary64 subtraction 1-gap with gap between -1e-10 and 1
+    // is an integer multiple of 2^-53. Store that integer, so summing
+    // the cases is exact and the mean is rounded only at division.
+    let exp = (x >> 52) as% u32;
+    if exp < 970 || exp > 1023 {
+        return None;
+    }
+    let mantissa = 4503599627370496u64 + x % 4503599627370496u64;
+    if exp == 1023 {
+        return Some(2 * mantissa);
+    }
+    Some(mantissa >> (1022u32 - exp))
+}
+
+fn percent(total: u128, n: u64) -> Option<u64> {
+    if n == 0 || total >= 10000000000000000000000000000000000000u128 {
+        return None;
+    }
+    let mean = ratio(total, (n as u128) * 9007199254740992u128);
+    mul(mean, from_u64(100))
+}
+
+fn calls(total: u64, n: u64) -> bool
+    uses io
+{
+    if n == 0 {
+        return false;
+    }
+    if total % n == 0 {
+        count(total / n);
+        return true;
+    }
+    decimal(ratio(total as u128, n as u128), 2)
+}
+
+fn tuple(row: &Trial)
+    uses io
+{
+    print_str("(");
+    print_uint(row.dimension);
+    print_str(", ");
+    print_uint(row.function);
+    print_str(", ");
+    print_uint(row.instance);
+    print_str(")");
+}
+
+fn checkpoints(rows: &[Trial], pairs: &[Pair]) -> Option<usize>
+    uses io
+{
+    print_str("Weierstrass D cap cases mean_closed_before mean_closed_after better equal worse");
+    println();
+    let dims = [320u64, 640];
+    for j in 0usize..2 {
+        let d = dims[j];
+        for step in 0usize..6 {
+            let mut n = 0u64;
+            let mut better = 0u64;
+            let mut worse = 0u64;
+            let mut before = 0u128;
+            let mut after = 0u128;
+            let mut cap = 0u64;
+            for i in 0usize..pairs.len() {
+                let a = pairs[i].previous;
+                let b = pairs[i].current;
+                if a >= rows.len() || b >= rows.len() {
+                    return None;
+                }
+                if rows[a].dimension != d || rows[a].function != 16 {
+                    continue;
+                }
+                let budget = rows[a].budget;
+                if step < 5 && CAPS[step] >= budget {
+                    continue;
+                }
+                let k = if step == 5 { budget } else { CAPS[step] };
+                if cap != 0 && cap != k {
+                    return None;
+                }
+                cap = k;
+                let x = closed(&rows[a], step)?;
+                let y = closed(&rows[b], step)?;
+                if n >= u64::MAX || better >= u64::MAX || worse >= u64::MAX {
+                    return None;
+                }
+                n += 1;
+                if x < y {
+                    better += 1;
+                } else if y < x {
+                    worse += 1;
+                }
+                if before > u128::MAX - u64::MAX as u128 {
+                    return None;
+                }
+                before += x as u128;
+                if after > u128::MAX - u64::MAX as u128 {
+                    return None;
+                }
+                after += y as u128;
+            }
+            if n == 0 {
+                continue;
+            }
+            if better > n || worse > n - better {
+                return None;
+            }
+            let x = percent(before, n)?;
+            let y = percent(after, n)?;
+            print_uint(d);
+            count(cap);
+            count(n);
+            let p = decimal(x, 3);
+            let q = decimal(y, 3);
+            if !p || !q {
+                return None;
+            }
+            count(better);
+            count(n - better - worse);
+            count(worse);
+            println();
+            if worse != 0 {
+                print_str("Lower closure [");
+                let mut first = true;
+                for i in 0usize..pairs.len() {
+                    let a = pairs[i].previous;
+                    let b = pairs[i].current;
+                    if a >= rows.len() || b >= rows.len() {
+                        return None;
+                    }
+                    if rows[a].dimension != d || rows[a].function != 16 {
+                        continue;
+                    }
+                    let x = closed(&rows[a], step)?;
+                    let y = closed(&rows[b], step)?;
+                    if y < x {
+                        if !first {
+                            print_str(", ");
+                        }
+                        tuple(&rows[a]);
+                        first = false;
+                    }
+                }
+                print_str("]");
+                println();
+            }
+        }
+    }
+    Some(pairs.len())
+}
+
+struct Totals {
+    cases: u64,
+    previous: u64,
+    current: u64,
+    gained: u64,
+    lost: u64,
+    earlier: u64,
+    later: u64,
+    cost_a: u64,
+    cost_b: u64,
+    closed_a: u64,
+    closed_b: u64,
+}
+
+fn hit(row: &Trial, t: usize, fixed: bool) -> u64 {
+    if t >= 3 {
+        return 0;
+    }
+    let value = row.hits[t];
+    if fixed && value > 1024 {
+        return 0;
+    }
+    value
+}
+
+fn totals(
+    rows: &[Trial],
+    pairs: &[Pair],
+    group: usize,
+    target: usize,
+    fixed: bool,
+) -> Option<Totals> {
+    let mut n = 0u64;
+    let mut previous = 0u64;
+    let mut current = 0u64;
+    let mut gained = 0u64;
+    let mut lost = 0u64;
+    let mut earlier = 0u64;
+    let mut later = 0u64;
+    let mut cost_a = 0u64;
+    let mut cost_b = 0u64;
+    let mut closed_a = 0u128;
+    let mut closed_b = 0u128;
+    let step = if fixed { 4usize } else { 5usize };
+    for i in 0usize..pairs.len() {
+        let a = pairs[i].previous;
+        let b = pairs[i].current;
+        if a >= rows.len() || b >= rows.len() {
+            return None;
+        }
+        if !subset(&rows[a], group) {
+            continue;
+        }
+        let cap = if fixed { 1024u64 } else { rows[a].budget };
+        if cap > rows[a].budget {
+            return None;
+        }
+        let x = hit(&rows[a], target, fixed);
+        let y = hit(&rows[b], target, fixed);
+        if previous > n
+            || current > n
+            || gained > n
+            || lost > n
+            || earlier > n
+            || later > n
+            || n == u64::MAX {
+            return None;
+        }
+        n += 1;
+        if x != 0 {
+            previous += 1;
+        }
+        if y != 0 {
+            current += 1;
+        }
+        if x == 0 && y != 0 {
+            gained += 1;
+        }
+        if x != 0 && y == 0 {
+            lost += 1;
+        }
+        if x != 0 && y != 0 {
+            if x > y {
+                earlier += 1;
+            }
+            if x < y {
+                later += 1;
+            }
+        }
+        let u = if x == 0 { cap } else { x };
+        let v = if y == 0 { cap } else { y };
+        if cost_a > u64::MAX - u || cost_b > u64::MAX - v {
+            return None;
+        }
+        cost_a += u;
+        cost_b += v;
+        let left = closed(&rows[a], step)?;
+        let right = closed(&rows[b], step)?;
+        if closed_a > u128::MAX - u64::MAX as u128 {
+            return None;
+        }
+        closed_a += left as u128;
+        if closed_b > u128::MAX - u64::MAX as u128 {
+            return None;
+        }
+        closed_b += right as u128;
+    }
+    let l = percent(closed_a, n)?;
+    let r = percent(closed_b, n)?;
+    Some(Totals {
+        cases: n,
+        previous: previous,
+        current: current,
+        gained: gained,
+        lost: lost,
+        earlier: earlier,
+        later: later,
+        cost_a: cost_a,
+        cost_b: cost_b,
+        closed_a: l,
+        closed_b: r,
+    })
+}
+
+fn quoted(n: u64)
+    uses io
+{
+    print_str("'");
+    if n != 0 {
+        print_uint(n);
+    }
+    print_str("'");
+}
+
+fn changes(rows: &[Trial], pairs: &[Pair], kind: usize, target: usize, fixed: bool) -> bool
+    uses io
+{
+    print_str("[");
+    let mut first = true;
+    for i in 0usize..pairs.len() {
+        let a = pairs[i].previous;
+        let b = pairs[i].current;
+        if a >= rows.len() || b >= rows.len() {
+            return false;
+        }
+        let x = hit(&rows[a], target, fixed);
+        let y = hit(&rows[b], target, fixed);
+        if kind <= 1 && x == y {
+            continue;
+        }
+        if kind == 2 && y != 0 {
+            continue;
+        }
+        if kind == 3 && (y != 0 || x == 0) {
+            continue;
+        }
+        if kind == 4 && (x == 0 || y <= x) {
+            continue;
+        }
+        if !first {
+            print_str(", ");
+        }
+        first = false;
+        if kind <= 1 {
+            print_str("(");
+        }
+        if kind == 1 {
+            print_uint(rows[a].dimension);
+            print_str(", ");
+            print_uint(rows[a].instance);
+        } else {
+            tuple(&rows[a]);
+        }
+        if kind <= 1 {
+            print_str(", ");
+            quoted(x);
+            print_str(", ");
+            quoted(y);
+            print_str(")");
+        }
+    }
+    print_str("]");
+    true
+}
+
+fn cost_line(t: &Totals, regular: bool) -> bool
+    uses io
+{
+    count(t.previous);
+    count(t.current);
+    count(t.gained);
+    count(t.lost);
+    if regular {
+        count(t.earlier);
+    }
+    count(t.later);
+    let a = calls(t.cost_a, t.cases);
+    let b = calls(t.cost_b, t.cases);
+    if !regular {
+        let p = decimal(t.closed_a, 2);
+        let q = decimal(t.closed_b, 2);
+        if !p || !q {
+            return false;
+        }
+    }
+    println();
+    a && b
+}
+
+fn validation(rows: &[Trial], pairs: &[Pair], mode: u64, scaled: bool) -> Option<usize>
+    uses io
+{
+    let n = checkpoints(&rows, &pairs)?;
+    print_str("Changed 50% hits ");
+    let changed = changes(&rows, &pairs, 0, 0, false);
+    if !changed {
+        return None;
+    }
+    println();
+    print_str(
+        "group cap previous current gained lost later previous_calls current_calls previous_%closed current_%closed",
+    );
+    println();
+    for group in 0usize..9 {
+        if group == 1 || group == 4 || group == 5 || (group > 5 && mode != 8) {
+            continue;
+        }
+        for plan in 0usize..2 {
+            let fixed = plan == 0;
+            if !fixed && !scaled {
+                continue;
+            }
+            let t = totals(&rows, &pairs, group, 0, fixed)?;
+            group_label(group);
+            if fixed {
+                print_str(" fixed");
+            } else {
+                print_str(" scaled");
+            }
+            let ok = cost_line(&t, false);
+            if !ok {
+                return None;
+            }
+            if group == 0 && (mode == 9 || mode == 14) {
+                print_str("Remaining misses ");
+                let shown = changes(&rows, &pairs, 2, 0, fixed);
+                if !shown {
+                    return None;
+                }
+                println();
+            }
+        }
+    }
+    print_str("Paired times at the run budget, same columns as above");
+    println();
+    Some(n)
+}
+
+fn weierstrass(rows: &[Trial], pairs: &[Pair]) -> Option<usize>
+    uses io, alloc
+{
+    print_str("version hits mean_charged_calls mean_%closed");
+    println();
+    let t = totals(&rows, &pairs, 0, 0, false)?;
+    print_str("previous");
+    count(t.previous);
+    let a = calls(t.cost_a, t.cases);
+    let b = decimal(t.closed_a, 2);
+    println();
+    print_str("current");
+    count(t.current);
+    let c = calls(t.cost_b, t.cases);
+    let d = decimal(t.closed_b, 2);
+    println();
+    print_str("changed (D, instance, previous, current) ");
+    let shown = changes(&rows, &pairs, 1, 0, false);
+    println();
+    if !a || !b || !c || !d || !shown {
+        return None;
+    }
+    let n = time_report(&rows, &pairs, 7)?;
+    if n == 0 {
+        return None;
+    }
+    checkpoints(&rows, &pairs)
+}
+
+fn replay(rows: &[Trial], pairs: &[Pair]) -> Option<usize>
+    uses io
+{
+    for i in 0usize..pairs.len() {
+        let a = pairs[i].previous;
+        if a >= rows.len() {
+            return None;
+        }
+        let left = pairs[i].before;
+        let right = pairs[i].after;
+        if hit(&rows[a], 0, false) != 0 {
+            continue;
+        }
+        print_uint(rows[a].dimension);
+        count(rows[a].function);
+        count(rows[a].instance);
+        let x = decimal(ratio(left[1] as u128, 2000), 4);
+        let y = decimal(ratio(right[1] as u128, 2000), 4);
+        println();
+        if !x || !y {
+            return None;
+        }
+    }
+    Some(pairs.len())
+}
+
+// Each historical run has a complete six-solver matrix. Only the sorted
+// Makoto indices are used for the version-to-version comparisons.
+fn archive(
+    bytes: &[u8],
+    baseline: &[u8],
+    rows: &mut Vec<Trial>,
+    index: &mut Vec<usize>,
+    scaled: bool,
+) -> Option<usize>
+    uses alloc
+{
+    let mut order: Vec<usize> = vec_new();
+    let start = load(&bytes, false, &mut rows, &mut order)?;
+    if start >= rows.len()
+        || order.len() != 720
+        || !trial::check_set(&bytes, &rows[start..rows.len()], scaled, true) {
+        return None;
+    }
+    for i in 0usize..order.len() {
+        if i >= order.len() {
+            return None;
+        }
+        let k = order[i];
+        if k >= rows.len() {
+            return None;
+        }
+        if start != 0 {
+            if i >= index.len() {
+                return None;
+            }
+            let j = index[i];
+            if j >= rows.len()
+                || !same_key(&rows[j], &rows[k])
+                || rows[j].budget != rows[k].budget
+                || !trial::same(&baseline, &rows[j], &bytes, &rows[k], 0) {
+                return None;
+            }
+        }
+        let room = vec_try_reserve(&mut index, 1);
+        if !room {
+            return None;
+        }
+        vec_push(&mut index, k);
+    }
+    Some(index.len())
+}
+
+fn loss_label(k: usize)
+    uses io
+{
+    if k == 0 {
+        print_str("Original block losses solved");
+    } else if k == 1 {
+        print_str("Walsh losses recovered");
+    } else if k == 2 {
+        print_str("First projection gains retained");
+    } else if k == 3 {
+        print_str("Center exchange gains retained");
+    } else {
+        print_str("Recovery gains retained");
+    }
+}
+
+fn padded(value: u64, width: usize) -> bool
+    uses io
+{
+    stats::write(from_u64(value), 0, 2, width)
+}
+
+fn adaptive(a: &Trial, b: &Trial, c: &Trial) -> Option<usize>
+    uses io
+{
+    let w = closed(&b, 5)?;
+    let current = closed(&c, 5)?;
+    let prev_pct = percent(w as u128, 1)?;
+    let curr_pct = percent(current as u128, 1)?;
+    let d = padded(a.dimension, 3);
+    space();
+    let f = padded(a.function, 2);
+    space();
+    let i = padded(a.instance, 2);
+    space();
+    let u = padded(a.hits[0], 13);
+    space();
+    let v = stats::write(prev_pct, 2, 2, 17);
+    space();
+    let x = stats::write(curr_pct, 2, 2, 16);
+    space();
+    if c.hits[0] == 0 {
+        print_str("           -");
+    } else {
+        let y = padded(c.hits[0], 12);
+        if !y {
+            return None;
+        }
+    }
+    println();
+    if !d || !f || !i || !u || !v || !x {
+        return None;
+    }
+    Some(1usize)
+}
+
+fn losses(rows: &[Trial], index: &[usize]) -> Option<usize>
+    uses io
+{
+    if index.len() != 7200 {
+        return None;
+    }
+    let lhs = [0usize, 2, 5, 7, 6];
+    let rhs = [1usize, 3, 4, 6, 5];
+    for k in 0usize..5 {
+        let left = lhs[k];
+        let right = rhs[k];
+        if left > 8 || right > 8 {
+            return None;
+        }
+        let mut all = 0u64;
+        let mut kept = 0u64;
+        for i in 0usize..720
+            invariant all <= i as u64 && kept <= i as u64
+        {
+            let a = index[720 * left + i];
+            let b = index[720 * right + i];
+            let c = index[6480 + i];
+            if a >= rows.len() || b >= rows.len() || c >= rows.len() {
+                return None;
+            }
+            if hit(&rows[a], 0, false) != 0 && hit(&rows[b], 0, false) == 0 {
+                all += 1;
+                if hit(&rows[c], 0, false) != 0 {
+                    kept += 1;
+                }
+            }
+        }
+        loss_label(k);
+        count(kept);
+        print_str(" of");
+        count(all);
+        println();
+    }
+    print_str(" d   f  i  adaptive_n50     walsh_%closed  current_%closed  current_n50");
+    println();
+    for i in 0usize..720 {
+        let a = index[1440 + i];
+        let b = index[2160 + i];
+        let c = index[6480 + i];
+        if a >= rows.len() || b >= rows.len() || c >= rows.len() {
+            return None;
+        }
+        if hit(&rows[a], 0, false) != 0 && hit(&rows[b], 0, false) == 0 {
+            let n = adaptive(&rows[a], &rows[b], &rows[c])?;
+            if n != 1 {
+                return None;
+            }
+        }
+    }
+    Some(720usize)
+}
+
+fn focus(rows: &[Trial], pairs: &[Pair], d: u64, f: u64) -> Option<usize>
+    uses io, alloc
+{
+    let mut calls: Vec<u64> = vec_new();
+    let mut left = 0u128;
+    let mut right = 0u128;
+    let mut n = 0u64;
+    for i in 0usize..pairs.len() {
+        let a = pairs[i].previous;
+        let b = pairs[i].current;
+        if a >= rows.len() || b >= rows.len() {
+            return None;
+        }
+        if rows[a].dimension != d || rows[a].function != f {
+            continue;
+        }
+        let call = hit(&rows[b], 0, false);
+        if call != 0 {
+            let ok = push(&mut calls, call);
+            if !ok {
+                return None;
+            }
+        }
+        let x = closed(&rows[a], 5)?;
+        let y = closed(&rows[b], 5)?;
+        if left > u128::MAX - u64::MAX as u128 {
+            return None;
+        }
+        left += x as u128;
+        if right > u128::MAX - u64::MAX as u128 {
+            return None;
+        }
+        right += y as u128;
+        if n >= 5 {
+            return None;
+        }
+        n += 1;
+    }
+    let x = percent(left, n)?;
+    let y = percent(right, n)?;
+    print_uint(d);
+    count(f);
+    count(calls.len() as u64);
+    let a = decimal(x, 2);
+    let b = decimal(y, 2);
+    if !a || !b {
+        return None;
+    }
+    print_str(" [");
+    for i in 0usize..calls.len() {
+        if i != 0 {
+            print_str(", ");
+        }
+        print_uint(stats::select(&calls, i));
+    }
+    print_str("]");
+    println();
+    Some(n as usize)
+}
+
+fn compare(rows: &[Trial], pairs: &[Pair]) -> Option<usize>
+    uses io, alloc
+{
+    print_str(
+        "group cases target previous current gained lost earlier later previous_mean_calls current_mean_calls",
+    );
+    println();
+    for group in 0usize..9 {
+        for target in 0usize..3 {
+            let t = totals(&rows, &pairs, group, target, false)?;
+            group_label(group);
+            count(t.cases);
+            count(TARGETS[target]);
+            let ok = cost_line(&t, true);
+            if !ok {
+                return None;
+            }
+            if group == 0 && (t.lost != 0 || t.later != 0) {
+                print_str("New misses ");
+                let missed = changes(&rows, &pairs, 3, target, false);
+                print_str(" later hits ");
+                let later = changes(&rows, &pairs, 4, target, false);
+                println();
+                if !missed || !later {
+                    return None;
+                }
+            }
+        }
+    }
+    print_str("d f hits previous_mean_%closed current_mean_%closed hit_calls");
+    println();
+    for k in 0usize..2 {
+        for j in 0usize..3 {
+            let n = focus(&rows, &pairs, if k == 0 { 320u64 } else { 640u64 }, FOCUS[j])?;
+            if n != 5 {
+                return None;
+            }
+        }
+    }
+    checkpoints(&rows, &pairs)
+}
+
+fn versions() -> Option<usize>
+    uses env, fs, alloc, io
+{
+    let plan = argument(2, 1)?;
+    let mut rows: Vec<Trial> = vec_new();
+    let mut index: Vec<usize> = vec_new();
+    let baseline = data(3)?;
+    let first = archive(&baseline, &baseline, &mut rows, &mut index, plan == 1)?;
+    if first != 720 {
+        return None;
+    }
+    for i in 4usize..13 {
+        let bytes = data(i)?;
+        let n = archive(&bytes, &baseline, &mut rows, &mut index, plan == 1)?;
+        if n != 720 * (i - 2) {
+            return None;
+        }
+    }
+    let size = losses(&rows, &index)?;
+    if size != 720 || index.len() != 7200 {
+        return None;
+    }
+    let mut pairs: Vec<Pair> = vec_new();
+    for j in 0usize..720 {
+        let room = vec_try_reserve(&mut pairs, 1);
+        if !room {
+            return None;
+        }
+        if index.len() != 7200 {
+            return None;
+        }
+        vec_push(
+            &mut pairs,
+            Pair {
+                previous: index[5760 + j],
+                current: index[6480 + j],
+                before: [0; 5],
+                after: [0; 5],
+            },
+        );
+    }
+    compare(&rows, &pairs)
+}
+
+// The five validated sets have disjoint instance ranges. Count each
+// Weierstrass case exactly once and exclude the two other validation families.
+fn combined(rows: &[Trial], pairs: &[Pair], expected: u64) -> Option<usize>
+    uses io
+{
+    let mut measured = 0u64;
+    let mut better = 0u64;
+    let mut worse = 0u64;
+    for i in 0usize..pairs.len() {
+        let a = pairs[i].previous;
+        if a >= rows.len() {
+            return None;
+        }
+        if rows[a].function != 16 {
+            continue;
+        }
+        let x = rows[a].calls;
+        let y = rows[a].better;
+        let z = rows[a].worse;
+        if x > u64::MAX - measured || y > u64::MAX - better || z > u64::MAX - worse {
+            return None;
+        }
+        measured += x;
+        better += y;
+        worse += z;
+    }
+    print_str("prefixes measured better worse");
+    count(measured);
+    count(better);
+    count(worse);
+    println();
+    print_str("version plan cases hits mean_charged_calls");
+    println();
+    for side in 0usize..2 {
+        for plan in 0usize..2 {
+            let t = totals(&rows, &pairs, 6, 0, plan == 0)?;
+            if t.cases != expected {
+                return None;
+            }
+            if side == 0 {
+                print_str("previous");
+            } else {
+                print_str("current");
+            }
+            if plan == 0 {
+                print_str(" fixed");
+            } else {
+                print_str(" scaled");
+            }
+            count(t.cases);
+            count(if side == 0 { t.previous } else { t.current });
+            let ok = calls(if side == 0 { t.cost_a } else { t.cost_b }, t.cases);
+            if !ok {
+                return None;
+            }
+            println();
+        }
+    }
+    checkpoints(&rows, &pairs)
+}
+
+fn development() -> Option<usize>
+    uses io, env, fs, alloc
+{
+    let mut rows: Vec<Trial> = vec_new();
+    let mut pairs: Vec<Pair> = vec_new();
+    let dims = [320u64, 640];
+    let f = [16u64];
+    let focus = FOCUS;
+    let bounds = [1usize, 66, 86, 136, 1001];
+    let limits = [66usize, 86, 136, 486, 1051];
+    for j in 0usize..5 {
+        let bytes = data(2 + j)?;
+        let mut ids: Vec<u64> = vec_new();
+        for i in bounds[j]..limits[j] {
+            let ok = push(&mut ids, i as u64);
+            if !ok {
+                return None;
+            }
+        }
+        let n = if j == 1 {
+            validate(&bytes, &mut rows, &mut pairs, 2, 0, &dims, &focus, &ids)?
+        } else {
+            validate(&bytes, &mut rows, &mut pairs, 2, 0, &dims, &f, &ids)?
+        };
+        if n == 0 {
+            return None;
+        }
+        if j == 3 {
+            print_str("Weierstrass development sets combined, instances 1-485");
+            println();
+            let count = combined(&rows, &pairs, 970)?;
+            if count != 1050 {
+                return None;
+            }
+        }
+    }
+    print_str("Development and fresh cases combined, instances 1-485 and 1001-1050");
+    println();
+    combined(&rows, &pairs, 1070)
+}
+
+// Internal argument order is shared with compare.sh and compare/all.sh.
+// Modes 1-3 pool workloads, timings and intervals. Modes 4-6 expose
+// paired times, validation and checkpoints for any cohort. Modes 7-14
+// apply each study's report layout. The final two compare historical
+// versions and aggregate the five development archives respectively.
+fn run(mode: u64) -> Option<usize>
+    uses io, alloc, env, fs
+{
+    if mode == 15 {
+        return versions();
+    }
+    if mode == 16 {
+        return development();
+    }
+    let bytes = data(2)?;
+    let n = argument(3, 100000)?;
+    let cap = argument(4, u64::MAX)?;
+    let dims = select_arg(5)?;
+    let functions = select_arg(6)?;
+    let ids = select_arg(7)?;
+    let mut rows: Vec<Trial> = vec_new();
+    let mut pairs: Vec<Pair> = vec_new();
+    let len = validate(&bytes, &mut rows, &mut pairs, n, cap, &dims, &functions, &ids)?;
+    if len == 0 {
+        return None;
+    }
+    let mut arg = [0u8; 4096];
+    let k = os_arg(8, &mut arg);
+    if k != -2 {
+        let a = data(8)?;
+        let b = data(9)?;
+        let complete = dims.len() == 0 && functions.len() == 0 && ids.len() == 0;
+        let x = reference(&bytes, &a, &rows, &pairs, 0, complete)?;
+        let y = reference(&bytes, &b, &rows, &pairs, 1, complete)?;
+        if x == 0 || y == 0 {
+            return None;
+        }
+    }
+    if mode == 5 {
+        return Some(len);
+    }
+    if mode == 6 {
+        return checkpoints(&rows, &pairs);
+    }
+    if mode == 7 {
+        return weierstrass(&rows, &pairs);
+    }
+    if mode == 11 {
+        return replay(&rows, &pairs);
+    }
+    if mode == 12 {
+        if member(&functions, 16) {
+            let measured = checkpoints(&rows, &pairs)?;
+            if measured == 0 {
+                return None;
+            }
+        }
+    }
+    if mode == 8 || mode == 9 || mode == 10 || mode == 14 {
+        let measured = validation(&rows, &pairs, mode, cap == 0)?;
+        if measured == 0 {
+            return None;
+        }
+    }
+    if mode < 4 || mode > 14 {
+        return None;
+    }
+    time_report(&rows, &pairs, mode)
+}
+fn main() -> u8
+    uses env, fs, io, alloc
+{
+    let mode = match argument(1, 100) {
+        Some(x) => x,
+        None => {
+            return 2;
+        },
+    };
+    if mode <= 3 {
+        let ok = pool::run(mode);
+        if ok {
+            return 0;
+        }
+    } else {
+        let status = run(mode);
+        match status {
+            Some(_) => {
+                return 0;
+            },
+            None => {},
+        }
+    }
+    eprint_bytes(
+        b"invalid comparison options, malformed or incomplete archive, or mismatched cost replay\n",
+    );
+    1
+}

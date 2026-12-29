@@ -1,0 +1,60 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_fields::contains_word;
+
+fn revision(definitions: &[u8]) -> u8 {
+    if equal(&definitions,b"sha256:56abb59af97608c1c67571acd145f3a6401ba8110ef0b71cacf575899ddd36fa") { return 1; }
+    if equal(&definitions,b"sha256:4b5c9668ae2de629cf55f1dcdfea6b1d0fd91aa5b4cf8410d803f27ce0216ebd") { return 2; }
+    0
+}
+
+fn exact(family: &[u8], site: &[u8]) -> bool {
+    if equal(&family,b"frame::in_place_and_prepared_frames_agree") { return contains_word(b"14 16 18",&site); }
+    if equal(&family,b"frame::rejects_malformed_frames") { return contains_word(b"30 37 49 61 63 68 70 75 77 82 84",&site); }
+    if equal(&family,b"sha2::compress") {
+        return contains_word(b"63 65 67 69 71 73 75 77 134 135 139 140 144 145 149 150 154 155 159 160",&site);
+    }
+    if equal(&family,b"sha512::compress") {
+        return contains_word(b"51 53 55 57 59 61 63 65 122 123 127 128 132 133 137 138 142 143 147 148",&site);
+    }
+    equal(&family,b"simdutf8::utf8_cross_word_and_bounded_tail") && contains_word(b"1 3 5 7 9 11 13 15 17 19",&site)
+}
+
+fn specification(version: u8, family: &[u8], site: &[u8], minimum: bool) -> bool {
+    if !minimum {
+        return (equal(&family,b"sha2::compressed") || equal(&family,b"sha512::compressed"))
+            && contains_word(b"3 5 7 9 11 13 15 17",&site);
+    }
+    if equal(&family,b"frame::magic") { return contains_word(b"2 3 4 5",&site); }
+    if !equal(&family,b"frame::inspect_header") && !(version == 1 && equal(&family,b"frame::metadata"))
+        && !(version == 2 && equal(&family,b"frame::bounded_metadata")) { return false; }
+    contains_word(b"1 2 3 4 5 6",&site)
+}
+
+pub fn includes(definitions: &[u8], name: &[u8], minimum: bool) -> bool {
+    if definitions.len() == 0 { return true; }
+    let version = revision(&definitions);
+    if version == 0 { return true; }
+    let mark = find(&name,b"#",0);
+    if mark >= name.len() { return false; }
+    tagged(version,&name[0..mark],&name[mark..name.len()],minimum)
+}
+
+fn tagged(version: u8, family: &[u8], label: &[u8], minimum: bool) -> bool {
+    let prefix = b"#d.spec_wf.";
+    if label.len() > prefix.len() && starts_with(&label,&prefix) {
+        return specification(version,&family,&label[prefix.len()..label.len()],minimum);
+    }
+    let suffix = b".bounds.1";
+    if minimum || label.len() <= 2 + suffix.len() || !starts_with(&label,b"#s") || !ends_with(&label,&suffix) {
+        return false;
+    }
+    exact(&family,&label[2..label.len()-suffix.len()])
+}
+
+pub fn complete(definitions: &[u8], exact: usize, minimum: usize) -> bool {
+    if exact == 0 && minimum == 0 { return false; }
+    revision(&definitions) == 0 || (exact == 80 && minimum == 16)
+}

@@ -1,0 +1,119 @@
+use std::byte_pattern::all;
+use std::byte_pattern::search;
+use std::byte_fields::line;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::bytes::occurrences;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_members::add;
+use std::json_members::object;
+use std::template::render_one;
+use std::template::render_two;
+use matching::first;
+use matching::ordered;
+use matching::values;
+
+fn source(sail: &[u8], high: &[u8], low: &[u8]) -> Option<()> uses alloc {
+    let limits = all(&sail,b"if i @l@")?;
+    if limits.len() != 2 { return None; }
+    for k in 0usize..2 {
+        if k >= limits.len() || limits[k].captures.len() != 1 { return None; }
+        let rule = copy(&limits[k].captures[0])?;
+        let end = find(&rule,b" then",0);
+        if end >= rule.len() || end <= 2 || rule[1] != 32 || (rule[0] != 60 && rule[0] != 62) { return None; }
+        let term = expression::parse(&rule[2..end])?;
+        if (k == 0 && !equal(&term,&high)) || (k == 1 && !equal(&term,&low)) { return None; }
+    }
+    let mut count = 0usize;
+    let mut p = 0usize;
+    while p < sail.len()
+        decreases sail.len()-p
+    {
+        let row = line(&sail,p)?;
+        if row.next <= p || row.next > sail.len() { return None; }
+        p = row.next;
+        let text = std::unicode::trim(&sail[row.start..row.end])?;
+        if !starts_with(&text,b"result = ") { continue; }
+        if text.len() <= 10 || !ends_with(&text,b";") || count >= 3 { return None; }
+        let term = expression::parse(&text[9..text.len()-1])?;
+        if (count == 0 && !equal(&term,&high)) || (count == 1 && !equal(&term,&low)) ||
+           (count == 2 && !equal(&term,b"\"i\"")) { return None; }
+        count += 1;
+    }
+    let flags = values(&sail,b"saturated = @w@",true)?;
+    if count != 3 || !equal(&flags,b"[\"true\",\"true\",\"false\"]") ||
+        find(&sail,b"return((result[N - 1 .. 0], saturated))",0) >= sail.len() { return None; }
+    Some(())
+}
+
+pub fn check(sail: &[u8], body: &[u8], unsigned: bool) -> Option<Vec<u8>> {
+    let high = if unsigned { copy(b"[\"sub\",[\"pow2\",\"N\"],1]")? }
+               else { copy(b"[\"sub\",[\"pow2\",[\"sub\",\"N\",1]],1]")? };
+    let low = if unsigned { copy(b"0")? } else { copy(b"[\"neg\",[\"pow2\",[\"sub\",\"N\",1]]]")? };
+    let lower = if unsigned { copy(b"0")? } else { copy(b"[\"neg\",[\"pow\",2,[\"sub\",\"N\",1]]]")? };
+    source(&sail,&high,&lower)?;
+    let hits = all(&body,b"@w@ = @w@(zi, @w@);")?;
+    let mut conditions: Vec<Vec<u8>> = vec_new();
+    let mut operands: Vec<Vec<u8>> = vec_new();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..hits.len() {
+        if i >= hits.len() || hits[i].captures.len() != 3 { return None; }
+        let op = copy(&hits[i].captures[1])?;
+        if !equal(&op,b"gt") && !equal(&op,b"lt") { continue; }
+        if conditions.len() > 1 || (conditions.len() == 0) != equal(&op,b"gt") { return None; }
+        let name = copy(&hits[i].captures[0])?;
+        let limit = copy(&hits[i].captures[2])?;
+        let row = matching::strings(&hits[i].captures)?;
+        if conditions.len() > 0 { put(&mut out,b","); }
+        put(&mut out,&row);
+        let a = vec_try_reserve(&mut conditions,1);
+        let b = vec_try_reserve(&mut operands,1);
+        if !a || !b { return None; }
+        vec_push(&mut conditions,name);
+        vec_push(&mut operands,limit);
+    }
+    put(&mut out,b"]");
+    let comparisons = finish(out)?;
+    if conditions.len() != 2 || operands.len() != 2 { return None; }
+    let target = first(&body,b"COPY(sail_int)(&@w@, zi)")?;
+    let rows = assignments::read(&body)?;
+    let upper = assignments::writes(&rows,&operands[0],false)?;
+    let results = assignments::writes(&rows,&target,false)?;
+    let expected = render_one(b"[@0@]",&high)?;
+    if !equal(&upper,&expected) { return None; }
+    if unsigned {
+        let a = render_one(b"(&@0@, INT64_C(0));",&operands[1])?;
+        let b = render_one(b"(&@0@, INT64_C(0));",&target)?;
+        let wanted = render_one(b"[@0@,\"i\"]",&high)?;
+        if find(&body,&a,0) >= body.len() || occurrences(&body,&b) != 2 || !equal(&wanted,&results) { return None; }
+    } else {
+        let bottom = assignments::writes(&rows,&operands[1],false)?;
+        let expected_min = render_one(b"[@0@]",&low)?;
+        let wanted = render_two(b"[@0@,@1@,\"i\"]",&high,&low)?;
+        if !equal(&bottom,&expected_min) || !equal(&wanted,&results) { return None; }
+    }
+    let cp = render_one(b"COPY(sail_int)(&@@w@@, @0@);",&target)?;
+    let alias = first(&body,&cp)?;
+    let subrange = render_one(b"zinteger_subrange(&@@w@@, @0@, @@w@@, @@w@@);",&alias)?;
+    let slice = search(&body,&subrange,0)?;
+    if slice.captures.len() != 3 { return None; }
+    let last = assignments::writes(&rows,&slice.captures[1],false)?;
+    let start = render_one(b"(&@0@, INT64_C(0));",&slice.captures[2])?;
+    if !equal(&last,b"[[\"sub\",\"N\",1]]") || find(&body,&start,0) >= body.len() { return None; }
+    let steps = render_two(b"if (@0@)\nzsaturated = true;\nif (@1@)\nzsaturated = true;\nzsaturated = false;\nzinteger_subrange(\n.ztup1 = zsaturated;",&conditions[0],&conditions[1])?;
+    if !ordered(&body,&steps) { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"low",&low,false)?;
+    add(&mut fields,b"high",&high,false)?;
+    add(&mut fields,b"comparison",&comparisons,false)?;
+    add(&mut fields,b"result",&target,true)?;
+    let data = object(&fields)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

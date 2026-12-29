@@ -1,0 +1,114 @@
+// Compare the relocation-free blst check_mod_256 routine and the order
+// supplied at a direct call or tail branch. Kamotsu checks the full PE.
+use std::bit_fields::relative;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::hex::decode;
+use std::little_endian::load16;
+use std::little_endian::load32;
+use std::source_text::unique;
+
+pub fn order() -> [u8;32] {
+    b"\x01\x00\x00\x00\xff\xff\xff\xff\xfe\x5b\xfe\xff\x02\xa4\xbd\x53\x05\xd8\xa1\x09\x08\xd8\x39\x33\x48\x7d\x9d\x29\x53\xa7\xed\x73"
+}
+
+fn routine(arm: bool) -> Option<Vec<u8>> uses alloc {
+    if arm {
+        return decode(b"082440a90a2c41a9241440a9261c41a91f0104eb3f0105fa080109aa5f0106fa08010aaa7f0107fa08010baae1031fda1f0100f1200080d200109f9a0000018ac0035fd6");
+    }
+    decode(b"f30f1efa48897c240848897424104c8bdc488bf9488bf2488b074c8b4f084c8b57104c8b5f184c8bc0490bc1490bc2490bc34c2b064c1b4e084c1b56104c1b5e18481bf648c7c2010000004883f800480f45c24823c6488b7c2408488b742410f3c3")
+}
+
+// AArch64 ADRP, ADD, B/BL or x64 LEA RDX, CALL/JMP.
+fn reference(arm: bool, code: &[u8], p: usize, pc: u64, target: u64) -> Option<u64>
+    requires p + 12 <= code.len() && pc <= 8589934592
+{
+    if !arm {
+        if code[p] != 0x48 || code[p+1] != 0x8d || code[p+2] != 0x15 ||
+            (code[p+7] != 0xe8 && code[p+7] != 0xe9) { return None; }
+        if relative(pc+12,load32(&code,p+8) as u64,32,0)? != target { return None; }
+        return relative(pc+7,load32(&code,p+3) as u64,32,0);
+    }
+    let branch = load32(&code,p+8);
+    if branch & 0x7c000000 != 0x14000000 ||
+        relative(pc+8,(branch & 0x03ffffff) as u64,26,2)? != target { return None; }
+    let page = load32(&code,p);
+    let add = load32(&code,p+4);
+    let reg = page & 31;
+    if page & 0x9f000000 != 0x90000000 || add & 0xffc0001f != 0x91000001 ||
+        reg == 31 || reg != (add >> 5) & 31 { return None; }
+    let delta = (((page >> 5) & 0x7ffff) <<% 2) | ((page >> 29) & 3);
+    let base = relative(pc - pc % 4096,delta as u64,21,12)?;
+    if base > 17179869184 { return None; }
+    Some(base + (((add >> 10) & 4095) as u64))
+}
+
+struct Section {
+    start: usize,
+    stop: usize,
+    rva: u64,
+}
+
+fn section(image: &[u8], at: usize, label: &[u8], flags: u32) -> Option<Section>
+    requires at <= 0xffffffff
+{
+    let mut found = Section { start:0, stop:0, rva:0 };
+    for i in 0usize..(load16(&image,at+6) as usize) {
+        let head = at + 24 + (load16(&image,at+20) as usize) + i*40;
+        if head > image.len() || image.len() - head < 40 { return None; }
+        if !equal(&image[head..head+8],&label) { continue; }
+        let size = load32(&image,head+8);
+        let start = load32(&image,head+20) as usize;
+        if size == 0 || size > load32(&image,head+16) || start > image.len() ||
+            size as usize > image.len()-start || found.stop != 0 ||
+            load32(&image,head+36) != flags { return None; }
+        found = Section { start:start, stop:start+(size as usize), rva:load32(&image,head+12) as u64 };
+    }
+    if found.stop == 0 { return None; }
+    Some(found)
+}
+
+pub fn release(arm: bool, image: &[u8]) -> Option<Vec<u8>> {
+    if image.len() < 64 { return None; }
+    let at = load32(&image,60) as usize;
+    let machine = if arm { 0xaa64u16 } else { 0x8664u16 };
+    if at > image.len()-24 || load32(&image,at) != 0x4550 || load16(&image,at+4) != machine { return None; }
+    let text = section(&image,at,b".text\0\0\0",0x60000020)?;
+    let data = section(&image,at,b".rdata\0\0",0x40000040)?;
+    if text.stop > image.len() || text.start > text.stop || data.stop > image.len() ||
+        data.start > data.stop || text.rva > 0xffffffff || data.rva > 0xffffffff { return None; }
+    predicate(arm,&image[text.start..text.stop],text.rva,&image[data.start..data.stop],data.rva)
+}
+
+fn predicate(arm: bool, code: &[u8], base: u64, constants: &[u8], data_base: u64) -> Option<Vec<u8>>
+    uses alloc
+    requires base <= 0xffffffff && data_base <= 0xffffffff
+{
+    let body = routine(arm)?;
+    if code.len() < 12 || code.len() > 0xffffffff || !unique(&code,&body) { return None; }
+    let target = base + (find(&code,&body,0) as u64);
+    let expected = order();
+    for p in 0usize..code.len()-11 {
+        if arm && p%4 != 0 { continue; }
+        let address = match reference(arm,&code,p,base+(p as u64),target) {
+            Some(rva) => rva,
+            None => { continue; },
+        };
+        if address < data_base || address-data_base > constants.len() as u64 { continue; }
+        let offset = (address-data_base) as usize;
+        if offset > constants.len() || constants.len()-offset < 32 ||
+            !equal(&constants[offset..offset+32],&expected) { continue; }
+        let mut out = writer();
+        put(&mut out,b"[");
+        number(&mut out,target);
+        put(&mut out,b",");
+        number(&mut out,address);
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    None
+}

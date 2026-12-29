@@ -1,7 +1,7 @@
 /- Argon2id. Model the uint32_t host guard, OpenSSL's segment sizing,
    and PERMUTATION_P on sixteen uint64_t words. The specification follows
    RFC 9106 sections 3.1, 3.2 and 3.6. No provider calls are assumed to
-   succeed. The C correspondence is checked separately by argon2.py. -/
+   succeed. The C correspondence is checked by provider_cases/src/source.mkt. -/
 import Std
 
 namespace Windows.Argon2

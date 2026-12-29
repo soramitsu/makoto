@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Qualify the pinned ARM branch helpers and check the branch-type mismatch."""
+"""Qualify the pinned ARM branch helpers and check the branch-type mismatch.
+Use --portable to check parser observations and optional MAKOTO_TEST_CORRESPONDENCE.
+"""
 import argparse
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import branch_project as project, branch_probe, decode_bodies as bodies, memory_calls
+    from . import branch_project as project, decode_bodies as bodies, memory_calls
 else:
     import branch_project as project
-    import branch_probe
     import decode_bodies as bodies
     import memory_calls
 
@@ -30,22 +32,39 @@ def inputs(folder):
     return base, full, json.loads(raw)["requests"]
 
 
+def native(mode, *values):
+    return bodies.trajectory.run_checker("reconciliation/branch_tables", [mode], map(canonical, values))
+
+
+def trials(mode, *values):
+    data = (v if isinstance(v, bytes) else canonical(v) for v in values)
+    return bodies.trajectory.run_checker("reconciliation/branch_trials", [mode], data)
+
+
+def aligned(model):
+    return trials("aligned", model.encode()).decode()
+
+
+def probe(requests, piece, snapshot, runtime, gmp, work):
+    if __package__:
+        from . import regenerated_run
+    else:
+        import regenerated_run
+    raw = trials("requests", requests, piece.encode())
+    work.mkdir()
+    regenerated_run.sail.prepare(snapshot, runtime, work)
+    original = (work/"armv9.c").read_bytes()
+    results = {}
+    for key in ("snapshot", "aligned"):
+        model = original if key == "snapshot" else trials("aligned", original)
+        report = regenerated_run.run_probe(work, model, raw, key == "aligned",
+                                           regenerated_run.sail.LIB, gmp)
+        results[key] = dict(report["observed"], sha256=report["model"])
+    return results
+
+
 def render(models):
-    lines = ["import BranchHelper", "namespace NiuePay.BranchHelper",
-             "set_option maxRecDepth 65536", "set_option maxHeartbeats 100000000"]
-    for key in MODELS:
-        m = models[key]
-        fmt = lambda x: str(x).lower()
-        rows = [f"⟨{t},{n},{fmt(b)}⟩" for t, n, b in m["table"]]
-        lines += [f"def {key} : Model := ⟨[", "  "+",\n  ".join(rows),
-                  f"],{fmt(m['hint'])},{fmt(m['reset'])}⟩",
-                  f"theorem {key}Valid : Valid {key} := by decide +kernel",
-                  f"#print axioms {key}Valid"]
-    for name, statement in (("archived", "prior = original"),
-                            ("adjusted", "recent = candidate"),
-                            ("mismatch", "original ≠ recent")):
-        lines += [f"theorem {name} : {statement} := by decide +kernel", f"#print axioms {name}"]
-    return "\n".join(lines+["end NiuePay.BranchHelper", ""])
+    return native("models", models).decode()
 
 
 def observe(old, new, snapshot):
@@ -54,7 +73,7 @@ def observe(old, new, snapshot):
     else:
         import hidden_dispatch
     generated = hidden_dispatch.model(snapshot).decode()
-    proposed = branch_probe.aligned(generated)
+    proposed = aligned(generated)
     check(digest(proposed.encode()) == CANDIDATE, "unexpected C candidate")
     models, sections, profiles = {}, {}, {}
     for key, raw in zip(MODELS, (project.inputs(old, "old"), project.inputs(new, "new"),
@@ -100,49 +119,17 @@ def negative(sections, models):
 
 
 def verify_models(models):
-    check(set(models) == set(MODELS), "missing version")
-    check(models["prior"] == models["original"] and models["recent"] == models["candidate"],
-          "branch translation changed")
-    for key in MODELS:
-        expected = key in ("recent", "candidate")
-        m = models[key]
-        check(m["hint"] is expected and m["reset"] is expected, "wrong branch writes")
-        check(set(m) == {"table", "hint", "reset"}, "unknown model fields")
-        check(len(m["table"]) == 64 and m["table"] == models["original"]["table"], "address table")
-        for i, (top, width, sign) in enumerate(m["table"]):
-            check(type(top) is int and type(width) is int and type(sign) is bool, "invalid address row")
-            bit = 31 if i & 4 else 55 if i & 2 else 63
-            signed = bit < 63 and (i < 32 or bool(i & 8)) and bool(i & 1)
-            check((top, width, sign) == (bit, bit+1, signed), "incorrect address extension")
-    return {key: render(models) if key == "BranchObserved" else
+    observed = render(models)
+    return {key: observed if key == "BranchObserved" else
             read(HERE/(key+".lean"), 1 << 20, "bad helper source").decode() for key in LOCAL}
 
 
 def verify_probe(results):
-    check(set(results) == {"snapshot", "aligned"}, "both probes required")
-    for key, sha, init, final, mask, diff in (
-        ("snapshot", ORIGINAL, 0, 0, 0x1000003f, 633),
-        ("aligned", CANDIDATE, 9, 5, 0, 0)):
-        check(results[key] == dict(cases=1308, taken=633, initial=init, prefix_kind=final,
-                                   prefix_mask=mask, reset=True, different=diff, sha256=sha),
-              "unexpected C probe "+key)
+    native("probe", results)
 
 
 def verify_reports(reports):
-    check(set(reports) == set(LOCAL), "changed report modules")
-    names = ("computed plain project sequence",
-             "priorValid recentValid originalValid candidateValid archived adjusted mismatch",
-             "entry disagreement finalKinds repaired lastEvent pcEq issuedNormal retired covered",
-             "chosen one bound transfer retail afterReset combined")
-    for key, expected in zip(LOCAL, names, strict=True):
-        lines = reports[key].splitlines()
-        check(len(lines) == len(expected.split()), "unexpected replay output "+key)
-        for name in expected.split():
-            start = "'NiuePay.BranchHelper."+name+"' "
-            check(any(start+tail in lines for tail in (
-                "does not depend on any axioms", "depends on axioms: [propext]",
-                "depends on axioms: [propext, Quot.sound]",
-                "depends on axioms: [propext, Classical.choice, Quot.sound]")), "missing theorem "+name)
+    native("reports", reports)
 
 
 def false_identity(folder, lean, objects=None):
@@ -189,7 +176,7 @@ def qualify(base, full, memory, extra, lean, args, path):
                 reports[name] += proc.stdout
     else:
         objects = None
-        reports = bodies.trajectory.kernel.replay(modules, folder, lean, args.jobs,
+        reports = bodies.trajectory.replay(modules, folder, lean, args.jobs,
                                                   stack=262144, progress=bodies.trajectory.progress)
         bodies.verify({key: reports[key] for key in full}, base)
     ext = {key: reports[key] for key in extra}
@@ -197,6 +184,57 @@ def qualify(base, full, memory, extra, lean, args, path):
     if args.controls:
         false_identity(folder, lean, objects)
     return ext
+
+
+def portable():
+    """Observe the source readers independently of the Makoto address and flag checks."""
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--portable", action="store_true", required=True)
+    p.parse_args()
+
+    def rejects(test, value, errors=(ValueError,)):
+        try:
+            test(value)
+        except errors:
+            return True
+        return False
+
+    configs, requests, bodies_in, jump, short = json.loads(native("plan"))
+    tops = [project.Config(*row).index() for row in configs]
+    outcomes = [json.loads(trials("scenarios", [req])) for req in requests]
+    events = []
+    for body in bodies_in:
+        try:
+            proc = project.parse("Hint_Branch", "function Hint_Branch hint = { "+body+" }", False)
+            code = project.Run(False, {"Hint_Branch": proc}, project.Config(*configs[0]))
+            code.execute("Hint_Branch", [130])
+        except ValueError:
+            events.append(None)
+        else:
+            events.append(code.events)
+    head = project.SIGNATURES["Hint_Branch"][1]+"\n{ "
+    missing = rejects(lambda body: project.parse("Hint_Branch", head+body+" }", True),
+                      jump, (ValueError, KeyError))
+    truncated = rejects(aligned, short)
+
+    archive = None
+    if os.environ.get("MAKOTO_TEST_CORRESPONDENCE"):
+        root = Path(os.environ["MAKOTO_TEST_CORRESPONDENCE"])
+        base, deps, req = inputs(root)
+        bodies.verify(json.loads((root/"all-reports.json").read_bytes()), base)
+        memory = root/"arm64"/"memory"
+        ext = memory_calls.extension((memory/"memory-calls.json").read_bytes(), deps)
+        report = json.loads((root/"arm64"/"branches.json").read_bytes())
+        check(report["sources"] == verify_models(report["models"]), "changed branch module")
+        verify_probe(report["probes"])
+        verify_extension(report["reports"], json.loads((memory/"memory-reports.json").read_bytes()))
+        bad_probe = report["probes"] | {"snapshot": report["probes"]["snapshot"] | {"prefix_mask": 0}}
+        logs = report["reports"]
+        bad_log = logs | {"BranchExecution": logs["BranchExecution"].replace("combined", "fake")}
+        archive = [len(report["controls"]), len(ext), len(json.loads(trials("scenarios", req))),
+                   len(trials("entry", req, deps["SailPiece00"].encode())),
+                   rejects(verify_probe, bad_probe), rejects(verify_reports, bad_log)]
+    print(native("controls", [tops, outcomes, events, missing, truncated, archive]).decode(), end="")
 
 
 def main():
@@ -218,8 +256,8 @@ def main():
     memory = memory_calls.extension(read(args.memory, 2 << 20, "bad memory extension"), full)
     with TemporaryDirectory(prefix="arm-branch-") as temp:
         path = Path(temp).resolve()
-        probes = branch_probe.probe(requests, full["SailPiece00"], args.snapshot, args.runtime,
-                                    args.gmp, path/"adapter")
+        probes = probe(requests, full["SailPiece00"], args.snapshot, args.runtime,
+                       args.gmp, path/"adapter")
         verify_probe(probes)
         print("Checked both C prefixes and 1,308 cases each.", flush=True)
         ext = qualify(base, full, memory, extra, lean, args, path)
@@ -232,4 +270,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    portable() if "--portable" in sys.argv else main()

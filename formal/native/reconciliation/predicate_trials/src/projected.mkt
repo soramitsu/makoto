@@ -1,0 +1,619 @@
+// Evaluate the projected source term without consulting the emitted term.
+// Decode the expression once per target, then interpret it for every lane.
+use std::big_bits::load_le;
+use std::big_bits::to_le_bytes;
+use std::big_bits::count_ones;
+use std::big_bits::bit_length;
+use std::bigint::abs;
+use std::bigint::min;
+use std::bigint::max;
+use std::byte_fields::column;
+use std::byte_fields::identifier;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::count;
+use std::json::end;
+use std::json::item;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::little_endian::store16;
+use std::little_endian::store64;
+use std::shake256::digest;
+use std::signed_decimal::format_integer;
+use std::signed_decimal::parse_integer;
+
+enum Operator {
+    Literal, Arg, Lane, Previous, Cond, Z, P, X, Add, Sub,
+    Mul, Ediv, Emod, Bits, Integer, Sat, Shr, Shl, Even,
+    ShiftSat, Pair, Active, Any, Ge, Less, Lnot, IsZero, Min,
+    Max, Neg, Abs, And, Or, Xor, Complement, Ones, Pop,
+    Reverse, Poly, Clz, Cls,
+}
+
+struct Term {
+    op: Operator,
+    literal: BigInt,
+    args: [usize;3],
+    arity: usize,
+}
+
+struct Environment {
+    values: [BigInt;8],
+    count: usize,
+    bank: [BigInt;4],
+    pred: BigInt,
+    lane: BigInt,
+    previous: BigInt,
+}
+
+fn operation(name: &[u8]) -> Option<Operator> {
+    if equal(&name, b"arg") { return Some(Operator::Arg); }
+    if equal(&name, b"lane") { return Some(Operator::Lane); }
+    if equal(&name, b"previous") { return Some(Operator::Previous); }
+    if equal(&name, b"cond") { return Some(Operator::Cond); }
+    if equal(&name, b"z") { return Some(Operator::Z); }
+    if equal(&name, b"p") { return Some(Operator::P); }
+    if equal(&name, b"x") { return Some(Operator::X); }
+    if equal(&name, b"add") { return Some(Operator::Add); }
+    if equal(&name, b"sub") { return Some(Operator::Sub); }
+    if equal(&name, b"mul") { return Some(Operator::Mul); }
+    if equal(&name, b"ediv") { return Some(Operator::Ediv); }
+    if equal(&name, b"emod") { return Some(Operator::Emod); }
+    if equal(&name, b"bits") { return Some(Operator::Bits); }
+    if equal(&name, b"integer") { return Some(Operator::Integer); }
+    if equal(&name, b"sat") { return Some(Operator::Sat); }
+    if equal(&name, b"shr") { return Some(Operator::Shr); }
+    if equal(&name, b"shl") { return Some(Operator::Shl); }
+    if equal(&name, b"even") { return Some(Operator::Even); }
+    if equal(&name, b"shiftSat") { return Some(Operator::ShiftSat); }
+    if equal(&name, b"pair") { return Some(Operator::Pair); }
+    if equal(&name, b"active") { return Some(Operator::Active); }
+    if equal(&name, b"any") { return Some(Operator::Any); }
+    if equal(&name, b"ge") { return Some(Operator::Ge); }
+    if equal(&name, b"less") { return Some(Operator::Less); }
+    if equal(&name, b"lnot") { return Some(Operator::Lnot); }
+    if equal(&name, b"isZero") { return Some(Operator::IsZero); }
+    if equal(&name, b"min") { return Some(Operator::Min); }
+    if equal(&name, b"max") { return Some(Operator::Max); }
+    if equal(&name, b"neg") { return Some(Operator::Neg); }
+    if equal(&name, b"abs") { return Some(Operator::Abs); }
+    if equal(&name, b"and") { return Some(Operator::And); }
+    if equal(&name, b"or") { return Some(Operator::Or); }
+    if equal(&name, b"xor") { return Some(Operator::Xor); }
+    if equal(&name, b"complement") { return Some(Operator::Complement); }
+    if equal(&name, b"ones") { return Some(Operator::Ones); }
+    if equal(&name, b"pop") { return Some(Operator::Pop); }
+    if equal(&name, b"reverse") { return Some(Operator::Reverse); }
+    if equal(&name, b"poly") { return Some(Operator::Poly); }
+    if equal(&name, b"clz") { return Some(Operator::Clz); }
+    if equal(&name, b"cls") { return Some(Operator::Cls); }
+    None
+}
+
+fn integer(d: &[u8], pos: usize) -> Option<BigInt> {
+    let stop = end(&d, pos);
+    if pos >= stop || stop > d.len() { return None; }
+    parse_integer(&d[pos..stop])
+}
+
+fn parse(tree: &mut Vec<Term>, d: &[u8], pos: usize, depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if pos >= d.len() || depth == 0 { return None; }
+    let mut args = [0usize;3];
+    let mut n = 0usize;
+    let mut literal: BigInt = 0;
+    let mut op = Operator::Literal;
+    if d[pos] == 91 {
+        let parts = array_offsets(&d, pos)?;
+        if parts.len() < 1 || parts.len() > 4 { return None; }
+        let name = string(&d, parts[0])?;
+        op = operation(&name)?;
+        n = parts.len()-1;
+        for i in 0usize..n {
+            if i >= 3 || i+1 >= parts.len() { return None; }
+            args[i] = parse(&mut tree, &d, parts[i+1], depth-1)?;
+        }
+    } else {
+        literal = integer(&d, pos)?;
+    }
+    let id = tree.len();
+    let ok = vec_try_reserve(&mut tree, 1);
+    if !ok { return None; }
+    vec_push(&mut tree, Term { op: op, literal: literal, args: args, arity: n });
+    Some(id)
+}
+
+fn width(n: BigInt) -> Option<u32> {
+    if n < 0 || n > 2048 { return None; }
+    Some(n as u32)
+}
+
+fn mask(w: u32) -> BigInt {
+    (1BigInt << w) - 1
+}
+
+fn truth(b: bool) -> BigInt {
+    if b { 1 } else { 0 }
+}
+
+fn reverse(x: BigInt, w: u32, step: u32) -> Option<BigInt> {
+    if step == 0 || w%step != 0 { return None; }
+    let mut bits: BigInt = 0;
+    let mut left = w;
+    let mut source = x;
+    let group = mask(step);
+    while left > 0
+        decreases left
+    {
+        if step > left { return None; }
+        bits = (bits << step) | (source & group);
+        source >>= step;
+        left -= step;
+    }
+    Some(bits)
+}
+
+fn polynomial(a: BigInt, b: BigInt, k: u32) -> BigInt {
+    let mut value: BigInt = 0;
+    for i in 0u32..k {
+        if (b >> i) & 1 != 0 { value = value ^ (a << i); }
+    }
+    value
+}
+
+fn any_active(p: BigInt, w: u32, vl: u32) -> Option<BigInt> {
+    let mut i = 0u32;
+    let step = w/8;
+    if step == 0 || w > 2048 || vl > 2048 { return None; }
+    while i < vl/8
+        decreases vl/8-i
+    {
+        if (p >> i) & 1 != 0 { return Some(1); }
+        i += step;
+    }
+    Some(0)
+}
+
+// Python and Lean use floor division for the nonnegative width
+// denominators. Correct truncation toward zero for negative dividends.
+fn divide(a: BigInt, b: BigInt, remainder: bool) -> Option<BigInt> {
+    if b == 0 { return None; }
+    let r = a%b;
+    let adjust = r != 0 && (a < 0) != (b < 0);
+    if remainder { return Some(if adjust { r+b } else { r }); }
+    Some(if adjust { a/b-1 } else { a/b })
+}
+
+fn register(reg: BigInt) -> Option<usize> {
+    let index = reg & 3;
+    if index < 0 || index > 3 { return None; }
+    Some(index as usize)
+}
+
+fn apply(op: &Operator, env: &Environment, a: BigInt, b: BigInt, c: BigInt) -> Option<BigInt> {
+    match op {
+        Operator::Arg => {
+            if a < 0 || a >= 8 { return None; }
+            let i = a as usize;
+            if i >= env.count || i >= 8 { return None; }
+            Some(env.values[i])
+        },
+        Operator::Z => {
+            if b < 0 || (b+1)*c > env.values[0] { return None; }
+            let reg = register(a)?;
+            if reg >= 4 { return None; }
+            Some((env.bank[reg] >> width(b*c)?) & mask(width(c)?))
+        },
+        Operator::P => Some(env.pred & mask(width(b)?)),
+        Operator::X => {
+            if a == 31 { return Some(0); }
+            let reg = register(a)?;
+            if reg >= 4 { return None; }
+            Some((env.bank[reg]+a) & mask(64) & mask(width(b)?))
+        },
+        Operator::Add => Some(a+b),
+        Operator::Sub => Some(a-b),
+        Operator::Mul => Some(a*b),
+        Operator::Ediv => divide(a, b, false),
+        Operator::Emod => divide(a, b, true),
+        Operator::Bits => Some(a & mask(width(b)?)),
+        Operator::Integer => {
+            let w = width(b)?;
+            if w == 0 { return None; }
+            let x = a & mask(w);
+            if c != 0 || (x >> (w-1)) == 0 { return Some(x); }
+            Some(x-(1BigInt << w))
+        },
+        Operator::Sat => {
+            let w = width(b)?;
+            if w == 0 { return None; }
+            let edge = 1BigInt << (if c != 0 { w } else { w-1 });
+            let low = if c != 0 { 0BigInt } else { -edge };
+            Some(max(low, min(a,edge-1)) & mask(w))
+        },
+        Operator::Shr => Some(a >> width(b)?),
+        Operator::Shl => Some(a << width(b)?),
+        Operator::Even => Some(truth(a%2 == 0)),
+        Operator::ShiftSat => Some(min(b+1,max(-b-1,a))),
+        Operator::Pair => {
+            let size = width(c)?;
+            Some(((a & mask(size)) << size) | (b & mask(size)))
+        },
+        Operator::Active => Some((a >> width(c*(b/8))?) & 1),
+        Operator::Any => any_active(a, width(b)?, width(c)?),
+        Operator::Ge => Some(truth(a >= b)),
+        Operator::Less => Some(truth(a < b)),
+        Operator::Lnot => Some(truth(a == 0)),
+        Operator::IsZero => Some(truth(a == 0)),
+        Operator::Min => Some(min(a,b)),
+        Operator::Max => Some(max(a,b)),
+        Operator::Neg => Some(-a),
+        Operator::Abs => Some(abs(a) as BigInt),
+        Operator::And => Some(a & b),
+        Operator::Or => Some(a | b),
+        Operator::Xor => Some(a ^ b),
+        Operator::Complement => Some(a ^ mask(width(b)?)),
+        Operator::Ones => Some(mask(width(a)?)),
+        Operator::Pop => Some(count_ones(abs(a)) as BigInt),
+        Operator::Reverse => reverse(a, width(b)?, width(c)?),
+        Operator::Poly => Some(polynomial(a,b,width(c)?)),
+        Operator::Clz => Some(b - (bit_length(abs(a)) as BigInt)),
+        Operator::Cls => {
+            let w = width(b)?;
+            if w == 0 { return None; }
+            let changes = ((a >> 1) ^ a) & mask(w-1);
+            Some(b-1-(bit_length(abs(changes)) as BigInt))
+        },
+        _ => None,
+    }
+}
+
+fn eval(tree: &[Term], i: usize, env: &Environment, depth: usize) -> Option<BigInt> decreases depth {
+    if i >= tree.len() || depth == 0 { return None; }
+    let children = tree[i].args;
+    match tree[i].op {
+        Operator::Literal => Some(tree[i].literal),
+        Operator::Lane => Some(env.lane),
+        Operator::Previous => Some(env.previous),
+        Operator::Cond => {
+            if tree[i].arity != 3 { return None; }
+            let test = eval(&tree, children[0], &env, depth-1)?;
+            let child = if test != 0 { children[1] } else { children[2] };
+            eval(&tree, child, &env, depth-1)
+        },
+        _ => {
+            let n = tree[i].arity;
+            if n < 1 || n > 3 { return None; }
+            let left = eval(&tree, children[0], &env, depth-1)?;
+            let mut right: BigInt = 0;
+            let mut last: BigInt = 0;
+            if n >= 2 { right = eval(&tree, children[1], &env, depth-1)?; }
+            if n == 3 { last = eval(&tree, children[2], &env, depth-1)?; }
+            apply(&tree[i].op, &env, left, right, last)
+        },
+    }
+}
+
+struct Sample {
+    vl: usize,
+    w: usize,
+    j: usize,
+}
+
+struct Arguments {
+    values: [BigInt;8],
+    count: usize,
+}
+
+fn register_slot(name: &[u8]) -> Option<usize> {
+    if equal(&name,b"d") || equal(&name,b"dn") || equal(&name,b"da") { return Some(0); }
+    if equal(&name,b"n") { return Some(1); }
+    if equal(&name,b"m") { return Some(2); }
+    if equal(&name,b"a") || equal(&name,b"g") || equal(&name,b"v") { return Some(3); }
+    None
+}
+
+fn select(d: &[u8], domain: usize, name: &[u8], target: &[u8], sbits: bool, s: &Sample)
+    -> Option<BigInt> uses alloc
+{
+    let j = s.j;
+    let w = s.w;
+    if j >= 6 || w < 8 || w > 64 { return None; }
+    if equal(&name,b"VL") { return Some(s.vl as BigInt); }
+    if equal(&name,b"esize") { return Some(w as BigInt); }
+    if equal(&name,b"is_unsigned") || equal(&name,b"sub_op") || equal(&name,b"merging") {
+        return Some((j%2) as BigInt);
+    }
+    let second = equal(&name,b"imm2");
+    if second || equal(&name,b"imm") || equal(&name,b"imm1") {
+        let samples = [0BigInt,1,-1,127,-128,255];
+        let value = samples[if second { (j+1)%6 } else { j }];
+        if sbits { return Some(value & mask(w as u32)); }
+        return Some(value);
+    }
+    if equal(&name,b"shift") {
+        let op = column(&target,1,95)?;
+        if op.start > op.end || op.end > target.len() { return None; }
+        let zero = equal(&target[op.start..op.end],b"LSL") || equal(&target[op.start..op.end],b"SLI") ||
+                   find(&target[op.start..op.end],b"SHL",0) < op.end-op.start;
+        let amounts = [0usize,1,w-1,w/2,2,w-2];
+        return Some((amounts[j] as BigInt) + truth(!zero));
+    }
+    let ds = array_offsets(&d,domain)?;
+    let n = ds.len();
+    if n == 0 { return None; }
+    let k = match register_slot(&name) {
+        Some(reg) => {
+            if reg > 3 { return None; }
+            let indices = [reg+j*4,0,n-1];
+            indices[j%3]
+        },
+        None => {
+            if equal(&name,b"index") {
+                let indices = [0usize,n-1,n/2,j,2*j,3*j];
+                indices[j]
+            } else {
+                if n != 1 { return None; }
+                0usize
+            }
+        },
+    };
+    let i = k%n;
+    if i >= ds.len() { return None; }
+    integer(&d,ds[i])
+}
+
+fn arguments(d: &[u8], row: usize, target: &[u8], s: &Sample) -> Option<Arguments> uses alloc {
+    let domain = field(&d,row,b"domain");
+    let params = array_offsets(&d,field(&d,row,b"parameters"))?;
+    if params.len() < 2 || params.len() > 8 { return None; }
+    let mut values = [0BigInt;8];
+    for i in 0usize..params.len() {
+        if i >= params.len() || i >= 8 || count(&d,params[i])? != 4 { return None; }
+        let name = string(&d,item(&d,params[i],0))?;
+        let carrier = string(&d,item(&d,params[i],3))?;
+        let ds = field(&d,domain,&name);
+        let value = select(&d,ds,&name,&target,equal(&carrier,b"sbits"),&s)?;
+        if ds < d.len() {
+            let entries = array_offsets(&d,ds)?;
+            let mut found = false;
+            for k in 0usize..entries.len() {
+                if k >= entries.len() { return None; }
+                if integer(&d,entries[k])? == value { found = true; break; }
+            }
+            if !found { return None; }
+        }
+        values[i] = value;
+    }
+    Some(Arguments { values: values, count: params.len() })
+}
+
+fn write_args(out: &mut Writer, args: &Arguments) -> Option<()> uses alloc {
+    for i in 0usize..args.count {
+        if i >= 8 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let decimal = format_integer(args.values[i])?;
+        put(&mut out,&decimal);
+    }
+    Some(())
+}
+
+pub fn disabled_vector(d: &[u8], row: usize, w: usize) -> Option<Vec<u8>> {
+    let target = string(&d,field(&d,row,b"target"))?;
+    let sample = Sample { vl: 128, w: w, j: 0 };
+    let args = arguments(&d,row,&target,&sample)?;
+    let mut out = writer();
+    write_args(&mut out,&args)?;
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+struct Projection {
+    dest: usize,
+    esize: usize,
+    wide: bool,
+    tree: Vec<Term>,
+    root: usize,
+}
+
+fn projection(d: &[u8], row: usize) -> Option<Projection> uses alloc {
+    let parts = array_offsets(&d,field(&d,row,b"source"))?;
+    if parts.len() != 5 { return None; }
+    let dst = unsigned(&d,parts[0])?;
+    let size = unsigned(&d,parts[1])?;
+    let wide = boolean(&d,parts[2])?;
+    let keep = boolean(&d,parts[3])?;
+    if dst >= 8 || size >= 8 { return None; }
+    let mut tree: Vec<Term> = vec_new();
+    let root = parse(&mut tree,&d,parts[4],256)?;
+    Some(Projection { dest: dst as usize, esize: size as usize, wide: wide, tree: tree, root: root })
+}
+
+// Lanes always read the input bank. The destination may alias an input.
+// Preserve every bit above VL, including for a widening transfer.
+fn transfer(plan: &Projection, args: &Arguments, s: &Sample, data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if data.len() != 1056 || plan.dest >= args.count || plan.dest >= 8 ||
+       plan.esize >= args.count || plan.esize >= 8 || args.values[0] != s.vl as BigInt ||
+       args.values[plan.esize] != s.w as BigInt || s.w < 8 || s.w > 64 || s.vl > 2048 { return None; }
+    let step = if plan.wide { s.w*2 } else { s.w };
+    if step == 0 || s.vl%step != 0 { return None; }
+    let dst = register(args.values[plan.dest])?;
+    if dst >= 4 { return None; }
+    let bank = [load_le(&data[0..256]) as BigInt, load_le(&data[256..512]) as BigInt,
+                load_le(&data[512..768]) as BigInt, load_le(&data[768..1024]) as BigInt];
+    let pred = load_le(&data[1024..1056]) as BigInt;
+    let mut env = Environment { values: args.values, count: args.count, bank: bank,
+                                pred: pred, lane: 0, previous: 0 };
+    let initial = bank[dst];
+    let vl = s.vl as u32;
+    let mut value = (initial >> vl) << vl;
+    let lane_mask = mask(step as u32);
+    let mut offset = 0usize;
+    while offset < s.vl
+        decreases s.vl-offset
+    {
+        if step > s.vl-offset { return None; }
+        let shift = offset as u32;
+        env.previous = (initial >> shift) & lane_mask;
+        let next = eval(&plan.tree,plan.root,&env,256)?;
+        value = value | ((next & lane_mask) << shift);
+        env.lane += 1;
+        offset += step;
+    }
+    if value < 0 { return None; }
+    to_le_bytes(value as BigUint,256)
+}
+
+fn patterns(index: usize, s: &Sample) -> Option<Vec<u8>> uses alloc {
+    let w = s.w;
+    if index > 65535 || w < 8 || w > 64 || w%8 != 0 || s.vl < w || s.vl > 2048 ||
+       s.j >= 6 { return None; }
+    let mut seed = [0u8;8];
+    let fields = [index as u16,w as u16,s.vl as u16,s.j as u16];
+    for i in 0usize..4 {
+        let ok = store16(&mut seed,i*2,fields[i]);
+        if !ok { return None; }
+    }
+    let mut bytes = digest(&seed,1056)?;
+    initialize(&mut bytes,&s)?;
+    Some(bytes)
+}
+
+fn initialize(bytes: &mut [u8], s: &Sample) -> Option<()> {
+    let w = s.w;
+    if w < 8 || w > 64 || s.vl < w || s.vl > 2048 { return None; }
+    if bytes.len() != 1056 { return None; }
+    if s.j == 1 || s.j == 3 {
+        let stride = w/8;
+        if stride == 0 { return None; }
+        for i in 0usize..256 {
+            bytes[i] = if s.j == 3 { 255u8 } else { if (i+1)%stride == 0 { 128u8 } else { 0u8 } };
+        }
+    }
+    if s.j != 5 {
+        for i in 1024usize..1056 {
+            bytes[i] = if s.j == 1 { 255u8 } else { if s.j == 4 { 85u8 } else { 0u8 } };
+        }
+        if s.j == 2 { bytes[1024] = 1; }
+        if s.j == 3 {
+            let bit = (s.vl-w)/8;
+            if bit >= 256 { return None; }
+            bytes[1024+bit/8] = 1u8 << ((bit%8) as u32);
+        }
+    }
+    Some(())
+}
+
+struct Trials {
+    labels: Writer,
+    inputs: Writer,
+    outputs: Writer,
+    first: bool,
+}
+
+fn trial(out: &mut Trials, plan: &Projection, index: usize, name: &[u8], s: &Sample, args: &Arguments)
+    -> Option<()> uses alloc
+{
+    let bank = patterns(index,&s)?;
+    let value = transfer(&plan,&args,&s,&bank)?;
+    if index > 65535 || s.j >= 6 || plan.dest >= 8 { return None; }
+    let dest = args.values[plan.dest];
+    if dest < 0 || dest > 31 { return None; }
+    let mut header = [0u8;96];
+    let fields = [index as u64,dest as u64,s.w as u64,((index+s.j)%16) as u64];
+    for i in 0usize..4 {
+        let ok = store64(&mut header,i*8,fields[i]);
+        if !ok { return None; }
+    }
+    for i in 0usize..args.count {
+        if i >= 8 { return None; }
+        let lo = args.values[i] & mask(64);
+        if lo < 0 || lo > 18446744073709551615 { return None; }
+        let ok = store64(&mut header,32+i*8,lo as u64);
+        if !ok { return None; }
+    }
+    put(&mut out.inputs,&header);
+    put(&mut out.inputs,&bank);
+    put(&mut out.outputs,&value);
+    if !out.first { put(&mut out.labels,b","); }
+    out.first = false;
+    put(&mut out.labels,b"[\"");
+    put(&mut out.labels,&name);
+    put(&mut out.labels,b"\",");
+    number(&mut out.labels,s.w as u64);
+    put(&mut out.labels,b",[");
+    write_args(&mut out.labels,&args)?;
+    put(&mut out.labels,b"],");
+    number(&mut out.labels,s.j as u64);
+    put(&mut out.labels,b"]");
+    Some(())
+}
+
+fn group(out: &mut Trials, d: &[u8], row: usize, index: usize) -> Option<()> uses alloc {
+    let plan = projection(&d,row)?;
+    let name = string(&d,field(&d,row,b"target"))?;
+    let token = identifier(&name,0)?;
+    if token.start != 0 || token.end != name.len() { return None; }
+    let domain = field(&d,row,b"domain");
+    let widths = array_offsets(&d,field(&d,domain,b"esize"))?;
+    let lengths = array_offsets(&d,field(&d,domain,b"VL"))?;
+    if widths.len() == 0 || widths.len() > 4 || lengths.len() == 0 || lengths.len() > 5 { return None; }
+    let key = field(&d,domain,b"swsize");
+    let mut stride = 1u64;
+    if key < d.len() { stride = unsigned(&d,item(&d,key,0))?; }
+    if stride == 0 { return None; }
+    let mut included = false;
+    for i in 0usize..widths.len() {
+        if i >= widths.len() { return None; }
+        let w = unsigned(&d,widths[i])?;
+        if w != 8 && w != 16 && w != 32 && w != 64 { return None; }
+        if w%stride == 0 {
+            included = true;
+            for k in 0usize..lengths.len() {
+                if k >= lengths.len() { return None; }
+                let vl = unsigned(&d,lengths[k])?;
+                if vl != 128 && vl != 256 && vl != 512 && vl != 1024 && vl != 2048 { return None; }
+                for j in 0usize..6 {
+                    let s = Sample { vl: vl as usize, w: w as usize, j: j };
+                    let args = arguments(&d,row,&name,&s)?;
+                    trial(&mut out,&plan,index,&name,&s,&args)?;
+                }
+            }
+        }
+    }
+    if !included { return None; }
+    Some(())
+}
+
+pub fn run_vectors(d: &[u8]) -> Option<Vec<u8>> {
+    let rows = array_offsets(&d,0)?;
+    if rows.len() == 0 || rows.len() > 281 { return None; }
+    let mut batch = Trials { labels: writer(), inputs: writer(), outputs: writer(), first: true };
+    put(&mut batch.labels,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        group(&mut batch,&d,rows[i],i)?;
+    }
+    put(&mut batch.labels,b"]\n");
+    let labels = take(&mut batch.labels)?;
+    let inputs = take(&mut batch.inputs)?;
+    let outputs = take(&mut batch.outputs)?;
+    let mut data = writer();
+    put(&mut data,&labels);
+    put(&mut data,&inputs);
+    put(&mut data,&outputs);
+    let bytes = finish(data)?;
+    if bytes.len() == 0 { return None; }
+    Some(bytes)
+}

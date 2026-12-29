@@ -1,0 +1,700 @@
+// Lift both paths through the actual disjoint slice-copy routine. The
+// resulting propositions are independently replayed in Lean.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::little_endian::load32;
+use std::bit_fields::relative;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+const MISSING: usize = usize::MAX;
+
+struct Machine {
+    text: Pool,
+    regs: [usize;32],
+    carry: usize,
+    zero: usize,
+    stack: bool,
+    fp: usize,
+    lr: usize,
+    copied: bool,
+    args: [usize;3],
+    local_count: u64,
+    clauses: Writer,
+    goals: Writer,
+    edges: Writer,
+    branched: bool,
+    full: bool,
+    positive: bool,
+}
+
+fn start(full: bool, positive: bool) -> Option<Machine> uses alloc {
+    let mut text = pool();
+    let mut regs = [MISSING;32];
+    regs[0] = intern(&mut text,b"outDesc")?;
+    regs[1] = intern(&mut text,b"atByte")?;
+    regs[2] = intern(&mut text,b"inDesc")?;
+    if !full { regs[3] = intern(&mut text,b"n")?; }
+    regs[29] = intern(&mut text,b"fp")?;
+    regs[30] = intern(&mut text,b"lr")?;
+    regs[31] = intern(&mut text,b"0")?;
+    Some(Machine {text:text,regs:regs,carry:MISSING,zero:MISSING,stack:false,fp:MISSING,lr:MISSING,
+                  copied:false,args:[MISSING;3],local_count:0,clauses:writer(),goals:writer(),
+                  edges:writer(),branched:false,full:full,positive:positive})
+}
+
+fn get(t: &Machine, i: usize) -> Option<Vec<u8>> uses alloc {
+    if i >= 32 || t.regs[i] == MISSING { return None; }
+    entry(&t.text,t.regs[i])
+}
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let value = std::json_string::encode(&text)?;
+    put(&mut out,&value);
+    Some(())
+}
+
+fn declare(t: &mut Machine, expr: &[u8], prop: bool) -> Option<usize> uses alloc {
+    let mut v = writer();
+    put(&mut v,b"v");
+    number(&mut v,t.local_count);
+    let name = finish(v)?;
+    let mut line = writer();
+    put(&mut line,b"  let ");
+    put(&mut line,&name);
+    if prop { put(&mut line,b" : Prop := "); } else { put(&mut line,b" : Nat := "); }
+    put(&mut line,&expr);
+    if t.local_count > 0 { put(&mut t.clauses,b","); }
+    let data = finish(line)?;
+    quote(&mut t.clauses,&data)?;
+    if t.local_count > 8192 { return None; }
+    t.local_count += 1;
+    intern(&mut t.text,&name)
+}
+
+fn condition(t: &Machine, cc: u32) -> Option<Vec<u8>> uses alloc {
+    if t.carry == MISSING || t.zero == MISSING { return None; }
+    let c = entry(&t.text,t.carry)?;
+    let z = entry(&t.text,t.zero)?;
+    if cc == 0 { return Some(z); }
+    if cc == 1 { return render_one(b"(¬ @0@)",&z); }
+    if cc == 2 { return Some(c); }
+    if cc == 8 { return render_two(b"(@0@ ∧ ¬ @1@)",&c,&z); }
+    if cc == 9 { return render_two(b"(¬ @0@ ∨ @1@)",&c,&z); }
+    None
+}
+
+fn flag(t: &mut Machine, a: &[u8], b: &[u8], cond: &[u8], fallback: bool, zero: bool)
+    -> Option<usize> uses alloc {
+    let mut expr = writer();
+    if cond.len() > 0 {
+        put(&mut expr,b"if ");
+        put(&mut expr,&cond);
+        put(&mut expr,b" then ");
+    }
+    if zero {
+        put(&mut expr,&a);
+        put(&mut expr,b" = ");
+        put(&mut expr,&b);
+    } else {
+        put(&mut expr,&b);
+        put(&mut expr,b" ≤ ");
+        put(&mut expr,&a);
+    }
+    if cond.len() > 0 {
+        if fallback { put(&mut expr,b" else True"); } else { put(&mut expr,b" else False"); }
+    }
+    let data = finish(expr)?;
+    declare(&mut t,&data,true)
+}
+
+fn flags(t: &mut Machine, a: &[u8], b: &[u8], cond: &[u8], nzcv: u32) -> Option<()> uses alloc {
+    let c = flag(&mut t,&a,&b,&cond,(nzcv&2) != 0,false)?;
+    let z = flag(&mut t,&a,&b,&cond,(nzcv&4) != 0,true)?;
+    t.carry = c;
+    t.zero = z;
+    Some(())
+}
+
+fn branch(t: &mut Machine, pc: u64, test: &[u8], take: bool) -> Option<()> uses alloc {
+    if t.branched {
+        put(&mut t.edges,b",");
+        put(&mut t.goals,b",");
+    }
+    put(&mut t.edges,b"[");
+    number(&mut t.edges,pc);
+    put(&mut t.edges,b",");
+    quote(&mut t.edges,&test)?;
+    if take { put(&mut t.edges,b",true]"); } else { put(&mut t.edges,b",false]"); }
+    let goal = if take { render_one(b"(@0@)",&test)? } else { render_one(b"(¬ (@0@))",&test)? };
+    quote(&mut t.goals,&goal)?;
+    t.branched = true;
+    Some(())
+}
+
+fn imported(d: &[u8], addr: u64) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"imports"))?;
+    let mut found = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pair = array_offsets(&d,rows[i])?;
+        if pair.len() != 2 { return None; }
+        if unsigned(&d,pair[0])? == addr {
+            if found || !is_value(&d,pair[1],b"\"_memcpy\"") { return None; }
+            found = true;
+        }
+    }
+    if !found { return None; }
+    Some(())
+}
+
+fn step(t: &mut Machine, d: &[u8], pc: u64, w: u32) -> Option<u64> uses alloc {
+    let rd = (w&31) as usize;
+    let rn = ((w>>5)&31) as usize;
+    let rm = ((w>>16)&31) as usize;
+    let rt = ((w>>10)&31) as usize;
+    if rd >= 32 || rn >= 32 || rm >= 32 || rt >= 32 || pc > u64::MAX-4 { return None; }
+    let arith = w&0xffe0fc00;
+    let select = w&0xffe00c00;
+    if w == 0xa9bf7bfd {
+        if t.stack || t.regs[29] == MISSING || t.regs[30] == MISSING { return None; }
+        t.stack = true;
+        t.fp = t.regs[29];
+        t.lr = t.regs[30];
+    } else if w == 0x910003fd {
+        if !t.stack { return None; }
+        t.regs[29] = intern(&mut t.text,b"privateSP")?;
+    } else if w == 0xa8c17bfd {
+        if !t.stack { return None; }
+        t.regs[29] = t.fp;
+        t.regs[30] = t.lr;
+        t.stack = false;
+    } else if (w&0xffe0ffe0) == 0xaa0003e0 {
+        if t.regs[rm] == MISSING { return None; }
+        t.regs[rd] = t.regs[rm];
+    } else if (w&0xffc00000) == 0xa9400000 {
+        if ((w>>15)&127) != 0 { return None; }
+        let base = get(&t,rn)?;
+        if equal(&base,b"outDesc") {
+            t.regs[rd] = intern(&mut t.text,b"out")?;
+            t.regs[rt] = intern(&mut t.text,b"outLen")?;
+        } else if equal(&base,b"inDesc") {
+            t.regs[rd] = intern(&mut t.text,b"src")?;
+            if t.full { t.regs[rt] = intern(&mut t.text,b"n")?; }
+            else { t.regs[rt] = intern(&mut t.text,b"srcLen")?; }
+        } else { return None; }
+    } else if (w&0xffc003ff) == 0xf100005f {
+        let a = get(&t,2)?;
+        let b = digits(((w>>10)&4095) as u64)?;
+        flags(&mut t,&a,&b,b"",0)?;
+    } else if arith == 0x8b000000 || arith == 0xcb000000 || arith == 0xeb000000 {
+        let a = get(&t,rn)?;
+        let b = get(&t,rm)?;
+        if ((w>>29)&1) != 0 { flags(&mut t,&a,&b,b"",0)?; }
+        if rd != 31 {
+            let expr = if ((w>>30)&1) != 0 { render_two(b"wsub @0@ @1@",&a,&b)? }
+                       else { render_two(b"wadd @0@ @1@",&a,&b)? };
+            let index = declare(&mut t,&expr,false)?;
+            t.regs[rd] = index;
+        }
+    } else if (w&0xffe00c10) == 0xfa400000 {
+        let cond = condition(&t,(w>>12)&15)?;
+        let a = get(&t,rn)?;
+        let b = get(&t,rm)?;
+        flags(&mut t,&a,&b,&cond,w&15)?;
+    } else if select == 0x9a800000 {
+        let cond = condition(&t,(w>>12)&15)?;
+        let a = get(&t,rn)?;
+        let b = get(&t,rm)?;
+        let expr = render_three(b"if @0@ then @1@ else @2@",&cond,&a,&b)?;
+        let index = declare(&mut t,&expr,false)?;
+        t.regs[rd] = index;
+    } else if (w&0xff000010) == 0x54000000 || (w&0xff000000) == 0xb4000000 {
+        let cbz = (w&0xff000000) == 0xb4000000;
+        let cc = w&15;
+        let test = if cbz {
+            let a = get(&t,rd)?;
+            render_one(b"@0@ = 0",&a)?
+        } else { condition(&t,cc)? };
+        let take = if cbz { !t.positive } else { cc == 2 || (t.full && cc == 9 && t.positive) };
+        branch(&mut t,pc,&test,take)?;
+        if take { return relative(pc,((w>>5)&0x7ffff) as u64,19,2); }
+    } else if (w>>26) == 0x25 {
+        let dst = relative(pc,(w&0x3ffffff) as u64,26,2)?;
+        imported(&d,dst)?;
+        if t.copied || !t.stack { return None; }
+        t.copied = true;
+        for i in 0usize..3usize {
+            if t.regs[i] == MISSING { return None; }
+            t.args[i] = t.regs[i];
+        }
+        // After the call the saved frame is the only source of FP/LR.
+        for i in 0usize..31usize { if i != 29 { t.regs[i] = MISSING; } }
+        t.regs[30] = intern(&mut t.text,b"afterCall")?;
+    } else if (w&0xff800000) == 0x52800000 {
+        let value = (((w>>5)&65535) as u64) <<% (16*((w>>21)&3));
+        let expr = digits(value)?;
+        t.regs[rd] = intern(&mut t.text,&expr)?;
+    } else { return None; }
+    Some(pc+4)
+}
+
+fn complete(t: &mut Machine, seen: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fp = get(&t,29)?;
+    let lr = get(&t,30)?;
+    let ret_word = get(&t,0)?;
+    if t.stack || !equal(&fp,b"fp") || !equal(&lr,b"lr") || !equal(&ret_word,b"0") || t.copied != t.positive { return None; }
+    let mut effect = writer();
+    if t.positive {
+        put(&mut effect,b"[");
+        for i in 0usize..3usize {
+            let arg = entry(&t.text,t.args[i])?;
+            if i > 0 { put(&mut effect,b","); }
+            quote(&mut effect,&arg)?;
+            let goal = if i == 0 { render_one(b"@0@ = out+atByte",&arg)? }
+                       else if i == 1 { render_one(b"@0@ = src",&arg)? }
+                       else { render_one(b"@0@ = n",&arg)? };
+            if i > 0 || t.branched { put(&mut t.goals,b","); }
+            quote(&mut t.goals,&goal)?;
+        }
+        put(&mut effect,b"]");
+    } else { put(&mut effect,b"null"); }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    let decls = std::byte_writer::take(&mut t.clauses)?;
+    put(&mut out,&decls);
+    put(&mut out,b"],[");
+    let goals = std::byte_writer::take(&mut t.goals)?;
+    put(&mut out,&goals);
+    put(&mut out,b"],[");
+    let mut first = true;
+    for i in 0usize..seen.len() {
+        if seen[i] == 0 { continue; }
+        if !first { put(&mut out,b","); }
+        first = false;
+        number(&mut out,i as u64);
+    }
+    put(&mut out,b"],");
+    let data = finish(effect)?;
+    put(&mut out,&data);
+    put(&mut out,b",[");
+    let edges = std::byte_writer::take(&mut t.edges)?;
+    put(&mut out,&edges);
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn trace(d: &[u8], start_pc: u64, code: &[u8], full: bool, positive: bool) -> Option<Vec<u8>> uses alloc {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 16384 { return None; }
+    let mut t = start(full,positive)?;
+    let mut pc = start_pc;
+    let mut seen = [0u8;4096];
+    for j in 0usize..code.len()/4 {
+        if pc < start_pc || (pc-start_pc)%4 != 0 || pc-start_pc >= 16384 { return None; }
+        let offset = (pc-start_pc) as usize;
+        let index = offset/4;
+        if index >= 4096 || offset >= code.len() || seen[index] != 0 { return None; }
+        seen[index] = 1;
+        let w = load32(&code,offset);
+        if w == 0xd65f03c0 {
+            if code.len() > 16384 { return None; }
+            return complete(&mut t,&seen[0..code.len()/4]);
+        }
+        pc = step(&mut t,&d,pc,w)?;
+    }
+    None
+}
+
+fn theorem(out: &mut Writer, row: &[u8], full: bool, positive: bool, memory: bool) -> Option<()> uses alloc {
+    if positive { put(&mut out,b"theorem nonzero"); } else { put(&mut out,b"theorem zero"); }
+    if memory { put(&mut out,b"_memory (m : Nat → UInt8)"); }
+    put(&mut out,b" (out outLen atByte src srcLen n : Nat)\n");
+    put(&mut out,b"    (validOut : out + outLen < W) (validSrc : src + srcLen < W)\n");
+    put(&mut out,b"    (within : atByte ≤ outLen) (fits : n ≤ outLen-atByte) (reads : n ≤ srcLen)\n");
+    put(&mut out,b"    (disjoint : src+n ≤ out+atByte ∨ out+atByte+n ≤ src)\n");
+    if positive { put(&mut out,b"    (count : 0 < n) :\n"); }
+    else { put(&mut out,b"    (count : n = 0) :\n"); }
+    let decls = array_offsets(&row,item(&row,0,0))?;
+    for i in 0usize..decls.len() {
+        if i >= decls.len() { return None; }
+        let line = string(&row,decls[i])?;
+        put(&mut out,&line);
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"  ");
+    if memory {
+        if positive {
+            let args = array_offsets(&row,item(&row,0,3))?;
+            if args.len() != 3 { return None; }
+            let dst = string(&row,args[0])?;
+            let src = string(&row,args[1])?;
+            let n = string(&row,args[2])?;
+            let call = render_three(b"Makoto.NativeLoops.Suffix.move m @0@ @1@ @2@",&src,&dst,&n)?;
+            put(&mut out,&call);
+        } else { put(&mut out,b"m"); }
+        put(&mut out,b" = Makoto.NativeLoops.Suffix.copy m src (out+atByte) n := by\n");
+        if positive {
+            put(&mut out,b"  have safe : out+atByte < W := by omega\n");
+            put(&mut out,b"  dsimp [wadd, wsub]; rw [if_pos safe]\n");
+            put(&mut out,b"  exact (Norito.Native.TextCopy.scalar_eq_memcpy m src (out+atByte) n disjoint).symm\n");
+        } else { put(&mut out,b"  subst n; rfl\n"); }
+    } else {
+        let goals = array_offsets(&row,item(&row,0,1))?;
+        if goals.len() == 0 { return None; }
+        for i in 0usize..goals.len() {
+            if i >= goals.len() { return None; }
+            if i > 0 { put(&mut out,b" ∧ "); }
+            let goal = string(&row,goals[i])?;
+            put(&mut out,&goal);
+        }
+        put(&mut out,b" := by\n");
+        if full && !positive { put(&mut out,b"  simp [count]\n"); }
+        else { put(&mut out,b"  dsimp [wadd,wsub,W] at *\n  repeat' first | omega | split\n"); }
+    }
+    Some(())
+}
+
+fn source(out: &mut Writer, zero: &[u8], positive: &[u8], full: bool) -> Option<()> uses alloc {
+    put(&mut out,b"import TextCopy\nimport Std.Tactic\nset_option linter.unusedVariables false\n");
+    put(&mut out,b"set_option maxHeartbeats 2000000\ndef W : Nat := 2^64\n");
+    put(&mut out,b"def wadd (a b : Nat) : Nat := if a+b < W then a+b else a+b-W\n");
+    put(&mut out,b"def wsub (a b : Nat) : Nat := if b ≤ a then a-b else W+a-b\n");
+    if full {
+        put(&mut out,b"theorem copy_indices (out outLen atByte count i : Nat)\n");
+        put(&mut out,b"            (address : out+outLen < W) (within : atByte ≤ outLen)\n");
+        put(&mut out,b"            (fits : count ≤ outLen-atByte) (inside : i<count) :\n");
+        put(&mut out,b"            atByte+i < outLen ∧ atByte+i < W ∧ i+1 < W := by omega\n");
+    }
+    theorem(&mut out,&zero,full,false,false)?;
+    theorem(&mut out,&zero,full,false,true)?;
+    theorem(&mut out,&positive,full,true,false)?;
+    theorem(&mut out,&positive,full,true,true)?;
+    Some(())
+}
+
+fn count_visits(row: &[u8], seen: &mut [u8]) -> Option<u64> uses alloc {
+    let visits = array_offsets(&row,item(&row,0,2))?;
+    let mut count = 0u64;
+    for i in 0usize..visits.len() {
+        if i >= visits.len() { return None; }
+        let k = unsigned(&row,visits[i])?;
+        if k >= 4096 { return None; }
+        let n = k as usize;
+        if n >= seen.len() { return None; }
+        if seen[n] == 0 {
+            if count >= 4096 { return None; }
+            seen[n] = 1;
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+fn candidate(id: usize, d: &[u8], image: &[u8], pc: u64, code: &[u8], full: bool)
+    -> Option<Vec<u8>> uses alloc {
+    let zero = trace(&d,pc,&code,full,false)?;
+    let positive = trace(&d,pc,&code,full,true)?;
+    let mut seen = [0u8;4096];
+    let first = count_visits(&zero,&mut seen)?;
+    let extra = count_visits(&positive,&mut seen)?;
+    if first > 4096 || extra > 4096 { return None; }
+    let digest = std::sha256::hex(&image);
+    let mut out = writer();
+    put(&mut out,b"{\"id\": ");
+    number(&mut out,id as u64);
+    put(&mut out,b", \"instructions_in_valid_paths\": ");
+    number(&mut out,first+extra);
+    put(&mut out,b", \"symbol_instructions\": ");
+    number(&mut out,(code.len()/4) as u64);
+    put(&mut out,b", \"image_sha256\": \"");
+    put(&mut out,&digest);
+    put(&mut out,b"\", \"name\": \"");
+    if full { put(&mut out,b"payload::copy_bytes"); } else { put(&mut out,b"text::copy"); }
+    put(&mut out,b"\", \"domain\": \"signed source bounds and disjoint readable/writable loans, valid ABI/stack\", ");
+    put(&mut out,b"\"effect\": \"native memcpy or empty return equals Core's forward loop at every memory address\"}\n");
+    source(&mut out,&zero,&positive,full)?;
+    finish(out)
+}
+
+fn selected(core: &[u8], full: bool) -> Option<[usize;2]> uses alloc {
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let name = field(&core,fns[i],b"name");
+        let module_name = field(&core,name,b"module");
+        let local = field(&core,name,b"name");
+        if full {
+            if !is_value(&core,module_name,b"\"payload\"") || !is_value(&core,local,b"\"copy_bytes\"") { continue; }
+        } else {
+            if !is_value(&core,module_name,b"\"text\"") || !is_value(&core,local,b"\"copy\"") { continue; }
+        }
+        if std::json::count(&core,name)? != 2 { return None; }
+        return Some([i,fns[i]]);
+    }
+    None
+}
+
+// Spec function indices can change independently of the postcondition.
+// Replace precisely the single postcondition callee by its resolved name,
+// and pin both the resulting function and that callee's actual definition.
+fn bind(core: &[u8], body: usize) -> Option<()> uses alloc {
+    let posts = array_offsets(&core,field(&core,body,b"ensures"))?;
+    let mut call = core.len();
+    for i in 0usize..posts.len() {
+        if i >= posts.len() { return None; }
+        let prop = field(&core,posts[i],b"prop");
+        let kind = field(&core,prop,b"kind");
+        let site = field(&core,kind,b"Call");
+        if site >= core.len() { continue; }
+        if call < core.len() { return None; }
+        call = item(&core,site,0);
+    }
+    let n = unsigned(&core,call)?;
+    let specs = array_offsets(&core,field(&core,0,b"spec_fns"))?;
+    if n >= specs.len() as u64 { return None; }
+    let index = n as usize;
+    if index >= specs.len() { return None; }
+    let post = specs[index];
+    let tail = std::json::end(&core,call);
+    let end = std::json::end(&core,body);
+    if body >= call || call >= tail || tail >= end || end > core.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&core[body..call]);
+    put_json(&mut out,&core,field(&core,post,b"name"))?;
+    put(&mut out,&core[tail..end]);
+    put(&mut out,b",");
+    put_json(&mut out,&core,post)?;
+    put(&mut out,b"]");
+    let fragment = finish(out)?;
+    let canonical = std::json_order::compact_ascii(&fragment)?;
+    let hash = std::sha256::hex(&canonical);
+    if !equal(&hash,b"037806ae6eab1c7c452705e4ccc364b4bc3b22de0521258834a2ace37d34f0c5") { return None; }
+    Some(())
+}
+
+fn routine(ranges: &[u8], id: u64, length: usize) -> Option<[u64;3]> uses alloc {
+    let rows = array_offsets(&ranges,0)?;
+    let mut found = false;
+    let mut rec = [0u64;3];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&ranges,rows[i])?;
+        if row.len() != 4 { return None; }
+        if unsigned(&ranges,row[0])? != id { continue; }
+        if found { return None; }
+        let pc = unsigned(&ranges,row[1])?;
+        let off = unsigned(&ranges,row[2])?;
+        let n = unsigned(&ranges,row[3])?;
+        if n == 0 || n%4 != 0 || off > length as u64 || n > (length as u64)-off { return None; }
+        rec = [pc,off,off+n];
+        found = true;
+    }
+    if !found { return None; }
+    Some(rec)
+}
+
+fn json_arg(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(i,67108864)?;
+    std::json_text::compact(&raw)
+}
+
+fn linked(core: &[u8], full: bool) -> Option<Vec<u8>> uses env,fs,alloc {
+    let ranges = json_arg(3)?;
+    let image = read_argument(4,67108864)?;
+    let d = json_arg(5)?;
+    let selected_fn = selected(&core,full)?;
+    if !full { bind(&core,selected_fn[1])?; }
+    let id = selected_fn[0];
+    let rec = routine(&ranges,id as u64,image.len())?;
+    let start = rec[1] as usize;
+    let end = rec[2] as usize;
+    if end > image.len() || start >= end { return None; }
+    candidate(id,&d,&image,rec[0],&image[start..end],full)
+}
+
+fn fixed_name(image: &[u8], offset: u64, name: &[u8]) -> Option<bool> {
+    if offset > image.len() as u64 { return None; }
+    let pos = offset as usize;
+    if pos > image.len() || image.len()-pos < 16 || name.len() >= 16 { return None; }
+    let end = pos+name.len();
+    if end >= image.len() { return None; }
+    Some(image[end] == 0 && equal(&image[pos..end],&name))
+}
+
+fn constants(index: &[u8], image: &[u8]) -> Option<[u64;3]> uses alloc {
+    let segments = array_offsets(&index,field(&index,0,b"segments"))?;
+    let sections = array_offsets(&index,field(&index,0,b"sections"))?;
+    let mut found = false;
+    let mut triple = [0u64;3];
+    for i in 0usize..sections.len() {
+        if i >= sections.len() { return None; }
+        let row = array_offsets(&index,sections[i])?;
+        if row.len() != 6 { return None; }
+        let id = unsigned(&index,row[0])? as usize;
+        if id >= segments.len() { return None; }
+        let segment = unsigned(&index,item(&index,segments[id],0))?;
+        if !fixed_name(&image,segment,b"__DATA_CONST")? { continue; }
+        if !fixed_name(&image,unsigned(&index,row[1])?,b"__const")? { continue; }
+        if found { return None; }
+        triple = [unsigned(&index,row[2])?,unsigned(&index,row[4])?,unsigned(&index,row[3])?];
+        found = true;
+    }
+    if !found { return None; }
+    Some(triple)
+}
+
+fn entry_table(index: &[u8], image: &[u8]) -> Option<u64> uses alloc {
+    let symbols = array_offsets(&index,field(&index,0,b"symbols"))?;
+    let mut found = false;
+    let mut value = 0u64;
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let row = array_offsets(&index,symbols[i])?;
+        if row.len() != 4 { return None; }
+        let lo = unsigned(&index,row[0])? as usize;
+        let hi = unsigned(&index,row[1])? as usize;
+        if lo > hi || hi > image.len() { return None; }
+        if !equal(&image[lo..hi],b"_makoto_core_entries") { continue; }
+        if found { return None; }
+        found = true;
+        value = unsigned(&index,row[2])?;
+    }
+    if !found { return None; }
+    Some(value)
+}
+
+fn metadata(core: &[u8]) -> Option<Vec<u8>> uses fs,env,alloc {
+    let ranges = json_arg(3)?;
+    let image = read_argument(4,67108864)?;
+    let index = json_arg(5)?;
+    let base = constants(&index,&image)?;
+    let table = entry_table(&index,&image)?;
+    let mut out = writer();
+    put(&mut out,b"{\"base\":[");
+    for i in 0usize..3usize {
+        number(&mut out,base[i]);
+        put(&mut out,b",");
+    }
+    number(&mut out,table);
+    put(&mut out,b"],\"entries\":");
+    put_json(&mut out,&ranges,0)?;
+    put(&mut out,b",\"fns\":[");
+    let rows = array_offsets(&core,field(&core,0,b"fns"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&core,field(&core,rows[i],b"name"))?;
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn flow(control: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let index = json_arg(3)?;
+    let linkage = json_arg(4)?;
+    let ranges = json_arg(5)?;
+    let image = read_argument(6,67108864)?;
+    let id = unsigned(&control,field(&control,0,b"id"))?;
+    let rec = routine(&ranges,id,image.len())?;
+    let site = unsigned(&control,field(&control,0,b"pc"))?;
+    if site != rec[0] { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"start\":");
+    number(&mut out,site);
+    put(&mut out,b",\"imports\":");
+    put_json(&mut out,&linkage,field(&linkage,0,b"imports"))?;
+    put(&mut out,b",\"probes\":");
+    put_json(&mut out,&linkage,field(&linkage,0,b"probes"))?;
+    put(&mut out,b",\"starts\":[");
+    let rows = array_offsets(&index,field(&index,0,b"functions"))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,unsigned(&index,item(&index,rows[i],0))?);
+    }
+    put(&mut out,b"]}\n");
+    let lo = rec[1] as usize;
+    let hi = rec[2] as usize;
+    if lo >= hi || hi > image.len() { return None; }
+    put(&mut out,&image[lo..hi]);
+    finish(out)
+}
+
+fn describe(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let k = string(&d,field(&d,0,b"check"))?;
+    let label = string(&d,field(&d,0,b"label"))?;
+    if !equal(&k,b"entries") && !equal(&k,b"flow") && !equal(&k,b"copy") { return None; }
+    if label.len() == 0 { return None; }
+    for i in 0usize..label.len() { if i >= label.len() || label[i] < 32 { return None; } }
+    std::template::render_two(b"@0@\n@1@\n",&k,&label)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mode = std::file_args::path_argument(1)?;
+    let mut extra = [0u8;1];
+    let text = equal(&mode,b"text");
+    let payload = equal(&mode,b"payload");
+    let extract = equal(&mode,b"function");
+    let meta = equal(&mode,b"metadata");
+    let request = equal(&mode,b"flow");
+    let description = equal(&mode,b"describe");
+    let last = if text || payload || meta { 6usize } else if request { 7usize }
+               else if extract || description { 3usize } else { 4usize };
+    let n = os_arg(last,&mut extra);
+    if n != -2 { return None; }
+    if text || payload || extract || meta {
+        let core = json_arg(2)?;
+        if meta { return metadata(&core); }
+        if extract {
+            let pair = selected(&core,true)?;
+            let mut out = writer();
+            put_json(&mut out,&core,pair[1])?;
+            return finish(out);
+        }
+        return linked(&core,payload);
+    }
+    let raw = read_argument(2,1048576)?;
+    let d = std::json_object::checked(&raw)?;
+    if description { return describe(&d); }
+    if request { return flow(&d); }
+    let code = read_argument(3,16384)?;
+    let full = std::json_value::boolean(&d,field(&d,0,b"payload"))?;
+    let pc = unsigned(&d,field(&d,0,b"pc"))?;
+    if equal(&mode,b"zero") { return trace(&d,pc,&code,full,false); }
+    if equal(&mode,b"positive") { return trace(&d,pc,&code,full,true); }
+    if equal(&mode,b"source") {
+        let zero = trace(&d,pc,&code,full,false)?;
+        let positive = trace(&d,pc,&code,full,true)?;
+        let mut out = writer();
+        source(&mut out,&zero,&positive,full)?;
+        return finish(out);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() {
+        Some(doc) => { print_bytes(&doc); 0 },
+        None => { eprint_bytes(b"invalid slice copy path\n"); 1 },
+    }
+}

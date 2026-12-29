@@ -1,0 +1,113 @@
+use std::byte_fields::Span;
+use std::byte_fields::line;
+use std::bytes::find;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::end;
+use std::json::count;
+use std::json_value::string;
+use std::json_string::encode;
+use std::source_text::unique;
+use std::source_text::replace_unique;
+
+// Pin both boundaries so that changes on unevaluated paths are visible.
+fn block(src: &[u8], prelude: &[u8]) -> Option<Span> {
+    let left = b"        record_inputs(key.f0, insert, value);\n#endif\n\n";
+    let right = b"        request = bucket_id = 0;\n";
+    if !unique(&src,&left) || !unique(&src,&right) { return None; }
+    let p = find(&src,&left,0);
+    let stop = find(&src,&right,0);
+    if p >= src.len() || left.len() > src.len()-p { return None; }
+    let start = p+left.len();
+    if start >= stop || stop >= src.len() || !equal(&src[start..stop],&prelude) { return None; }
+    Some(Span { start:start, end:stop, next:stop })
+}
+
+fn predicate(body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let prefix = b"if (";
+    let suffix = b") break;\n";
+    if !unique(&body,&prefix) || !unique(&body,&suffix) { return None; }
+    let left = find(&body,&prefix,0);
+    let right = find(&body,&suffix,0);
+    if left >= body.len() || body.len()-left < 4 || right >= body.len() || left+3 > right { return None; }
+    encode(&body[left+3..right+1])
+}
+
+struct Pair { original: Vec<u8>, edited: Vec<u8> }
+
+fn entry(pairs: &[u8], index: usize) -> Option<Pair> uses alloc {
+    let mut pos = 0usize;
+    for i in 0usize..index {
+        let row = line(&pairs,pos)?;
+        pos = row.next;
+    }
+    let row = line(&pairs,pos)?;
+    if pos >= row.end || row.end > pairs.len() || end(&pairs,pos) != row.end { return None; }
+    let n = count(&pairs,pos)?;
+    if n != 2 { return None; }
+    let original = string(&pairs,item(&pairs,pos,0))?;
+    let edited = string(&pairs,item(&pairs,pos,1))?;
+    if edited.len() == 0 || original.len() == 0 || equal(&original,&edited) { return None; }
+    Some(Pair { original:original, edited:edited })
+}
+
+fn probes(src: &[u8], pairs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if find(&src,b"lookup_",0) != src.len() { return None; }
+    let mut w = writer();
+    put(&mut w,&src);
+    let mut text = finish(w)?;
+    for i in 0usize..7usize {
+        let pair = entry(&pairs,i)?;
+        text = replace_unique(&text,&pair.original,&pair.edited)?;
+    }
+    let mut copy = writer();
+    put(&mut copy,&text);
+    let mut erased = finish(copy)?;
+    for i in 0usize..7usize {
+        let pair = entry(&pairs,6-i)?;
+        erased = replace_unique(&erased,&pair.edited,&pair.original)?;
+    }
+    if !equal(&erased,&src) { return None; }
+    Some(text)
+}
+
+fn edits(src: &[u8], prelude: &[u8], pairs: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut checked = 0u64;
+    for i in 0usize..25usize {
+        let pair = entry(&pairs,i)?;
+        let altered = replace_unique(&prelude,&pair.original,&pair.edited)?;
+        let changed = replace_unique(&src,&prelude,&altered)?;
+        match block(&changed,&prelude) {
+            Some(_) => { return None; },
+            None => {
+                if checked >= 25 { return None; }
+                checked += 1;
+            },
+        }
+    }
+    let mut w = writer();
+    number(&mut w,checked);
+    finish(w)
+}
+
+pub fn caller(mode: u8, src: &[u8], prelude: &[u8], pairs: &[u8]) -> Option<Vec<u8>> {
+    if src.len() == 0 || prelude.len() == 0 || mode == 0 || mode > 3 { return None; }
+    let span = block(&src,&prelude)?;
+    if mode == 1 {
+        if span.start >= span.end || span.end >= src.len() { return None; }
+        return predicate(&src[span.start..span.end]);
+    }
+    let expected = if mode == 2 { 7usize } else { 25usize };
+    let mut pos = 0usize;
+    for i in 0usize..expected {
+        let row = line(&pairs,pos)?;
+        pos = row.next;
+    }
+    if pos != pairs.len() { return None; }
+    if mode == 2 { return probes(&src,&pairs); }
+    edits(&src,&prelude,&pairs)
+}

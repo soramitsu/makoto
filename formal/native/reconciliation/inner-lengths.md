@@ -86,7 +86,7 @@ their resulting transfers agree, the assertion fallback is avoided,
 and a selected local index `i` satisfies both `i < row.count` and
 `row.offset + i < 11235`.
 
-[The generator](inner_lengths_lean.py) emits nine program shapes,
+[The generator](write_traces/src/main.mkt) emits nine program shapes,
 paired decision trees, and the ordered list of certified rows.
 `NiuePay.InnerLengths.every` applies `Correct` to every member
 of `inventory`. The generated proofs also establish the decoder
@@ -102,6 +102,9 @@ proof covers the normalized programs. The Python readers, sealed
 input identities and bindings from the raw syntax remain trusted.
 
 ## Evidence and replay
+
+Use `kamotsu` and `makotoc` built from this checkout on PATH. See the
+[decoder regression commands](README.md#decoder-and-operand-regressions) for generated inputs.
 
 The CLI reopens the pinned Sail model, repaired C, dispatch and
 execution signatures, previous dimension proof and ordered call

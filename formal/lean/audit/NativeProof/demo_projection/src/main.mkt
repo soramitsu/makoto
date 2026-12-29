@@ -1,0 +1,391 @@
+mod caller;
+use caller::project_caller;
+// Bind the observed interpreter runs to unmodified Core bytes. Rebuild
+// each expected status, failure position and stdout independently.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_object::index;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::json_value::at_path;
+use std::json_text::compact;
+use std::json_order::sorted_ascii;
+use std::json_edit::replace_value;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+fn arg(name: &[u8]) -> bool uses env {
+    let mut input = [0u8;32];
+    let n = os_arg(1,&mut input);
+    n > 0 && n <= 32 && equal(&input[0..n as usize],&name)
+}
+
+fn output(w: &mut Writer, grant: usize) uses alloc {
+    if grant == 0 { decimal_bytes(&mut w,b"green\n-\ngreen\n",false); }
+    else if grant <= 15 { put(&mut w,b"[]"); }
+    else if grant <= 17 { decimal_bytes(&mut w,b"out of memory\n",false); }
+    else if grant <= 20 { decimal_bytes(&mut w,b"green\n",false); }
+    else if grant == 21 { decimal_bytes(&mut w,b"green\nout of memory\n",false); }
+    else if grant <= 26 { decimal_bytes(&mut w,b"green\n-\n",false); }
+    else { decimal_bytes(&mut w,b"green\n-\nout of memory\n",false); }
+}
+
+fn traces(core: &[u8], process: &[u8], observed: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let input = concat(b"makoto.core.v1\0",&core)?;
+    let identity = hex(&input);
+    let mut w = writer();
+    put(&mut w,b"{\"core\":\"sha256:");
+    put(&mut w,&identity);
+    put(&mut w,b"\",\"runs\":[");
+    for i in 0usize..29 {
+        if i == 0 { put(&mut w,b"{\"allocations\":28,\"fail_at\":null,\"status\":0"); }
+        else {
+            put(&mut w,b",{\"allocations\":");
+            number(&mut w,i as u64);
+            put(&mut w,b",\"fail_at\":");
+            number(&mut w,i as u64);
+            put(&mut w,b",\"status\":1");
+        }
+        put(&mut w,b",\"stderr\":[],\"stdout\":");
+        output(&mut w,i);
+        put(&mut w,b"}");
+    }
+    put(&mut w,b"]}");
+    let expected = finish(w)?;
+    let actual = sorted_ascii(&observed)?;
+    if !equal(&expected,&actual) { put(&mut err,b"unexpected Core allocation traces"); return None; }
+    let source = concat(b"makoto.generated-c.v1\0",&process)?;
+    let generated = hex(&source);
+    let mut out = writer();
+    put(&mut out,b"{\"core\":\"sha256:");
+    put(&mut out,&identity);
+    put(&mut out,b"\",\"generated_c\":\"sha256:");
+    put(&mut out,&generated);
+    put(&mut out,b"\",\"runs\":");
+    put_json(&mut out,&actual,field(&actual,0,b"runs"))?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// Match the independently constructed induction model, ignoring source
+// locations only on statements. On typed propositions compare the full
+// syntax and ordering after erasing their span and type annotations.
+fn matches(d: &[u8], p: usize, model: &[u8], q: usize, typed: bool, fuel: usize)
+    -> Option<bool> uses alloc decreases fuel
+{
+    if fuel == 0 || q >= model.len() || p >= d.len() { return Some(false); }
+    if model[q] == 91 {
+        if d[p] != 91 { return Some(false); }
+        let actual = array_offsets(&d,p)?;
+        let expected = array_offsets(&model,q)?;
+        if actual.len() != expected.len() { return Some(false); }
+        for i in 0usize..actual.len() {
+            if i >= actual.len() || i >= expected.len() { return None; }
+            if !matches(&d,actual[i],&model,expected[i],typed,fuel-1)? { return Some(false); }
+        }
+        return Some(true);
+    }
+    if model[q] != 123 { return Some(same_encoded(&d,p,&model,q)); }
+    if d[p] != 123 { return Some(false); }
+    let fields = index(&d,p)?;
+    let row = field(&model,q,b"site") < model.len() && field(&model,q,b"kind") < model.len();
+    let loop_def = field(&model,q,b"head") < model.len() && field(&model,q,b"body") < model.len();
+    let mut found = 0usize;
+    for i in 0usize..fields.keys.len() invariant found <= i {
+        if i >= fields.keys.len() { return None; }
+        let a = fields.keys[i].start;
+        let b = fields.keys[i].end;
+        if a > b || b > fields.names.len() { return None; }
+        let key = copy(&fields.names[a..b])?;
+        if (typed || row) && equal(&key,b"span") { continue; }
+        if typed && equal(&key,b"ty") { continue; }
+        if loop_def && (equal(&key,b"invariants") || equal(&key,b"decreases")) { continue; }
+        let at = field(&model,q,&key);
+        if at >= model.len() || !matches(&d,fields.keys[i].value,&model,at,typed,fuel-1)? { return Some(false); }
+        found += 1;
+    }
+    Some(found == count(&model,q)?)
+}
+
+fn comparison(body: &[u8], model: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let loop_row = field(&body,field(&body,item(&body,0,8),b"kind"),b"While");
+    if !matches(&body,field(&body,loop_row,b"invariants"),&model,field(&model,0,b"invariants"),true,32)?
+        || !matches(&body,field(&body,loop_row,b"decreases"),&model,field(&model,0,b"decreases"),true,32)? {
+        put(&mut err,b"changed comparison invariant or rank"); return None;
+    }
+    if !matches(&body,0,&model,field(&model,0,b"body"),false,32)? {
+        put(&mut err,b"changed comparison Core"); return None;
+    }
+    Some(())
+}
+
+fn controls(body: &[u8], model: &[u8]) -> Option<()> uses alloc {
+    let loop_row = field(&body,field(&body,item(&body,0,8),b"kind"),b"While");
+    let changes = array_offsets(&model,field(&model,0,b"controls"))?;
+    if changes.len() != 4 { return None; }
+    for i in 0usize..changes.len() {
+        if i >= changes.len() { return None; }
+        let change = changes[i];
+        let at = at_path(&body,loop_row,&model,item(&model,change,0))?;
+        let mut out = writer();
+        put_json(&mut out,&model,item(&model,change,1))?;
+        let value = finish(out)?;
+        let altered = replace_value(&body,at,&value)?;
+        let mut why = writer();
+        let check = comparison(&altered,&model,&mut why);
+        match check { Some(_) => { return None; }, None => {}, }
+        let msg = finish(why)?;
+        if !equal(&msg,b"changed comparison Core") { return None; }
+    }
+    Some(())
+}
+
+fn ordinary(d: &[u8], p: usize) -> Option<()> uses alloc {
+    let expected = b"[\"body\",\"decreases\",\"effects\",\"ensures\",\"intrinsic\",\"locals\",\"name\",\"params\",\"public\",\"requires\",\"ret\",\"span\",\"test\"]";
+    if count(&d,p)? != 13 || !is_value(&d,field(&d,p,b"intrinsic"),b"null") { return None; }
+    let body = field(&d,p,b"body");
+    if body >= d.len() || d[body] != 91 || count(&d,body)? == 0 { return None; }
+    for i in 0usize..13 {
+        let key = item(&expected,0,i);
+        let stop = end(&expected,key);
+        if key >= stop || stop > expected.len() || stop-key < 2 { return None; }
+        if field(&d,p,&expected[key+1..stop-1]) >= d.len() { return None; }
+    }
+    Some(())
+}
+
+fn slot(d: &[u8], p: usize, i: usize) -> usize {
+    field(&d,item(&d,field(&d,p,b"locals"),i),b"ty")
+}
+
+fn result_type(d: &[u8], p: usize, action: usize) -> Option<bool> {
+    let types = field(&d,0,b"types");
+    let id = unsigned(&d,field(&d,field(&d,p,b"ret"),b"Enum"))? as usize;
+    let ty = field(&d,item(&d,types,id),b"Enum");
+    let payloads = field(&d,ty,b"payloads");
+    if !is_value(&d,field(&d,ty,b"variants"),b"[\"Ok\",\"Err\"]")
+        || !is_value(&d,field(&d,ty,b"origin"),b"\"Instance\"") || count(&d,payloads)? != 2 { return Some(false); }
+    let ok = item(&d,payloads,0);
+    let error = item(&d,payloads,1);
+    if count(&d,error)? != 1 { return Some(false); }
+    let index = unsigned(&d,field(&d,item(&d,error,0),b"Struct"))? as usize;
+    let decl = field(&d,item(&d,types,index),b"Struct");
+    if !is_value(&d,field(&d,decl,b"name"),b"{\"module\":\"prelude\",\"name\":\"AllocError\"}") { return Some(false); }
+    if action == 4 { return Some(is_value(&d,ok,b"[{\"Option\":{\"Vec\":{\"Int\":\"U8\"}}}]")); }
+    if action == 5 { return Some(is_value(&d,ok,b"[\"Unit\"]")); }
+    Some(is_value(&d,ok,b"[\"Bool\"]"))
+}
+
+fn method(d: &[u8], f: usize) -> usize {
+    let name = field(&d,f,b"name");
+    let space = field(&d,name,b"module");
+    let item_name = field(&d,name,b"name");
+    if is_value(&d,space,b"\"main\"") {
+        if is_value(&d,item_name,b"\"main\"") { return 0; }
+        if is_value(&d,item_name,b"\"show\"") { return 1; }
+        if is_value(&d,item_name,b"\"same_bytes\"") { return 2; }
+    }
+    if is_value(&d,space,b"\"kvstore\"") {
+        if is_value(&d,item_name,b"\"new\"") { return 3; }
+        if is_value(&d,item_name,b"\"get\"") { return 4; }
+        if is_value(&d,item_name,b"\"put\"") { return 5; }
+        if is_value(&d,item_name,b"\"delete\"") { return 6; }
+        if is_value(&d,item_name,b"\"undo\"") { return 7; }
+    }
+    let intrinsic = field(&d,f,b"intrinsic");
+    if is_value(&d,intrinsic,b"\"Println\"") { return 8; }
+    if is_value(&d,intrinsic,b"\"PrintStr\"") { return 9; }
+    if is_value(&d,intrinsic,b"\"PrintBytes\"") { return 10; }
+    11
+}
+
+fn fragment(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put_json(&mut out,&d,p)?;
+    finish(out)
+}
+
+fn inventory(d: &[u8], model: &[u8], test: bool, err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let functions = array_offsets(&d,field(&d,0,b"fns"))?;
+    let mut ids = [0usize;11];
+    let mut pos = [0usize;11];
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let name = method(&d,functions[i]);
+        if name >= 11 { continue; }
+        if pos[name] != 0 { return None; }
+        ids[name] = i;
+        pos[name] = functions[i];
+    }
+    for i in 0usize..11 {
+        if pos[i] == 0 { return None; }
+        if i < 8 { ordinary(&d,pos[i])?; }
+        if i >= 4 && i <= 7 && !result_type(&d,pos[i],i)? { put(&mut err,b"unexpected result type"); return None; }
+    }
+    if unsigned(&d,field(&d,0,b"entry"))? != ids[0] as u64
+        || !is_value(&d,field(&d,pos[0],b"params"),b"[]")
+        || !is_value(&d,field(&d,pos[0],b"ret"),b"{\"Int\":\"U8\"}") {
+        put(&mut err,b"changed entry"); return None;
+    }
+    let display = pos[1];
+    if !is_value(&d,field(&d,display,b"params"),b"[{\"local\":0,\"mode\":\"Ref\"},{\"local\":1,\"mode\":\"Ref\"},{\"local\":2,\"mode\":\"Value\"}]")
+        || !is_value(&d,field(&d,display,b"ret"),b"\"Bool\"")
+        || !same_encoded(&d,slot(&d,display,0),&d,field(&d,pos[3],b"ret"))
+        || !is_value(&d,slot(&d,display,1),b"{\"Slice\":{\"Int\":\"U8\"}}")
+        || !is_value(&d,slot(&d,display,2),b"\"Bool\"") {
+        put(&mut err,b"changed show bindings"); return None;
+    }
+    let same = pos[2];
+    let locals = field(&model,0,b"locals");
+    if !is_value(&d,field(&d,same,b"params"),b"[{\"local\":0,\"mode\":\"Ref\"},{\"local\":1,\"mode\":\"Ref\"}]")
+        || !is_value(&d,field(&d,same,b"ret"),b"\"Bool\"")
+        || count(&d,field(&d,same,b"locals"))? != 17 || count(&model,locals)? != 17 {
+        put(&mut err,b"unexpected comparison locals"); return None;
+    }
+    for i in 0usize..17 {
+        if !same_encoded(&d,slot(&d,same,i),&model,item(&model,locals,i)) {
+            put(&mut err,b"unexpected comparison locals"); return None;
+        }
+    }
+    let code = fragment(&d,field(&d,same,b"body"))?;
+    comparison(&code,&model,&mut err)?;
+    if test { controls(&code,&model)?; }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..11 {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,ids[i] as u64);
+    }
+    put(&mut out,b"],");
+    put_json(&mut out,&d,field(&d,0,b"consts"))?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,field(&d,display,b"body"))?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,field(&d,pos[0],b"body"))?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let core = read_argument(2,33554432)?;
+    let process = read_argument(3,1048576)?;
+    let observed = read_argument(4,1048576)?;
+    let table = arg(b"display") || arg(b"stateful");
+    if table {
+        let digest = hex(&process);
+        if !equal(&digest,b"0b1d661903f9b920cd7ada510ecce5d59b502ffa397a91c71dd834b232a49dbc") {
+            put(&mut err,b"review the changed demo operations against DemoTable"); return None;
+        }
+    }
+    let checked = traces(&core,&process,&observed,&mut err)?;
+    if arg(b"traces") { return Some(checked); }
+    if !table && !arg(b"DemoExecution") { return None; }
+    let input = read_argument(5,65536)?;
+    let digest = hex(&input);
+    if !equal(&digest,b"f8c58799069baeac61ee3b5f9c5d3b979ac9f8542c231627cb14a2bb2e7cea90") { return None; }
+    let model = compact(&input)?;
+    let program = sorted_ascii(&core)?;
+    let calls = inventory(&program,&model,!table,&mut err)?;
+    render(&calls,&mut err)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let value = run(&mut err);
+    match value {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => {
+            match finish(err) {
+                Some(message) => {
+                    if message.len() == 0 { eprint_bytes(b"invalid demo projection"); }
+                    else { eprint_bytes(&message); }
+                },
+                None => {},
+            }
+            eprint_bytes(b"\n");
+            1
+        },
+    }
+}
+
+fn project(d: &[u8], mode: usize, err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    match project_caller(&d,mode) {
+        Ok(code) => Some(code),
+        Err(message) => { put(&mut err,&message); None },
+    }
+}
+
+fn last_else(d: &[u8], p: usize) -> Option<usize> {
+    let branch = field(&d,field(&d,p,b"kind"),b"If");
+    let rows = field(&d,branch,b"else_block");
+    let n = count(&d,rows)?;
+    if n == 0 { return None; }
+    Some(item(&d,rows,n-1))
+}
+
+fn mask_error(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let show = item(&d,0,2);
+    let final_test = last_else(&d,item(&d,show,4))?;
+    let failure = last_else(&d,final_test)?;
+    let at = at_path(&d,failure,b"[\"kind\",\"Let\",\"rv\",\"Use\",\"Const\",\"Bool\"]",0)?;
+    replace_value(&d,at,b"true")
+}
+
+fn ignore_read(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let commands = array_offsets(&d,item(&d,0,3))?;
+    let mut at = d.len();
+    for i in 0usize..commands.len() {
+        if i >= commands.len() { return None; }
+        let row = commands[i];
+        if !is_value(&d,field(&d,row,b"site"),b"30") { continue; }
+        if at != d.len() { return None; }
+        at = at_path(&d,row,b"[\"kind\",\"Let\",\"rv\"]",0)?;
+    }
+    replace_value(&d,at,b"{\"Use\":{\"Const\":{\"Bool\":false}}}")
+}
+
+fn substitute(source: &[u8], key: &[u8], code: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let left = concat(b"@",&key)?;
+    let marker = concat(&left,b"@")?;
+    match replace_unique(&source,&marker,&code) {
+        Some(bytes) => Some(bytes),
+        None => {
+            put(&mut err,b"missing or repeated ");
+            put(&mut err,&key);
+            put(&mut err,b" projection");
+            None
+        },
+    }
+}
+
+fn render(calls: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let display = project(&calls,0,&mut err)?;
+    let entry = project(&calls,1,&mut err)?;
+    if arg(b"display") { return Some(display); }
+    if arg(b"stateful") { return project(&calls,2,&mut err); }
+    let bad = mask_error(&calls)?;
+    let wrong = project(&bad,0,&mut err)?;
+    let skip = ignore_read(&calls)?;
+    let ignored = project(&skip,1,&mut err)?;
+    if equal(&display,&wrong) || equal(&entry,&ignored) { return None; }
+    let input = read_argument(6,1048576)?;
+    let a = substitute(&input,b"display",&display,&mut err)?;
+    let b = substitute(&a,b"entry",&entry,&mut err)?;
+    let c = substitute(&b,b"wrong",&wrong,&mut err)?;
+    substitute(&c,b"ignored",&ignored,&mut err)
+}

@@ -1,0 +1,56 @@
+mod init;
+mod cases;
+use std::bytes::equal;
+use std::decimal::argument;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::json_text::from_lines;
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let cmd = path_argument(1)?;
+    if equal(&cmd,b"rows") {
+        let out = init::table()?;
+        print_bytes(&out);
+    } else if equal(&cmd,b"probe") {
+        let mask = read_argument(2,1048576)?;
+        let template = read_argument(3,65536)?;
+        let source = init::probe(&mask,&template)?;
+        print_bytes(&source);
+    } else if equal(&cmd,b"seal") || equal(&cmd,b"history") {
+        let root = path_argument(2)?;
+        let folder = path_argument(3)?;
+        let sum = init::seal(&root,&folder,equal(&cmd,b"history"))?;
+        print_bytes(&sum);
+        print_bytes(b"\n");
+    } else if equal(&cmd,b"program") || equal(&cmd,b"name") {
+        let data = read_argument(2,65536)?;
+        let template = read_argument(3,65536)?;
+        let index = argument(4,7)? as usize;
+        let pair = cases::program(&data,&template,index)?;
+        if equal(&cmd,b"program") { print_bytes(&pair[0]); } else { print_bytes(&pair[1]); }
+    } else {
+        let raw = read_argument(2,16777216)?;
+        if equal(&cmd,b"messages") {
+            from_lines(&raw)?;
+            return Some(());
+        }
+        let compiler = read_argument(3,1048576)?;
+        let codes = cases::codes(&compiler)?;
+        if equal(&cmd,b"ledger") {
+            if !cases::ledger(&raw,&codes[1]) { return None; }
+        } else {
+            if !equal(&cmd,b"refused") { return None; }
+            let source = read_argument(4,65536)?;
+            let index = argument(5,7)?;
+            if index == 0 || !cases::refused(&raw,&source,&codes[0],index == 7) { return None; }
+        }
+    }
+    Some(())
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"refused loop proof inputs or compiler messages\n"); 1 },
+    }
+}

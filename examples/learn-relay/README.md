@@ -20,7 +20,7 @@ export CARGO_TARGET_DIR="$PWD/target/learn-demo"
 cargo build --locked --release -p kamotsu
 k="$CARGO_TARGET_DIR/release/kamotsu"
 out="$(mktemp -d)"
-python3 -B examples/learn-relay/benchmark.py --kamotsu "$k" --report "$out/relay.json"
+examples/learn-relay/benchmark.sh --kamotsu "$k" --report "$out/relay.json"
 
 "$k" --package examples/learn-relay learn \
   --item relay::signal --as relay::preview --architecture gnn --hops 4 \
@@ -29,7 +29,7 @@ python3 -B examples/learn-relay/benchmark.py --kamotsu "$k" --report "$out/relay
 cat "$out/fit/src/relay.mkt"
 ```
 
-The [driver](benchmark.py) checks that the three-hop search fails, verifies
+The [driver](benchmark.sh) checks that the three-hop search fails, verifies
 the four-hop fit on all 12 graphs and recomputes selection from the raw
 native timing pairs. It also checks the actual preview answers on an unseen
 reversed chain, a cycle and two parallel self-loop cases in the

@@ -1,0 +1,184 @@
+mod closed_controls;
+mod closed;
+mod closed_site;
+// Keep the independent printer and generated Rust model in their own
+// Lean processes. This program sends raw syntax and checks their replies.
+mod statements;
+mod controls;
+mod fixture;
+mod profiles;
+mod domain;
+mod verify;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+// Print candidate goal and replay-base identities independently of any
+// proof bytes. Used to test a claim edit against the original certificate.
+fn derive(include_sources: bool) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(2,1073741824)?;
+    let prelude = read_argument(3,16777216)?;
+    let input = read_argument(4,1073741824)?;
+    let manifest = std::json_text::compact(&raw)?;
+    let source = std::json_text::compact(&input)?;
+    let tc = std::json::field(&manifest,0,b"toolchain");
+    let rules = profiles::rules(&manifest,tc)?;
+    let kernel = std::json_value::string(&manifest,std::json::field(&manifest,tc,b"build"))?;
+    let expected = domain::derive(&prelude,&source,&kernel,rules)?;
+    let mut out = writer();
+    put(&mut out,b"{\"base\":\"");
+    put(&mut out,&expected.base);
+    put(&mut out,b"\",\"goals\":[");
+    for i in 0usize..expected.goals.len() {
+        if i >= expected.goals.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = std::json_string::encode(&expected.goals[i].name)?;
+        put(&mut out,b"[");
+        put(&mut out,&name);
+        put(&mut out,b",\"");
+        put(&mut out,&expected.goals[i].digest);
+        put(&mut out,b"\"]");
+    }
+    put(&mut out,b"]");
+    if include_sources {
+        put(&mut out,b",\"prelude\":\"");
+        put(&mut out,&expected.prelude);
+        put(&mut out,b"\",\"definitions\":\"");
+        put(&mut out,&expected.definitions);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn compare() -> Option<Vec<u8>> uses alloc,env,fs {
+    let kind = path_argument(2)?;
+    let syntax = read_argument(3,1073741824)?;
+    let lines = read_argument(4,1073741824)?;
+    let compared = statements::compare(&kind,&syntax,&lines)?;
+    let mut out = writer();
+    if equal(&kind,b"cases") {
+        put(&mut out,b"Checked ");
+        number(&mut out,compared.accepted as u64);
+        put(&mut out,b" statement, scope and constructor controls.\n");
+    } else if equal(&kind,b"rust") {
+        put(&mut out,b"Matched ");
+        number(&mut out,compared.accepted as u64);
+        put(&mut out,b" compiled Rust constructor fixtures and ");
+        number(&mut out,compared.unbound as u64);
+        put(&mut out,b" unbound refusals.\n");
+    } else if equal(&kind,b"audit") {
+        let manifest = read_argument(5,1073741824)?;
+        let prelude = read_argument(6,16777216)?;
+        let directory = path_argument(7)?;
+        let empty: Vec<verify::Object> = vec_new();
+        let report = verify::check(&manifest,&compared.inventory,&prelude,&directory,&empty)?;
+        if report.count != compared.accepted { return None; }
+        put(&mut out,b"Reconstructed ");
+        number(&mut out,report.count as u64);
+        put(&mut out,b" original statements and matched every released goal, evidence and base digest.\n");
+    } else if equal(&kind,b"replay") {
+        number(&mut out,compared.accepted as u64);
+        put(&mut out,b"\n");
+    } else { return None; }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let action = path_argument(1)?;
+    if equal(&action,b"derive") || equal(&action,b"domain") {
+        return derive(equal(&action,b"domain"));
+    }
+    if equal(&action,b"canonical") {
+        let raw = read_argument(2,1073741824)?;
+        return std::json_order::sorted_utf8(&raw);
+    }
+    if equal(&action,b"tag") {
+        let domain_name = path_argument(2)?;
+        let data = read_argument(3,1073741824)?;
+        for i in 0usize..domain_name.len() {
+            if i >= domain_name.len() || domain_name[i] > 127 { return None; }
+        }
+        return std::makoto_digest::v1(&domain_name,&data);
+    }
+    if equal(&action,b"key") || equal(&action,b"lean-key") {
+        let digest = path_argument(2)?;
+        let key = std::makoto_digest::key(&digest)?;
+        if equal(&action,b"key") { return Some(key); }
+        let binary = std::hex::decode(&key)?;
+        let mut bytes = writer();
+        std::byte_writer::decimal_bytes(&mut bytes,&binary,true);
+        return finish(bytes);
+    }
+    if equal(&action,b"inputs") {
+        let kind = path_argument(2)?;
+        let syntax = read_argument(3,1073741824)?;
+        return statements::inputs(&kind,&syntax);
+    }
+    if equal(&action,b"compare") { return compare(); }
+    let mut out = writer();
+    if equal(&action,b"closed-controls") {
+        let data = read_argument(2,1048576)?;
+        let n = closed_controls::run(&data)?;
+        put(&mut out,b"Rejected ");
+        number(&mut out,n as u64);
+        put(&mut out,b" mutations. A re-addressed plausible count remained structurally valid.\n");
+        return finish(out);
+    }
+    if equal(&action,b"closed") {
+        let archive = read_argument(2,1073741824)?;
+        let prelude = read_argument(3,16777216)?;
+        let directory = path_argument(4)?;
+        let label = path_argument(5)?;
+        let empty: Vec<verify::Object> = vec_new();
+        let summary = closed::check(&archive,&prelude,&directory,&empty)?;
+        put(&mut out,&label);
+        put(&mut out,b" \xe2\x80\x94 closed-test receipts ");
+        number(&mut out,summary.closed as u64);
+        put(&mut out,b", tests ");
+        number(&mut out,summary.tests as u64);
+        put(&mut out,b", claims of zero visits ");
+        number(&mut out,summary.unvisited as u64);
+        put(&mut out,b", modular bindings ");
+        number(&mut out,summary.modular as u64);
+        put(&mut out,b".\n");
+        return finish(out);
+    }
+    if equal(&action,b"controls") {
+        let prelude = read_argument(2,16777216)?;
+        let lean = read_argument(3,1048576)?;
+        let n = controls::run(&prelude,&lean)?;
+        put(&mut out,b"Matched UTF-8 goal framing for both rule versions and the ordered base. All seven identity mutations were refused.\n");
+        put(&mut out,b"Matched rules-2 framing and refused ");
+        number(&mut out,n as u64);
+        put(&mut out,b" native identity mutations.\n");
+    } else if equal(&action,b"receipt") || equal(&action,b"count") {
+        let manifest = read_argument(2,1073741824)?;
+        let source = read_argument(3,1073741824)?;
+        let prelude = read_argument(4,16777216)?;
+        let directory = path_argument(5)?;
+        let empty: Vec<verify::Object> = vec_new();
+        let report = verify::check(&manifest,&source,&prelude,&directory,&empty)?;
+        if equal(&action,b"count") {
+            number(&mut out,report.count as u64);
+            return finish(out);
+        }
+        put(&mut out,b"Matched ");
+        number(&mut out,report.count as u64);
+        put(&mut out,b" ordered statements and evidence objects in replay base ");
+        put(&mut out,&report.base);
+        put(&mut out,b".\n");
+    } else { return None; }
+    finish(out)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => { eprint_bytes(b"Original statements, release identity or evidence check failed\n"); 1 },
+    }
+}

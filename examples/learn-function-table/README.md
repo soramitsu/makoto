@@ -1,6 +1,6 @@
 # Learn a table of terminal graph states
 
-[Generate a temporary package](fixture.py) from the [graph duration
+[Generate a temporary package](fixture/src/main.mkt) from the [graph duration
 example](../learn-function-graph/README.md). It keeps the same graph
 encoder and repeating decoder. The new teacher stops before emitting a
 byte `a` when this Makoto expression is true.
@@ -35,7 +35,8 @@ writing a package, then fits the terminal table with
 
 ## Run the benchmark
 
-Run from the repository root with Python 3, Clang and the Makoto 0.2 tools.
+Run from the repository root with a POSIX shell, jq, Clang and the Makoto
+0.2 tools built from this checkout.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -43,11 +44,14 @@ cargo build --locked --release -p kamotsu -p makotoc
 tools="$CARGO_TARGET_DIR/release"
 pkg=examples/learn-function-table
 out="$(mktemp -d)"
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+"$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/table.json"
 ```
 
-The [benchmark](benchmark.py) independently computes the stop set by
+The [Makoto driver](bench/src/main.mkt) links the fitted library in a
+temporary package. The [launcher](bench/run.sh) runs the compiler commands
+and uses jq to normalize the fit and package its metadata with the results.
+The [oracle](bench/src/validation.mkt) independently computes the stop set by
 inverting multiplication. Since 73 times −7 is −511, the inverse of 73
 modulo 256 is −7. Multiply the 16 possible multiples of 17 by −7 and
 reduce modulo 256 to recover the keys. The driver checks every entry,
@@ -62,6 +66,13 @@ functions with the independent oracle on all 65,536 sender pairs,
 contains 16 randomized timing pairs for each of eight workloads,
 including a budget of 65,537 steps.
 
+The timer includes generation and copying each result. The driver checks
+each length during the batch and compares every byte after the timer stops.
+Four warmup pairs precede the measured pairs. Pass `--trials 2` for a smoke
+test. The accepted range is 2 through 65,536 in even increments.
+The process timings include two invocations of a small Makoto clock reader.
+The graph timings read `os_steady_ns()` directly in the release executable.
+
 ## Avoid repeated lookups
 
 For an identity transition, every proposed row equals the seed.
@@ -74,9 +85,14 @@ finite check before timing.
 ## Inspect the generated Makoto
 
 Use the same shell variables to retain the teacher and fitted package.
+The Makoto generator runs from the repository root. From another working
+directory, pass the path to `examples/learn-function-graph` as a second
+argument. The destination must be new. The generator reads at most 1 MiB
+per source file and rejects larger files before creating the destination.
 
 ```sh
-python3 -B "$pkg/fixture.py" "$out/teacher"
+"$tools/kamotsu" --package "$pkg/fixture" build
+"$pkg/fixture/target/debug/graph_fixture" "$out/teacher"
 "$tools/kamotsu" --package "$out/teacher" learn \
     --item flow::incoming --as flow::amounts --architecture gnn \
     --hops 1 --hidden-width 1 --inputs "$out/teacher/inputs.json" \

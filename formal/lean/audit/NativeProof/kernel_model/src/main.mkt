@@ -1,0 +1,45 @@
+mod abi;
+mod execution;
+mod pin;
+mod model;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses fs,alloc {
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn extract(candidate: bool) -> Option<()> uses env,fs,io,alloc {
+    let frame = read_argument(2,16777216)?;
+    let host = read_argument(3,16777216)?;
+    let header = read_argument(4,16777216)?;
+    let root = path_argument(5)?;
+    if frame.len() < 2 || frame[frame.len()-1] != 10 || frame[frame.len()-2] == 10 { return None; }
+    let end = frame.len()-1;
+    let digest = pin::check(&frame[0..end],&host,candidate)?;
+    let extracted = model::extract(&frame[0..end])?;
+    let term = model::kernel(&extracted.ids)?;
+    let source = std::bytes::concat(&header,&extracted.declaration)?;
+    let len = std::decimal::digits(end as u64)?;
+    let report = std::template::render_two(b" canonical Core @0@ (@1@ bytes).\n",&digest,&len)?;
+    save(&root,b"Matched.lean",&source)?;
+    save(&root,b"ids.json",&extracted.ids)?;
+    save(&root,b"kernel",&term)?;
+    if candidate { print_bytes(b"Candidate"); } else { print_bytes(b"Production-pinned"); }
+    print_bytes(&report);
+    Some(())
+}
+
+fn run() -> Option<()> uses env,fs,io,alloc {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"pinned") || equal(&mode,b"candidate") {
+        return extract(equal(&mode,b"candidate"));
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() { Some(_) => 0, None => { eprint_bytes(b"Invalid Core framing, digest or executable kernel declaration\n"); 1 }, }
+}

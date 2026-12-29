@@ -1,0 +1,156 @@
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::find;
+use std::json::item;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode_ascii;
+use std::little_endian::store32;
+use std::little_endian::store64;
+
+pub fn routine(d: &[u8], id: usize, length: usize) -> Option<Range> {
+    let rows = array_offsets(&d, field(&d, 0, b"entries"))?;
+    let mut pos = d.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if unsigned(&d, item(&d, rows[i], 0))? == id as u64 {
+            if pos != d.len() { return None; }
+            pos = rows[i];
+        }
+    }
+    let pc = unsigned(&d, item(&d, pos, 1))?;
+    let start = unsigned(&d, item(&d, pos, 2))? as usize;
+    let n = unsigned(&d, item(&d, pos, 3))? as usize;
+    if pc % 4 != 0 || n == 0 || n % 4 != 0 || start > length || n > length - start { return None; }
+    Some(Range { pc: pc, start: start, limit: start + n })
+}
+
+fn descriptor(image: Vec<u8>, last: bool, label: &[u8], worker: &[u8], id: usize, pc: u64,
+              name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"{\"label\":\"");
+    put(&mut out, &label);
+    put(&mut out, b"\",\"check\":\"");
+    put(&mut out, &worker);
+    put(&mut out, b"\",\"id\":");
+    number(&mut out, id as u64);
+    put(&mut out, b",\"pc\":");
+    number(&mut out, pc);
+    put(&mut out, b",\"name\":");
+    let key = encode_ascii(&name)?;
+    put(&mut out, &key);
+    put(&mut out, b",\"last\":");
+    if last { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+    put(&mut out, b"}\n");
+    put(&mut out, &image);
+    finish(out)
+}
+
+fn image_label(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"entry points to a different Core function"); }
+    if i == 1 { return copy(b"nonzero intrinsic entry"); }
+    if i == 2 { return copy(b"wrong architecture"); }
+    if i == 3 { return copy(b"RET with a live stack frame"); }
+    if i == 4 { return copy(b"unbound indirect branch"); }
+    if i == 5 { return copy(b"outside call target"); }
+    if i == 6 { return copy(b"move copy length from the wrong register"); }
+    if i == 7 { return copy(b"ignore the destination offset"); }
+    None
+}
+
+fn slot(d: &[u8], n: usize, first: bool, id: usize) -> Option<usize> {
+    let base = field(&d, 0, b"base");
+    let pc = unsigned(&d, item(&d, base, 0))?;
+    let offset = unsigned(&d, item(&d, base, 1))? as usize;
+    let length = unsigned(&d, item(&d, base, 2))? as usize;
+    let table = unsigned(&d, item(&d, base, 3))?;
+    if offset > n || length > n - offset || length < 8 { return None; }
+    if first { return Some(offset); }
+    if table < pc || table - pc > length as u64 { return None; }
+    let delta = (table - pc) as usize;
+    if delta > length || id > usize::MAX / 8 { return None; }
+    let within = 8 * id;
+    if within > length - delta || length - delta - within < 8 { return None; }
+    Some(offset + delta + within)
+}
+
+fn linkage(d: &[u8], image: &[u8], i: usize, id: usize, other: usize) -> Option<Vec<u8>> uses alloc {
+    let label = image_label(i)?;
+    let r = routine(&d, id, image.len())?;
+    let mut edited = copy(&image)?;
+    if i < 3 {
+        if i == 2 {
+            let ok = store32(&mut edited, 4, 0x01000007);
+            if !ok { return None; }
+        } else {
+            let pos = slot(&d, image.len(), i == 1, id)?;
+            let write = routine(&d, other, image.len())?;
+            let target = if i == 0 { write.pc } else { r.pc };
+            let ok = store64(&mut edited, pos, target);
+            if !ok { return None; }
+        }
+        return descriptor(edited, false, &label, b"entries", id, r.pc, b"text::copy");
+    }
+    if i >= 8 { return None; }
+    let indices = [1usize, 10, 37, 36, 10];
+    let words = [0xd65f03c0u32, 0xd61f0000, 0x97ffffff, 0xaa0103e2, 0x8b1f0120];
+    let index = indices[i - 3];
+    if index > 37 { return None; }
+    let off = 4 * index;
+    if r.limit < r.start || r.limit - r.start < off + 4 { return None; }
+    let ok = store32(&mut edited, r.start + off, words[i - 3]);
+    if !ok { return None; }
+    if i < 6 { return descriptor(edited, false, &label, b"flow", id, r.pc, b"text::copy"); }
+    descriptor(edited, i == 7, &label, b"copy", id, r.pc, b"text::copy")
+}
+
+fn closed_label(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"alter closed call destination"); }
+    if i == 1 { return copy(b"borrow below the private frame"); }
+    if i == 2 { return copy(b"read beyond declared CRC input"); }
+    if i == 3 { return copy(b"overwrite stack canary with a vector store"); }
+    if i == 4 { return copy(b"place indirect return over saved registers"); }
+    None
+}
+
+fn closed_case(d: &[u8], image: &[u8], i: usize) -> Option<Vec<u8>> uses alloc, io {
+    if i >= 5 { return None; }
+    let ids = [33usize, 33, 84, 136, 136];
+    let before = [0x97fffcd4u32, 0xd10007a8, 0x528008a1, 0x3c9d03a0, 0x910083e8];
+    let after = [0x97fffcd5u32, 0xd10087a8, 0x528008c1, 0x3c9e03a0, 0x9101c3e8];
+    let id = ids[i];
+    let r = routine(&d, id, image.len())?;
+    if r.start >= r.limit || r.limit > image.len() { return None; }
+    let mut needle = [0u8; 4];
+    let saved = store32(&mut needle, 0, before[i]);
+    if !saved { return None; }
+    let pos = find(&image[r.start..r.limit], &needle, 0);
+    if pos > r.limit - r.start || r.limit - r.start - pos < 4 {
+        eprint_bytes(b"subsection not found\n");
+        return None;
+    }
+    let mut edited = copy(&image)?;
+    let ok = store32(&mut edited, r.start + pos, after[i]);
+    if !ok { return None; }
+    let fn_name = item(&d, field(&d, 0, b"fns"), id);
+    let mut key = writer();
+    let m = string(&d, field(&d, fn_name, b"module"))?;
+    let n = string(&d, field(&d, fn_name, b"name"))?;
+    put(&mut key, &m);
+    put(&mut key, b"::");
+    put(&mut key, &n);
+    let name = finish(key)?;
+    let label = closed_label(i)?;
+    descriptor(edited, i == 4, &label, b"closed", id, r.pc, &name)
+}
+
+pub fn control(d: &[u8], image: &[u8], i: usize, closed: bool, target: usize, other: usize) -> Option<Vec<u8>> {
+    if i >= 8 { return None; }
+    if closed { return closed_case(&d, &image, i); }
+    linkage(&d, &image, i, target, other)
+}

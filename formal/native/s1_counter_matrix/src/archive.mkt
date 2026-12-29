@@ -1,0 +1,337 @@
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_fields::word;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_object::checked;
+use std::json_order::sorted_utf8;
+use std::sha256::hex;
+
+fn path(dir: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&key) { Ok(name) => Some(name), Err(_) => None, }
+}
+
+fn read(dir: &[u8], key: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let name = path(&dir,&key)?;
+    match std::file_snapshot::read(&name,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn write(dir: &[u8], key: &[u8], data: &[u8]) -> Option<()> uses fs,alloc {
+    let name = path(&dir,&key)?;
+    match std::fs::write_new(&name,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn text(doc: &[u8], at: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,at,&key))
+}
+
+fn frozen(dir: &[u8], key: &[u8], expected: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let bytes = read(&dir,&key)?;
+    let hash = hex(&bytes);
+    if !equal(&hash,&expected) { return None; }
+    Some(bytes)
+}
+
+fn same(doc: &[u8], at: usize, desired: &[u8]) -> Option<()> uses alloc {
+    if !std::json_value::same_encoded(&doc,at,&desired,0) { return None; }
+    Some(())
+}
+
+fn source_names() -> Option<Vec<u8>> uses alloc {
+    copy(b"CounterMatrices CounterMatrixSource CounterMatrixPacket")
+}
+
+// Measure the three historical producer files as inert bytes. The
+// original driver's digest elided its self-referential report pin.
+fn sources(plan: &[u8], root: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let names = b"CounterMatrices.lean CounterMatrixSource.lean CounterMatrixPacket.lean CounterMatricesVM.lean CounterMatrixSourceVM.lean CounterMatrixPacketVM.lean audit";
+    let mut pos = 0usize;
+    let mut members: Vec<u8> = vec_new();
+    while pos < names.len() decreases names.len()-pos {
+        let s = word(&names,pos)?;
+        if s.start >= s.end || s.end > names.len() || s.next <= pos || s.next > names.len() { return None; }
+        let src = read(&root,&names[s.start..s.end])?;
+        let digest = hex(&src);
+        add(&mut members,&names[s.start..s.end],&digest,true)?;
+        pos = s.next;
+    }
+    let prior_doc = field(&plan,0,b"historical");
+    let keys = b"counter_matrices.py counter_matrix_syntax.py counter_matrix_check.py";
+    let mut p = 0usize;
+    while p < keys.len() decreases keys.len()-p {
+        let s = word(&keys,p)?;
+        if s.start >= s.end || s.end > keys.len() || s.next <= p || s.next > keys.len() { return None; }
+        let key = copy(&keys[s.start..s.end])?;
+        let pin = text(&plan,prior_doc,&key)?;
+        let src = frozen(&root,&key,&pin)?;
+        let digest = if equal(&key,b"counter_matrix_check.py") {
+            let masked = std::source_text::replace_unique(&src,
+                b"PIN = \"1076dbc2e19801adb11640a78c5ff746a373b4bf3f8b875f7b2e78c9242b3dc8\"",
+                b"PIN = \"\"")?;
+            hex(&masked)
+        } else { hex(&src) };
+        add(&mut members,&key,&digest,true)?;
+        p = s.next;
+    }
+    object(&members)
+}
+
+fn prior(dir: &[u8], name: &[u8], expected: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let raw = frozen(&dir,&name,&expected)?;
+    let doc = checked(&raw)?;
+    sorted_utf8(&doc)
+}
+
+fn original(dir: &[u8], prior_doc: &[u8], current: &[u8], obs: usize, receipt: usize) -> Option<()> uses fs,alloc {
+    let ofuda = text(&prior_doc,obs,b"ofuda")?;
+    let core = text(&prior_doc,obs,b"core")?;
+    let inventory = text(&prior_doc,obs,b"inventory")?;
+    frozen(&dir,b"arith.ofuda",&ofuda)?;
+    frozen(&dir,b"core.json",&core)?;
+    frozen(&dir,b"inventory.json",&inventory)?;
+    let evidence = path(&dir,b"arith.evidence")?;
+    let digests = std::file_manifest::tree(&evidence,4096,1,67108864)?;
+    same(&current,field(&current,receipt,b"evidence"),&digests)
+}
+
+fn statements(doc: &[u8], prior_doc: &[u8], generated: usize) -> Option<()> uses alloc {
+    let goals = array_offsets(&doc,field(&doc,0,b"goals"))?;
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let statement = text(&doc,goals[i],b"statement")?;
+        let digest = hex(&statement);
+        let digits = std::decimal::digits(i as u64)?;
+        let name = concat(&digits,b".txt")?;
+        let expected = text(&prior_doc,generated,&name)?;
+        if !equal(&expected,&digest) { return None; }
+    }
+    Some(())
+}
+
+struct Context {
+    earlier: Vec<u8>,
+    goals: Vec<u8>,
+    dispatch: Vec<u8>,
+    generated: Vec<u8>,
+    output: Vec<u8>,
+}
+
+struct Files {
+    hashes: Vec<u8>,
+    packages: Vec<u8>,
+}
+
+fn publish(s: &mut Files, packet: &[u8], root: &[u8], name: &[u8], part: &[u8])
+    -> Option<Vec<u8>> uses fs,alloc {
+    let at = field(&packet,0,&part);
+    let end = std::json::end(&packet,at);
+    if at >= end || end > packet.len() { return None; }
+    let file = concat(&part,b".json")?;
+    let target = path(&name,&file)?;
+    write(&root,&target,&packet[at..end])?;
+    let hash = hex(&packet[at..end]);
+    add(&mut s.hashes,&target,&hash,true)?;
+    copy(&hash)
+}
+
+fn release(c: &Context, s: &mut Files, key: &[u8], name: &[u8]) -> Option<()> uses fs,alloc {
+    let dir = path(&c.dispatch,&key)?;
+    let obs = field(&c.earlier,field(&c.earlier,field(&c.earlier,0,b"inputs"),b"cases"),&key);
+    let receipt = field(&c.goals,field(&c.goals,field(&c.goals,0,b"generated"),b"data"),&name);
+    original(&dir,&c.earlier,&c.goals,obs,receipt)?;
+    let generated = field(&c.earlier,obs,b"generated");
+    let location = path(&c.generated,&name)?;
+    let expected = text(&c.goals,receipt,b"inventory")?;
+    let inventory = prior(&location,b"inventory.json",&expected)?;
+    statements(&inventory,&c.earlier,generated)?;
+    // No observed row or witness contributes to this derivation.
+    let packet = reader::project(&inventory,true)?;
+    let hash = publish(&mut s,&packet,&c.output,&name,b"rows")?;
+    let wanted = text(&c.earlier,generated,b"rows.json")?;
+    if !equal(&hash,&wanted) { return None; }
+    publish(&mut s,&packet,&c.output,&name,b"problems")?;
+    publish(&mut s,&packet,&c.output,&name,b"trees")?;
+    add_value(&mut s.packages,&name,&packet,field(&packet,0,b"data"))
+}
+
+fn projection(plan: &[u8], root: &[u8], services: &[u8], generated: Vec<u8>, output: Vec<u8>)
+    -> Option<Vec<u8>> uses fs,alloc {
+    let parents = text(&plan,0,b"counters")?;
+    let goal_pin = text(&plan,0,b"goals")?;
+    let prior_doc = prior(&services,b"qualification-concrete-20261222/core-counters/report.json",&parents)?;
+    let current = prior(&services,b"qualification-closure-20261222/core-goals/report.json",&goal_pin)?;
+    let dispatch = path(&services,b"qualification-dispatch-20261221/s1")?;
+    let prelude = read(&services,b"qualification-sail-20261221/s1/mixed/Count/Prelude.lean")?;
+    let hash = hex(&prelude);
+    let src = sources(&plan,&root)?;
+    let c = Context { earlier:prior_doc, goals:current, dispatch:dispatch, generated:generated, output:output };
+    let mut files = Files { hashes:vec_new(), packages:vec_new() };
+    release(&c,&mut files,b"combined",b"combined")?;
+    release(&c,&mut files,b"nested",b"nested")?;
+    release(&c,&mut files,b"canonical/release",b"release")?;
+    let data = object(&files.packages)?;
+    let hashes = object(&files.hashes)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"counters",&parents,true)?;
+    add(&mut fields,b"files",&hashes,false)?;
+    add(&mut fields,b"goals",&goal_pin,true)?;
+    add(&mut fields,b"prelude",&hash,true)?;
+    add(&mut fields,b"sources",&src,false)?;
+    let inputs = object(&fields)?;
+    let mut packet: Vec<u8> = vec_new();
+    add(&mut packet,b"inputs",&inputs,false)?;
+    add(&mut packet,b"packages",&data,false)?;
+    object(&packet)
+}
+
+fn parents(doc: &[u8], key: &[u8], tree: &[u8], out: &mut std::byte_writer::Writer) -> Option<()> uses fs,alloc {
+    let group = field(&doc,field(&doc,0,b"inputs"),&key);
+    let entries = member_offsets(&doc,group)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&doc,entries[i].key)?;
+        let digest = string(&doc,entries[i].value)?;
+        let stem = std::source_text::replace_all(&name,b".",b"/")?;
+        let source = concat(&stem,b".lean")?;
+        let obj = concat(&stem,b".olean")?;
+        frozen(&tree,&source,&digest)?;
+        // Dependency reuse produces symlinks into the explicitly trusted
+        // parent trees. The host checks that each object resolves to a file.
+        std::byte_writer::put(&mut out,&obj);
+        std::byte_writer::put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+fn compare(plan: &[u8], packet: &[u8], dir: &[u8]) -> Option<()> uses fs,alloc {
+    let pin = text(&plan,0,b"matrices")?;
+    let report = prior(&dir,b"report.json",&pin)?;
+    let mut members: Vec<u8> = vec_new();
+    add_value(&mut members,b"inputs",&report,field(&report,0,b"inputs"))?;
+    add_value(&mut members,b"packages",&report,field(&report,0,b"packages"))?;
+    let expected = object(&members)?;
+    if !equal(&packet,&expected) { return None; }
+    let actual = std::file_manifest::tree(&dir,64,2,67108864)?;
+    let mut all: Vec<u8> = vec_new();
+    let files = field(&packet,field(&packet,0,b"inputs"),b"files");
+    let list = member_offsets(&packet,files)?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let key = string(&packet,list[i].key)?;
+        add_value(&mut all,&key,&packet,list[i].value)?;
+    }
+    add(&mut all,b"report.json",&pin,true)?;
+    let registered = object(&all)?;
+    if !equal(&registered,&actual) { return None; }
+    Some(())
+}
+
+fn lines(logs: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let data = read(&logs,&name)?;
+    let clean = std::unicode::trim(&data)?;
+    std::json_lines::strings(&clean)
+}
+
+fn transcript(plan: &[u8], packet: &[u8], logs: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let names = source_names()?;
+    let mut pos = 0usize;
+    let mut entries: Vec<u8> = vec_new();
+    while pos < names.len() decreases names.len()-pos {
+        let s = word(&names,pos)?;
+        if s.start >= s.end || s.end > names.len() || s.next <= pos || s.next > names.len() { return None; }
+        let name = copy(&names[s.start..s.end])?;
+        let vm = concat(&name,b"VM.lean")?;
+        let compiled = lines(&logs,&name)?;
+        let checks = lines(&logs,&vm)?;
+        if std::json::count(&checks,0)? != 3 { return None; }
+        add(&mut entries,&name,&compiled,false)?;
+        add(&mut entries,&vm,&checks,false)?;
+        pos = s.next;
+    }
+    let audit = lines(&logs,b"audit")?;
+    let message = string(&audit,item(&audit,0,0))?;
+    if std::json::count(&audit,0)? != 1 || !starts_with(&message,b"Audited ") { return None; }
+    let replay = object(&entries)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"audit",&audit,false)?;
+    add_value(&mut fields,b"inputs",&packet,field(&packet,0,b"inputs"))?;
+    add_value(&mut fields,b"packages",&packet,field(&packet,0,b"packages"))?;
+    add(&mut fields,b"replay",&replay,false)?;
+    let encoded = object(&fields)?;
+    let report = sorted_utf8(&encoded)?;
+    let hash = hex(&report);
+    let pin = text(&plan,0,b"matrices")?;
+    if !equal(&hash,&pin) { return None; }
+    Some(report)
+}
+
+fn totals(w: &mut std::byte_writer::Writer, doc: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let at = field(&doc,field(&doc,0,b"packages"),&name);
+    std::byte_writer::put(&mut w,&name);
+    std::byte_writer::put(&mut w,b" ");
+    std::byte_writer::put_json(&mut w,&doc,field(&doc,at,b"goals"))?;
+    std::byte_writer::put(&mut w,b" goals, ");
+    std::byte_writer::put_json(&mut w,&doc,field(&doc,at,b"branches"))?;
+    std::byte_writer::put(&mut w,b" branches, ");
+    std::byte_writer::put_json(&mut w,&doc,field(&doc,at,b"rows"))?;
+    std::byte_writer::put(&mut w,b" signed rows\n");
+    Some(())
+}
+
+pub fn run(action: &[u8]) -> Option<Vec<u8>> {
+    if action.len() == 0 { return None; }
+    let raw = read_argument(2,65536)?;
+    let plan = checked(&raw)?;
+    if equal(&action,b"sources") {
+        let root = path_argument(3)?;
+        return sources(&plan,&root);
+    }
+    if equal(&action,b"stage") {
+        let root = path_argument(3)?;
+        let services = path_argument(4)?;
+        let generated = path_argument(5)?;
+        let output = path_argument(6)?;
+        return projection(&plan,&root,&services,generated,output);
+    }
+    if equal(&action,b"parents") {
+        let services = path_argument(3)?;
+        let root = path_argument(4)?;
+        let pin = text(&plan,0,b"goals")?;
+        let goals = prior(&services,b"qualification-closure-20261222/core-goals/report.json",&pin)?;
+        let mut paths = std::byte_writer::writer();
+        parents(&goals,b"imports",&root,&mut paths)?;
+        parents(&goals,b"proof",&root,&mut paths)?;
+        return std::byte_writer::finish(paths);
+    }
+    let data = read_argument(3,16777216)?;
+    let packet = checked(&data)?;
+    if equal(&action,b"report") {
+        let logs = path_argument(4)?;
+        return transcript(&plan,&packet,&logs);
+    }
+    let mut w = std::byte_writer::writer();
+    if equal(&action,b"archive") {
+        let dir = path_argument(4)?;
+        compare(&plan,&packet,&dir)?;
+        std::byte_writer::put(&mut w,b"Recomputed all mixed matrices and controls. No Lean execution.\n");
+    } else if equal(&action,b"summary") {
+        let pin = text(&plan,0,b"matrices")?;
+        std::byte_writer::put(&mut w,b"Report ");
+        std::byte_writer::put(&mut w,&pin);
+        std::byte_writer::put(&mut w,b"\n");
+    } else { return None; }
+    totals(&mut w,&packet,b"combined")?;
+    totals(&mut w,&packet,b"nested")?;
+    totals(&mut w,&packet,b"release")?;
+    std::byte_writer::finish(w)
+}

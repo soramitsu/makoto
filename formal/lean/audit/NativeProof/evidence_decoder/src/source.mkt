@@ -1,0 +1,167 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::path::join;
+use std::source_text::find_last;
+use std::source_text::unique;
+use std::source_text::replace_unique;
+use std::source_text::section;
+use std::source_tokens::block;
+use std::source_tokens::next;
+use std::source_tokens::same;
+use std::source_tokens::starts_with;
+use std::template::render_three;
+
+pub fn load(arg: usize, name: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    let mut path = [0u8;4096];
+    let n = os_arg(arg,&mut path);
+    if n <= 0 { return None; }
+    let file = match join(&path[0..n as usize],&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match read(&file,16777216) {
+        Ok(data) => { if data.len() > 16777216 { return None; } Some(data) },
+        Err(_) => None,
+    }
+}
+
+// The separate schema reader checks the complete serde declarations
+// and projections. Retain their original spelling for rustc.
+fn extract(text: &[u8], name: &[u8], derive: bool) -> Option<Vec<u8>> uses alloc {
+    if !unique(&text,&name) { return None; }
+    let p = find(&text,&name,0);
+    if p >= text.len() { return None; }
+    let start = if derive { find_last(&text[0..p],b"#[derive(") } else { p };
+    let open = find(&text,b"{",p);
+    let s = block(&text,open,123,125)?;
+    if start >= s.next || (derive && start >= p) { return None; }
+    copy(&text[start..s.next])
+}
+
+pub fn inner(text: &[u8]) -> Option<Vec<u8>> {
+    if text.len() == 0 { return None; }
+    let a = find(&text,b"{",0);
+    let s = block(&text,a,123,125)?;
+    if s.next != text.len() { return None; }
+    copy(&text[s.start..s.end])
+}
+
+fn guarded(text: &[u8], name: &[u8], prefix: &[u8]) -> Option<()> uses alloc {
+    let body = extract(&text,&name,false)?;
+    let content = inner(&body)?;
+    if !starts_with(&content,&prefix) { return None; }
+    Some(())
+}
+
+fn scope(module: &[u8], derivation: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let check = extract(&module,b"fn single_scope(goal: &ukehi::Goal) -> Result<(), String> {",false)?;
+    let body = inner(&check)?;
+    let expected = load(3,b"evidence_decoder/scope.rs.in")?;
+    if !same(&body,&expected) { return None; }
+    guarded(&module,b"fn matrices(",b"single_scope(goal)?;")?;
+    guarded(&module,b"fn component_goals(",b"single_scope(goal)?;")?;
+    guarded(&derivation,b"fn expand(",b"super::single_scope(g)?;")?;
+    replace_unique(&check,b"goal.repeats_identity()",b"ukehi::repeats_identity(goal)")
+}
+
+fn projection() -> Option<Vec<u8>> uses alloc,env,fs {
+    let model = load(2,b"crates/ukehi/src/model.rs")?;
+    let marker = b"pub(crate) const SYMBOLIC_MODEL: &str = \"symbolic application of a checked contract model\";";
+    if !unique(&model,&marker) { return None; }
+    let has = extract(&model,b"pub fn has_symbolic_models(",false)?;
+    let proof_method = extract(&model,b"pub fn for_model_proof(",false)?;
+    render_three(b"@0@\nimpl Obligation {\n@1@\n@2@\n}",&marker,&has,&proof_method)
+}
+
+fn limit(module: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let prefix = b"const MAX_EVIDENCE_BYTES: usize = 1 << ";
+    if !unique(&module,&prefix) { return None; }
+    let p = find(&module,&prefix,0);
+    if p >= module.len() || prefix.len() > module.len()-p { return None; }
+    let a = p+prefix.len();
+    let b = find(&module,b";",a);
+    if a >= b || b >= module.len() { return None; }
+    let exponent = parse_u64(&module[a..b])?;
+    copy(&module[p..b+1])
+}
+
+fn versions(module: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let constants = load(3,b"evidence_schema/profiles.rs.in")?;
+    let src = section(&module,b"#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub(crate) enum Version",b"    pub(crate) fn portfolio(self)")?;
+    let version = concat(&src,b"}")?;
+    let expected = load(3,b"evidence_decoder/version.rs.in")?;
+    if !same(&version,&expected) { return None; }
+    concat(&constants,&version)
+}
+
+fn flow(schema: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let expected = load(3,b"evidence_decoder/check.rs.in")?;
+    let tags = array_offsets(&schema,item(&schema,0,1))?;
+    if tags.len() < 2 { return None; }
+    let mut out = writer();
+    for i in 0usize..tags.len() {
+        if i >= tags.len() { return None; }
+        let tag = string(&schema,tags[i])?;
+        if i > 0 { put(&mut out,b"|"); }
+        put(&mut out,b"Translation::");
+        put(&mut out,&tag);
+    }
+    let union = finish(out)?;
+    replace_unique(&expected,b"COMPOSITES",&union)
+}
+
+pub fn conforms(text: &[u8], expected: &[u8]) -> bool {
+    if text.len() == 0 || expected.len() == 0 { return false; }
+    let mut a = 0usize;
+    let mut b = 0usize;
+    while b < expected.len() && a < text.len()
+        decreases expected.len()-b
+    {
+        let key = match next(&expected,b) { Some(s) => s, None => { break; }, };
+        let actual = match next(&text,a) { Some(s) => s, None => { return false; }, };
+        if equal(&expected[key.start..key.end],b"FAIL") {
+            if text[actual.start] != 34 || find(&text,b"\\",actual.start) < actual.end { return false; }
+        } else if !equal(&text[actual.start..actual.end],&expected[key.start..key.end]) {
+            return false;
+        }
+        a = actual.end;
+        b = key.end;
+    }
+    if a > text.len() || b > expected.len() { return false; }
+    same(&text[a..text.len()],b"") && same(&expected[b..expected.len()],b"")
+}
+
+pub fn gather(schema: &[u8]) -> Option<Items> {
+    if schema.len() == 0 { return None; }
+    let module = load(2,b"crates/kamotsu/src/native_proof/mod.rs")?;
+    let derivation = load(2,b"crates/kamotsu/src/native_proof/derivation.rs")?;
+    let selectors = extract(&module,b"enum Translation ",true)?;
+    let step = extract(&derivation,b"pub(super) enum Step ",true)?;
+    let cert = extract(&module,b"struct Certificate ",true)?;
+    let encode = extract(&module,b"impl Certificate {",false)?;
+    let check = extract(&module,b"fn check(",false)?;
+    let body = inner(&check)?;
+    let expected = flow(&schema)?;
+    if !conforms(&body,&expected) { return None; }
+    let replay = extract(&module,b"pub(crate) fn replay(",false)?;
+    let outcome = inner(&replay)?;
+    let reviewed = load(3,b"evidence_decoder/replay.rs.in")?;
+    if !same(&outcome,&reviewed) { return None; }
+    let limit_text = limit(&module)?;
+    let profiles = versions(&module)?;
+    let linear = load(2,b"crates/kamotsu/src/native_proof/linear4.rs")?;
+    let symbolic = extract(&linear,b"pub(super) fn prepare_symbolic_models(",false)?;
+    let model = projection()?;
+    let guarded_goal = scope(&module,&derivation)?;
+    Some(Items { selectors:selectors, step:step, cert:cert, encode:encode,
+                 check:check, replay:replay, limit:limit_text, profiles:profiles,
+                 symbolic:symbolic, projection:model, scope:guarded_goal, flow:expected })
+}

@@ -66,7 +66,7 @@ compiler="$PWD/target/release/makotoc"
 work=$(mktemp -d)
 if [ -z "${S1_CACHE:-}" ]; then
   S1_CACHE="$work/cache"
-  python3 -B "$audit/data_package.py" --work "$S1_CACHE" --jobs 2
+  sh "$audit/data_package.sh" --work "$S1_CACHE" --jobs 2
 fi
 cd "$work"
 export LEAN_PATH="$work:$S1_CACHE"

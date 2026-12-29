@@ -72,7 +72,7 @@ with unknown compare data resolving to zero. The equality test in
 `MemAtomic` then depends on memory. Those arguments are well typed
 but do not represent the operation selection of the intended encodings.
 
-[The additional test](closure_atomic.py) starts both implementations
+[The additional test](atomic_trials/src/main.mkt) starts both implementations
 at `__DecodeA64`, PC 4096 and SEE zero. There are 264 distinct instruction
 words and two modes. Scalar cases span all eight operation selectors,
 four widths, four acquire/release combinations and destinations R4
@@ -92,7 +92,7 @@ assumes the memory and control contracts in that guide.
 
 ## Runtime representation
 
-[The storage audit](closure_storage.py) checks the mask, list searches,
+[The storage audit](storage_trials/src/main.mkt) checks the mask, list searches,
 head insertions, address selection and updates in the byte and tag
 routines of the authenticated `rts.c`. It rejects nine source mutations.
 [The independent probe](closure_storage.c) exercises 6,240 operations
@@ -124,14 +124,14 @@ sequences still require proofs.
 
 ## Reproduction
 
-The [combined checker](closure_packet.py) checks the archived data with
-the standard library. Run from the patched repository root.
+For a frozen packet, use the reader in its restored tree. For the
+[current checker](packets/README.md) use matching local sources.
 
 ```sh
 q=target/services-02
 p="$q/qualification-closure-20261222"
 d=formal/native/reconciliation
-python3.12 -OBS "$d/closure_packet.py" "$p" --jobs 3
+python3.12 -OBS "$d/semantics_packet.py" --stage closure "$p" --jobs 3
 ```
 
 For fresh runs, follow the [prior setup](concrete.md#reproduction).
@@ -147,12 +147,12 @@ concrete="$q/qualification-concrete-20261222"
 work=$(mktemp -d)
 set -- --packet "$packet" --arm "$arm" --build "$q/armv9-policy-20261222" \
   --gmp /opt/homebrew/opt/gmp
-python3.12 -OBS "$d/closure_storage.py" "$@" --execution "$p/execution" \
+python3.12 -OBS "$d/closure_execution.py" --run-storage "$@" --execution "$p/execution" \
   --lean-bin "$leanbin" --out "$work/storage"
 set -- "$@" --effects "$q/qualification-effects-20261221" \
   --switch "$switch" --z3 "$z3" --memo "$concrete/z3_problems"
 python3.12 -OBS "$d/closure_execution.py" "$@" --concrete "$concrete" \
   --out "$work/execution"
-python3.12 -OBS "$d/closure_atomic.py" "$@" --execution "$work/execution" \
+python3.12 -OBS "$d/closure_execution.py" --run-atomic "$@" --execution "$work/execution" \
   --out "$work/atomic"
 ```

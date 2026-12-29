@@ -1,0 +1,169 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_fields::split_ranges;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::json::field;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::ordered_object;
+use std::json_object::checked;
+use std::sha256::hex;
+
+struct Sources {
+    names: std::byte_pool::Pool,
+    contents: Vec<Vec<u8>>,
+    files: Vec<u8>,
+    hashes: Vec<u8>,
+}
+
+fn read(folder: &[u8], file: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match std::path::join(&folder,&file) {
+        Ok(value) => value,
+        Err(_) => { return None; },
+    };
+    match std::file_snapshot::read(&path,limit) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn include(sources: &mut Sources, folder: &[u8], name: &[u8], pin: &[u8],
+           limit: usize) -> Option<()> uses alloc,fs {
+    let token = std::byte_fields::identifier(&name,0)?;
+    if token.start != 0 || token.end != name.len() { return None; }
+    let filename = concat(&name,b".lean")?;
+    let text = read(&folder,&filename,limit)?;
+    let actual = hex(&text);
+    if pin.len() > 0 && !equal(&actual,&pin) { return None; }
+    let slot = intern(&mut sources.names,&name)?;
+    if slot < sources.contents.len() {
+        if !equal(&sources.contents[slot],&text) { return None; }
+        return Some(());
+    }
+    if slot != sources.contents.len() || slot >= 87 { return None; }
+    add(&mut sources.files,&name,&text,true)?;
+    add(&mut sources.hashes,&name,&actual,true)?;
+    let room = vec_try_reserve(&mut sources.contents,1);
+    if !room { return None; }
+    vec_push(&mut sources.contents,text);
+    Some(())
+}
+
+fn pinned(sources: &mut Sources, folder: &[u8], name: &[u8], proof_data: &[u8]) -> Option<()> uses alloc,fs {
+    let filename = concat(&name,b".lean")?;
+    let inventory = field(&proof_data,0,b"files");
+    let pin = string(&proof_data,field(&proof_data,inventory,&filename))?;
+    if pin.len() != 64 { return None; }
+    include(&mut sources,&folder,&name,&pin,4194304)
+}
+
+fn wrappers(sources: &mut Sources, local: &[u8], folder: &[u8], proof_data: &[u8]) -> Option<()> uses alloc,fs {
+    // Use the same authenticated common-module order as the depth audit.
+    let raw = read(&local,b"top_depth.json",1048576)?;
+    let digest = hex(&raw);
+    if !equal(&digest,b"273c0f96efd4fe475ead75c35a25853c49132020f62a7c66d2812fc786c0888a") { return None; }
+    let plan = checked(&raw)?;
+    let common = member_offsets(&plan,field(&plan,0,b"modules"))?;
+    for i in 0usize..common.len() {
+        if i >= common.len() { return None; }
+        let name = string(&plan,common[i].key)?;
+        pinned(&mut sources,&folder,&name,&proof_data)?;
+    }
+    let live = b"TopDepth RuntimeWidth RuntimeClasses RuntimeEmission TopVariant";
+    let keys = split_ranges(&live,b" ")?;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let a = keys[i].start;
+        let b = keys[i].end;
+        if a >= b || b > live.len() { return None; }
+        pinned(&mut sources,&folder,&live[a..b],&proof_data)?;
+    }
+    let extra = b"TopRelation DispatchRelation TopComposition DispatchPending";
+    let names = split_ranges(&extra,b" ")?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let a = names[i].start;
+        let b = names[i].end;
+        if a >= b || b > extra.len() { return None; }
+        include(&mut sources,&local,&extra[a..b],b"",1048576)?;
+    }
+    Some(())
+}
+
+fn dispatch(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = field(&doc,0,b"dispatch");
+    let stop = std::json::end(&doc,start);
+    if start >= stop || stop > doc.len() { return None; }
+    std::json_order::sorted_utf8(&doc[start..stop])
+}
+
+fn original(sources: &mut Sources, folder: &[u8], stock: &[u8], measured: &[u8]) -> Option<()> uses alloc,fs {
+    let a = dispatch(&stock)?;
+    let b = dispatch(&measured)?;
+    if !equal(&a,&b) { return None; }
+    let inventory = field(&stock,0,b"modules");
+    let pins = std::json_object::index(&stock,inventory)?;
+    let entries = member_offsets(&stock,inventory)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&stock,entries[i].key)?;
+        let pin = string(&stock,entries[i].value)?;
+        if pin.len() != 64 { return None; }
+        include(&mut sources,&folder,&name,&pin,8388608)?;
+    }
+    let emitted = member_offsets(&measured,field(&measured,0,b"modules"))?;
+    if emitted.len() != 67 { return None; }
+    for i in 0usize..emitted.len() {
+        if i >= emitted.len() { return None; }
+        let name = string(&measured,emitted[i].key)?;
+        let current = string(&measured,emitted[i].value)?;
+        let expected = string(&stock,std::json_object::get(&pins,&name)?)?;
+        if !equal(&current,&expected) { return None; }
+    }
+    Some(())
+}
+
+fn identity(sources: &Sources, stock: &[u8], wrapper: &[u8], selected: &[u8],
+            pending: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    let faults = hex(&pending);
+    let version = hex(&wrapper);
+    let dispatch_hash = hex(&stock);
+    let selection = hex(&selected);
+    let inventory = ordered_object(&sources.hashes)?;
+    add(&mut fields,b"pending",&faults,true)?;
+    add(&mut fields,b"wrapper",&version,true)?;
+    add(&mut fields,b"dispatch",&dispatch_hash,true)?;
+    add(&mut fields,b"model",&model,true)?;
+    add(&mut fields,b"selection",&selection,true)?;
+    add(&mut fields,b"modules",&inventory,false)?;
+    ordered_object(&fields)
+}
+
+pub fn assemble(folders: &[Vec<u8>], stock: &[u8], wrapper: &[u8], selected: &[u8],
+                pending: &[u8]) -> Option<Vec<u8>> {
+    if folders.len() != 4 { return None; }
+    let base = checked(&stock)?;
+    let revision = checked(&wrapper)?;
+    let measured = checked(&selected)?;
+    let observations = checked(&pending)?;
+    let model = string(&revision,field(&revision,0,b"model"))?;
+    let from_selection = string(&measured,field(&measured,0,b"model"))?;
+    let escaped = field(&observations,0,b"escaped");
+    let from_faults = string(&observations,field(&observations,escaped,b"model"))?;
+    if !equal(&model,b"296a03192944291f21b8619ef83c49e3a71a9bd6b17910c5a5c58c46a4d08b76") ||
+       !equal(&model,&from_selection) || !equal(&model,&from_faults) { return None; }
+    let mut sources = Sources { names:pool(), contents:vec_new(), files:vec_new(), hashes:vec_new() };
+    original(&mut sources,&folders[1],&base,&measured)?;
+    wrappers(&mut sources,&folders[0],&folders[2],&revision)?;
+    let proof_hash = string(&observations,field(&observations,0,b"proof"))?;
+    if proof_hash.len() != 64 { return None; }
+    include(&mut sources,&folders[3],b"PendingCases",&proof_hash,1048576)?;
+    if size(&sources.names) != 87 { return None; }
+    let pins = identity(&sources,&stock,&wrapper,&selected,&pending,&model)?;
+    let modules = ordered_object(&sources.files)?;
+    std::template::render_two(b"[@0@,@1@]",&modules,&pins)
+}

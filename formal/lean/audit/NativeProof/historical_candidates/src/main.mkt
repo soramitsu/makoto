@@ -1,0 +1,509 @@
+// Prepare cache inputs for the archived Saniwa verifier. Candidate bytes
+// are untrusted. Only an independent replay can establish the new goal.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::json_string::encode;
+use std::makoto_digest::v1;
+use std::byte_index::Key;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn read(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::fs::read(&file,1073741824) { Ok(d) => Some(d), Err(_) => None, }
+}
+
+fn quote(out: &mut Writer, value: &[u8]) -> Option<()> uses alloc {
+    let token = encode(&value)?;
+    put(&mut out,&token);
+    Some(())
+}
+
+struct Archive {
+    doc: Vec<u8>,
+    rows: Vec<usize>,
+    ids: Vec<Key>,
+}
+
+fn archive(arg: usize, pinned: &[u8]) -> Option<Archive> uses alloc,fs,env {
+    let raw = std::file_args::read_argument(arg,1073741824)?;
+    let digest = v1(b"ofuda",&raw)?;
+    if !equal(&pinned,&digest) { return None; }
+    let doc = std::json_order::sorted_utf8(&raw)?;
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let mut ids: Vec<Key> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let start = field(&doc,rows[i],b"id");
+        let end = std::json::end(&doc,start);
+        if start >= end || end > doc.len() { return None; }
+        let ok = vec_try_reserve(&mut ids,1);
+        if !ok { return None; }
+        vec_push(&mut ids,Key { start:start, end:end, value:i });
+    }
+    let unique = std::byte_index::sort_unique(&doc,&mut ids);
+    if !unique { return None; }
+    Some(Archive { doc:doc, rows:rows, ids:ids })
+}
+
+fn lookup(source: &Archive, goal: &[u8]) -> Option<usize> uses alloc {
+    let key = encode(&goal)?;
+    std::byte_index::lookup(&source.doc,&source.ids,&key)
+}
+
+fn id(a: &Archive, i: usize) -> Option<Vec<u8>> uses alloc {
+    if i >= a.rows.len() { return None; }
+    string(&a.doc,field(&a.doc,a.rows[i],b"id"))
+}
+
+fn proof_module(out: &mut Writer, root: &[u8], name: &[u8], first: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    let data = read(&file)?;
+    let digest = v1(b"source",&data)?;
+    if !first { put(&mut out,b","); }
+    put(&mut out,b"[");
+    quote(&mut out,&name)?;
+    put(&mut out,b",");
+    quote(&mut out,&digest)?;
+    put(&mut out,b"]");
+    Some(digest)
+}
+
+struct Context {
+    library: Vec<u8>,
+    base: Vec<u8>,
+}
+
+fn context(native: &Archive, old_lean: &Archive, root: &[u8]) -> Option<Context> uses alloc,fs {
+    let mut entries = writer();
+    put(&mut entries,b"[");
+    proof_module(&mut entries,&root,b"Makoto/Proof/Auto.lean",true)?;
+    proof_module(&mut entries,&root,b"Makoto/Proof/Seq.lean",false)?;
+    proof_module(&mut entries,&root,b"Makoto/Proof/SeqSimp.lean",false)?;
+    let termination = proof_module(&mut entries,&root,b"Makoto/Proof/Termination.lean",false)?;
+    proof_module(&mut entries,&root,b"Makoto/Proof/Word.lean",false)?;
+    proof_module(&mut entries,&root,b"Makoto/Proof/WordSimp.lean",false)?;
+    put(&mut entries,b"]");
+    let files = finish(entries)?;
+    let library = v1(b"proof-library",&files)?;
+
+    let mut out = writer();
+    put(&mut out,b"{\"definitions\":");
+    put_json(&mut out,&native.doc,field(&native.doc,0,b"definitions"))?;
+    put(&mut out,b",\"goals\":[");
+    if native.rows.len() != old_lean.rows.len() { return None; }
+    for i in 0usize..native.rows.len() {
+        if i >= native.rows.len() || i >= old_lean.rows.len() { return None; }
+        let name = field(&native.doc,native.rows[i],b"id");
+        let previous = field(&old_lean.doc,old_lean.rows[i],b"id");
+        if !same_encoded(&native.doc,name,&old_lean.doc,previous) { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&native.doc,name)?;
+        put(&mut out,b",");
+        put_json(&mut out,&native.doc,field(&native.doc,native.rows[i],b"goal"))?;
+        put(&mut out,b"]");
+    }
+    let toolchain = field(&old_lean.doc,0,b"toolchain");
+    let kernel = field(&old_lean.doc,toolchain,b"kernel");
+    put(&mut out,b"],\"kernel\":");
+    put_json(&mut out,&old_lean.doc,field(&old_lean.doc,kernel,b"build"))?;
+    put(&mut out,b",\"prelude\":");
+    put_json(&mut out,&native.doc,field(&native.doc,field(&native.doc,0,b"toolchain"),b"prelude"))?;
+    put(&mut out,b",\"support\":[[\"Makoto.Proof.Termination\",");
+    quote(&mut out,&termination)?;
+    put(&mut out,b"]]}");
+    let raw = finish(out)?;
+    Some(Context { library:library, base:v1(b"base",&raw)? })
+}
+
+struct Script {
+    goal: Vec<u8>,
+    digest: Vec<u8>,
+}
+
+// A signed script header must occupy a whole line. An unrecognized
+// header remains part of the previous script, including any whitespace.
+fn header(line: &[u8]) -> Option<usize> {
+    if !starts_with(&line,b"-- @goal ") { return None; }
+    let end = find(&line,b" sha256:",9);
+    if end <= 9 || end > line.len() || line.len()-end < 72 { return None; }
+    for i in 9usize..end {
+        if i >= line.len() || line[i] <= 32 { return None; }
+    }
+    for i in end+8..end+72 {
+        if i >= line.len() { return None; }
+        let x = line[i];
+        if !(x >= 48 && x <= 57 || x >= 97 && x <= 102) { return None; }
+    }
+    for i in end+72..line.len() {
+        if i >= line.len() || (line[i] != 32 && line[i] != 9) { return None; }
+    }
+    Some(end)
+}
+
+fn save_script(scripts: &mut Vec<Script>, goal: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    if goal.len() == 0 { return Some(()); }
+    // Trim complete trailing blank lines only. Spaces at the end of
+    // the last nonempty tactic are significant bytes in the plan key.
+    let mut end = text.len();
+    let mut i = end;
+    while i > 0
+        invariant i <= text.len()
+        decreases i
+    {
+        i -= 1;
+        if text[i] == 10 { end = i; }
+        else if text[i] != 32 && text[i] != 9 { break; }
+    }
+    if end > text.len() { return None; }
+    let digest = v1(b"script",&text[0..end])?;
+    let goal_name = copy(&goal)?;
+    let ok = vec_try_reserve(&mut scripts,1);
+    if !ok { return None; }
+    vec_push(&mut scripts,Script { goal:goal_name, digest:digest });
+    Some(())
+}
+
+fn split(scripts: &mut Vec<Script>, raw: &[u8]) -> Option<()> uses alloc {
+    let text = std::byte_fields::normalize_newlines(&raw)?;
+    let mut goal: Vec<u8> = vec_new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < text.len()
+        invariant i <= text.len()
+        decreases text.len()-i
+    {
+        let row = std::byte_fields::line(&text,i)?;
+        if row.end < i || row.end > text.len() { return None; }
+        if row.end < row.next {
+            match header(&text[i..row.end]) {
+                Some(n) => {
+                    if start > i || n < 9 || n > row.end-i { return None; }
+                    save_script(&mut scripts,&goal,&text[start..i])?;
+                    goal = copy(&text[i+9..i+n])?;
+                    start = row.next;
+                },
+                None => (),
+            }
+        }
+        i = row.next;
+    }
+    if start > text.len() { return None; }
+    save_script(&mut scripts,&goal,&text[start..text.len()])
+}
+
+fn inputs(scripts: &mut Vec<Script>, root: &[u8], name: &[u8]) -> Option<()> uses alloc,fs {
+    let pkg = path(&root,&name)?;
+    let manifest = path(&pkg,b"Kamotsu.toml")?;
+    read(&manifest)?;
+    let dir = path(&pkg,b"proofs")?;
+    let h = os_open(&dir,dir.len(),2);
+    if h == -2 { return Some(()); }
+    if h < 0 || os_close(h) != 0 { return None; }
+    let files = std::file_tree::files(&dir,100000,128)?;
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        if std::bytes::ends_with(&files[i],b".proof") {
+            let file = path(&dir,&files[i])?;
+            let raw = read(&file)?;
+            split(&mut scripts,&raw)?;
+        }
+    }
+    Some(())
+}
+
+// These are the three goals whose original producer tactics must run.
+fn produce(name: &[u8]) -> bool {
+    equal(&name,b"frame::write_frame#s33.invariant_preserved.2") ||
+    equal(&name,b"frame::write_frame#s48.postcondition.1") ||
+    equal(&name,b"frame::write_header#s40.invariant_preserved.2")
+}
+
+fn prefer_old(name: &[u8]) -> bool {
+    equal(&name,b"sha512::widths_and_padding#s6.assert.1") ||
+    equal(&name,b"sha512::widths_and_padding#s13.assert.1") ||
+    equal(&name,b"sha512::widths_and_padding#s20.assert.1") ||
+    equal(&name,b"sha512::widths_and_padding#s27.assert.1") ||
+    equal(&name,b"sha512::split_message_and_bad_width#s16.assert.1") ||
+    equal(&name,b"frame::seal_frame#s30.postcondition.1") ||
+    equal(&name,b"frame::write_header#s40.invariant_entry.2") ||
+    equal(&name,b"sha512::appended#d.refinement.1")
+}
+
+fn recent_id(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sha = starts_with(&name,b"sha512::@example");
+    if !sha && !starts_with(&name,b"frame::@example") { return copy(&name); }
+    let start = if sha { 16usize } else { 15usize };
+    let end = find(&name,b"#",start);
+    if end >= name.len() || end <= start { return copy(&name); }
+    let n = match std::decimal::parse_u64(&name[start..end]) {
+        Some(v) => v,
+        None => { return copy(&name); },
+    };
+    if sha && n >= 3 && n <= 8 || !sha && n >= 11 && n <= 12 {
+        let mut out = writer();
+        put(&mut out,&name[0..start]);
+        number(&mut out,n+2);
+        put(&mut out,&name[end..name.len()]);
+        return finish(out);
+    }
+    copy(&name)
+}
+
+fn file_name(digest: &[u8], dir: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if digest.len() != 71 || !starts_with(&digest,b"sha256:") ||
+        !std::hex::is_lowercase(&digest[7..71]) { return None; }
+    path(&dir,&digest[7..71])
+}
+
+fn checked_term(a: &Archive, row: usize, dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if row >= a.rows.len() { return None; }
+    let at = a.rows[row];
+    let expected = string(&a.doc,field(&a.doc,at,b"evidence"))?;
+    let file = file_name(&expected,&dir)?;
+    let raw = read(&file)?;
+    let digest = v1(b"evidence",&raw)?;
+    if !equal(&digest,&expected) { return None; }
+    let term = std::json_order::sorted_utf8(&raw)?;
+    let target = field(&term,0,b"goal");
+    if std::json::count(&term,target)? != 2 ||
+        !same_encoded(&term,field(&term,target,b"id"),&a.doc,field(&a.doc,at,b"id")) ||
+        !same_encoded(&term,field(&term,target,b"digest"),&a.doc,field(&a.doc,at,b"goal")) { return None; }
+    Some(term)
+}
+
+fn old_literals(out: &mut Writer, term: &[u8], p: usize) -> Option<()> uses alloc {
+    let rows = array_offsets(&term,p)?;
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let node = rows[i];
+        if is_value(&term,node,b"[\"n\",\"65535\"]") { put(&mut out,b"[\"n\",\"67108864\"]"); }
+        else if is_value(&term,node,b"[\"n\",\"18446744073709486081\"]") {
+            put(&mut out,b"[\"n\",\"18446744073642442752\"]");
+        } else { put_json(&mut out,&term,node)?; }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Classify parent chains. 0 is anonymous, 1 is MakotoPkg, 2 is
+// MakotoPkg.Goals and 3 is anything else. A G-number under another
+// parent or a numeric name component is not a released goal.
+fn names(out: &mut Writer, term: &[u8], p: usize, recent: &Archive, native: &Archive,
+    source: &[u8], target: &[u8]) -> Option<()> uses alloc {
+    let nodes = array_offsets(&term,p)?;
+    let mut kinds: Vec<u8> = vec_new();
+    put(&mut out,b"[");
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let node = nodes[i];
+        let tag = item(&term,node,0);
+        let mut kind = 3u8;
+        let mut replaced = false;
+        if is_value(&term,tag,b"\"a\"") { kind = 0; }
+        else {
+            let parent = std::json_value::unsigned(&term,item(&term,node,1))? as usize;
+            if parent >= kinds.len() { return None; }
+            let leaf = item(&term,node,2);
+            if kinds[parent] == 0 && is_value(&term,leaf,b"\"MakotoPkg\"") { kind = 1; }
+            else if kinds[parent] == 1 && is_value(&term,leaf,b"\"Goals\"") { kind = 2; }
+            else if kinds[parent] == 2 && leaf < term.len() && term[leaf] == 34 {
+                let name = string(&term,leaf)?;
+                if name.len() > 1 && name[0] == 71 && name[1] >= 49 && name[1] <= 57 {
+                    match std::decimal::parse_u64(&name[1..name.len()]) {
+                        Some(n) => {
+                            if n == 0 || std::json::count(&term,node)? != 3 { return None; }
+                            let original = id(&recent,(n-1) as usize)?;
+                            let ordinal = if equal(&original,&source) { lookup(&native,&target)? }
+                                else { lookup(&native,&original)? };
+                            if ordinal == usize::MAX { return None; }
+                            put(&mut out,b"[");
+                            put_json(&mut out,&term,tag)?;
+                            put(&mut out,b",");
+                            number(&mut out,parent as u64);
+                            put(&mut out,b",\"G");
+                            number(&mut out,(ordinal+1) as u64);
+                            put(&mut out,b"\"]");
+                            replaced = true;
+                        },
+                        None => (),
+                    }
+                }
+            }
+        }
+        if !replaced { put_json(&mut out,&term,node)?; }
+        let ok = vec_try_reserve(&mut kinds,1);
+        if !ok { return None; }
+        vec_push(&mut kinds,kind);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn rewrite(term: &[u8], native: &Archive, recent: &Archive, base: &[u8], index: usize, source: &[u8],
+    target: &[u8], newer: bool, update: bool) -> Option<Vec<u8>> uses alloc {
+    if index >= native.rows.len() { return None; }
+    let fields = std::json_value::member_offsets(&term,0)?;
+    let mut out = writer();
+    let mut seen_base = false;
+    let mut seen_update = !newer && !update;
+    put(&mut out,b"{");
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let key = fields[i].key;
+        let p = fields[i].value;
+        put_json(&mut out,&term,key)?;
+        put(&mut out,b":");
+        if is_value(&term,key,b"\"base\"") {
+            quote(&mut out,&base)?;
+            seen_base = true;
+        } else if is_value(&term,key,b"\"goal\"") {
+            if index >= native.rows.len() { return None; }
+            put(&mut out,b"{\"digest\":");
+            put_json(&mut out,&native.doc,field(&native.doc,native.rows[index],b"goal"))?;
+            put(&mut out,b",\"id\":");
+            quote(&mut out,&target)?;
+            put(&mut out,b"}");
+        } else if newer && is_value(&term,key,b"\"names\"") {
+            names(&mut out,&term,p,&recent,&native,&source,&target)?;
+            seen_update = true;
+        } else if update && is_value(&term,key,b"\"exprs\"") {
+            old_literals(&mut out,&term,p)?;
+            seen_update = true;
+        } else { put_json(&mut out,&term,p)?; }
+    }
+    if !seen_base || !seen_update { return None; }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn plan(ctx: &Context, goal: &[u8], digest: &[u8], cache: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"base\":");
+    quote(&mut out,&ctx.base)?;
+    put(&mut out,b",\"goal\":");
+    quote(&mut out,&goal)?;
+    put(&mut out,b",\"portfolio\":\"ukehi_auto/1\",\"proof_library\":");
+    quote(&mut out,&ctx.library)?;
+    put(&mut out,b",\"script\":");
+    quote(&mut out,&digest)?;
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    let key = v1(b"tool",&data)?;
+    file_name(&key,&cache)
+}
+
+fn save(file: &[u8], term: &[u8]) -> Option<()> uses alloc,fs {
+    match std::fs::write_new(&file,&term) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn alias(original: &[u8], ctx: &Context, goal: &[u8], script: &[u8], cache: &[u8]) -> Option<()> uses alloc,fs {
+    let digest = v1(b"script",&script)?;
+    let dst = plan(&ctx,&goal,&digest,&cache)?;
+    match std::fs::hard_link(&original,&dst) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn publish(ctx: &Context, scripts: &[Script], goal: &[u8], term: &[u8], cache: &[u8]) -> Option<()> uses alloc,fs {
+    let mut i = scripts.len();
+    while i > 0
+        invariant i <= scripts.len()
+        decreases i
+    {
+        i -= 1;
+        if equal(&scripts[i].goal,&goal) {
+            let file = plan(&ctx,&goal,&scripts[i].digest,&cache)?;
+            return save(&file,&term);
+        }
+    }
+    // Cache all four plan keys for the same untrusted bytes. The compiler
+    // chooses the actual tactic and validates the selected candidate.
+    let first = v1(b"script",b"ukehi_auto")?;
+    let original = plan(&ctx,&goal,&first,&cache)?;
+    save(&original,&term)?;
+    alias(&original,&ctx,&goal,b"ukehi_arith",&cache)?;
+    alias(&original,&ctx,&goal,b"ukehi_bits",&cache)?;
+    alias(&original,&ctx,&goal,b"ukehi_compute",&cache)
+}
+
+fn candidate(native: &Archive, older: &Archive, recent: &Archive, base: &[u8],
+    i: usize, goal: &[u8], previous_dir: &[u8], recent_dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if i >= older.rows.len() || i >= native.rows.len() { return None; }
+    let equal_goal = same_encoded(&older.doc,field(&older.doc,older.rows[i],b"goal"),
+        &native.doc,field(&native.doc,native.rows[i],b"goal"));
+    if !equal_goal && !prefer_old(&goal) {
+        let newer = recent_id(&goal)?;
+        match lookup(&recent,&newer) {
+            Some(row) => {
+                let term = checked_term(&recent,row,&recent_dir)?;
+                return rewrite(&term,&native,&recent,&base,i,&newer,&goal,true,false);
+            },
+            None => (),
+        }
+    }
+    let term = checked_term(&older,i,&previous_dir)?;
+    rewrite(&term,&native,&recent,&base,i,&goal,&goal,false,!equal_goal)
+}
+
+fn seed() -> Option<Vec<u8>> uses alloc,fs,env {
+    let native = archive(1,b"sha256:9f58958af28be66f650463c6b7e7d3e9cd8c1b11ec7fcbd5335cc9db7ed3295d")?;
+    let older = archive(2,b"sha256:a4a35d2ad329cc30b06c5854994f541d511fa4597dc8cbed3b3b4ab020e562b8")?;
+    let previous_dir = path_argument(3)?;
+    let recent = archive(4,b"sha256:08677d7e6a39a90cc4bf2330c2dd956f2c716e3044ac12b1fe38536bab053161")?;
+    let recent_dir = path_argument(5)?;
+    let packages = path_argument(6)?;
+    let sources = path_argument(7)?;
+    let cache = path_argument(8)?;
+    let ctx = context(&native,&older,&sources)?;
+    let mut scripts: Vec<Script> = vec_new();
+    inputs(&mut scripts,&packages,b"norito")?;
+    inputs(&mut scripts,&packages,b"sha2")?;
+    inputs(&mut scripts,&packages,b"simdutf8")?;
+    let mut produced = 0usize;
+    for i in 0usize..native.rows.len() {
+        let goal = id(&native,i)?;
+        if produce(&goal) {
+            if produced >= 3 { return None; }
+            produced += 1;
+        } else {
+            let term = candidate(&native,&older,&recent,&ctx.base,i,&goal,&previous_dir,&recent_dir)?;
+            publish(&ctx,&scripts,&goal,&term,&cache)?;
+        }
+    }
+    if produced != 3 || native.rows.len() < produced { return None; }
+    let mut out = writer();
+    put(&mut out,b"Prepared ");
+    number(&mut out,(native.rows.len()-produced) as u64);
+    put(&mut out,b" untrusted candidates and left ");
+    number(&mut out,produced as u64);
+    put(&mut out,b" goals for Saniwa production.\n");
+    finish(out)
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    match seed() {
+        Some(report) => { print_bytes(&report); 0 },
+        None => { eprint_bytes(b"Historical archive, proof input, evidence or cache mismatch\n"); 1 },
+    }
+}
+

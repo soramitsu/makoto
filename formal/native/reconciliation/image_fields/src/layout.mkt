@@ -1,0 +1,147 @@
+use std::bytes::equal;
+use std::little_endian::load32;
+use std::little_endian::load64;
+
+fn words(data: &[u8], start: usize, expected: &[u32]) -> bool {
+    if start > data.len() || expected.len() > (data.len()-start)/4 { return false; }
+    for i in 0usize..expected.len() {
+        if load32(&data,start+4*i) != expected[i] { return false; }
+    }
+    true
+}
+
+fn padded(data: &[u8], start: usize, width: usize, expected: &[u8]) -> bool {
+    if start > data.len() || width > data.len()-start || expected.len() > width { return false; }
+    if !equal(&data[start..start+expected.len()],&expected) { return false; }
+    for i in expected.len()..width {
+        if data[start+i] != 0 { return false; }
+    }
+    true
+}
+
+fn header(data: &[u8]) -> bool {
+    let fields = [0xfeedfacfu32,0x100000c,0,2,17,2024,0xa00085,0];
+    words(&data,0,&fields)
+}
+
+fn permissions(data: &[u8], start: usize, expected: u32) -> bool
+    requires start <= 1600
+{
+    load32(&data,start+56) == expected && load32(&data,start+60) == expected
+}
+
+pub fn slice(data: &[u8]) -> Result<(),Failure> {
+    if data.len() != 444904 || !header(&data) { return Err(Failure::SliceFormat); }
+    let sig = [29u32,16,441328,3576];
+    let entry = [0x80000028u32,24,27236,0,0,0];
+    if !words(&data,2040,&sig) || !words(&data,1928,&entry) { return Err(Failure::SliceExtent); }
+    if !permissions(&data,32,0) || !permissions(&data,104,5) || !permissions(&data,816,3) ||
+       !permissions(&data,1048,3) || !permissions(&data,1600,1) { return Err(Failure::SliceRights); }
+    Ok(())
+}
+
+fn segment(data: &[u8], at: usize, name: &[u8], vm: u64, size: u64, offset: u64,
+           extent: u64, protection: u32, count: u32, flags: u32) -> Result<(),Failure>
+    requires at <= 1600 && count <= 8
+{
+    let prefix = [25u32,72+80*count];
+    let suffix = [protection,protection,count,flags];
+    if !words(&data,at,&prefix) || !padded(&data,at+8,16,&name) ||
+       load64(&data,at+24) != vm || load64(&data,at+32) != size ||
+       load64(&data,at+40) != offset || load64(&data,at+48) != extent ||
+       !words(&data,at+56,&suffix) { return Err(Failure::Segment); }
+    Ok(())
+}
+
+fn section(data: &[u8], at: usize, segment_name: &[u8], name: &[u8], pos: u32,
+           size: u64, align: u32, flags: u32, index: u32, stride: u32) -> Result<(),Failure>
+    requires at <= 1600
+{
+    let offset = if flags == 1 || flags == 0x12 { 0u32 } else { pos };
+    let suffix = [offset,align,0,0,flags,index,stride,0];
+    if !padded(&data,at,16,&name) || !padded(&data,at+16,16,&segment_name) ||
+       load64(&data,at+32) != 0x100000000+(pos as u64) || load64(&data,at+40) != size ||
+       !words(&data,at+48,&suffix) { return Err(Failure::Section); }
+    Ok(())
+}
+
+fn text_segments(data: &[u8]) -> Result<(),Failure> {
+    segment(&data,32,b"__PAGEZERO",0x0,0x100000000,0x0,0x0,0,0,0)?;
+    segment(&data,104,b"__TEXT",0x100000000,0x5c000,0x0,0x5c000,5,8,0)?;
+    section(&data,176,b"__TEXT",b"__text",2104,0x49920,2,0x80000400,0,0)?;
+    section(&data,256,b"__TEXT",b"__stubs",303448,0x360,2,0x80000408,0,12)?;
+    section(&data,336,b"__TEXT",b"__stub_helper",304312,0x378,2,0x80000400,0,0)?;
+    section(&data,416,b"__TEXT",b"__gcc_except_tab",305200,0x161c,2,0x0,0,0)?;
+    section(&data,496,b"__TEXT",b"__const",310864,0x3d58,4,0x0,0,0)?;
+    section(&data,576,b"__TEXT",b"__cstring",326568,0x2358,0,0x2,0,0)?;
+    section(&data,656,b"__TEXT",b"__unwind_info",335616,0x1250,2,0x0,0,0)?;
+    section(&data,736,b"__TEXT",b"__eh_frame",340304,0x6898,3,0x6800000b,0,0)?;
+    Ok(())
+}
+
+fn data_segments(data: &[u8]) -> Result<(),Failure>
+    requires data.len() >= 0x64000
+{
+    segment(&data,816,b"__DATA_CONST",0x10005c000,0x4000,0x5c000,0x4000,3,2,16)?;
+    section(&data,888,b"__DATA_CONST",b"__const",376832,0x2508,3,0x0,0,0)?;
+    section(&data,968,b"__DATA_CONST",b"__got",386312,0x10,3,0x6,72,0)?;
+    segment(&data,1048,b"__DATA",0x100060000,0x4000,0x60000,0x4000,3,6,0)?;
+    section(&data,1120,b"__DATA",b"__la_symbol_ptr",393216,0x240,3,0x7,74,0)?;
+    section(&data,1200,b"__DATA",b"__data",393792,0x9c0,3,0x0,0,0)?;
+    section(&data,1280,b"__DATA",b"__thread_vars",396288,0x78,3,0x13,0,0)?;
+    section(&data,1360,b"__DATA",b"__thread_data",396408,0x20,3,0x11,0,0)?;
+    section(&data,1440,b"__DATA",b"__thread_bss",396440,0x28,3,0x12,0,0)?;
+    section(&data,1520,b"__DATA",b"__bss",396480,0x98,3,0x1,0,0)?;
+    segment(&data,1600,b"__LINKEDIT",0x100064000,0x20000,0x64000,(data.len()-0x64000) as u64,1,0,0)?;
+
+    Ok(())
+}
+
+pub fn chain(data: &[u8]) -> Result<usize,Failure> {
+    if data.len() != 537368 && data.len() != 537384 { return Err(Failure::Length); }
+    let size = commands_and_mappings(&data)?;
+    if size != 71400 && size != 71408 && size != 71416 { return Err(Failure::Symbols); }
+    Ok(size)
+}
+
+fn commands_and_mappings(data: &[u8]) -> Result<usize,Failure>
+    requires data.len() >= 0x64000
+{
+    if !header(&data) { return Err(Failure::Format); }
+    let limit = data.len()-4312;
+    text_segments(&data)?;
+    data_segments(&data)?;
+    let dyld = [0x80000022u32,48,409600,184,409784,56,0,0,409840,1576,411416,288];
+    if !words(&data,1672,&dyld) { return Err(Failure::Dyld); }
+    let symtab = [2u32,24,412600,3029,461648];
+    let strings = load32(&data,1740) as usize;
+    if !words(&data,1720,&symtab) || (strings != 71400 && strings != 71408 && strings != 71416) {
+        return Err(Failure::Symbols);
+    }
+    let end = 461648+strings;
+    if end > limit || limit-end >= 16 || !padded(&data,end,limit-end,b"") {
+        return Err(Failure::Symbols);
+    }
+    commands(&data,limit as u32)?;
+    Ok(strings)
+}
+
+fn commands(data: &[u8], limit: u32) -> Result<(),Failure> {
+    let dynamic = [11u32,80,0,2945,2945,10,2955,74,0,0,0,0,0,0,461064,146,0,0,0,0];
+    if !words(&data,1744,&dynamic) { return Err(Failure::Dynamic); }
+    let linker = [14u32,32,12];
+    let uuid = [27u32,24];
+    if !words(&data,1824,&linker) || !padded(&data,1836,20,b"/usr/lib/dyld") ||
+       !words(&data,1856,&uuid) { return Err(Failure::Linker); }
+    let build = [50u32,32,1,0xb0000,0x1b0200,1,3,0x69e20100,42,16,0,0];
+    if !words(&data,1880,&build) { return Err(Failure::Build); }
+    let entry = [0x80000028u32,24,76444,0,0,0];
+    if !words(&data,1928,&entry) { return Err(Failure::Entry); }
+    let library = [12u32,56,24,2,0x54f2803,0x10000];
+    if !words(&data,1952,&library) || !padded(&data,1976,32,b"/usr/lib/libSystem.B.dylib") {
+        return Err(Failure::Library);
+    }
+    let tables = [38u32,16,411704,896,41,16,412600,0,29,16,limit,4312];
+    if !words(&data,2008,&tables) || !padded(&data,2056,48,b"") { return Err(Failure::LinkEdit); }
+    Ok(())
+}

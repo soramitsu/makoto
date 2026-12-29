@@ -1,0 +1,217 @@
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::json_object::index;
+use std::json_object::get;
+use std::byte_writer::put_json;
+use std::json::is_value;
+
+fn errors(doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let map = index(&doc,pos)?;
+    if map.keys.len() != 5 ||
+       unsigned(&doc,get(&map,b"See")?)? != 0 ||
+       unsigned(&doc,get(&map,b"Undefined")?)? != 1 ||
+       unsigned(&doc,get(&map,b"Unpredictable")?)? != 2 ||
+       unsigned(&doc,get(&map,b"ExceptionTaken")?)? != 3 ||
+       unsigned(&doc,get(&map,b"SError")?)? != 4 { return None; }
+    Some(())
+}
+
+fn conditions(doc: &[u8], pos: usize, retry: bool) -> Option<()> uses alloc {
+    let table = array_offsets(&doc,pos)?;
+    if table.len() != 16 { return None; }
+    for i in 0usize..table.len() {
+        if i >= table.len() { return None; }
+        let row = array_offsets(&doc,table[i])?;
+        if row.len() != 16 { return None; }
+        for j in 0usize..row.len() {
+            if j >= row.len() { return None; }
+            let value = unsigned(&doc,row[j])?;
+            if value > 1 || (retry && j == 14 && value != 1) { return None; }
+        }
+    }
+    Some(())
+}
+
+fn inside(doc: &[u8], pos: usize, mode: usize, flags: usize) -> Option<u64> uses alloc {
+    let obs = array_offsets(&doc,pos)?;
+    if obs.len() != 2 { return None; }
+    let calls = obs[1];
+    if mode == 0 {
+        if !is_value(&doc,calls,b"[[\"zCurrentInstrSet\",[0]],[\"eq_zInstrSet\",[0,1]]]") { return None; }
+    } else {
+        if !is_value(&doc,calls,b"[[\"zCurrentInstrSet\",[0]],[\"eq_zInstrSet\",[1,1]]]") { return None; }
+    }
+    let sail = if mode == 1 && flags % 16 != 0 { 1u64 } else { 0u64 };
+    let observed = unsigned(&doc,obs[0])?;
+    if observed != sail { return None; }
+    Some(observed)
+}
+
+pub fn queries(doc: &[u8], retry: bool) -> Option<Vec<u8>> {
+    errors(&doc,item(&doc,0,2))?;
+    let tests = item(&doc,0,0);
+    let passed = field(&doc,tests,b"sail");
+    let compiled = field(&doc,tests,b"c");
+    if !std::json_value::same(&doc,passed,compiled) { return None; }
+    conditions(&doc,passed,retry)?;
+    let trace = array_offsets(&doc,item(&doc,0,1))?;
+    if trace.len() != 2 { return None; }
+    let mut values = writer();
+    put(&mut values,b"[");
+    for i in 0usize..trace.len() {
+        if i >= trace.len() { return None; }
+        let row = array_offsets(&doc,trace[i])?;
+        if row.len() != 256 { return None; }
+        if i != 0 { put(&mut values,b","); }
+        put(&mut values,b"[");
+        for j in 0usize..row.len() {
+            if j >= row.len() { return None; }
+            let bit = inside(&doc,row[j],i,j)?;
+            if j != 0 { put(&mut values,b","); }
+            number(&mut values,bit);
+        }
+        put(&mut values,b"]");
+    }
+    put(&mut values,b"]");
+    let block = finish(values)?;
+    let mut out = writer();
+    put(&mut out,b"{\"sail\":[");
+    put_json(&mut out,&doc,passed)?;
+    put(&mut out,b",");
+    put(&mut out,&block);
+    put(&mut out,b"],\"c\":[");
+    put_json(&mut out,&doc,compiled)?;
+    put(&mut out,b",");
+    put(&mut out,&block);
+    put(&mut out,b"]}");
+    let data = finish(out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}
+
+fn table(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let grids = array_offsets(&doc,pos)?;
+    if grids.len() != 2 { return None; }
+    put(&mut out,b"⟨");
+    for i in 0usize..grids.len() {
+        if i >= grids.len() { return None; }
+        let rows = array_offsets(&doc,grids[i])?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let row = array_offsets(&doc,rows[j])?;
+            if j != 0 { put(&mut out,b",\n  "); }
+            put(&mut out,b"[");
+            for k in 0usize..row.len() {
+                if k >= row.len() { return None; }
+                if k != 0 { put(&mut out,b","); }
+                let value = unsigned(&doc,row[k])?;
+                if value == 0 { put(&mut out,b"false"); }
+                else if value == 1 { put(&mut out,b"true"); }
+                else { return None; }
+            }
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"⟩");
+    Some(())
+}
+
+fn plain(text: &[u8]) -> bool {
+    match std::byte_fields::identifier(&text,0) {
+        Some(w) => w.start == 0 && w.end == text.len(),
+        None => false,
+    }
+}
+
+fn plan(out: &mut Writer, short: &[u8], at: usize, name: &[u8], signatures: &[u8],
+        map: &std::json_object::Index) -> Option<()> uses alloc {
+    if !plain(&name) { return None; }
+    let test = boolean(&short,field(&short,at,b"conditional"))?;
+    let guards = array_offsets(&short,field(&short,at,b"guards"))?;
+    let leaf = string(&short,field(&short,at,b"leaf"))?;
+    if !plain(&leaf) { return None; }
+    put(&mut out,b"  if fn = \"");
+    put(&mut out,&name);
+    put(&mut out,b"\" then some ⟨");
+    if test { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",[");
+    for j in 0usize..guards.len() {
+        if j >= guards.len() { return None; }
+        let guard = string(&short,guards[j])?;
+        if !plain(&guard) { return None; }
+        if equal(&guard,b"assertCond") || equal(&guard,b"cond") {
+            let first = item(&signatures,get(&map,&name)?,0);
+            if !is_value(&signatures,first,b"[\"cond\",\"zcond\",4]") { return None; }
+        }
+        if j > 0 { put(&mut out,b","); }
+        put(&mut out,b".");
+        put(&mut out,&guard);
+    }
+    put(&mut out,b"],.");
+    put(&mut out,&leaf);
+    put(&mut out,b"⟩ else\n");
+    Some(())
+}
+
+pub fn program(short: &[u8], signatures: &[u8], tables: &[u8]) -> Option<Vec<u8>> {
+    let rows = index(&short,0)?;
+    let map = index(&signatures,0)?;
+    let mut out = writer();
+    put(&mut out,b"import TerminalStep\nnamespace NiuePay.TopControl.Terminal\nopen Relation\n");
+    put(&mut out,b"set_option autoImplicit false\nset_option maxRecDepth 65536\nset_option maxHeartbeats 8000000\n");
+    put(&mut out,b"def lookup (fn : String) : Option Plan :=\n");
+    for i in 0usize..rows.keys.len() {
+        if i >= rows.keys.len() { return None; }
+        let a = rows.keys[i].start;
+        let b = rows.keys[i].end;
+        if a > b || b > rows.names.len() { return None; }
+        plan(&mut out,&short,rows.keys[i].value,&rows.names[a..b],&signatures,&map)?;
+    }
+    put(&mut out,b"  none\ndef cm : Predicates := ");
+    table(&mut out,&tables,field(&tables,0,b"c"))?;
+    put(&mut out,b"\ndef sm : Predicates := ");
+    table(&mut out,&tables,field(&tables,0,b"sail"))?;
+    put(&mut out,b"\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem predicates : cm = sm := by rfl\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"def dimensions (t : Predicates) :=\n");
+    put(&mut out,b"  t.passed.length == 16 && t.passed.all (fun r => r.length == 16) &&\n");
+    put(&mut out,b"    t.inside.length == 2 && t.inside.all (fun r => r.length == 256)\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem sizes : dimensions cm = true := by decide +kernel\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"variable {α β γ : Type} {R : α → β → Prop} {first : Execute α} {second : Execute β}\n");
+    put(&mut out,b"    {externalC : Handler α} {externalS : Handler β}\n");
+    put(&mut out,b"    {viewC : World α → Machine} {viewS : World β → Machine}\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"theorem step (h : Remaining lookup R first second externalC externalS viewC viewS)\n");
+    put(&mut out,b"    (readC : α → γ) (readS : β → γ) (same : ∀ a b, R a b → readC a = readS b)\n");
+    put(&mut out,b"    (depth count : Nat) {c s} (start : State R c s) :\n");
+    put(&mut out,b"    (record (run patched (connected (install lookup true cm viewC first) externalC true)\n");
+    put(&mut out,b"      depth .step []) count c).map (observe readC) =\n");
+    put(&mut out,b"    (record (run sail (connected (install lookup false sm viewS second) externalS false)\n");
+    put(&mut out,b"      depth .step []) count s).map (observe readS) :=\n");
+    put(&mut out,b"  from_decoders (restrict h predicates) readC readS same depth count start\n");
+    put(&mut out,b"\n");
+    put(&mut out,b"#print axioms predicates\n");
+    put(&mut out,b"#print axioms sizes\n");
+    put(&mut out,b"#print axioms step\n");
+    put(&mut out,b"end NiuePay.TopControl.Terminal\n");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

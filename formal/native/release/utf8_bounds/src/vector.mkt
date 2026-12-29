@@ -1,0 +1,589 @@
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+const RET: u8 = 1;
+const SCALAR: u8 = 2;
+const NEXT: u8 = 3;
+const LIBC: u8 = 4;
+const SUBTRACT: u8 = 5;
+const CHOOSE: u8 = 6;
+const AT_LEAST: u8 = 7;
+
+struct Op {
+    tag: u8,
+    k: u64,
+    yes: u64,
+    no: u64,
+}
+
+struct Cell {
+    pc: u64,
+    op: Op,
+    low: u64,
+    high: u64,
+    credit: u64,
+    dead: bool,
+}
+
+fn op(tag: u8, k: u64, yes: u64, no: u64) -> Op {
+    Op { tag: tag, k: k, yes: yes, no: no }
+}
+
+fn decode(words: &[u64], i: usize, pc: u64, memcpy: u64, head: u64) -> Option<Op> {
+    if i >= words.len() || i >= 512 || pc > u64::MAX - 8 {
+        return None;
+    }
+    let w = words[i];
+    if pc == head {
+        return Some(op(SCALAR, 0, 0, 0));
+    }
+    if w == 0xd65f03c0 {
+        return Some(op(RET, 0, 0, 0));
+    }
+    let k = (w >> 10) & 4095;
+    if w & 0xffc003ff == 0xf100005f {
+        if i + 1 >= words.len() {
+            return None;
+        }
+        let b = words[i + 1];
+        if b & 0xff000010 != 0x54000000 {
+            return None;
+        }
+        let t = relative(pc + 4, (b >> 5) & 0x7ffff, 19, 2)?;
+        if b % 16 == 2 {
+            return Some(op(AT_LEAST, k, t, pc + 8));
+        }
+        if b % 16 == 3 {
+            return Some(op(AT_LEAST, k, pc + 8, t));
+        }
+        if b % 16 == 8 && k < u64::MAX {
+            return Some(op(AT_LEAST, k + 1, t, pc + 8));
+        }
+        return None;
+    }
+    if w & 0xffc003ff == 0xd1000042 {
+        return Some(op(SUBTRACT, k, pc + 4, 0));
+    }
+    if w & 0xfff8001f == 0x37380008 {
+        return Some(op(CHOOSE, 0, relative(pc, (w >> 5) & 0x3fff, 14, 2)?, pc + 4));
+    }
+    if w & 0xff00001f == 0xb4000002 {
+        return Some(op(AT_LEAST, 1, pc + 4, relative(pc, (w >> 5) & 0x7ffff, 19, 2)?));
+    }
+    if w >> 26 == 5 {
+        return Some(op(NEXT, 0, relative(pc, w % 0x4000000, 26, 2)?, 0));
+    }
+    if w >> 26 == 37 {
+        if relative(pc, w % 0x4000000, 26, 2)? != memcpy {
+            return None;
+        }
+        return Some(op(LIBC, 0, pc + 4, 0));
+    }
+    // Lean independently confirms that each proposed fallthrough
+    // preserves the count and transfers to the stated successor.
+    Some(op(NEXT, 0, pc + 4, 0))
+}
+
+fn index(base: u64, pc: u64) -> Option<usize> {
+    if pc < base || (pc - base) % 4 != 0 || pc - base >= 2048 {
+        return None;
+    }
+    Some(((pc - base) / 4) as usize)
+}
+
+// low > high denotes an unseen program point. Merge both bounds when
+// a new incoming edge enlarges its reachable unsigned count interval.
+fn merge(rows: &mut [Cell], base: u64, pc: u64, lo: u64, hi: u64) -> Option<bool> {
+    if lo > hi {
+        return Some(false);
+    }
+    let i = index(base, pc)?;
+    if i >= rows.len() {
+        return None;
+    }
+    if rows[i].low <= lo && hi <= rows[i].high {
+        return Some(false);
+    }
+    if rows[i].low > lo {
+        rows[i].low = lo;
+    }
+    if rows[i].high < hi {
+        rows[i].high = hi;
+    }
+    Some(true)
+}
+
+fn reach(words: &[u64], rows: &mut [Cell], base: u64, memcpy: u64, head: u64) -> Option<()> {
+    for round in 0usize..1024 {
+        let mut changed = false;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() {
+                return None;
+            }
+            let lo = rows[i].low;
+            let hi = rows[i].high;
+            if lo <= hi {
+                let pc = rows[i].pc;
+                let action = decode(&words, i, pc, memcpy, head)?;
+                let tag = action.tag;
+                let k = action.k;
+                let yes = action.yes;
+                let no = action.no;
+                rows[i].op = action;
+                if tag == NEXT || tag == CHOOSE {
+                    let grow = merge(&mut rows, base, yes, lo, hi)?;
+                    if grow {
+                        changed = true;
+                    }
+                    if tag == CHOOSE {
+                        let other = merge(&mut rows, base, no, lo, hi)?;
+                        if other {
+                            changed = true;
+                        }
+                    }
+                } else if tag == SUBTRACT {
+                    if k == 0 || k > lo || k > hi {
+                        return None;
+                    }
+                    let grow = merge(&mut rows, base, yes, lo - k, hi - k)?;
+                    if grow {
+                        changed = true;
+                    }
+                } else if tag == LIBC {
+                    // X2 is caller-scratch after the returning tail copy.
+                    let grow = merge(&mut rows, base, yes, 0, u64::MAX)?;
+                    if grow {
+                        changed = true;
+                    }
+                } else if tag == AT_LEAST {
+                    let bottom = if lo < k { k } else { lo };
+                    let grow = merge(&mut rows, base, yes, bottom, hi)?;
+                    if grow {
+                        changed = true;
+                    }
+                    if lo < k && k > 0 {
+                        let top = if hi >= k { k - 1 } else { hi };
+                        let other = merge(&mut rows, base, no, lo, top)?;
+                        if other {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            return Some(());
+        }
+    }
+    None
+}
+
+fn credit(rows: &[Cell], base: u64, pc: u64) -> Option<u64> {
+    let i = index(base, pc)?;
+    if i >= rows.len() || rows[i].low > rows[i].high {
+        return None;
+    }
+    Some(rows[i].credit)
+}
+
+// Remove edges already ranked by a strictly smaller count. Remaining
+// edges must form a DAG. Assign a row only after every successor has
+// a strictly positive credit.
+fn scores(rows: &mut [Cell], base: u64) -> Option<u64> {
+    let mut largest = 0u64;
+    for round in 0usize..513 {
+        let mut pending = false;
+        let mut changed = false;
+        for k in 0usize..rows.len() {
+            if k >= rows.len() {
+                return None;
+            }
+            let i = rows.len() - 1 - k;
+            if i >= rows.len() {
+                return None;
+            }
+            if rows[i].low <= rows[i].high && rows[i].credit == 0 {
+                let tag = rows[i].op.tag;
+                let bound = rows[i].op.k;
+                let mut first = 0u64;
+                let mut second = 0u64;
+                let mut ready = true;
+                if tag == NEXT
+                    || tag == LIBC
+                    || tag == CHOOSE
+                    || tag == AT_LEAST && rows[i].high >= bound {
+                    first = credit(&rows, base, rows[i].op.yes)?;
+                    if first == 0 {
+                        ready = false;
+                    }
+                }
+                if tag == CHOOSE || tag == AT_LEAST && rows[i].low < bound {
+                    second = credit(&rows, base, rows[i].op.no)?;
+                    if second == 0 {
+                        ready = false;
+                    }
+                }
+                if ready {
+                    let max = if first > second { first } else { second };
+                    if max >= 512 {
+                        return None;
+                    }
+                    rows[i].credit = max + 1;
+                    changed = true;
+                    if largest <= max {
+                        largest = max + 1;
+                    }
+                } else {
+                    pending = true;
+                }
+            }
+        }
+        if !pending {
+            if largest > 512 {
+                return None;
+            }
+            return Some(largest + 1);
+        }
+        if !changed {
+            return None;
+        }
+    }
+    None
+}
+
+fn suffix(rows: &mut [Cell], base: u64, start: u64) -> Option<()> {
+    let mut pc = start;
+    for k in 0usize..rows.len() {
+        let i = index(base, pc)?;
+        if i >= rows.len() {
+            return None;
+        }
+        if rows[i].dead {
+            return Some(());
+        }
+        rows[i].dead = true;
+        if rows[i].op.tag == RET {
+            return Some(());
+        }
+        if rows[i].op.tag != NEXT {
+            return None;
+        }
+        pc = rows[i].op.yes;
+    }
+    None
+}
+
+fn prefix(
+    rows: &[Cell],
+    base: u64,
+    fast: u64,
+    branch: u64,
+    private: bool,
+    follow: bool,
+) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    if !follow {
+        return finish(out);
+    }
+    let mut pc = fast;
+    put(&mut out, b"[");
+    for j in 0usize..rows.len() {
+        if private && j >= 39 {
+            return None;
+        }
+        if j > 0 {
+            put(&mut out, b", ");
+        }
+        number(&mut out, pc);
+        if pc == branch {
+            put(&mut out, b"]");
+            return finish(out);
+        }
+        let i = index(base, pc)?;
+        if i >= rows.len() {
+            return None;
+        }
+        if rows[i].op.tag != NEXT && rows[i].op.tag != AT_LEAST {
+            return None;
+        }
+        pc = if rows[i].op.tag == NEXT || rows[i].op.k <= 64 {
+            rows[i].op.yes
+        } else {
+            rows[i].op.no
+        };
+    }
+    None
+}
+
+pub fn certificate(
+    words: &[u64],
+    base: u64,
+    memcpy: u64,
+    private: bool,
+    follow: bool,
+) -> Option<Plan> {
+    if words.len() == 0 || words.len() > 512 || base > u64::MAX - 2048 || base % 4 != 0 {
+        return None;
+    }
+    let fast = if private { base + 0x2c8 } else { base + 0x1d8 };
+    let early = if private { base + 0x3c } else { base + 0x414 };
+    let head = if private { base + 0x478 } else { base + 0x370 };
+    let mut rows: Vec<Cell> = vec_new();
+    for i in 0usize..words.len() {
+        if i >= 512 {
+            return None;
+        }
+        let pc = base + 4 * (i as u64);
+        let ok = vec_try_reserve(&mut rows, 1);
+        if !ok {
+            return None;
+        }
+        vec_push(
+            &mut rows,
+            Cell { pc: pc, op: op(0, 0, 0, 0), low: u64::MAX, high: 0, credit: 0, dead: false },
+        );
+    }
+    merge(&mut rows, base, fast, 1, u64::MAX)?;
+    merge(&mut rows, base, early, 0, u64::MAX)?;
+    reach(&words, &mut rows, base, memcpy, head)?;
+    let mut points = 0usize;
+    let mut copy = u64::MAX;
+    let mut branch = u64::MAX;
+    let mut scalar = false;
+    let mut returns = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() {
+            return None;
+        }
+        if rows[i].low <= rows[i].high {
+            if points >= 512 {
+                return None;
+            }
+            points += 1;
+            let tag = rows[i].op.tag;
+            if tag == SCALAR {
+                scalar = true;
+            }
+            if tag == RET {
+                returns = true;
+            }
+            if tag == LIBC {
+                if copy != u64::MAX {
+                    return None;
+                }
+                copy = rows[i].pc;
+            }
+            if tag == CHOOSE {
+                if branch != u64::MAX {
+                    return None;
+                }
+                branch = rows[i].pc;
+            }
+        }
+    }
+    if !scalar || !returns || copy > u64::MAX - 4 || branch == u64::MAX {
+        return None;
+    }
+    let scale = scores(&mut rows, base)?;
+    suffix(&mut rows, base, copy + 4)?;
+    suffix(&mut rows, base, early)?;
+    let route = prefix(&rows, base, fast, branch, private, follow)?;
+    let source = theorems(&rows, base, memcpy, head, private)?;
+    if source.len() == 0 || points == 0 || points > 512 || scale == 0 || scale > 513 {
+        return None;
+    }
+    Some(Plan {
+        source: source,
+        points: points,
+        scale: scale,
+        copy: copy,
+        branch: branch,
+        route: route,
+    })
+}
+
+fn n(out: &mut Writer, text: &[u8], x: u64)
+    uses alloc
+{
+    put(&mut out, &text);
+    number(&mut out, x);
+}
+
+fn declaration(out: &mut Writer, row: &Cell)
+    uses alloc
+{
+    n(&mut out, b"def r", row.pc);
+    put(&mut out, b" : Row := ⟨.");
+    let tag = row.op.tag;
+    if tag == RET {
+        put(&mut out, b"ret ");
+    } else if tag == SCALAR {
+        put(&mut out, b"scalar ");
+    } else if tag == NEXT {
+        n(&mut out, b"next ", row.op.yes);
+    } else if tag == LIBC {
+        n(&mut out, b"libc ", row.op.yes);
+    } else if tag == CHOOSE {
+        n(&mut out, b"choose ", row.op.yes);
+        n(&mut out, b" ", row.op.no);
+    } else {
+        if tag == SUBTRACT {
+            n(&mut out, b"subtract ", row.op.k);
+        } else {
+            n(&mut out, b"atLeast ", row.op.k);
+        }
+        n(&mut out, b" ", row.op.yes);
+        if tag == AT_LEAST {
+            n(&mut out, b" ", row.op.no);
+        }
+    }
+    n(&mut out, b",", row.low);
+    n(&mut out, b",", row.high);
+    n(&mut out, b",", row.credit);
+    if row.dead {
+        put(&mut out, b",false⟩\n");
+    } else {
+        put(&mut out, b",true⟩\n");
+    }
+}
+
+fn premise(out: &mut Writer, row: &Cell, yes: bool)
+    uses alloc
+{
+    let target = if yes { row.op.yes } else { row.op.no };
+    let split = row.op.tag == AT_LEAST || row.op.tag == CHOOSE;
+    if row.op.tag == AT_LEAST {
+        n(&mut out, b"    simp only [r", row.pc);
+        if yes {
+            put(&mut out, b",eval,if_pos bound]\n");
+        } else {
+            put(&mut out, b",eval,if_neg bound]\n");
+        }
+    }
+    if split {
+        put(&mut out, b"  ");
+    }
+    n(&mut out, b"  refine ⟨r", target);
+    put(&mut out, b",rfl,?_,?_,?_⟩\n");
+    if split {
+        put(&mut out, b"  ");
+    }
+    n(&mut out, b"  all_goals simp [r", row.pc);
+    n(&mut out, b",r", target);
+    put(&mut out, b",rank,scale");
+    if row.op.tag == SUBTRACT {
+        put(&mut out, b",subtract");
+    }
+    put(&mut out, b"] <;> omega\n");
+}
+
+fn local_rank(out: &mut Writer, row: &Cell)
+    uses alloc
+{
+    n(&mut out, b"theorem local", row.pc);
+    n(&mut out, b" : Safe table scale r", row.pc);
+    n(&mut out, b" := by\n  intro n b clobber lo hi\n  change ", row.low);
+    n(&mut out, b" ≤ n at lo\n  change n ≤ ", row.high);
+    put(&mut out, b" at hi\n");
+    let tag = row.op.tag;
+    if tag == RET {
+        put(&mut out, b"  trivial\n");
+    } else if tag == SCALAR {
+        put(&mut out, b"  exact ⟨by omega,by omega⟩\n");
+    } else if tag == CHOOSE {
+        put(&mut out, b"  cases b\n  case false =>\n");
+        premise(&mut out, &row, false);
+        put(&mut out, b"  case true =>\n");
+        premise(&mut out, &row, true);
+    } else if tag == AT_LEAST {
+        n(&mut out, b"  by_cases bound : ", row.op.k);
+        put(&mut out, b" ≤ n\n  case pos =>\n");
+        if row.high < row.op.k {
+            put(&mut out, b"    omega\n");
+        } else {
+            premise(&mut out, &row, true);
+        }
+        put(&mut out, b"  case neg =>\n");
+        if row.low >= row.op.k {
+            put(&mut out, b"    omega\n");
+        } else {
+            premise(&mut out, &row, false);
+        }
+    } else {
+        if tag == SUBTRACT {
+            n(&mut out, b"  have subtract : (n+2^64-", row.op.k);
+            n(&mut out, b")%2^64 = n-", row.op.k);
+            put(&mut out, b" := by omega\n");
+        }
+        if tag == LIBC {
+            put(&mut out, b"  have bound := clobber.isLt\n");
+        }
+        premise(&mut out, &row, true);
+    }
+}
+
+// Use the same ordered rows in each proof. Keep the concrete lookup
+// opaque except for the definitional equality at the chosen successor.
+fn theorems(rows: &[Cell], base: u64, memcpy: u64, head: u64, private: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if rows[i].credit > 0 {
+            declaration(&mut out, &rows[i]);
+        }
+    }
+    put(&mut out, b"def table : Nat → Option Row\n");
+    for i in 0usize..rows.len() {
+        if rows[i].credit > 0 {
+            n(&mut out, b"  | ", rows[i].pc);
+            n(&mut out, b" => some r", rows[i].pc);
+            put(&mut out, b"\n");
+        }
+    }
+    put(&mut out, b"  | _ => none\n");
+    for i in 0usize..rows.len() {
+        if rows[i].credit > 0 {
+            local_rank(&mut out, &rows[i]);
+        }
+    }
+    put(
+        &mut out,
+        b"theorem safe : ∀ p r, table p = some r → Safe table scale r := by\n  intro p r found\n  unfold table at found\n  split at found\n",
+    );
+    for i in 0usize..rows.len() {
+        if rows[i].credit > 0 {
+            n(&mut out, b"  · cases found; exact local", rows[i].pc);
+            put(&mut out, b"\n");
+        }
+    }
+    put(
+        &mut out,
+        b"  · contradiction\ndef decodedTable (pc : Nat) : Option Row := do\n  let r ← table pc\n  let op ← ",
+    );
+    if private {
+        put(&mut out, b"wordDecode");
+    } else {
+        put(&mut out, b"decode");
+    }
+    n(&mut out, b" raw ", base);
+    n(&mut out, b" ", memcpy);
+    n(&mut out, b" ", head);
+    put(
+        &mut out,
+        b" pc\n  guard (op == r.op)\n  return r\ntheorem authenticated : decodedTable = table := by\n  funext pc\n  unfold decodedTable table\n  split\n",
+    );
+    for i in 0usize..rows.len() {
+        if rows[i].credit > 0 {
+            put(&mut out, b"  · decide +kernel\n");
+        }
+    }
+    put(&mut out, b"  · rfl\n");
+    finish(out)
+}

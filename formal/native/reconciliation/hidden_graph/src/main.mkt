@@ -1,0 +1,73 @@
+mod guards;
+mod network;
+mod lean;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+use std::json_text::compact;
+use std::bytes::copy;
+use std::little_endian::load64;
+use std::little_endian::store64;
+use std::sha256::hex;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Each observation contains the interoperable Sail response header,
+// scalar bank (x0..x30, SP, NZCV), 32 vectors and fixed-size span data.
+fn trials(opening: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    if opening.len() < 800 || load64(&opening,0) != 0x5341494c ||
+       load64(&opening,8) != 1 || load64(&opening,16) != 0x100177628 ||
+       load64(&opening,272) != 0x30ffff5b0 { return fail(b"wrong opening state"); }
+    let step = read_argument(3,16777216)?;
+    let halted = read_argument(4,16777216)?;
+    let normal = read_argument(5,16777216)?;
+    let flipped = read_argument(6,16777216)?;
+    let mut expected = copy(&opening)?;
+    let pc = store64(&mut expected,16,0x10017762c);
+    let sp = store64(&mut expected,272,0x30ffff590);
+    if !pc || !sp || !equal(&expected,&step) { return fail(b"expected SUB SP, SP, #32"); }
+    if !equal(&opening,&halted) { return fail(b"halted state advanced"); }
+    if normal.len() != opening.len() || normal.len() < 800 || load64(&normal,0) != 0x5341494c ||
+       load64(&normal,8) != 96 || load64(&normal,16) != 0x1001b89d0 ||
+       !equal(&normal,&flipped) { return fail(b"caller changed with TPIDR_EL0"); }
+    let digest = hex(&normal);
+    if !equal(&digest,b"9da3d737ee42ea64eee5022b9666d2ac43cddfa81158645372d6cbe1d9613b27") {
+        return fail(b"wrong first caller state");
+    }
+    copy(&digest)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"trials") {
+        let opening = read_argument(2,16777216)?;
+        return trials(&opening);
+    }
+    if equal(&mode,b"plan") { return copy(b"[[0,1],[2,1],[0,1024],[1,1024]]"); }
+    let raw = read_argument(2,33554432)?;
+    let d = compact(&raw)?;
+    if equal(&mode,b"observations") {
+        if !equal(&d,b"[\"wrong model snapshot\",\"missing Sail register\",\"incomplete function index\",[\"V\"],[\"A\",\"O\"],[\"O\"]]") {
+            return fail(b"unexpected C observations");
+        }
+        return copy(b"6");
+    }
+    if equal(&mode,b"guards") { return guards::analyze(&d); }
+    if equal(&mode,b"chunks") { return network::chunks(&d); }
+    if equal(&mode,b"narrow") || equal(&mode,b"broad") || equal(&mode,b"inventory") {
+        return network::solve(&d,&mode);
+    }
+    if equal(&mode,b"graph") { return lean::graph(&d); }
+    if equal(&mode,b"registers") { return lean::registers(&d); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(out) => { print_bytes(&out); 0 }, None => 1, }
+}

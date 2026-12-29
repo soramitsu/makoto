@@ -8,16 +8,15 @@ import argparse
 import json
 from pathlib import Path
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 
 if __package__:
-    from . import count_archive as previous, driver
+    from . import arm, count_archive as previous
 else:
+    import arm
     import count_archive as previous
-    import driver
 
 HERE = Path(__file__).resolve().parent
 expect, require = previous.expect, previous.require
@@ -36,11 +35,6 @@ PRINTS = {
     "ClosurePreserve": "adapter untouched restored reached",
     "ClosureVerdict": "accepted exactlyValid failedPrefix",
 }
-# Instruction index and single changed bit. Include each instruction of
-# the first block, both extended literal forms, and the shared assertion.
-EDITS = {14: 5, 15: 5, 16: 16, 17: 5, 18: 5, 19: 0, 20: 0, 21: 0,
-         22: 0, 23: 0, 24: 16, 25: 5, 26: 10, 27: 5, 32: 16, 46: 5, 50: 5,
-         54: 5, 56: 5, 248: 6, 249: 0, 254: 5, 258: 5, 260: 5, 278: 0, 279: 0, 280: 0}
 
 
 def extract(folder, manifest):
@@ -48,10 +42,10 @@ def extract(folder, manifest):
     path = folder / "measure"
     expect("release " + folder.name, digest(folder / "manifest.json"), manifest)
     expect("measured image", digest(path), load(folder / "manifest.json")["files"]["measure"])
-    binary = driver.arm.Image(path)
-    start, body = driver.unique(binary, "_4main6corpus3runs_0B5_")
-    adapter, raw = driver.unique(binary, "_4main6corpus3ffi12record_batch")
-    src, dest, linked = verify.wrapper.linked(path)
+    binary = arm.Image(path)
+    start, body = arm.unique(binary, "_4main6corpus3runs_0B5_")
+    adapter, raw = arm.unique(binary, "_4main6corpus3ffi12record_batch")
+    src, dest, linked = verify.arm.adapter_link(path)
     require(src == adapter and raw == linked, "inconsistent adapter bytes")
     [panic] = [s for s in binary._symbols if "4core9panicking13assert_failedTyhE" in s]
     target = binary.address(panic)
@@ -59,35 +53,11 @@ def extract(folder, manifest):
         require(not any(pc - 8 < fix < pc + len(data) for fix in binary.patches),
                 "runtime patch overlaps a measured instruction")
     require(target % 4 == 0 and binary.function(target)[0] == panic, "ambiguous assertion entry")
-    pcs = struct.unpack("<281I", body)
-    calls = driver.read(pcs, start, adapter, target)
+    calls = arm.timing_calls(body, start, adapter, target)
     return body, {"start": start, "adapter": adapter, "panic": target, "calls": [list(c) for c in calls],
                   "sha256": verify.digest(body), "adapter_sha256": verify.digest(raw),
                   "surround": verify.digest(raw[:284] + raw[288:]), "batch": dest,
                   "bl": int.from_bytes(raw[284:288], "little")}
-
-
-def controls(words, data):
-    """Classify all one-bit changes with the independent procedural reader."""
-    inputs = data["start"], data["adapter"], data["panic"]
-    calls = driver.read(words, *inputs)
-    widths = []
-    alt = list(words)
-    for pc, word in enumerate(words):
-        for bit in range(32):
-            changed = list(words)
-            changed[pc] ^= 1 << bit
-            try:
-                decoded = driver.read(changed, *inputs)
-            except ValueError:
-                continue
-            require(bit == 31 and (word >> 21) in (0x294, 0x694) and decoded == calls,
-                    f"unexpected accepted word at {pc}, bit {bit}")
-            widths.append(pc)
-            alt[pc] = changed[pc]
-    require(len(widths) == 42 and driver.read(alt, *inputs) == calls, "MOVZ variants disagree")
-    return alt, {"rejected": len(words) * 32 - len(widths), "movz_widths": widths,
-                 "lean_edits": [[k, v] for k, v in EDITS.items()]}
 
 
 def generate(root, prev, out):
@@ -97,39 +67,20 @@ def generate(root, prev, out):
     for name in RUNS:
         bodies[name], reports[name] = extract(root / name, manifest[name])
     current = reports["count-run"]
-    raw = bodies["count-run"]
     old = load(prev / "report.json")
     expect("prior caller", [hex(current["start"]), current["sha256"], current["calls"]],
            [old["driver"][k] for k in ("timed_entry", "sha256", "calls")])
     expect("adapter binding", [hex(current["adapter"]), current["adapter_sha256"]],
            [old["call"][k] for k in ("start", "adapter_sha256")])
-    family, targets = [], []
-    for name in RUNS:
-        row = reports[name]
-        for key in ("start", "adapter", "surround", "calls"):
-            expect(name + " " + key, row[key], current[key])
-        require(bodies[name][:-4] == raw[:-4], "different caller before assertion BL")
-        targets.append(f"({hex(row['bl'])}, {hex(row['batch'])})")
-        tail = ", ".join(map(str, bodies[name][-4:]))
-        family.append(f"(bytes.take 1120 ++ [{tail}], {hex(row['panic'])})")
-    words = struct.unpack("<281I", raw)
-    alt, changes = controls(words, current)
-    edits = [f"example : agrees (image.set {pc} {hex(words[pc] ^ (1 << bit))}) = false := by rfl"
-             for pc, bit in EDITS.items()]
-    code = (HERE / "ClosureImage.lean.in").read_text()
-    for key, text in {
-            "FIRST": hex(current["start"]), "PANIC": hex(current["panic"]),
-            "BYTES": ", ".join(map(str, raw)), "WORDS": ", ".join(map(hex, words)),
-            "FAMILY": ",\n  ".join(family), "EDITS": "\n".join(edits),
-            "TARGETS": ", ".join(targets), "ALTERNATE": ", ".join(map(hex, alt))}.items():
-        token = "@" + key + "@"
-        require(code.count(token) == 1, "expected placeholder " + token)
-        code = code.replace(token, text)
-    (out / "ClosureImage.lean").write_text(code)
+    images = b"".join(bodies[name] for name in RUNS)
+    bindings = json.dumps([reports[name] for name in RUNS]).encode()
+    result = json.loads(arm.run_checker(arm.TIMED, ["family"], [images, bindings],
+                                        trailing=[HERE / "ClosureImage.lean.in"]))
+    (out / "ClosureImage.lean").write_text(result["source"])
     for name in PRINTS:
         if name != "ClosureImage":
             shutil.copyfile(HERE / (name + ".lean"), out / (name + ".lean"))
-    return {"images": reports, "controls": changes, "source": verify.inventory(out),
+    return {"images": reports, "controls": result["controls"], "source": verify.inventory(out),
             "count_sha256": digest(prev / "report.json")}
 
 

@@ -11,13 +11,11 @@ import json
 from pathlib import Path
 import struct
 
-from core_binding import binding_digest
+from core_binding import binding_digest, audit_module, verify_frame as verify_obligation
 from core_expr import Terms, boolean
-from frame_kernel import audit_module, verify as verify_obligation
-from slice_distance import branch as distance_branch
 from header_write import Descriptor, Header
 from macho import Image, require
-from prepared_frame import MASK, Stack, Word, lit
+from prepared_frame import MASK, Stack, Word, distance_branch, lit
 
 
 @dataclass(frozen=True)

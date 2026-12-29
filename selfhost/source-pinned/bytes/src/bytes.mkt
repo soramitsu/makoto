@@ -1,0 +1,207 @@
+pub fn empty() -> Buffer {
+    Buffer { start: 0, end: 0 }
+}
+
+pub fn from_range(data: &[u8], start: usize, end: usize) -> Option<Buffer> {
+    if start <= end && end <= data.len() { Some(Buffer { start: start, end: end }) } else { None }
+}
+
+pub fn chunk(buf: &Buffer) -> Span {
+    Span { start: buf.start, end: buf.end }
+}
+
+pub fn remaining(buf: &Buffer) -> usize {
+    buf.end - buf.start
+}
+
+pub fn clear(buf: &mut Buffer) {
+    buf.start = 0;
+    buf.end = 0;
+}
+
+pub fn truncate(buf: &mut Buffer, length: usize) {
+    if length < buf.end - buf.start {
+        buf.end = buf.start + length;
+    }
+}
+
+pub fn advance(buf: &mut Buffer, length: usize) -> bool {
+    if length > buf.end - buf.start {
+        return false;
+    }
+    buf.start += length;
+    true
+}
+
+pub fn split_to(buf: &mut Buffer, length: usize) -> Option<Span> {
+    let start = buf.start;
+    let ok = advance(&mut buf, length);
+    if ok { Some(Span { start: start, end: buf.start }) } else { None }
+}
+
+pub fn compact(buf: &mut Buffer, storage: &mut [u8]) -> bool {
+    if buf.end > storage.len() {
+        return false;
+    }
+    if buf.start == 0 {
+        return true;
+    }
+    let length = buf.end - buf.start;
+    let mut i: usize = 0;
+    // Copying forward is safe: position i is read before any write at or
+    // beyond it, because buf.start > 0.
+    while i < length
+        invariant i <= length && buf.start + length <= storage.len() && buf.start > 0
+        invariant buf.start == old(buf).start && buf.end == old(buf).end
+        invariant forall |j in 0..i| storage[j] == old(storage)[buf.start + j]
+        invariant forall |j in i..storage.len()| storage[j] == old(storage)[j]
+        decreases length - i
+    {
+        storage[i] = storage[buf.start + i];
+        i += 1;
+    }
+    buf.start = 0;
+    buf.end = length;
+    true
+}
+
+pub fn put_slice(buf: &mut Buffer, storage: &mut [u8], input: &[u8]) -> bool {
+    if buf.end > storage.len() || input.len() > storage.len() - buf.end {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < input.len()
+        invariant i <= input.len() && buf.end + input.len() <= storage.len()
+        invariant buf.start == old(buf).start && buf.end == old(buf).end
+        invariant forall |j in 0..i| storage[buf.end + j] == input[j]
+        invariant forall |j in 0..storage.len()|
+            (j < buf.end || j >= buf.end + i) ==> storage[j] == old(storage)[j]
+        decreases input.len() - i
+    {
+        storage[buf.end + i] = input[i];
+        i += 1;
+    }
+    buf.end += input.len();
+    true
+}
+
+pub fn try_copy_to_slice(buf: &mut Buffer, storage: &[u8], out: &mut [u8]) -> bool {
+    if buf.end > storage.len() || out.len() > buf.end - buf.start {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < out.len()
+        invariant i <= out.len() && buf.start + out.len() <= storage.len()
+        invariant buf.start == old(buf).start && buf.end == old(buf).end
+        invariant forall |j in 0..i| out[j] == storage[buf.start + j]
+        decreases out.len() - i
+    {
+        out[i] = storage[buf.start + i];
+        i += 1;
+    }
+    buf.start += out.len();
+    true
+}
+
+pub fn try_get_uint(buf: &mut Buffer, storage: &[u8], width: usize, order: Endian) -> Option<u64> {
+    match byteorder::read_uint(&storage, buf.start, buf.end, width, order) {
+        Some(n) => {
+            buf.start += width;
+            Some(n)
+        },
+        None => None,
+    }
+}
+
+pub fn put_uint(
+    buf: &mut Buffer,
+    storage: &mut [u8],
+    width: usize,
+    order: Endian,
+    value: u64,
+) -> bool {
+    let capacity = storage.len();
+    let ok = byteorder::write_uint(&mut storage, buf.end, capacity, width, order, value);
+    if ok {
+        buf.end += width;
+    }
+    ok
+}
+
+#[test]
+fn partial_frame_can_be_retried_without_consuming_the_prefix() {
+    let mut storage = [0u8; 7];
+    let mut buf = empty();
+    let first = [0u8, 4, 10];
+    let put = put_slice(&mut buf, &mut storage, &first);
+    let mut trial = buf;
+    let length = try_get_uint(&mut trial, &storage, 2, Endian::Big);
+    let short_frame = split_to(&mut trial, 4);
+    assert put && length == Some(4u64) && short_frame == None;
+    let left = remaining(&buf);
+    assert left == 3;
+    let tail = [11u8, 12, 13, 99];
+    let appended = put_slice(&mut buf, &mut storage, &tail);
+    let length_again = try_get_uint(&mut buf, &storage, 2, Endian::Big);
+    let frame = split_to(&mut buf, 4);
+    assert appended && length_again == length;
+    assert frame == Some(Span { start: 2, end: 6 });
+    let current = chunk(&buf);
+    assert current == Span { start: 6, end: 7 };
+    let moved = compact(&mut buf, &mut storage);
+    assert moved && storage[0] == 99;
+    clear(&mut buf);
+    let cleared = remaining(&buf);
+    assert cleared == 0;
+}
+
+#[test]
+fn overlapping_compaction_and_bounded_writes() {
+    let mut storage = [1u8, 2, 3, 4, 5];
+    let mut buf = match from_range(&storage, 0, 5) {
+        Some(b) => b,
+        None => {
+            unreachable;
+        },
+    };
+    let skipped = advance(&mut buf, 1);
+    let moved = compact(&mut buf, &mut storage);
+    assert skipped && moved && storage == [2u8, 3, 4, 5, 5];
+    let original = buf;
+    let short_write = put_uint(&mut buf, &mut storage, 2, Endian::Big, 0x0102);
+    let past = advance(&mut buf, usize::MAX);
+    let unread = try_get_uint(&mut buf, &storage, 8, Endian::Little);
+    let mut output = [255u8; 5];
+    let short_read = try_copy_to_slice(&mut buf, &storage, &mut output);
+    assert !short_write && !past && unread == None && !short_read;
+    assert buf == original && storage == [2u8, 3, 4, 5, 5] && output == [255u8; 5];
+    truncate(&mut buf, 2);
+    let wrote = put_uint(&mut buf, &mut storage, 2, Endian::Little, 0xabcd);
+    proof { little_pair(storage, 2); }
+    let mut copied = [0u8; 4];
+    let read = try_copy_to_slice(&mut buf, &storage, &mut copied);
+    assert wrote && read && copied == [2u8, 3, 0xcd, 0xab];
+}
+
+#[test]
+fn inconsistent_backing_storage_and_invalid_ranges_fail() {
+    let data = [1u8, 2, 3];
+    let bad = from_range(&data, 2, 1);
+    let long = from_range(&data, 0, 4);
+    assert bad == None && long == None;
+    let mut buf = match from_range(&data, 1, 3) {
+        Some(b) => b,
+        None => {
+            unreachable;
+        },
+    };
+    let before = buf;
+    let mut small = [9u8; 1];
+    let moved = compact(&mut buf, &mut small);
+    let written = put_slice(&mut buf, &mut small, &data);
+    let read = try_get_uint(&mut buf, &small, 1, Endian::Big);
+    assert !moved && !written && read == None && small == [9u8] && buf == before;
+    truncate(&mut buf, usize::MAX);
+    let zero = split_to(&mut buf, 0);
+    assert buf == before && zero == Some(Span { start: 1, end: 1 });
+}

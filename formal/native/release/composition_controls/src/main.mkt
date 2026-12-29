@@ -1,0 +1,357 @@
+// Prepare call-site, manifest and guard counterexamples. The release
+// checkers see the edited bytes. Diagnostics are classified separately.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_edit::remove_item;
+use std::json_edit::remove_member;
+use std::json_edit::replace_value;
+use std::json_edit::set_member;
+use std::json_edit::swap_values;
+use std::json_members::add;
+use std::json_members::ordered_object;
+use std::json_object::checked;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn join(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if file.len() == 0 || find(&file,b"\0",0) < file.len() { return None; }
+    if file[0] == 47 { return copy(&file); }
+    match std::path::join(&dir,&file) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+fn read(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&path,134217728) { Ok(raw) => Some(raw), Err(_) => None, }
+}
+
+fn doc(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read(&path)?;
+    checked(&raw)
+}
+
+fn write(dir: &[u8], file: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let path = join(&dir,&file)?;
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn pretty(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sorted = sorted_ascii(&d)?;
+    let data = std::json_text::indented(&sorted,2)?;
+    std::bytes::concat(&data,b"\n")
+}
+
+fn at(d: &[u8], pointer: &[u8]) -> Option<usize> uses alloc {
+    std::json_pointer::resolve(&d,0,&pointer)
+}
+
+fn absolute(d: &[u8], root: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let file = string(&d,field(&d,0,b"file"))?;
+    let path = join(&root,&file)?;
+    let quoted = std::json_string::encode(&path)?;
+    let updated = set_member(&d,0,b"file",&quoted)?;
+    let pos = field(&d,0,b"repositories");
+    if pos >= d.len() { return Some(updated); }
+    let rows = member_offsets(&d,pos)?;
+    let mut bindings: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&d,rows[i].key)?;
+        let location = string(&d,rows[i].value)?;
+        let resolved = join(&root,&location)?;
+        add(&mut bindings,&name,&resolved,true)?;
+    }
+    let repositories = ordered_object(&bindings)?;
+    set_member(&updated,0,b"repositories",&repositories)
+}
+
+fn hashed(path: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut values: Vec<u8> = vec_new();
+    let hash = hex(&raw);
+    add(&mut values,b"file",&path,true)?;
+    add(&mut values,b"sha256",&hash,true)?;
+    ordered_object(&values)
+}
+
+fn refs(root: &[u8], manifest: &[u8], archive: bool, depth: usize) -> Option<Vec<u8>> uses alloc,fs
+    decreases depth
+{
+    let rows = member_offsets(&manifest,0)?;
+    let mut values: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&manifest,rows[i].key)?;
+        let row = encoded(&manifest,rows[i].value)?;
+        let value = if depth > 0 && (equal(&name,b"source") || equal(&name,b"protected_guards")) {
+            refs(&root,&row,archive,depth-1)?
+        } else if archive {
+            let location = string(&manifest,rows[i].value)?;
+            let path = join(&root,&location)?;
+            let raw = read(&path)?;
+            hashed(&path,&raw)?
+        } else {
+            absolute(&row,&root)?
+        };
+        add(&mut values,&name,&value,false)?;
+    }
+    ordered_object(&values)
+}
+
+fn reports(manifest: &[u8], keys: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let rows = member_offsets(&keys,0)?;
+    let mut values: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&keys,rows[i].key)?;
+        if equal(&name,b"source") { continue; }
+        let path = string(&manifest,field(&manifest,field(&manifest,0,&name),b"file"))?;
+        let data = doc(&path)?;
+        add(&mut values,&name,&data,false)?;
+    }
+    ordered_object(&values)
+}
+
+fn change(d: &[u8], pointer: &[u8], replacement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = at(&d,&pointer)?;
+    if is_value(&d,pos,&replacement) { return None; }
+    replace_value(&d,pos,&replacement)
+}
+
+fn drop_last(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let items = array_offsets(&d,pos)?;
+    if items.len() == 0 { return None; }
+    remove_item(&d,pos,items.len()-1)
+}
+
+fn sites(dir: &[u8], d: &[u8]) -> Option<()> uses fs,alloc {
+    write(&dir,b"original",&d)?;
+    let internal = at(&d,b"/forward/sites")?;
+    let p0 = drop_last(&d,internal)?;
+    write(&dir,b"site0",&p0)?;
+    let p1 = drop_last(&d,at(&d,b"/memory/sites")?)?;
+    write(&dir,b"site1",&p1)?;
+    let p2 = drop_last(&d,at(&d,b"/probes/sites")?)?;
+    write(&dir,b"site2",&p2)?;
+    let p3 = change(&d,b"/text/internal_sites/0/callee",b"\"another\"")?;
+    write(&dir,b"site3",&p3)?;
+    let p4 = change(&d,b"/frame/sites/0/caller",b"\"another\"")?;
+    write(&dir,b"site4",&p4)?;
+    let p5 = change(&d,b"/text_fixtures/memory_sites/0/target",b"0")?;
+    write(&dir,b"site5",&p5)?;
+    let row = encoded(&d,item(&d,internal,0))?;
+    let inconsistent = set_member(&row,0,b"outcome",b"\"unreachable\"")?;
+    let more = std::template::render_one(b"[@0@]",&inconsistent)?;
+    let rows = encoded(&d,internal)?;
+    let combined = std::json_array::concat(&rows,&more)?;
+    let p6 = replace_value(&d,internal,&combined)?;
+    write(&dir,b"site6",&p6)
+}
+
+fn contract(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let pos = field(&d,fns[i],b"requires");
+        let requirements = array_offsets(&d,pos)?;
+        if requirements.len() != 0 { return drop_last(&d,pos); }
+    }
+    None
+}
+
+fn substitute(dir: &[u8], filename: &[u8], d: &[u8], pointer: &[u8], contents: &[u8])
+    -> Option<Vec<u8>> uses fs,alloc
+{
+    write(&dir,&filename,&contents)?;
+    let path = join(&dir,&filename)?;
+    let position = at(&d,&pointer)?;
+    let original = encoded(&d,position)?;
+    let changed = hashed(&path,&contents)?;
+    let bound = std::json_edit::overlay(&original,&changed)?;
+    replace_value(&d,position,&bound)
+}
+
+fn source_file(d: &[u8], pointer: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let path = string(&d,at(&d,&pointer)?)?;
+    doc(&path)
+}
+
+fn manifests(dir: &[u8], d: &[u8], original: &[u8], core: &[u8]) -> Option<()> uses fs,alloc {
+    let zero = b"\"0000000000000000000000000000000000000000000000000000000000000000\"";
+    let bad = b"\"sha256:0000000000000000000000000000000000000000000000000000000000000000\"";
+    write(&dir,b"manifest",&d)?;
+    let missing = remove_member(&d,0,b"sha")?;
+    write(&dir,b"index0",&missing)?;
+    let stale = change(&d,b"/sha/sha256",&zero)?;
+    write(&dir,b"index1",&stale)?;
+    let guards = encoded(&original,field(&original,0,b"guards"))?;
+    let swapped = set_member(&guards,0,b"image_sha256",&zero)?;
+    let edited = pretty(&swapped)?;
+    let mixed = substitute(&dir,b"other-report.json",&d,b"/guards",&edited)?;
+    write(&dir,b"index2",&mixed)?;
+    let new_table = set_member(&core,0,b"mutation",b"true")?;
+    let other = pretty(&new_table)?;
+    write(&dir,b"other-core.json",&other)?;
+    let changed = contract(&core)?;
+    let altered = pretty(&changed)?;
+    write(&dir,b"other-contract.json",&altered)?;
+    let cert = source_file(&d,b"/source/ofuda/file")?;
+    let other_cert = set_member(&cert,0,b"core",&bad)?;
+    let cert_bytes = pretty(&other_cert)?;
+    let unsigned_core = substitute(&dir,b"swapped-ofuda.json",&d,b"/source/ofuda",&cert_bytes)?;
+    write(&dir,b"index5",&unsigned_core)?;
+    let replay = b"{\"kind\": \"verify\", \"outcome\": \"accepted\", \"ofuda\": \"wrong\", \"artifact\": \"wrong\"}";
+    let wrong = substitute(&dir,b"swapped-verifier.jsonl",&d,b"/source/replay",&replay)?;
+    write(&dir,b"index6",&wrong)?;
+    if revision(&d) {
+        let saved = source_file(&d,b"/source/revision_receipt/file")?;
+        let other_receipt = change(&saved,b"/pins/norito/sha256",&zero)?;
+        let updated = pretty(&other_receipt)?;
+        let stale_pin = substitute(&dir,b"swapped-qualification.json",&d,b"/source/revision_receipt",&updated)?;
+        write(&dir,b"index7",&stale_pin)?;
+    }
+    Some(())
+}
+
+fn revision(manifest: &[u8]) -> bool {
+    field(&manifest,field(&manifest,0,b"source"),b"revision_receipt") < manifest.len()
+}
+
+fn protection(manifest: &[u8]) -> bool {
+    field(&manifest,0,b"protected_guards") < manifest.len()
+}
+
+fn wrong_word(root: &[u8], dir: &[u8]) -> Option<()> uses fs,alloc {
+    let table = join(&root,b"protected-guards/failure-sites.json")?;
+    let bytes = read(&table)?;
+    let list = std::json_text::compact(&bytes)?;
+    let first = item(&list,0,0);
+    let pc = std::decimal::digits(unsigned(&list,field(&list,first,b"failure_pc"))?)?;
+    let opcode = unsigned(&list,field(&list,first,b"failure_word"))?;
+    if opcode == 0xd503201f { return None; }
+    let word = std::decimal::digits(opcode)?;
+    let nop = std::decimal::digits(0xd503201f)?;
+    let expected = std::template::render_two(b"(@0@, @1@)",&pc,&word)?;
+    let replacement = std::template::render_two(b"(@0@, @1@)",&pc,&nop)?;
+    let path = join(&root,b"protected-guards/GuardFailureCalls.lean")?;
+    let source = read(&path)?;
+    let changed = std::source_text::replace_unique(&source,&expected,&replacement)?;
+    write(&dir,b"wrong.lean",&changed)
+}
+
+fn guards(root: &[u8], dir: &[u8], d: &[u8]) -> Option<()> uses alloc,fs {
+    let group = encoded(&d,field(&d,0,b"protected_guards"))?;
+    let packet = reports(&group,&group)?;
+    let a = at(&packet,b"/body/entries/0/failure")?;
+    let b = at(&packet,b"/body/entries/1/failure")?;
+    if unsigned(&packet,a)? == unsigned(&packet,b)? { return None; }
+    let swapped = swap_values(&packet,a,b)?;
+    write(&dir,b"guard0",&swapped)?;
+    let name = string(&packet,at(&packet,b"/reload/entries/0/name")?)?;
+    let entries = at(&packet,b"/typed/entries")?;
+    let omitted = remove_member(&packet,entries,&name)?;
+    write(&dir,b"guard1",&omitted)?;
+    let digest = b"\"0000000000000000000000000000000000000000000000000000000000000000\"";
+    let stale = change(&packet,b"/typed/linked_guard_proof_sha256",&digest)?;
+    write(&dir,b"guard2",&stale)?;
+    wrong_word(&root,&dir)
+}
+
+fn prepare(root: &[u8], dir: &[u8], archive: bool) -> Option<Vec<u8>> uses fs,alloc,env {
+    let template = path_argument(4)?;
+    let names = doc(&template)?;
+    let path = path_argument(5)?;
+    let core = doc(&path)?;
+    let manifest = if archive {
+        refs(&root,&names,true,1)?
+    } else {
+        let file = path_argument(6)?;
+        let index = doc(&file)?;
+        refs(&root,&index,false,1)?
+    };
+    let checked_sites = reports(&manifest,&names)?;
+    sites(&dir,&checked_sites)?;
+    manifests(&dir,&manifest,&checked_sites,&core)?;
+    if protection(&manifest) { guards(&root,&dir,&manifest)?; }
+    Some(vec_new())
+}
+
+fn contains_reason(d: &[u8], key: &[u8], reason: &[u8]) -> Option<()> uses alloc {
+    let diagnostic = string(&d,field(&d,0,&key))?;
+    if find(&diagnostic,&reason,0) >= diagnostic.len() { return None; }
+    Some(())
+}
+
+fn finish(dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let plan = join(&dir,b"manifest")?;
+    let manifest = doc(&plan)?;
+    let log = join(&dir,b"observations")?;
+    let result_doc = doc(&log)?;
+    let d = result_doc;
+    if !is_value(&d,field(&d,0,b"original"),b"null") { return None; }
+    contains_reason(&d,b"site0",b"no call-site proof")?;
+    contains_reason(&d,b"site1",b"no call-site proof")?;
+    contains_reason(&d,b"site2",b"incomplete Darwin")?;
+    contains_reason(&d,b"site3",b"on callee")?;
+    contains_reason(&d,b"site4",b"on caller")?;
+    contains_reason(&d,b"site5",b"on target")?;
+    contains_reason(&d,b"site6",b"inconsistent reachability")?;
+    contains_reason(&d,b"index0",b"incomplete")?;
+    contains_reason(&d,b"index1",b"report changed")?;
+    contains_reason(&d,b"index2",b"mixed proof images")?;
+    contains_reason(&d,b"index3",b"unreviewed Core table")?;
+    contains_reason(&d,b"index4",b"changed executable Core or contract: fns")?;
+    contains_reason(&d,b"index5",b"signed Core differs")?;
+    contains_reason(&d,b"index6",b"independent verifier did not accept")?;
+    let mut count = 15usize;
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"Rejected seven call-site substitutions and seven invalid domain or source manifests\n");
+    if revision(&manifest) {
+        contains_reason(&d,b"index7",b"pinned Git source snapshot changed")?;
+        std::byte_writer::put(&mut out,b"Rejected a substituted signed Git package snapshot\n");
+        count += 1;
+    }
+    if protection(&manifest) {
+        contains_reason(&d,b"guard0",b"failure PC differs")?;
+        contains_reason(&d,b"guard1",b"incomplete typed")?;
+        contains_reason(&d,b"guard2",b"disjoint")?;
+        contains_reason(&d,b"wrong",b"decide")?;
+        contains_reason(&d,b"wrong",b"false")?;
+        std::byte_writer::put(&mut out,b"Rejected a swapped failure PC, missing typed guard, stale linked proof and substituted BL word\n");
+        count += 4;
+    }
+    let seen = member_offsets(&d,0)?;
+    if seen.len() != count { return None; }
+    std::byte_writer::finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    let dir = path_argument(2)?;
+    let mut extra = [0u8;1];
+    if equal(&mode,b"finish") {
+        let last = os_arg(3,&mut extra);
+        if last != -2 { return None; }
+        return finish(&dir);
+    }
+    let archive = equal(&mode,b"archive");
+    if !archive && !equal(&mode,b"index") { return None; }
+    let last = os_arg(if archive { 6usize } else { 7usize },&mut extra);
+    if last != -2 { return None; }
+    let root = path_argument(3)?;
+    prepare(&root,&dir,archive)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid call-site controls or unexpected composition verdict\n"); 1 },
+    }
+}

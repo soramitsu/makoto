@@ -1,0 +1,140 @@
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_object::checked;
+use std::sha256::hex;
+
+fn require_pin(file: &[u8], pin: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let d = match std::file_snapshot::digest(&file,1073741824) { Ok(v) => v, Err(_) => { return None; } };
+    if !equal(&d.hash,&pin) { return None; }
+    Some(vec_new())
+}
+
+fn stage(dir: &[u8], group: &[u8], i: usize, source: &[u8], goal: &[u8], out: &mut Writer)
+    -> Option<()> uses fs,alloc
+{
+    if goal.len() == 0 || std::bytes::find(&goal,b"\n",0) < goal.len()
+        || find(&goal,b"\t",0) < goal.len() || find(&goal,b"\0",0) < goal.len() { return None; }
+    let suffix = std::decimal::digits(i as u64)?;
+    let name = concat(&group,&suffix)?;
+    let file = match std::path::join(&dir,&name) { Ok(p) => p, Err(_) => { return None; } };
+    match std::fs::write_new(&file,&source) { Ok(_) => (), Err(_) => { return None; } }
+    put(&mut out,&name);
+    put(&mut out,b"\t");
+    put(&mut out,&goal);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn edit(dir: &[u8], source: &[u8], i: usize, before: &[u8], replacement: &[u8], goal: &[u8], out: &mut Writer)
+    -> Option<()> uses fs,alloc
+{
+    let changed = std::source_text::replace_unique(&source,&before,&replacement)?;
+    stage(&dir,b"proof",i,&changed,&goal,&mut out)
+}
+
+fn counter(dir: &[u8], src: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let mut out = writer();
+    edit(&dir,&src,0,b"p.right.bytes[1] =",b"p.right.bytes[6] =",b"main::relay#s7.bounds.1",&mut out)?;
+    edit(&dir,&src,1,b"x as int > 0",b"x as int > 1",b"main::count#s4.precondition.1",&mut out)?;
+    edit(&dir,&src,2,b"&p[0]",b"&p[1]",b"main::dispatch#s2.disjoint.1",&mut out)?;
+    finish(out)
+}
+
+fn controls(dir: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let data = checked(&raw)?;
+    if std::json::count(&data,0)? != 2 { return None; }
+    let mut out = writer();
+    for group in 0usize..2 {
+        let rows = array_offsets(&data,item(&data,0,group))?;
+        if rows.len() > 256 || (group == 0 && rows.len() == 0) { return None; }
+        let label = if group == 0 { std::bytes::copy(b"proof")? } else { std::bytes::copy(b"check")? };
+        for i in 0usize..rows.len() {
+            if i >= rows.len() || std::json::count(&data,rows[i])? != 2 { return None; }
+            let source = string(&data,item(&data,rows[i],0))?;
+            let goal = string(&data,item(&data,rows[i],1))?;
+            stage(&dir,&label,i,&source,&goal,&mut out)?;
+        }
+    }
+    finish(out)
+}
+
+fn rejection(log: &[u8], expected: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = std::json_text::from_lines(&log)?;
+    let messages = array_offsets(&data,0)?;
+    let damaged = equal(&expected,b"O0804");
+    let mut errors = 0usize;
+    for i in 0usize..messages.len() {
+        if i >= messages.len() { return None; }
+        let p = messages[i];
+        if !is_value(&data,field(&data,p,b"kind"),b"\"diagnostic\"")
+            || !is_value(&data,field(&data,p,b"severity"),b"\"error\"") { continue; }
+        let code = string(&data,field(&data,p,b"code"))?;
+        if damaged {
+            if errors != 0 || !equal(&code,b"O0804") { return None; }
+        } else if errors == 0 {
+            if !equal(&code,b"K0201") { return None; }
+            let message = string(&data,field(&data,p,b"message"))?;
+            let part = std::byte_fields::column(&message,1,96)?;
+            if part.end >= message.len() || !equal(&expected,&message[part.start..part.end]) { return None; }
+        } else if errors != 1 || !equal(&code,b"K0301") { return None; }
+        if errors >= 2 { return None; }
+        errors += 1;
+    }
+    if errors != (if damaged { 1usize } else { 2usize }) { return None; }
+    Some(vec_new())
+}
+
+fn summary() -> Option<Vec<u8>> uses env,fs,alloc {
+    let identity = read_argument(3,1048576)?;
+    let trace = read_argument(4,1048576)?;
+    let refused = read_argument(5,1048576)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"identity",&identity,false)?;
+    if trace.len() != 0 { add(&mut fields,b"interpreter",&trace,false)?; }
+    if refused.len() != 0 {
+        let goals = std::json_text::from_lines(&refused)?;
+        add(&mut fields,b"refused",&goals,false)?;
+    }
+    let data = object(&fields)?;
+    let text = std::json_text::indented(&data,2)?;
+    concat(&text,b"\n")
+}
+
+pub fn run(command: &[u8]) -> Option<Vec<u8>> {
+    if command.len() == 0 { return None; }
+    if equal(&command,b"summary") { return summary(); }
+    let compiler = b"397fa13b7835d1847ee53d1553a181b15cdf76d772ef35d3f4295d0febeae3c3";
+    let observer = b"cfd30c1073c8d266aab94b52d31535387f16a8790cc91974e371c0b1ccb2c914";
+    if equal(&command,b"tools") {
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"compiler",&compiler,true)?;
+        add(&mut fields,b"observer",&observer,true)?;
+        return object(&fields);
+    }
+    let arg = path_argument(3)?;
+    if equal(&command,b"compiler") { return require_pin(&arg,&compiler); }
+    if equal(&command,b"observer") { return require_pin(&arg,&observer); }
+    if equal(&command,b"trace") {
+        return require_pin(&arg,b"8b82b502f95033a78e5e2fdcb28d56e4848f3b4a107ea31075fe6117e749013d");
+    }
+    if equal(&command,b"quoted") { return std::json_string::encode(&arg); }
+    let raw = read_argument(4,67108864)?;
+    if equal(&command,b"controls") { return controls(&arg,&raw); }
+    if equal(&command,b"counter") { return counter(&arg,&raw); }
+    if equal(&command,b"refused") { return rejection(&raw,&arg); }
+    None
+}

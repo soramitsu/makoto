@@ -66,17 +66,23 @@ specify the full scoring rule.
 
 ## Benchmark unseen graphs
 
+The [Makoto workload](bench/src/main.mkt) generates the input graphs and
+reference outputs. The [launcher](bench/run.sh) requires a POSIX shell,
+Clang and `jq`. It builds a temporary executable from the fitted package
+and [times the batch calls](bench/timer.c). Makoto checks the selection
+and computes the paired timing summaries.
+
 ```sh
-python3 -B examples/learn-graph/benchmark.py \
+examples/learn-graph/benchmark.sh \
   --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
   --report "$out/graph-results.json"
 ```
 
-The [benchmark](benchmark.py) checks that a single hop is insufficient,
+The [benchmark](benchmark.sh) checks that a single hop is insufficient,
 trains the two-hop model, and runs the native examples. It then builds a
 [batch harness](bench.c) with the release compiler. It checks seven
 invalid or oversized inputs and 224 additional graphs against an independent
-Python calculation, including both workspace sizes and 4,096-edge graphs.
+Makoto calculation, including both workspace sizes and 4,096-edge graphs.
 Each timed batch reuses 32 distinct graphs. The report includes the raw
 paired times, medians and paired speedups.
 

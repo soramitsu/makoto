@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
 HERE = Path(__file__).resolve().parent
-timed = run_path(str(HERE.parent / "learn" / "benchmark.py"))["timed"]
+timed = run_path(str(HERE.parent / "learn-general" / "batch_abi.py"))["timed"]
 U8, U32 = c.c_uint8, c.c_uint32
 
 # A pair of different positive values distinguishes changes from transitions

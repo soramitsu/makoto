@@ -1,0 +1,555 @@
+@@fold_eligible
+let [record, fuel, tail @ ..] = f.params.as_slice() else { return false; };
+let Some(body) = &f.body else { return false };
+let stream = match tail {
+    [] => false,
+    [out] if out.local == LocalId(2) && out.mode == ParamMode::RefMut
+        && matches!(&f.locals[2].ty, Ty::Vec(t) if byte_row(t)) =>
+    {
+        let mut uses_out = false;
+        for d in &f.decreases {
+            makoto_validate::build::visit_spec(d, &mut |s| {
+                uses_out |= matches!(s.kind, SpecKind::Local(LocalId(2)));
+            });
+        }
+        if uses_out || f.ensures.iter().any(|c| super::uses_old(&c.prop))
+            || super::body_needs_entry(body)
+        {
+            return false;
+        }
+        true
+    }
+    _ => return false,
+};
+record.mode == ParamMode::Ref && record.local == LocalId(0)
+    && fuel.mode == ParamMode::Value && fuel.local == LocalId(1)
+    && !f.k_partial && (f.effects.is_empty() || stream && f.effects == [Effect::Alloc])
+    && !f.decreases.is_empty()
+    && matches!(f.ret, Ty::Int(_) | Ty::Bool)
+    && matches!(f.locals[0].ty, Ty::Struct(_))
+    && f.locals[1].ty == Ty::Int(IntTy::U64)
+    && f.locals[f.params.len()..].iter().all(|local| {
+        !local.ghost && (matches!(local.ty, Ty::Bool)
+            || (stream && byte_row(&local.ty))
+            || matches!(local.ty, Ty::Int(t) if t.bits() <= 64))
+    })
+    && body_eligible(p, id, stream, body)
+
+@@fold_stack
+saved: Vec<Saved<'p>>,
+scalars: Vec<(usize, i128)>,
+rows: Vec<(usize, usize, Slot<'p>)>,
+
+@@fold_depth
+self.saved.len()
+
+@@enter
+let p=self.p;
+let Some(f)=p.fns.get(fid.index()) else {return internal("no such function")};
+let Some(body)=&f.body else {return internal(format!("{} has no body",f.name))};
+let mut entry=Vec::new(); if self.check {}
+Ok(Frame::new(fid,f,slots,entry,pending))
+
+@@new
+let nparams=slots.len(); slots.resize(f.locals.len(),Slot::Uninit);
+let conts=match &f.body {
+    Some(body)=>vec![Cont::Block{stmts:body,pc:0}], None=>Vec::new(),
+};
+Frame{fid,f,slots,entry,entry_measure:None,conts,pending,nparams,foldable:None,lock_switched:false}
+
+@@ghost_values
+let mut ghost_vals:Vec<Slot<'p>>=Vec::with_capacity(ghost_args.len());
+for g in ghost_args {} ghost_vals
+
+@@call
+let p=self.p; let Callee::Fn(fid)=callee;
+let Some(target)=p.fns.get(fid.index()) else {return internal("no such callee")};
+if intrinsic_first {}
+let ghost_vals=self.ghost_values(fr,s,ghost_args);
+let mut params:Vec<Slot<'p>>=Vec::with_capacity(target.params.len());
+let mut pending=Pending{dst,writeback:Vec::new(),scratch:0,lock:None};
+self.bind_args(fr,target,0,args,ghost_vals,&mut params,&mut pending)?;
+if self.check {} if let Some(i)=target.intrinsic {}
+if *fid==fr.fid && matches!(fr.slots.first(),Some(Slot::Borrowed(_)))
+    && *fr.foldable.get_or_insert_with(||fold::eligible(p,*fid,target)){
+    let (Some(dst),[Slot::Borrowed(node),Slot::Val(Value::Int(fuel,IntTy::U64)),..])=
+        (dst,params.as_slice()) else {return internal("invalid fold arguments")};
+    let (node,fuel)=(*node,*fuel);
+    if params.len()==3 {
+        fr.slots[2]=std::mem::replace(&mut params[2],Slot::Uninit);
+    }
+    return Ok(Step::Descend{dst,node,fuel});
+}
+let frame=self.enter(*fid,params,Some(pending))?;
+Ok(Step::Call(Box::new(frame)))
+
+@@bind_args
+let(mut a,mut g)=(args.iter(),ghost_vals.into_iter());
+for(k,prm) in target.params.iter().enumerate().skip(first) {
+    let slot=match prm.mode {
+        ParamMode::Ghost=>g.next().unwrap_or(Slot::GhostUnknown("missing ghost argument".into())),
+        _=>match a.next(){
+            Some(Arg::Scratch(n))=>{}
+            Some(Arg::Value(o))=>self.operand_slot(fr,o)?,
+            Some(Arg::Const(n))=>{}
+            Some(Arg::Shared(pl)) if pl.proj.is_empty()=>{
+                match fr.slots.get_mut(pl.local.index()).and_then(Slot::shared_loan){
+                    Some(slot)=>slot,
+                    None=>return internal(format!("{}: local #{} has no executable value",fr.f.name,pl.local.0)),
+                }
+            }
+            Some(Arg::Shared(pl))=>match fr.slots.get(pl.local.index()){
+                Some(Slot::Borrowed(root))=>match Self::project(fr,pl,root)?{
+                    PlaceRef::Whole(value @ Value::Struct(..))=>Slot::Borrowed(value),
+                    other=>Slot::Val(other.to_value()),
+                },
+                _=>Slot::Val(Self::read_place(fr,pl)?),
+            },
+            Some(Arg::Mut(pl))=>{
+                if pl.proj.is_empty(){
+                    Self::slot_value(fr,pl.local)?;
+                    pending.writeback.push((k,Writeback::Root(pl.local)));
+                    std::mem::replace(&mut fr.slots[pl.local.index()],Slot::Uninit)
+                }else{
+                    pending.writeback.push((k,Writeback::Place(pl)));
+                    Slot::Val(Self::read_place(fr,pl)?)
+                }
+            }
+            None=>return internal("missing argument"),
+        },
+    };params.push(slot);
+} Ok(())
+
+@@complete_call
+self.workspace_bytes-=pending.scratch;
+if let Some(cell)=pending.lock {}
+for(k,wb)in pending.writeback{match wb{
+    Writeback::Root(l)=>{
+        if finals.get(k).and_then(Slot::value).is_none(){
+            return internal("a &mut referent has no value at return");
+        }
+        fr.slots[l.index()]=std::mem::replace(&mut finals[k],Slot::Uninit);
+    }
+    Writeback::Place(pl)=>{
+        let Some(value)=finals.get_mut(k).and_then(Slot::take_value) else {
+            return internal("a &mut referent has no value at return");
+        };
+        Self::write_place(fr,pl,value)?;
+    }
+}}
+if let Some(d)=pending.dst{fr.slots[d.index()]=Slot::Val(v);}
+Ok(())
+
+@@loop_step
+let Some(Cont::Loop{s,phase,first,previous})=fr.conts.last_mut() else {return internal("not in a loop")};
+let s:&'p Stmt=*s;
+let StmtKind::While{head,cond,invariants,decreases,body,..}=&s.kind else {
+    return internal("a loop continuation without a While");
+};
+match *phase {
+    LoopPhase::Top=>{
+        if self.check {}
+        let Some(Cont::Loop{phase,first,..})=fr.conts.last_mut() else {return internal("not in a loop")};
+        *first=false; *phase=LoopPhase::Head;
+        self.tick()?; Ok(Step::Enter(head))
+    }
+    LoopPhase::Head=>match self.operand(fr,cond)?{
+        Value::Bool(false)=>{fr.conts.pop();Ok(Step::Next)}
+        Value::Bool(true)=>{
+            let Some(Cont::Loop{phase,..})=fr.conts.last_mut() else {return internal("not in a loop")};
+            *phase=LoopPhase::Body;Ok(Step::Enter(body))
+        }
+        _=>internal("a loop condition is not a bool"),
+    },
+    LoopPhase::Body=>{*phase=LoopPhase::Top;Ok(Step::Next)}
+}
+
+@@run_frames
+let mut folds=fold::Folds::default();
+loop {
+    let depth=frames.len()+folds.depth();
+    let Some(fr)=frames.last_mut() else {return internal("a task without frames")};
+    let step=match fr.conts.last_mut(){
+        None=>return internal(format!("{} completed without Return",fr.f.name)),
+        Some(Cont::Block{stmts,pc})=>{
+            let stmts:&'p[Stmt]=*stmts;
+            if *pc==stmts.len(){fr.conts.pop();continue;}
+            let s=&stmts[*pc];
+            if matches!(s.kind,StmtKind::WithLock{..})&&!fr.lock_switched&&self.sched.has_others(){
+                fr.lock_switched=true;return Ok(Event::Switch);
+            }
+            fr.lock_switched=false;
+            *pc+=1;self.tick()?;self.stmt(fr,s)?
+        }
+        Some(Cont::Loop{..})=>self.loop_step(fr)?,
+    };
+    match step{
+        Step::Next=>{}
+        Step::Enter(b)=>fr.conts.push(Cont::Block{stmts:b,pc:0}),
+        Step::Loop(s)=>fr.conts.push(Cont::Loop{s,phase:LoopPhase::Top,first:true,previous:None}),
+        Step::Call(callee)=>{
+            if depth>=self.limits.max_call_depth as usize{
+                return Err(Abort::Limit(ResourceLimit::CallDepth(self.limits.max_call_depth)));
+            }
+            frames.push(*callee);
+        }
+        Step::Descend{dst,node,fuel}=>{
+            if self.explicit_call_depth && depth>=self.limits.max_call_depth as usize{
+                return Err(Abort::Limit(ResourceLimit::CallDepth(self.limits.max_call_depth)));
+            }
+            folds.descend(fr,dst,node,fuel)?;
+        }
+        Step::Return(v) if folds.depth()!=0=>folds.resume(fr,v)?,
+        Step::Return(v)=>{
+            let Some(mut done)=frames.pop() else {return internal("no frame to return from")};
+            done.slots.truncate(done.nparams);
+            let Some(pending)=done.pending.take() else {return Ok(Event::Returned(v,done.slots))};
+            let Some(caller)=frames.last_mut() else {return internal("a call without a caller")};
+            let lock=pending.lock.is_some();
+            self.complete_call(caller,pending,v,done.slots)?;
+            if lock{return Ok(Event::Switch);}
+        }
+        Step::Break(d)|Step::Continue(d)=>{
+            let is_break=matches!(step,Step::Break(_));Self::exit_loops(fr,d,is_break)?;
+        }
+        Step::Switch=>return Ok(Event::Switch),
+    }
+}
+
+@@slot_value
+match fr.slots.get(l.index()).and_then(Slot::value) {
+    Some(v)=>Ok(v),
+    _=>internal(format!("{}: local #{} has no executable value",fr.f.name,l.0)),
+}
+
+@@Let
+fr.slots[dst.index()]=self.rvalue(fr,s,*dst,rv)?; Ok(Step::Next)
+
+@@Assign
+if place.proj.is_empty(){
+    let value=self.operand_slot(fr,src)?;
+    let Some(dst)=fr.slots.get_mut(place.local.index()) else {return internal("no such local")};
+    *dst=value;
+}else{
+    let v=self.operand(fr,src)?; Self::write_place(fr,place,v)?;
+}
+Ok(Step::Next)
+
+@@index_value
+match Self::slot_value(fr,l)?{
+    Value::Int(i,_)=>usize::try_from(*i).or_else(|_|internal("negative checked index")),
+    _=>internal("a checked index is not an integer"),
+}
+
+@@borrow_place
+Self::project(fr,pl,Self::slot_value(fr,pl.local)?)
+
+@@project
+let mut proj=pl.proj.iter();
+while let Some(pr)=proj.next(){v=match(pr,v){
+    (Proj::Field(i),Value::Struct(_,fs))=>match fs.get(*i as usize){
+        Some(x)=>x,None=>return internal("no such field"),
+    },
+    (Proj::Index(l),Value::Array(xs)|Value::Vec(xs,_))=>{
+        let i=Self::index_value(fr,*l)?;
+        match xs.get(i){Some(x)=>x,None=>return internal("a checked index is out of range"),}
+    }
+    (Proj::Deref,Value::Box(x))=>x,
+    (Proj::Deref,Value::Shared(x))=>x,
+    (Proj::Variant(k),value)=>{}
+    (Proj::Range(lo,hi),Value::Array(xs)|Value::Vec(xs,_))=>{}
+    _=>return internal("a projection does not fit the value"),
+};}
+Ok(PlaceRef::Whole(v))
+
+@@read_place
+Self::borrow_place(fr,pl).map(|r|r.to_value())
+
+@@to_value
+match self{PlaceRef::Whole(v)=>(*v).clone(),PlaceRef::Window(xs)=>Value::Array(xs.to_vec()),}
+
+@@write_place
+enum Ix{None,At(usize),Window(usize,usize),}
+let mut idx=Vec::with_capacity(pl.proj.len());
+for pr in &pl.proj{idx.push(match pr{
+    Proj::Index(l)=>Ix::At(Self::index_value(fr,*l)?),
+    Proj::Range(lo,hi)=>{}
+    Proj::Field(_)|Proj::Variant(_)=>Ix::None,Proj::Deref=>Ix::None,
+});}
+let Some(slot)=fr.slots.get_mut(pl.local.index()) else{return internal("no such local")};
+if pl.proj.is_empty(){*slot=Slot::Val(new);return Ok(());}
+let Some(root)=slot.value_mut() else{return internal("store into an uninitialized root")};
+let mut v:&mut Value=root;
+let mut steps=pl.proj.iter().zip(idx).peekable();
+while let Some((pr,ix))=steps.next(){v=match(pr,v,ix){
+    (Proj::Field(i),Value::Struct(_,fs),_)=>match fs.get_mut(*i as usize){
+        Some(x)=>x,None=>return internal("no such field"),
+    },
+    (Proj::Index(_),Value::Array(xs)|Value::Vec(xs,_),Ix::At(i))=>match xs.get_mut(i){
+        Some(x)=>x,None=>return internal("a checked index is out of range"),
+    },
+    (Proj::Deref,Value::Box(x),_)=>x,
+    (Proj::Deref,Value::Shared(_),_)=>return internal("a write through Shared"),
+    (Proj::Variant(k),value,_)=>{}
+    (Proj::Range(..),Value::Array(xs)|Value::Vec(xs,_),Ix::Window(lo,hi))=>{}
+    _=>return internal("a projection does not fit the value"),
+};}
+*v=new; Ok(())
+
+@@elements
+match v{Value::Array(xs)|Value::Vec(xs,_)=>Some(xs),_=>None,}
+
+@@len
+match self{PlaceRef::Whole(v)=>elements(v).map(Vec::len),PlaceRef::Window(xs)=>Some(xs.len()),}
+
+@@array_len
+match Self::borrow_place(fr,pl)?.len(){Some(n)=>Ok(n),None=>internal("length of a non-array"),}
+
+@@operand
+match o{
+    Operand::Copy(l)=>Self::slot_value(fr,*l).cloned(),
+    Operand::Move(l)=>{match fr.slots.get_mut(l.index()).and_then(Slot::take_value){
+        Some(v)=>Ok(v),None=>internal(format!("{}: local #{} has no executable value",fr.f.name,l.0)),
+    }}
+    Operand::Const(c)=>match c{
+        ConstVal::Unit=>Ok(Value::Unit),ConstVal::Bool(b)=>Ok(Value::Bool(*b)),
+        ConstVal::BigInt{value,unsigned}=>match self.big_constant(value){
+            Some(n) if !*unsigned||!n.is_negative()=>Ok(Value::BigInt(Box::new(n),*unsigned)),
+            _=>internal("invalid arbitrary-precision integer"),
+        },
+        ConstVal::Int{..}=>match c.as_int_big(){
+            Some((v,t)) if t.contains_big(&v)=>Ok(Value::int_big(v,t)),
+            _=>internal("bad integer constant"),
+        },
+        ConstVal::Bytes(_)=>internal("a byte string as an ordinary operand"),
+    },
+}
+
+@@big_constant
+if decimal.len()<80{return decimal.parse().ok();}
+if let Some(n)=self.integers.get(decimal){return Some(n.clone());}
+let n:BigInt=decimal.parse().ok()?;
+self.integers.insert(decimal.to_owned(),n.clone());
+Some(n)
+
+@@dispatch_0
+StmtKind::If{cond,then_block,else_block}=>match self.operand(fr,cond)?{
+            Value::Bool(true)=>Ok(Step::Enter(then_block)),Value::Bool(false)=>Ok(Step::Enter(else_block)),
+            _=>internal("a condition is not a bool"),
+        },
+
+@@dispatch_1
+StmtKind::While{..}=>Ok(Step::Loop(s)),
+
+@@dispatch_2
+StmtKind::Call{dst,callee,args,ghost_args}=>self.call(fr,s,*dst,callee,args,ghost_args),
+
+@@Ghost
+if self.check {
+    let mut bounds = Vec::new();
+    self.ghost(fr, s.site, s.span, k, &mut bounds)?;
+} else if let Some((test, visits)) = &mut self.reduction {
+    if *test == fr.fid {
+        let GhostKind::Assert { prop, .. } = k else { return internal("unsupported closed test ghost") };
+        let env = Env::new(&fr.slots, Some(&fr.entry));
+        let mut evaluator = Evaluator::new(self.p, self.limits).strict();
+        if !matches!(evaluator.truth(&env, prop), Ok(true)) {
+            return Err(Abort::Inconclusive("closed test assertion did not reduce to true".into()));
+        }
+        *visits.entry(s.site.0).or_default() += 1;
+    }
+}
+Ok(Step::Next)
+
+@@Return
+let v=match value{Some(o)=>self.operand(fr,o)?,None=>Value::Unit,};
+if self.check{self.check_return(fr,s,&v);}
+self.check_consumed(fr,s);Ok(Step::Return(v))
+
+@@check_consumed
+let p=self.p; let f=fr.f;
+if self.owning_locals.len()<=fr.fid.index(){self.owning_locals.resize(fr.fid.index()+1,None);}
+let locals=self.owning_locals[fr.fid.index()].get_or_insert_with(||{
+    f.locals.iter().enumerate().filter(|(k,l)|{
+        !l.ghost&&f.params.get(*k).is_none_or(|prm|prm.mode==ParamMode::Value)
+        &&(is_linear(p,&l.ty)||may_own_heap(p,&l.ty))
+    }).map(|(k,_)|k).collect()
+});
+if locals.is_empty(){return;}
+let mut found=Vec::new();
+for &k in locals.iter(){
+    if let Some(v)=fr.slots.get(k).and_then(Slot::value){
+        let ty=&f.locals[k].ty;
+        if is_linear(p,ty){found.push(format!("linear local #{k} is not consumed at `Return`"));}
+        else if v.owns_heap(){found.push(format!("local #{k} still holds heap storage at `Return` (missing `Drop`)"));}
+    }
+}
+for reason in found{self.conformance(&f.name,Some(s.site),s.span,reason);}
+
+@@as_int_big
+match self {ConstVal::Int {value,ty}=>value.parse().ok().map(|v|(v,*ty)),_=>None,}
+
+@@contains_big
+self.min_big()<=*v && *v<=self.max_big()
+
+@@min_big
+BigInt::from(self.min())
+
+@@max_big
+match self{IntTy::U128=>BigInt::from(u128::MAX),_=>BigInt::from(self.max()),}
+
+@@int_big
+match v.to_i128(){Some(x)=>Value::Int(x,t),None=>Value::Big(Box::new(v),t),}
+
+@@shared_loan
+self.value()?;Some(self.snapshot())
+
+@@machine_bind_arguments
+let func=p.fns.get(f.index()).ok_or(Error::NoSuchFunction(f))?;
+if func.intrinsic.is_some() {return Err(Error::BadArguments(format!("{} is an intrinsic",func.name)));}
+let nvalue=func.params.iter().filter(|x|x.mode!=ParamMode::Ghost).count();
+let nghost=func.params.len()-nvalue;
+if args.len()!=nvalue || ghost_args.len()!=nghost {return Err(Error::BadArguments(format!(
+"{} takes {nvalue} executable and {nghost} ghost arguments, given {} and {}",func.name,args.len(),ghost_args.len())));}
+let(mut a,mut g)=(args.iter(),ghost_args.iter());let mut slots=Vec::new();
+for(k,prm) in func.params.iter().enumerate(){let ty=&func.locals[prm.local.index()].ty;
+if prm.mode==ParamMode::Ghost{slots.push(Slot::Ghost(g.next().cloned().unwrap_or(SpecValue::Unit)));}
+else{let v=a.next().unwrap_or(&Value::Unit);
+if !fits(p,v,ty){return Err(Error::BadArguments(format!("argument {k} of {} does not fit its type",func.name)));}
+slots.push(if prm.mode==ParamMode::Ref && matches!(v,Value::Struct(..)){
+    Slot::Borrowed(v)
+}else{Slot::Val(v.clone())});}} Ok(slots)
+
+@@api_run_function
+let slots=exec::bind_arguments(self.program,f,args,ghost_args)?;
+let run=on_big_stack(move ||self.machine().run_function(f,slots,true))??;
+sink.write_all(&run.output).map_err(Error::Io)?;Ok(run)
+
+@@api_machine
+let mut machine = exec::Machine::with_options(
+    self.program, self.limits, self.check_contracts, self.coverage(), &self.options);
+    machine.explicit_call_depth = self.explicit_call_depth;
+    machine
+
+@@api_with_contract_checking
+self.check_contracts=on;self
+
+@@machine_run_function
+let f=self.p.fns.get(fid.index()).ok_or(Error::NoSuchFunction(fid))?;
+if self.check && check_requires {let env=Env::new(&params,Some(&params));
+self.check_clauses(&env,&f.requires,&f.name,CheckLoc::Entry,CheckClass::Precondition,0,&[]);}
+match self.run_main(fid,params){Ok((v,finals))=>{
+let referents=f.params.iter().enumerate().map(|(k,prm)|match prm.mode{
+ParamMode::RefMut=>finals.get(k).and_then(Slot::value).cloned(),_=>None,}).collect();
+Ok(self.finish(Outcome::Returned(v),referents))}
+Err(Abort::Fault(fault))=>Ok(self.finish(Outcome::Fault(fault),Vec::new())),
+Err(Abort::Limit(l))=>Ok(self.finish(Outcome::ResourceLimit(l),Vec::new())),
+Err(Abort::Inconclusive(m))=>Ok(self.finish(Outcome::Inconclusive(m),Vec::new())),
+Err(Abort::Internal(m))=>Err(Error::Internal(m)),Err(Abort::Io(e))=>Err(Error::Io(e)),}
+
+@@machine_finish
+Run {outcome,output:self.out,stderr:self.err,violations:self.rec.violations,unknown:self.rec.unknown,
+        domain_violations:self.rec.domain,conformance:self.rec.conformance,stats:self.rec.stats,
+        dropped_records:self.rec.dropped,steps:self.steps,referents,allocations:self.allocations,tasks_spawned:self.sched.spawned,}
+
+@@api_new
+makoto_validate::validate_partial(program).map_err(Error::IllFormed)?;
+Ok(Self::unvalidated(program))
+
+@@api_unvalidated
+Interpreter { program, limits: Limits::default(), explicit_call_depth: false,
+    check_contracts: true, constants: OnceLock::new(), coverage: None, options: RunOptions::default(), }
+
+@@api_coverage
+self.coverage.as_ref()
+
+@@machine_with_options
+let alloc_seed=match options.alloc_failure{AllocFailure::Seed(s)=>s,_=>0,};
+Machine{p,limits,explicit_call_depth:true,check,reduction:None,coverage,comparisons:None,input:None,stream:None,err_stream:None,out:Vec::new(),err:Vec::new(),
+    steps:0,workspace_bytes:0,rec:Recorder{max:limits.max_records,..Recorder::default()},
+    memo:Memo::default(),mut_entry_needed:BTreeMap::new(),owning_locals:Vec::new(),consts:BTreeMap::new(),
+    integers:BTreeMap::new(),
+    alloc_failure:options.alloc_failure,failure_positions:None,alloc_rng:crate::sched::SplitMix64::new(alloc_seed^0xa110_c0de),
+    allocations:0,layouts:crate::layout::Layouts::default(),
+    world:options.world.clone(),world_pos:crate::world::Cursor::default(),
+    sched:Sched::new(options.sched_seed),cur:TaskMeta::main(),}
+
+@@scheduler_main
+Self::new(MAIN_TASK)
+
+@@scheduler_new
+TaskMeta{id,wait:Wait::Ready,wake_dst:None,wake_value:None,permit:false,cancelled:false,
+detached:false,done:false,result:None,}
+
+@@scheduler_run_main
+if self.limits.max_call_depth==0{return Err(Abort::Limit(crate::ResourceLimit::CallDepth(0)));}
+let frame=self.enter(fid,params,None)?;
+let mut frames=vec![frame];
+self.cur=TaskMeta::main();
+loop{match self.run_frames(&mut frames)?{
+    Event::Returned(v,finals)=>{
+        if self.cur.id==MAIN_TASK{return Ok((v,finals));}
+        self.finish_task(v);frames=self.reschedule(None)?;
+    }
+    Event::Switch=>frames=self.reschedule(Some(frames))?,
+}}
+
+@@value_fits
+let mut pending = Vec::new();
+if !shape(p, v, t, &mut pending) { return false; }
+while let Some((values, ty)) = pending.pop() {
+    if !values.iter().all(|x| shape(p, x, ty, &mut pending)) { return false; }
+}
+true
+
+@@value_strip
+let mut cur = t;
+for _ in 0..=p.types.len() {
+    match cur {
+        Ty::Refined(id) => match p.types.get(id.index()) {
+            Some(TypeDef::Refine(r)) => cur = &r.base,
+            _ => return cur,
+        },
+        _ => return cur,
+    }
+}
+cur
+
+@@value_shape
+match (strip(p, t), v) {
+    (Ty::Unit, Value::Unit) | (Ty::Bool, Value::Bool(_)) => true,
+    (Ty::BigInt, Value::BigInt(_, false)) => true,
+    (Ty::BigUint, Value::BigInt(x, true)) => !x.is_negative(),
+    (Ty::Int(it), Value::Int(x, vt)) => it == vt && it.contains(*x),
+    (Ty::Int(it), Value::Big(x, vt)) => it == vt && it.contains_big(x) && x.to_i128().is_none(),
+    (Ty::Enum(id), Value::Enum(id2, i)) => {
+        id == id2 && matches!(p.types.get(id.index()), Some(TypeDef::Enum(e))
+            if (*i as usize) < e.variants.len() && e.payload(*i).is_empty())
+    }
+    (Ty::Enum(id), Value::Variant(id2, i, xs)) => {
+        id == id2 && !xs.is_empty() && matches!(p.types.get(id.index()), Some(TypeDef::Enum(e))
+            if (*i as usize) < e.variants.len() && e.payload(*i).len() == xs.len()
+                && e.payload(*i).iter().zip(xs).all(|(t, x)| shape(p, x, t, pending)))
+    }
+    (Ty::Array(e, n), Value::Array(xs)) => xs.len() == *n as usize && xs.iter().all(|x| shape(p, x, e, pending)),
+    (Ty::Slice(e), Value::Array(xs)) => xs.iter().all(|x| shape(p, x, e, pending)),
+    (Ty::Vec(e), Value::Vec(xs, cap)) => { pending.push((xs, e)); xs.len() as u64 <= *cap }
+    (Ty::Box(e), Value::Box(x)) => { pending.push((std::slice::from_ref(x.as_ref()), e)); true }
+    (Ty::Shared(e), Value::Shared(x)) => { pending.push((std::slice::from_ref(x.as_ref()), e)); true }
+    (Ty::Mutex(_), Value::Mutex(_)) | (Ty::Atomic(_), Value::Atomic(_)) | (Ty::Task(_), Value::Task(_)) => true,
+    (Ty::Option(e), Value::Option(o)) => o.as_ref().is_none_or(|x| shape(p, x, e, pending)),
+    (Ty::Struct(id), Value::Struct(id2, xs)) => {
+        id == id2 && matches!(p.types.get(id.index()), Some(TypeDef::Struct(s))
+            if s.fields.len() == xs.len() && s.fields.iter().zip(xs).all(|(f, x)| shape(p, x, &f.ty, pending)))
+    }
+    _ => false,
+}
+
+@@kernel_0
+let interpreter=Interpreter::new(program).map_err(|e|e.to_string())?.with_contract_checking(false);
+
+@@kernel_1
+.run_function(kernel.contradiction,&args,&[],&mut std::io::sink()).map_err(|e|e.to_string())?;
+
+@@kernel_2
+match run.outcome{Outcome::Returned(Value::Bool(verdict))=>Ok(verdict),other=>Err(format!("embedded arithmetic checker did not return a verdict: {other:?}")),}

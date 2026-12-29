@@ -1,5 +1,5 @@
 // Append to the release translation unit so both loops can inline the same
-// public ABI. Inputs and outputs are shared with the Python correctness check.
+// public ABI. The Makoto driver supplies all inputs and reference bytes.
 typedef struct {
     mk_slice_uint8_t nodes;
     mk_slice_uint32_t src, dst;

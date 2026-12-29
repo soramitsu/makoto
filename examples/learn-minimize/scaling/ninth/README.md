@@ -67,7 +67,7 @@ and 3,966 through 4,096. These counts overlap.
 
 The first 128-call candidate allowed another axis to move the cost
 farther uphill than the best probe moved it downhill. Only 2347
-improved in the main sample, so we [screened](../screen_corner.py)
+improved in the main sample, so we [screened](../screen_corner.sh)
 10,000 more 640D instances, 10001–20000. The screen used only the
 previous search's first 128 evaluations. The [recorded cost summaries](screen.csv.gz)
 select all 30 matches for this broader rule, even if a switch was
@@ -296,20 +296,20 @@ targets. [Instances 2401–2410](other-new.csv.gz) reached 197 and 207.
 
 ## Reproduce
 
-Run from `examples/learn-minimize/scaling`. The [archive audit](../ninth.py)
-uses only the Python standard library. The live check rebuilds both
+Run from `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
+uses Kamotsu, gzip and shell utilities. The live check rebuilds both
 versions in a temporary directory and verifies the changed trajectories,
 first balanced batches and every best cost on the three improved
 cases. It also replays the original 4,096-call stall. The measurements
 used Python 3.12.16 and rustc 1.95.0 on an Apple M2 Ultra.
 
 ```sh
-python3 -S ninth.py
+./study.sh ninth
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 unset PYTHONPATH
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -328,13 +328,14 @@ patch -d "$src" -p1 < crossing/previous.patch
 patch -d "$src" -p1 < fourlate/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < ninth/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R ninth twins "$runner/"
-python "$runner/ninth.py" --replay "$old"
+"$runner/study.sh" ninth --replay "$old"
 ```
 
 For the input control, run
-`python "$runner/overhead.py" --previous "$old" --check-inputs`.
+`"$runner/overhead.sh" --previous "$old" --check-inputs`.
 To regenerate all 46 files, run `bash ninth/reproduce.sh`. The
 [script](reproduce.sh) stages the optimizer, the [previous version](previous.patch)
 and three rejected candidates. It runs studies sequentially. The

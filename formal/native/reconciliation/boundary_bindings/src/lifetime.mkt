@@ -1,0 +1,204 @@
+// The literal reader, executable release model and this structural
+// decoder process the same independently selected ranges.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::decimal_words_le;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::count;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::json_array::concat;
+use std::little_endian::load32;
+use std::bytes::equal;
+use std::sha256::hex;
+
+const DROP: u64 = 0x10000180c;
+const FREE: u64 = 0x10003e4ec;
+const SCRATCH: u64 = 0x100007258;
+const BOUNDED: u64 = 0x100000cb8;
+
+fn branch(pc:u64, target:u64, link:bool) -> u32 {
+    let op = if link { 0x94000000u32 } else { 0x14000000u32 };
+    op | ((((target -% pc) >> 2) & 0x3ffffff) as u32)
+}
+
+fn instruction(word:u32, expected:u32) -> Option<u64> {
+    if word != expected { return None; }
+    for bit in 0usize..32usize {
+        if (word ^ (1u32 <<% (bit as u32))) == expected { return None; }
+    }
+    Some(32)
+}
+
+// Seven linked calls return through X30. The eighth non-empty header
+// restores the caller before a final tail branch to free.
+fn release(pc:usize) -> Option<u32> {
+    if pc < 4 {
+        let open = [0xa9be4ff4u32,0xa9017bfd,0x910043fd,0xaa0003f3];
+        return Some(open[pc]);
+    }
+    if pc < 35 {
+        let col = ((pc-4)/4) as u32;
+        let offset = (3u32 *% col) <<% 10;
+        let base = if col == 0 { 0u32 } else { 19u32 };
+        if pc%4 == 0 { return Some(0xf9400008 | offset | (base <<% 5)); }
+        if pc%4 == 1 { return Some(if col == 7 { 0xb40000a8u32 } else { 0xb4000068u32 }); }
+        if pc%4 == 2 { return Some(0xf9400260 | (offset +% 1024)); }
+        return Some(branch(DROP +% (4 *% (pc as u64)),FREE,true));
+    }
+    if pc == 35 || pc == 38 { return Some(0xa9417bfd); }
+    if pc == 36 || pc == 39 { return Some(0xa8c24ff4); }
+    if pc == 37 { return Some(branch(DROP+148,FREE,false)); }
+    if pc == 40 { return Some(0xd65f03c0); }
+    None
+}
+
+fn blocks(raw:&[u8]) -> Option<Vec<u8>> uses alloc {
+    if raw.len() != 164 { return None; }
+    for i in 0usize..41usize {
+        if i >= 41 { return None; }
+        let bits = instruction(load32(&raw,4*i),release(i)?)?;
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for col in 0usize..8usize {
+        if col >= 8 { return None; }
+        let i = 4+4*col;
+        let cap = (load32(&raw,4*i) >> 10) & 4095;
+        let ptr = (load32(&raw,4*(i+2)) >> 10) & 4095;
+        let skip = (load32(&raw,4*(i+1)) >> 5) & 0x7ffff;
+        let site = if col == 7 { i+5 } else { i+3 };
+        if col != 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"capacity\":"); number(&mut out,(cap as u64)*8);
+        put(&mut out,b",\"pointer\":"); number(&mut out,(ptr as u64)*8);
+        put(&mut out,b",\"skip\":"); number(&mut out,(i as u64)+1+(skip as u64));
+        put(&mut out,b",\"site\":"); number(&mut out,site as u64);
+        if load32(&raw,site*4) >> 26 == 5 { put(&mut out,b",\"tail\":true}"); }
+        else { put(&mut out,b",\"tail\":false}"); }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn sites(caller:&[u8], scratch:&[u8]) -> Option<Vec<u8>> uses alloc {
+    let expected = [219usize,282,287,153];
+    let mut used = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for k in 0usize..2usize {
+        let base = if k == 0 { BOUNDED } else { SCRATCH };
+        let body = if k == 0 { std::bytes::copy(&caller)? } else { std::bytes::copy(&scratch)? };
+        let offset = if k == 0 { 224u32 } else { 8u32 };
+        for i in 0usize..body.len()/4 {
+            if i >= 65536 { return None; }
+            let pc = base +% (4 *% (i as u64));
+            let call = branch(pc,DROP,true);
+            if load32(&body,4*i) != call { continue; }
+            if used >= 4 || expected[used] != i || i == 0 || (used == 3) != (k == 1) { return None; }
+            let a = 4*(i-1);
+            let b = 4*(i+1);
+            if a > b || b > body.len() { return None; }
+            let first = instruction(load32(&body,a),0x910003e0 | (offset <<% 10))?;
+            let second = instruction(load32(&body,4*i),call)?;
+            if used != 0 { put(&mut out,b","); }
+            if k == 0 { put(&mut out,b"{\"function\":\"bounded\""); }
+            else { put(&mut out,b"{\"function\":\"scratch\""); }
+            put(&mut out,b",\"index\":"); number(&mut out,i as u64);
+            put(&mut out,b",\"pc\":"); number(&mut out,pc);
+            put(&mut out,b",\"link\":"); number(&mut out,pc +% 4);
+            put(&mut out,b",\"header_offset\":"); number(&mut out,offset as u64);
+            put(&mut out,b",\"words\":"); decimal_words_le(&mut out,&body[a..b],false);
+            put(&mut out,b"}");
+            used += 1;
+        }
+    }
+    if used != 4 { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn failure(raw:&[u8]) -> Option<Vec<u8>> uses alloc {
+    if raw.len() < 640 { return None; }
+    let setup = [0xd10483ffu32,0xa90e6ffc,0xa90f57f6,0xa9104ff4,0xa9117bfd,0x910443fd];
+    let tail = [0x3c808000u32,0x92800008,0xf9000008,0x910023e0,branch(SCRATCH+612,DROP,true),
+        0xa9517bfd,0xa9504ff4,0xa94f57f6,0xa94e6ffc,0x910483ff,0xd65f03c0];
+    for i in 0usize..6usize {
+        if i >= 6 { return None; }
+        let n = instruction(load32(&raw,i*4),setup[i])?;
+    }
+    for i in 0usize..11usize {
+        if i >= 11 { return None; }
+        let n = instruction(load32(&raw,596+i*4),tail[i])?;
+    }
+    let digest = hex(&raw[596..640]);
+    if !equal(&digest,b"837c2d363b59d56ed98c5ab60ed819f21b63fbbc23a0b1db932f953a1c3b81f0") { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"entry\":"); number(&mut out,SCRATCH+596);
+    put(&mut out,b",\"index\":149,\"words\":"); decimal_words_le(&mut out,&raw[596..640],false);
+    put(&mut out,b",\"prologue\":"); decimal_words_le(&mut out,&raw[0..24],false);
+    put(&mut out,b",\"sha256\":\""); put(&mut out,&digest); put(&mut out,b"\"}");
+    finish(out)
+}
+
+pub fn record(selected:&[u8], index:&[u8], raw:&[u8], tests:bool) -> Option<Vec<u8>> {
+    if raw.len() < 32 || index.len() == 0 { return None; }
+    let patches = std::json_value::encoded(&index,field(&index,0,b"patches"))?;
+    let caller = layout::body(&selected,0,BOUNDED,&patches)?;
+    let scratch = layout::body(&selected,1,SCRATCH,&patches)?;
+    let destructor = layout::body(&selected,2,DROP,&patches)?;
+    let digest = hex(&destructor);
+    if !equal(&digest,b"cfb5affa7d4073eea48e3523708da82bfc51a403be337a103a43251de27951bf") { return None; }
+    let mapping = layout::allocator(&index,&raw,tests)?;
+    let groups = blocks(&destructor)?;
+    let callers = sites(&caller,&scratch)?;
+    let declined = failure(&scratch)?;
+    let mut words = writer();
+    decimal_words_le(&mut words,&destructor,false);
+    let body = finish(words)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"entry",b"4294973452",false)?;
+    add(&mut fields,b"words",&body,false)?;
+    add(&mut fields,b"sha256",&digest,true)?;
+    add(&mut fields,b"sites",&callers,false)?;
+    add(&mut fields,b"blocks",&groups,false)?;
+    add(&mut fields,b"failure",&declined,false)?;
+    // The incoming scratch pair is counted once in the failure block.
+    add(&mut fields,b"rejected_bits",b"{\"free\":192,\"binder\":192,\"destructor\":1312,\"incoming\":192,\"failure\":352,\"prologue\":192}",false)?;
+    let extra = object(&fields)?;
+    overlay(&mapping,&extra)
+}
+
+pub fn request(doc:&[u8], n:u64) -> Option<Vec<u8>> {
+    if doc.len() == 0 || n > 3 { return None; }
+    let mut out = writer();
+    let mut pos = 0usize;
+    if n == 0 { put(&mut out,b"[\"LifetimeImage\",\"words\","); }
+    if n == 1 { put(&mut out,b"[\"LifetimeImage\",\"stubWords\","); pos = field(&doc,0,b"free"); }
+    if n == 2 { put(&mut out,b"[\"LifetimeFailureImage\",\"words\","); pos = field(&doc,0,b"failure"); }
+    if n == 3 { put(&mut out,b"[\"LifetimeFailureFrame\",\"prologue\","); pos = field(&doc,0,b"failure"); }
+    let start = if n == 3 { field(&doc,pos,b"prologue") } else { field(&doc,pos,b"words") };
+    put_json(&mut out,&doc,start)?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn complete(doc:&[u8], summary:&[u8], labels:&[u8], execution:&[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || summary.len() == 0 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"execution",&summary,false)?;
+    if labels.len() != 0 {
+        if count(&labels,0)? != 61 || count(&execution,0)? != 48 { return None; }
+        let names = b"[\"remove free patches\",\"remove free bindings\",\"remove free rebases\",\"wrong free symbol\",\"wrong free ordinal\",\"wrong free addend\",\"overlapping fixup 0x10003e4ec\",\"data in code 0x10003e4ec\",\"overlapping fixup 0x10003e84c\",\"data in code 0x10003e84c\",\"overlapping fixup 0x10003e6b4\",\"data in code 0x10003e6b4\",\"wrong initial helper\",\"wrong binding bytes\"]";
+        let before = concat(&labels,&names)?;
+        let all = concat(&before,&execution)?;
+        add(&mut fields,b"controls",&all,false)?;
+    }
+    let updates = object(&fields)?;
+    let merged = overlay(&doc,&updates)?;
+    let ordered = std::json_file::ordered(&merged,false)?;
+    std::json_text::indented(&ordered,2)
+}

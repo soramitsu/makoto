@@ -1,0 +1,666 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::repeat;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::object;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn ident(key: &[u8]) -> bool {
+    match std::byte_fields::identifier(&key,0) {
+        Some(span) => span.start == 0 && span.end == key.len() && !(key[0] >= 48 && key[0] <= 57),
+        None => false,
+    }
+}
+
+fn lit(doc: &[u8], at: usize, i: usize) -> Option<Vec<u8>> uses alloc {
+    string(&doc,item(&doc,at,i))
+}
+
+fn constant(key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&key,b"zEL0") { return copy(b"(0 : Nat)"); }
+    if equal(&key,b"zEL1") { return copy(b"(1 : Nat)"); }
+    if equal(&key,b"UNIT") { return copy(b"()"); }
+    if equal(&key,b"true") { return copy(b"true"); }
+    if equal(&key,b"false") { return copy(b"false"); }
+    if equal(&key,b"zMBReqDomain_Nonshareable") { return copy(b"Domain.Nonshareable"); }
+    if equal(&key,b"zMBReqDomain_OuterShareable") { return copy(b"Domain.OuterShareable"); }
+    if equal(&key,b"zMBReqDomain_InnerShareable") { return copy(b"Domain.InnerShareable"); }
+    if equal(&key,b"zMBReqDomain_FullSystem") { return copy(b"Domain.FullSystem"); }
+    if equal(&key,b"zMBReqTypes_Reads") { return copy(b"Access.Reads"); }
+    if equal(&key,b"zMBReqTypes_Writes") { return copy(b"Access.Writes"); }
+    if equal(&key,b"zMBReqTypes_All") { return copy(b"Access.All"); }
+    if equal(&key,b"zDSBAlias_SSBB") { return copy(b"Alias.SSBB"); }
+    if equal(&key,b"zDSBAlias_PSSBB") { return copy(b"Alias.PSSBB"); }
+    if equal(&key,b"zDSBAlias_DSB") { return copy(b"Alias.DSB"); }
+    Some(vec_new())
+}
+
+fn observe(expr: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&expr,b"[\"var\",\"zPSTATE.zEL\"]") { return copy(b"field .el"); }
+    if equal(&expr,b"[\"call\",\"zConditionPassed\",[[\"var\",\"UNIT\"]]]") { return copy(b"test .condition"); }
+    if equal(&expr,b"[\"call\",\"zHaveFeatXS\",[[\"var\",\"UNIT\"]]]") { return copy(b"test .featXS"); }
+    if equal(&expr,b"[\"call\",\"zHaveTME\",[[\"var\",\"UNIT\"]]]") { return copy(b"test .tme"); }
+    if equal(&expr,b"[\"call\",\"zELUsingAArch32\",[[\"var\",\"zEL2\"]]]") { return copy(b"test .using32AtEL2"); }
+    if equal(&expr,b"[\"call\",\"zIsHCRXEL2Enabled\",[[\"var\",\"UNIT\"]]]") { return copy(b"test .hcrxEnabled"); }
+    if equal(&expr,b"[\"call\",\"zEL2Enabled\",[[\"var\",\"UNIT\"]]]") { return copy(b"test .el2Enabled"); }
+    if equal(&expr,b"[\"call\",\"zHCR_read\",[[\"var\",\"UNIT\"]]]") { return copy(b"field .bsu"); }
+    if equal(&expr,b"[\"positive\"]") { return copy(b"test .depthPositive"); }
+    Some(vec_new())
+}
+
+fn kind(ty: &[u8]) -> u8 {
+    if equal(&ty,b"unit") { return 1; }
+    if equal(&ty,b"bool") { return 2; }
+    if equal(&ty,b"uint64_t") { return 3; }
+    if equal(&ty,b"enum zMBReqDomain") || equal(&ty,b"enum:zMBReqDomain") { return 4; }
+    if equal(&ty,b"enum zMBReqTypes") || equal(&ty,b"enum:zMBReqTypes") { return 5; }
+    if equal(&ty,b"enum zDSBAlias") || equal(&ty,b"enum:zDSBAlias") { return 6; }
+    if equal(&ty,b"struct zHCR_Type") || equal(&ty,b"struct:zHCR_Type") { return 7; }
+    0
+}
+
+fn lean(ty: u8) -> Option<Vec<u8>> uses alloc {
+    match ty {
+        1 => copy(b"Unit"),
+        2 => copy(b"Bool"),
+        3 => copy(b"Nat"),
+        4 => copy(b"Domain"),
+        5 => copy(b"Access"),
+        6 => copy(b"Alias"),
+        7 => copy(b"Nat"),
+        _ => None,
+    }
+}
+
+// Pool slot zero carries the incoming exception flag. Parameters occupy
+// the next slots in ABI order. Local type 7 is the projected HCR value.
+struct Scope {
+    names: Pool,
+    types: Vec<u8>,
+    args: usize,
+}
+
+fn declare(s: &mut Scope, name: &[u8], ty: u8) -> Option<()> uses alloc {
+    let known = constant(&name)?;
+    if !ident(&name) || known.len() != 0 { return None; }
+    let id = intern(&mut s.names,&name)?;
+    if id != s.types.len() { return None; }
+    let ok = vec_try_reserve(&mut s.types,1);
+    if !ok { return None; }
+    vec_push(&mut s.types,ty);
+    Some(())
+}
+
+fn signature(i: usize, doc: &[u8], arguments: usize) -> Option<Scope> uses alloc {
+    let args = array_offsets(&doc,arguments)?;
+    let dmb = [4u8,5u8];
+    let dsb = [6u8,4u8,2u8,5u8];
+    let two = [3u8,3u8];
+    let one = [3u8];
+    let abi = if i == 0 { copy(&dmb)? } else if i == 1 { copy(&dsb)? }
+              else if i == 4 || i == 5 { copy(&two)? } else { copy(&one)? };
+    if args.len() != abi.len() { return None; }
+    let mut s = Scope { names:pool(),types:vec_new(),args:args.len() };
+    declare(&mut s,b"have_exception",2)?;
+    for j in 0usize..args.len() {
+        if j >= args.len() || j >= abi.len() { return None; }
+        let ty = lit(&doc,args[j],0)?;
+        let name = lit(&doc,args[j],1)?;
+        if kind(&ty) != abi[j] { return None; }
+        declare(&mut s,&name,abi[j])?;
+    }
+    Some(s)
+}
+
+fn capture(s: &Scope, name: &[u8]) -> bool {
+    match locate(&s.names,&name) {
+        Some(id) => id < s.types.len() && s.types[id] == 7,
+        None => false,
+    }
+}
+
+// A projected HCR local has exactly a declaration, one direct read and
+// an immediate accessor use. Check the full token list for hidden uses.
+fn hcr(s: &Scope, doc: &[u8], code: &[usize], tokens: usize) -> Option<()> uses alloc {
+    let keys = array_offsets(&doc,tokens)?;
+    for i in 0usize..s.types.len() {
+        if i >= s.types.len() || s.types[i] != 7 { continue; }
+        let name = entry(&s.names,i)?;
+        let mut count = 0usize;
+        for j in 0usize..keys.len() {
+            if j >= keys.len() { return None; }
+            let token = string(&doc,keys[j])?;
+            if equal(&token,&name) {
+                if count >= 3 { return None; }
+                count += 1;
+            }
+        }
+        if count != 3 { return None; }
+    }
+    for i in 0usize..code.len() {
+        if i >= code.len() { return None; }
+        let tag = lit(&doc,code[i],0)?;
+        if !equal(&tag,b"assign") { continue; }
+        let name = lit(&doc,code[i],1)?;
+        let expr = item(&doc,code[i],2);
+        let raw = encoded(&doc,expr)?;
+        let read = equal(&raw,b"[\"call\",\"zHCR_read\",[[\"var\",\"UNIT\"]]]");
+        let captured = capture(&s,&name);
+        if read || captured {
+            if !read || !captured || i+1 >= code.len() { return None; }
+            let next = code[i+1];
+            let op = lit(&doc,next,0)?;
+            let used = encoded(&doc,item(&doc,next,2))?;
+            let want = render_one(b"[\"call\",\"z_get_HCR_Type_BSU\",[[\"var\",\"@0@\"]]]",&name)?;
+            if !equal(&op,b"assign") || !equal(&used,&want) { return None; }
+        }
+        let op = lit(&doc,expr,0)?;
+        if equal(&op,b"call") {
+            let callee = lit(&doc,expr,1)?;
+            if equal(&callee,b"z_get_HCR_Type_BSU") {
+                let args = array_offsets(&doc,item(&doc,expr,2))?;
+                if args.len() != 1 { return None; }
+                let which = lit(&doc,args[0],0)?;
+                let local = lit(&doc,args[0],1)?;
+                if !equal(&which,b"var") || !capture(&s,&local) { return None; }
+            }
+        }
+    }
+    Some(())
+}
+
+fn pure_expr(s: &Scope, live: &mut [u8], doc: &[u8], at: usize, fuel: usize) -> Option<Vec<u8>>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let op = lit(&doc,at,0)?;
+    if equal(&op,b"var") {
+        let name = lit(&doc,at,1)?;
+        let value = constant(&name)?;
+        if value.len() > 0 { return Some(value); }
+        let id = locate(&s.names,&name)?;
+        if id >= live.len() { return None; }
+        live[id] = 1;
+        return Some(name);
+    }
+    if equal(&op,b"not") {
+        let a = pure_expr(&s,&mut live,&doc,item(&doc,at,1),fuel-1)?;
+        return render_one(b"(!@0@)",&a);
+    }
+    if equal(&op,b"==") || equal(&op,b"!=") || equal(&op,b"&") || equal(&op,b">>") {
+        let x = item(&doc,at,1);
+        let y = item(&doc,at,2);
+        let symbol = if equal(&op,b"&") { copy(b"&&&")? } else if equal(&op,b">>") {
+            let tag = lit(&doc,y,0)?;
+            let mask = lit(&doc,y,1)?;
+            if !equal(&tag,b"call") || !equal(&mask,b"INT64_C") { return None; }
+            copy(b">>>")?
+        } else { copy(&op)? };
+        let a = pure_expr(&s,&mut live,&doc,x,fuel-1)?;
+        let b = pure_expr(&s,&mut live,&doc,y,fuel-1)?;
+        return render_three(b"(@0@ @1@ @2@)",&a,&symbol,&b);
+    }
+    if !equal(&op,b"call") { return None; }
+    let callee = lit(&doc,at,1)?;
+    let start = item(&doc,at,2);
+    let args = array_offsets(&doc,start)?;
+    if equal(&callee,b"safe_rshift") {
+        let raw = encoded(&doc,start)?;
+        if equal(&raw,b"[[\"var\",\"UINT64_MAX\"],[\"lit\",\"63\"]]") {
+            return copy(b"((18446744073709551615 : Nat) >>> 63)");
+        }
+        if equal(&raw,b"[[\"var\",\"UINT64_MAX\"],[\"-\",[\"lit\",\"64\"],[\"lit\",\"2\"]]]") {
+            return copy(b"((18446744073709551615 : Nat) >>> 62)");
+        }
+        return None;
+    }
+    if equal(&callee,b"eq_zMBReqDomain") || equal(&callee,b"zneq_anyzIEMBReqDomainz5zK") {
+        if args.len() != 2 { return None; }
+        let a = pure_expr(&s,&mut live,&doc,args[0],fuel-1)?;
+        let b = pure_expr(&s,&mut live,&doc,args[1],fuel-1)?;
+        if equal(&callee,b"eq_zMBReqDomain") { return render_two(b"(@0@ == @1@)",&a,&b); }
+        return render_two(b"(@0@ != @1@)",&a,&b);
+    }
+    if args.len() != 1 { return None; }
+    let x = args[0];
+    if equal(&callee,b"INT64_C") || equal(&callee,b"UINT64_C") {
+        let tag = lit(&doc,x,0)?;
+        let text = lit(&doc,x,1)?;
+        if !equal(&tag,b"lit") { return None; }
+        let n = std::integer_literal::unsigned(&text)?;
+        if n >= 64 { return None; }
+        let digits = std::signed_decimal::format_integer(n)?;
+        return render_one(b"(@0@ : Nat)",&digits);
+    }
+    if equal(&callee,b"not") {
+        let a = pure_expr(&s,&mut live,&doc,x,fuel-1)?;
+        return render_one(b"(!@0@)",&a);
+    }
+    if equal(&callee,b"z_get_HCR_Type_BSU") {
+        let tag = lit(&doc,x,0)?;
+        let arg = lit(&doc,x,1)?;
+        if !equal(&tag,b"var") || !capture(&s,&arg) { return None; }
+        return pure_expr(&s,&mut live,&doc,x,fuel-1);
+    }
+    None
+}
+
+fn args_text(s: &Scope, live: &mut [u8], doc: &[u8], args: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for j in 0usize..args.len() {
+        if j >= args.len() { return None; }
+        if j != 0 { put(&mut out,b" "); }
+        let term = pure_expr(&s,&mut live,&doc,args[j],64)?;
+        put(&mut out,&term);
+    }
+    finish(out)
+}
+
+// Lower assignments backward. Effectful calls receive the entire
+// continuation. Do not eliminate an effect merely because its result dies.
+fn assign(s: &Scope, live: &mut [u8], doc: &[u8], stmt: usize, positive: bool, tail: &[u8])
+        -> Option<Vec<u8>> uses alloc {
+    let name = lit(&doc,stmt,1)?;
+    let id = locate(&s.names,&name)?;
+    if id == 0 || id >= s.types.len() || id >= live.len() || s.types[id] == 0 { return None; }
+    let used = live[id] != 0;
+    live[id] = 0;
+    let expr = item(&doc,stmt,2);
+    let raw = if positive { copy(b"[\"positive\"]")? } else { encoded(&doc,expr)? };
+    let effect = observe(&raw)?;
+    if effect.len() != 0 {
+        return render_three(b"@0@ (fun @1@ => @2@)",&effect,&name,&tail);
+    }
+    let op = lit(&doc,expr,0)?;
+    let call = equal(&op,b"call");
+    let callee = if call { lit(&doc,expr,1)? } else { vec_new() };
+    let a = item(&doc,expr,2);
+    let values = if call { encoded(&doc,a)? } else { vec_new() };
+    if equal(&callee,b"z_get_HCRX_EL2_Type_FnXS") {
+        if !equal(&values,b"[[\"var\",\"zHCRX_EL2\"]]") { return None; }
+        return render_two(b"test .fnXS (fun bit => let @0@ : Nat := if bit then 1 else 0; @1@)",&name,&tail);
+    }
+    if equal(&callee,b"zundefined_MBReqDomain") || equal(&callee,b"zundefined_MBReqTypes") ||
+       equal(&callee,b"zundefined_DSBAlias") {
+        if used || !equal(&values,b"[[\"var\",\"UNIT\"]]") { return None; }
+        return copy(&tail);
+    }
+    if s.types[id] != 1 {
+        let value = pure_expr(&s,&mut live,&doc,expr,64)?;
+        let ty = lean(s.types[id])?;
+        let prefix = render_three(b"let @0@ : @1@ := @2@; ",&name,&ty,&value)?;
+        return std::bytes::concat(&prefix,&tail);
+    }
+    let cont = if used { render_two(b"let @0@ := (); @1@",&name,&tail)? } else { copy(&tail)? };
+    if call {
+        let args = array_offsets(&doc,a)?;
+        for j in 0usize..4usize {
+            let body = layout::symbol(j)?;
+            if equal(&body,&callee) {
+                let text = args_text(&s,&mut live,&doc,&args)?;
+                if live.len() == 0 { return None; }
+                live[0] = 1;
+                return render_three(b"@0@ (fun have_exception => @1@) have_exception @2@",&callee,&cont,&text);
+            }
+        }
+        let memory = equal(&callee,b"zDataMemoryBarrier");
+        if memory || equal(&callee,b"zDataSynchronizzationBarrier") {
+            let arity = if memory { 2usize } else { 3usize };
+            if args.len() != arity { return None; }
+            let text = args_text(&s,&mut live,&doc,&args)?;
+            if memory { return render_two(b"Tree.send .dmb @0@ false (@1@)",&text,&cont); }
+            return render_two(b"Tree.send .dsb @0@ (@1@)",&text,&cont);
+        }
+        if equal(&callee,b"sail_assert") {
+            if args.len() != 2 { return None; }
+            let site = encoded(&doc,args[1])?;
+            if !equal(&site,b"[\"string\",\"\\\"src/instrs32.sail:3029.20-3029.21\\\"\"]") { return None; }
+            let pred = pure_expr(&s,&mut live,&doc,args[0],64)?;
+            return render_two(b"if @0@ then (@1@) else .assertion",&pred,&cont);
+        }
+        if equal(&callee,b"zFailTransaction") {
+            if !equal(&values,b"[[\"var\",\"zTMFailure_ERR\"],[\"var\",\"false\"]]") || live.len() == 0 { return None; }
+            live[0] = 0;
+            return render_one(b"test .failureRaises (fun have_exception => @0@)",&cont);
+        }
+        if equal(&callee,b"zUnreachable") {
+            if !equal(&values,b"[[\"var\",\"UNIT\"]]") { return None; }
+            for i in 0usize..live.len() {
+                if i >= live.len() { return None; }
+                live[i] = 0;
+            }
+            return copy(b".impossible");
+        }
+    }
+    let value = pure_expr(&s,&mut live,&doc,expr,64)?;
+    render_two(b"let _ : Unit := @0@; @1@",&value,&cont)
+}
+
+fn operand(doc: &[u8], at: usize) -> Option<Vec<u8>> uses alloc {
+    let call = item(&doc,at,1);
+    let arg = item(&doc,item(&doc,call,2),0);
+    let name = lit(&doc,arg,1)?;
+    if name.len() <= 5 || !std::bytes::starts_with(&name,b"zghz3") { return None; }
+    let digits = std::byte_fields::digit_run(&name,5,10)?;
+    if digits.start != 5 || digits.end != name.len() { return None; }
+    Some(name)
+}
+
+// The only supported GMP block compares a copy of transaction depth
+// with a distinct copy of zero. A jump may never enter it part way.
+fn depth(doc: &[u8], code: &[usize], target: &[u8], i: usize) -> Option<()> uses alloc {
+    if i > code.len() || code.len()-i < 5 || code.len() != target.len() { return None; }
+    for j in 1usize..5usize {
+        if target[i+j] != 0 { return None; }
+    }
+    let x = operand(&doc,code[i])?;
+    let y = operand(&doc,code[i+2])?;
+    let dst = lit(&doc,code[i+4],1)?;
+    if equal(&x,&y) || !ident(&dst) { return None; }
+    let mut out = writer();
+    put(&mut out,b"[\"eval\",[\"call\",\"RECREATE:sail_int\",[[\"ref\",\"@0@\"]]]],");
+    put(&mut out,b"[\"eval\",[\"call\",\"COPY:sail_int\",[[\"ref\",\"@0@\"],[\"var\",\"zTSTATE.zdepth\"]]]],");
+    put(&mut out,b"[\"eval\",[\"call\",\"RECREATE:sail_int\",[[\"ref\",\"@1@\"]]]],");
+    put(&mut out,b"[\"eval\",[\"call\",\"CONVERT_OF:sail_int:mach_int\",[[\"ref\",\"@1@\"],[\"call\",\"INT64_C\",[[\"lit\",\"0\"]]]]]],");
+    put(&mut out,b"[\"assign\",\"@2@\",[\"call\",\"gt\",[[\"var\",\"@0@\"],[\"var\",\"@1@\"]]],false]");
+    let pattern = finish(out)?;
+    let expected = render_three(&pattern,&x,&y,&dst)?;
+    let a = code[i];
+    let b = std::json::end(&doc,code[i+4]);
+    if a >= b || b > doc.len() || !equal(&doc[a..b],&expected) { return None; }
+    Some(())
+}
+
+fn undefined(doc: &[u8], code: &[usize], i: usize) -> Option<()> uses alloc {
+    if i > code.len() || code.len()-i < 8 { return None; }
+    let name = lit(&doc,code[i],1)?;
+    let dst = unsigned(&doc,item(&doc,code[i+7],1))?;
+    if dst >= code.len() as u64 || dst as usize >= code.len() { return None; }
+    let exit = encoded(&doc,code[dst as usize])?;
+    if !equal(&exit,b"[\"return\",[\"var\",\"UNIT\"]]") { return None; }
+    let mut out = writer();
+    put(&mut out,b"[\"declare\",\"@0@\",\"struct:zexception\"],");
+    put(&mut out,b"[\"eval\",[\"call\",\"CREATE:zexception\",[[\"ref\",\"@0@\"]]]],");
+    put(&mut out,b"[\"eval\",[\"call\",\"zError_Undefined\",[[\"ref\",\"@0@\"],[\"var\",\"UNIT\"]]]],");
+    put(&mut out,b"[\"eval\",[\"call\",\"COPY:zexception\",[[\"var\",\"current_exception\"],[\"var\",\"@0@\"]]]],");
+    put(&mut out,b"[\"assign\",\"have_exception\",[\"var\",\"true\"],false],");
+    put(&mut out,b"[\"eval\",[\"call\",\"COPY:sail_string\",[[\"var\",\"throw_location\"],[\"string\",\"\\\"src/instrs64.sail:10431.8-10431.32\\\"\"]]]],");
+    put(&mut out,b"[\"eval\",[\"call\",\"KILL:zexception\",[[\"ref\",\"@0@\"]]]],[\"jump\",@1@]");
+    let pattern = finish(out)?;
+    let number = std::decimal::digits(dst)?;
+    let expected = render_two(&pattern,&name,&number)?;
+    let a = code[i];
+    let b = std::json::end(&doc,code[i+7]);
+    if a >= b || b > doc.len() || !equal(&doc[a..b],&expected) { return None; }
+    Some(())
+}
+
+fn tag(text: &[u8]) -> Option<usize> {
+    if equal(&text,b"declare") { return Some(0); }
+    if equal(&text,b"assign") { return Some(1); }
+    if equal(&text,b"test") { return Some(2); }
+    if equal(&text,b"jump") { return Some(3); }
+    if equal(&text,b"return") { return Some(4); }
+    if equal(&text,b"eval") { return Some(5); }
+    None
+}
+
+fn destination(doc: &[u8], op: usize, k: usize) -> Option<usize> {
+    let field = if k == 2 { 2usize } else { 1usize };
+    let dst = unsigned(&doc,item(&doc,op,field))?;
+    if dst > 4294967295 { return None; }
+    Some(dst as usize)
+}
+
+fn targets(s: &mut Scope, doc: &[u8], code: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut flags = repeat(0,code.len())?;
+    if flags.len() != code.len() || flags.len() == 0 { return None; }
+    flags[0] = 1;
+    for i in 0usize..code.len() {
+        if i >= code.len() { return None; }
+        let at = code[i];
+        let text = lit(&doc,at,0)?;
+        let k = tag(&text)?;
+        if k == 0 {
+            let name = lit(&doc,at,1)?;
+            let ty = lit(&doc,at,2)?;
+            declare(&mut s,&name,kind(&ty))?;
+        } else if k == 2 || k == 3 {
+            let dst = destination(&doc,at,k)?;
+            if dst <= i || dst >= flags.len() { return None; }
+            flags[dst] = 1;
+        }
+    }
+    Some(flags)
+}
+
+// Keep original instruction numbers. A block ends at its first terminal
+// operation or just before a later label. Lower only complete transfers.
+fn block(doc: &[u8], code: &[usize], target: &[u8], start: usize, visited: &mut [usize;6])
+        -> Option<Vec<[usize;2]>> uses alloc {
+    let mut ops: Vec<[usize;2]> = vec_new();
+    let mut i = start;
+    while i < code.len()
+        decreases code.len()-i
+    {
+        let room = vec_try_reserve(&mut ops,1);
+        if !room || i >= target.len() { return None; }
+        if i > start && target[i] != 0 {
+            vec_push(&mut ops,[6,i]);
+            break;
+        }
+        let pos = code[i];
+        let text = lit(&doc,pos,0)?;
+        let k = tag(&text)?;
+        if k >= 6 || visited[k] == usize::MAX { return None; }
+        visited[k] = visited[k]+1;
+        if k == 0 {
+            let ty = lit(&doc,pos,2)?;
+            if equal(&ty,b"struct:zexception") {
+                undefined(&doc,&code,i)?;
+                vec_push(&mut ops,[7,pos]);
+                break;
+            }
+        }
+        if k == 5 {
+            if code.len()-i < 5 { return None; }
+            depth(&doc,&code,&target,i)?;
+            vec_push(&mut ops,[k,code[i+4]]);
+            i += 5;
+        } else {
+            vec_push(&mut ops,[k,pos]);
+            if k == 3 || k == 4 { break; }
+            i += 1;
+        }
+    }
+    Some(ops)
+}
+
+struct Inputs {
+    start: usize,
+    live: Vec<u8>,
+}
+
+fn binding(s: &Scope, out: &mut Writer, id: usize) -> Option<()> uses alloc {
+    if id >= s.types.len() { return None; }
+    let name = entry(&s.names,id)?;
+    let ty = lean(s.types[id])?;
+    let bind = render_two(b" (@0@ : @1@)",&name,&ty)?;
+    put(&mut out,&bind);
+    Some(())
+}
+
+fn transfer(s: &Scope, live: &mut [u8], order: &[usize], inputs: &[Inputs],
+            symbol: &[u8], dst: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&symbol);
+    put(&mut out,b"_");
+    std::byte_writer::number(&mut out,dst as u64);
+    put(&mut out,b" finish");
+    for i in 0usize..inputs.len() {
+        if i >= inputs.len() { return None; }
+        if inputs[i].start != dst { continue; }
+        for j in 0usize..order.len() {
+            if j >= order.len() { return None; }
+            let id = order[j];
+            if id >= live.len() || id >= inputs[i].live.len() { return None; }
+            if inputs[i].live[id] == 0 { continue; }
+            let name = entry(&s.names,id)?;
+            put(&mut out,b" ");
+            put(&mut out,&name);
+            live[id] = 1;
+        }
+        return finish(out);
+    }
+    None
+}
+
+fn lower(s: &Scope, doc: &[u8], ops: &[[usize;2]], order: &[usize], inputs: &[Inputs],
+         symbol: &[u8], live: &mut [u8]) -> Option<Vec<u8>> uses alloc {
+    let mut tail: Vec<u8> = vec_new();
+    let mut i = ops.len();
+    while i > 0
+        invariant i <= ops.len()
+        decreases i
+    {
+        i -= 1;
+        let k = ops[i][0];
+        let pos = ops[i][1];
+        if k == 4 {
+            let value = pure_expr(&s,&mut live,&doc,item(&doc,pos,1),64)?;
+            if live.len() == 0 { return None; }
+            live[0] = 1;
+            tail = render_one(b"let _ : Unit := @0@; finish have_exception",&value)?;
+        } else if k == 7 {
+            tail = copy(b".undefinedInstruction")?;
+        } else if k == 6 || k == 3 {
+            let dst = if k == 6 { pos } else { destination(&doc,pos,k)? };
+            tail = transfer(&s,&mut live,&order,&inputs,&symbol,dst)?;
+        } else if tail.len() == 0 {
+            return None;
+        } else if k == 2 {
+            let cond = pure_expr(&s,&mut live,&doc,item(&doc,pos,1),64)?;
+            let dst = destination(&doc,pos,k)?;
+            let other = transfer(&s,&mut live,&order,&inputs,&symbol,dst)?;
+            tail = render_three(b"if @0@ then (@1@) else @2@",&cond,&tail,&other)?;
+        } else if k == 0 {
+            let name = lit(&doc,pos,1)?;
+            let id = locate(&s.names,&name)?;
+            if id >= live.len() || live[id] != 0 { return None; }
+        } else if k == 1 || k == 5 {
+            tail = assign(&s,&mut live,&doc,pos,k == 5,&tail)?;
+        } else { return None; }
+    }
+    if tail.len() == 0 { return None; }
+    Some(tail)
+}
+
+fn header(out: &mut Writer, symbol: &[u8], start: usize, block_name: bool) uses alloc {
+    put(&mut out,b"def ");
+    put(&mut out,&symbol);
+    if block_name {
+        put(&mut out,b"_");
+        std::byte_writer::number(&mut out,start as u64);
+    }
+    put(&mut out,b" (finish : Bool → Tree)");
+}
+
+fn emit(s: &Scope, doc: &[u8], code: &[usize], target: &[u8], symbol: &[u8], visited: &mut [usize;6])
+        -> Option<Vec<u8>> uses alloc {
+    let order = ordered(&s.names)?;
+    let mut inputs: Vec<Inputs> = vec_new();
+    let mut out = writer();
+    let mut pos = target.len();
+    while pos > 0
+        invariant pos <= target.len()
+        decreases pos
+    {
+        pos -= 1;
+        if target[pos] == 0 { continue; }
+        let ops = block(&doc,&code,&target,pos,&mut visited)?;
+        let mut live = repeat(0,size(&s.names))?;
+        let body = lower(&s,&doc,&ops,&order,&inputs,&symbol,&mut live)?;
+        header(&mut out,&symbol,pos,true);
+        for j in 0usize..order.len() {
+            if j >= order.len() { return None; }
+            let id = order[j];
+            if id >= live.len() { return None; }
+            if live[id] != 0 { binding(&s,&mut out,id)?; }
+        }
+        put(&mut out,b" : Tree :=\n  ");
+        put(&mut out,&body);
+        put(&mut out,b"\n\n");
+        let ok = vec_try_reserve(&mut inputs,1);
+        if !ok { return None; }
+        vec_push(&mut inputs,Inputs { start:pos,live:live });
+    }
+    header(&mut out,&symbol,0,false);
+    if s.args > 4 { return None; }
+    for j in 0usize..s.args+1 { binding(&s,&mut out,j)?; }
+    let mut initial = repeat(0,size(&s.names))?;
+    let entry_call = transfer(&s,&mut initial,&order,&inputs,&symbol,0)?;
+    for j in 0usize..initial.len() {
+        if j >= initial.len() || (j > s.args && initial[j] != 0) { return None; }
+    }
+    put(&mut out,b" : Tree :=\n  ");
+    put(&mut out,&entry_call);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn stats(target: &[u8], seen: &[usize;6]) -> Option<Vec<u8>> uses alloc {
+    let mut entries: Vec<u8> = vec_new();
+    let labels = b"declare,assign,test,jump,return,eval";
+    for i in 0usize..6usize {
+        if seen[i] == 0 { continue; }
+        let name = std::byte_fields::column(&labels,i,44)?;
+        let count = std::decimal::digits(seen[i] as u64)?;
+        add(&mut entries,&labels[name.start..name.end],&count,false)?;
+    }
+    let visited = object(&entries)?;
+    let instructions = std::decimal::digits(target.len() as u64)?;
+    let marker = [1u8];
+    let blocks = std::decimal::digits(std::bytes::occurrences(&target,&marker) as u64)?;
+    render_three(b"{\"instructions\":@0@,\"blocks\":@1@,\"visited\":@2@}",&instructions,&blocks,&visited)
+}
+
+pub fn project(i: usize, doc: &[u8]) -> Option<Vec<u8>> {
+    if i >= 11 { return None; }
+    let header = array_offsets(&doc,0)?;
+    let symbol = layout::symbol(i)?;
+    if header.len() != 6 { return None; }
+    let ty = string(&doc,header[0])?;
+    let name = string(&doc,header[1])?;
+    let last = string(&doc,header[5])?;
+    if !equal(&ty,b"unit") || !equal(&name,&symbol) || !equal(&last,b"<end>") { return None; }
+    let mut s = signature(i,&doc,header[2])?;
+    let code = array_offsets(&doc,header[3])?;
+    let flags = targets(&mut s,&doc,&code)?;
+    hcr(&s,&doc,&code,header[4])?;
+    let mut visited = [0usize;6];
+    let program = emit(&s,&doc,&code,&flags,&symbol,&mut visited)?;
+    let info = stats(&flags,&visited)?;
+    let text = std::json_string::encode_ascii(&program)?;
+    let pair = render_two(b"[@0@,@1@]",&text,&info)?;
+    if pair.len() <= 2 { return None; }
+    Some(pair)
+}

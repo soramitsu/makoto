@@ -31,6 +31,7 @@ else:
 
 caller, arm, require = base.caller, base.arm, base.require
 payment = base.payment_first
+LINKS = "reconciliation/payment_links"
 matched = payment.matched
 PAYMENT, RESIDUAL, LEADING = "payment-first", "residual", "leading"
 COLLECTED = "collected"
@@ -43,65 +44,23 @@ IMAGES = {
 }
 
 
-def rust_words(image):
-    start, code = caller.driver.unique(image, "_4main6corpus10ref_record")
-    return start, struct.unpack("<1101I", code)
+def rust_code(image):
+    start, code = caller.arm.unique(image, "_4main6corpus10ref_record")
+    require(len(code) == 1101 * 4, "different Rust instructions")
+    return start, code
 
 
 def compare_rust(old, new):
     """Only outgoing bounds-panic calls should move when the C body shrinks."""
-    a, before = rust_words(arm.Image(old / "measure"))
-    b, after = rust_words(arm.Image(new / "measure"))
+    a, before = rust_code(arm.Image(old / "measure"))
+    b, after = rust_code(arm.Image(new / "measure"))
     require(a == b, "Rust control moved")
-    edits = [j for j, (x, y) in enumerate(zip(before, after, strict=True)) if x != y]
-    require(edits == list(range(1051, 1101, 7)), "different Rust instructions")
-    for j in edits:
-        require(before[j] >> 26 == after[j] >> 26 == 0x25 and before[j] - after[j] == 19,
-                "unexpected Rust call relocation")
-    return edits
+    return json.loads(arm.run_checker(LINKS, ["rust"], [before, after]))
 
 
-def residual_edits(before, after, offset):
-    """The only edits in __text must be the seven rescheduled batch words."""
-    require(len(before) == len(after) and 0 <= offset <= len(before) - 989*4
-            and offset % 4 == 0, "unexpected batch extent")
-    changes = [j for j, (x, y) in enumerate(zip(before, after, strict=True)) if x != y]
-    words = sorted({(j-offset)//4 for j in changes})
-    require(words == list(range(837, 844)), "unexpected linked text edits")
-    return {"batch_words": words, "changed_bytes": len(changes)}
-
-
-def leading_edits(before, after, offset):
-    """Compare the entire text, requiring the exact ordered pair of loads."""
-    require(0 <= offset <= len(before) - 989*4 and offset % 4 == 0, "unexpected batch extent")
-    start = offset + 761*4
-    # LDR X11,[X23,X8,LSL #3] and LDRB W3,[X13,X8]
-    count, kind = struct.pack("<I", 0xf8687aeb), struct.pack("<I", 0x386869a3)
-    require(before[start:start+8] == count + kind, "unexpected original loads")
-    require(after == before[:start] + kind + count + before[start+8:], "unexpected linked text edits")
-    return {"batch_words": [761, 762], "changed_bytes": sum(a != b for a, b in zip(count, kind))*2}
-
-
-# Word offsets in record_batch, relative to the leading build. Checking
-# all __text bytes also covers the Rust loop, caller and branch targets.
-FEE_LOADS = {
-    762: (0xf8687aeb, 0xf8687aa1), 764: (0xf8687aa1, 0xf8687aeb),
-    784: (0xf8687b01, 0xf8687b03), 785: (0xf86878a3, 0xf86878a4),
-    787: (0xeb0b003f, 0xeb0b007f), 788: (0xfa440060, 0xfa410080),
-    796: (0xab0c008c, 0xab0c002c), 805: (0xf8687a8b, 0xf8687aa4),
-    806: (0xf8687aa4, 0xf8687a8b), 894: (0xaa0403e1, 0xaa0103e4),
-}
-
-
-def collected_edits(before, after, offset):
-    require(0 <= offset <= len(before) - 989*4 and offset % 4 == 0, "unexpected batch extent")
-    expected = bytearray(before)
-    for pc, (old, new) in FEE_LOADS.items():
-        start = offset + pc*4
-        require(struct.unpack_from("<I", before, start) == (old,), "unexpected original instruction")
-        struct.pack_into("<I", expected, start, new)
-    require(after == expected, "unexpected linked text edits")
-    return {"batch_words": sorted(FEE_LOADS), "changed_bytes": sum(x != y for x, y in zip(before, after))}
+def text_edits(kind, before, after, offset):
+    """Compare the entire measured text using the batch-relative byte offset."""
+    return json.loads(arm.run_checker(LINKS, [kind], [before, after], trailing=[str(offset)]))
 
 
 def compare_payment(previous, candidate, *, name=RESIDUAL):
@@ -128,9 +87,8 @@ def compare_payment(previous, candidate, *, name=RESIDUAL):
             before, old, start = read(previous, PAYMENT, payment.BUILD)
             after, new, dest = read(candidate, RESIDUAL, base.residual.BUILD)
         require(before.text == after.text and start == dest, "changed code layout")
-        require(rust_words(before) == rust_words(after), "Rust loop differs from payment-first")
-        edits = {RESIDUAL: residual_edits, LEADING: leading_edits, COLLECTED: collected_edits}[name]
-        report = edits(old, new, start - before.text.addr)
+        require(rust_code(before) == rust_code(after), "Rust loop differs from payment-first")
+        report = text_edits(name, old, new, start - before.text.addr)
         reports[kind] = dict(report, rust_sha256=payment.BUILD.rust[kind])
     return reports
 
@@ -144,7 +102,7 @@ def caller_report(study, previous, old, candidate, new, lean_bin, name=PAYMENT):
         c = caller.extract(folder / "chain/measure", (IMAGES[build], info["batch"], 544))
         caller.compare(c, reference)
         caller.bind(struct.unpack("<281I", c.closure), c)
-        plan = caller.wrapper.project(c.adapter, c.batch, c.bridge)
+        plan = caller.arm.adapter_project(c.adapter, c.batch, c.bridge)
         require(plan["frame_bytes"] == 160, "changed adapter frame")
         family[key] = c
         controls[key] = caller.controls(c, reference)
@@ -162,36 +120,21 @@ def caller_report(study, previous, old, candidate, new, lean_bin, name=PAYMENT):
 
 def bind_call(proof, name, release, row, symbolic, lrat, linked):
     """The certificate, cut interpreter and path checks must describe the same call."""
-    image = proof["linked_image"]
-    keys = ("image_sha256", "batch_sha256", "closure_sha256", "adapter_sha256",
-            "first", "adapter", "batch", "panic")
-    require({k: image[k] for k in keys} == linked and image["image_sha256"] == IMAGES[name] and
-            image["batch_sha256"] == proof["batch"], "unbound caller or image")
-    coverage = proof["coverage"]
-    words = sum(coverage[k] for k in ("scalar", "sample", "pointer_frame_and_abi"))
-    require(proof["variant"] == name and words == symbolic["instructions"] == 989 and
-            proof["batch"] == symbolic["sha256"] == lrat["body"] and
-            proof["ofuda"] == release["ofuda"] == row["ofuda"], "unbound call proof")
+    data = base.verify.encoded([proof, name, release, row, symbolic, lrat, linked, IMAGES[name]])
+    arm.run_checker(LINKS, ["call"], [data])
 
 
 def bind_repeat(candidate, repeat, first, second):
-    """Replay may use a different output path. Compare all mapped sections and call sites."""
-    links = {}
-    for kind in ("chain", "slices"):
-        link = base.verify.compare_images(candidate / kind / "measure", repeat / kind / "measure")
-        require(link["image_sha256"] == first["images"][kind] and
-                link["rebuild_sha256"] == second["images"][kind] and
-                link["function_sha256"] == first["batch"] == second["batch"], "unbound timing repeat")
-        links[kind] = link
+    """Compare mapped sections, then bind both images and the common kernel."""
+    links = {kind: base.verify.compare_images(candidate / kind / "measure", repeat / kind / "measure")
+             for kind in ("chain", "slices")}
+    arm.run_checker(LINKS, ["repeat"], [base.verify.encoded([first, second, links])])
     return links
 
 
 def faster(result):
-    if "paired_timing" in result:
-        study, expected = result["paired_timing"], 36
-    else:
-        study, expected = result["timing"], 18
-    return study["wall_passes"] == study["unique_blocks"] == expected
+    timing = {key: result[key] for key in ("timing", "paired_timing") if key in result}
+    return json.loads(arm.run_checker(LINKS, ["faster"], [base.verify.encoded(timing)]))
 
 
 def audit(machine, study, previous, candidate, delta_archive, tools, lean_bin, *,

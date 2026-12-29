@@ -1,0 +1,581 @@
+use lookup::Run;
+use lookup::term;
+use aliases::affine;
+use aliases::immediate;
+use marks::slot_kind;
+use std::bit_fields::relative;
+use std::bytes::starts_with;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::decimal::digits;
+use std::decimal::canonical_u64;
+use std::decimal::parse_i64;
+use std::json::field;
+use std::json::end;
+use std::json::item;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_object::index;
+use std::json_string::encode;
+use std::little_endian::load32;
+use std::template::render;
+
+fn n(out: &mut Writer, text: &[u8], x: u64) uses alloc {
+    put(&mut out,&text);
+    number(&mut out,x);
+}
+
+fn arg(xs: &mut Vec<Vec<u8>>, text: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut xs,1);
+    if !room { return None; }
+    vec_push(&mut xs,text);
+    Some(())
+}
+
+pub fn sizes(doc: &[u8]) -> Option<Abi> {
+    if doc.len() == 0 { return None; }
+    let offsets = array_offsets(&doc,field(&doc,0,b"sizes"))?;
+    let mut table: Vec<[u64;3]> = vec_new();
+    let mut out = writer();
+    put(&mut out,b"import SlotArgumentEnv\nimport SlotCallLoans\nnamespace SlotArgumentImage\n");
+    put(&mut out,b"def inputSize : Nat \xE2\x86\x92 Nat \xE2\x86\x92 Nat\n");
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let pc = unsigned(&doc,item(&doc,offsets[i],0))?;
+        let registers = array_offsets(&doc,item(&doc,offsets[i],1))?;
+        let mut seen = 0u64;
+        for j in 0usize..registers.len() {
+            if j >= registers.len() { return None; }
+            let reg = unsigned(&doc,item(&doc,registers[j],0))?;
+            let size = unsigned(&doc,item(&doc,registers[j],1))?;
+            if reg >= 31 || size == 0 { return None; }
+            let bit = 1u64 <<% (reg as u32);
+            if (seen & bit) != 0 { return None; }
+            seen = seen | bit;
+            let room = vec_try_reserve(&mut table,1);
+            if !room { return None; }
+            vec_push(&mut table,[pc,reg,size]);
+            n(&mut out,b"  | ",pc);
+            n(&mut out,b", ",reg);
+            n(&mut out,b" => ",size);
+            put(&mut out,b"\n");
+        }
+    }
+    put(&mut out,b"  | _, _ => 0\nend SlotArgumentImage\n");
+    Some(Abi {table:table, source:finish(out)?})
+}
+
+// A single incoming root and signed displacement per register. A join
+// loses the fact whenever any predecessor supplies a different pair.
+struct Origin {
+    roots: Vec<[i64;31]>,
+    deltas: Vec<[i64;31]>,
+    queue: Vec<usize>,
+}
+
+fn enqueue(queue: &mut Vec<usize>, i: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut queue,1);
+    if !room { return None; }
+    vec_push(&mut queue,i);
+    Some(())
+}
+
+fn merge(o: &mut Origin, dst: usize, roots: &[i64;31], deltas: &[i64;31]) -> Option<()> uses alloc {
+    if dst == o.roots.len() { return Some(()); }
+    if dst >= o.roots.len() || dst >= o.deltas.len() { return None; }
+    let mut before = o.roots[dst];
+    let mut offsets = o.deltas[dst];
+    let new = before[0] == -2;
+    let mut changed = new;
+    for r in 0usize..31usize {
+        if new {
+            before[r] = roots[r];
+            offsets[r] = deltas[r];
+        } else if before[r] != -1 && (before[r] != roots[r] || offsets[r] != deltas[r]) {
+            changed = true;
+            before[r] = -1;
+        }
+    }
+    if changed {
+        o.roots[dst] = before;
+        o.deltas[dst] = offsets;
+        enqueue(&mut o.queue,dst)?;
+    }
+    Some(())
+}
+
+fn propagate(code: &[u8], depths: &[u8], edges: &[[usize;2]], sizes: &[u64;31]) -> Option<Origin> uses alloc {
+    if edges.len() == 0 || edges.len() > 16777216 { return None; }
+    let mut state = Origin {roots:vec_new(),deltas:vec_new(),queue:vec_new()};
+    for i in 0usize..edges.len() {
+        let room = vec_try_reserve(&mut state.roots,1);
+        if !room { return None; }
+        vec_push(&mut state.roots,[-2i64;31]);
+        let ok = vec_try_reserve(&mut state.deltas,1);
+        if !ok { return None; }
+        vec_push(&mut state.deltas,[0i64;31]);
+    }
+    let mut params = [-1i64;31];
+    for r in 0usize..31usize {
+        if sizes[r] > 0 { params[r] = r as i64; }
+    }
+    let zero = [0i64;31];
+    merge(&mut state,0,&params,&zero)?;
+    // Once a site has marks, joins can only lose one or more of 31 facts.
+    let fuel = 32*edges.len();
+    let mut pos = 0usize;
+    while pos < state.queue.len() && pos < fuel
+        decreases fuel-pos
+    {
+        let i = state.queue[pos];
+        if i >= state.roots.len() || i >= state.deltas.len() || i >= edges.len() || i >= 16777216 { return None; }
+        let before = state.roots[i];
+        let prev = state.deltas[i];
+        let edge = edges[i];
+        let mut roots = [-1i64;31];
+        let mut deltas = [0i64;31];
+        let w = load32(&code,4*i) as u64;
+        let depth = load32(&depths,4*i) as i64;
+        for r in 0usize..31usize {
+            match affine(w,r) {
+                Some(change) => {
+                    let src = change[0];
+                    let mut delta = change[1] as i128;
+                    if src == 31 {
+                        roots[r] = 31;
+                        delta -= depth as i128;
+                    } else if src >= 0 && src < 31 {
+                        roots[r] = before[src as usize];
+                        delta += prev[src as usize] as i128;
+                    } else { return None; }
+                    if delta < i64::MIN as i128 || delta > i64::MAX as i128 { return None; }
+                    deltas[r] = delta as i64;
+                },
+                None => {},
+            }
+        }
+        merge(&mut state,edge[0],&roots,&deltas)?;
+        if edge[1] != edge[0] { merge(&mut state,edge[1],&roots,&deltas)?; }
+        pos += 1;
+    }
+    if pos != state.queue.len() { return None; }
+    for i in 0usize..state.roots.len() {
+        if i >= state.roots.len() { return None; }
+        let row = state.roots[i];
+        if row[0] == -2 { return None; }
+    }
+    Some(state)
+}
+
+struct Demand { bits: Vec<u64>, queue: Vec<usize> }
+
+fn demand(out: &mut Demand, state: &Origin, i: usize, reg: usize) -> Option<()> uses alloc {
+    if i >= state.roots.len() || i >= out.bits.len() || i > 16777216 || reg >= 31 { return None; }
+    let row = state.roots[i];
+    if row[reg] < 0 { return None; }
+    let mask = 1u64 <<% (reg as u32);
+    let prior = out.bits[i];
+    if (prior & mask) == 0 {
+        out.bits[i] = prior | mask;
+        enqueue(&mut out.queue,i*31+reg)?;
+    }
+    Some(())
+}
+
+fn require_edges(need: &mut Demand, state: &Origin, edges: &[[usize;2]], code: &[u8]) -> Option<()> uses alloc {
+    if edges.len() > 16777216 { return None; }
+    let fuel = edges.len()*31;
+    let mut p = 0usize;
+    while p < need.queue.len() && p < fuel
+        decreases fuel-p
+    {
+        let item = need.queue[p];
+        for i in 0usize..edges.len() {
+            if i >= edges.len() || i >= 16777216 { return None; }
+            let edge = edges[i];
+            if edge[0] == item/31 || edge[1] == item/31 {
+                let input = affine(load32(&code,4*i) as u64,item%31)?;
+                if input[0] < 0 || input[0] > 31 { return None; }
+                if input[0] != 31 { demand(&mut need,&state,i,input[0] as usize)?; }
+            }
+        }
+        p += 1;
+    }
+    if need.queue.len() != p { return None; }
+    Some(())
+}
+
+fn facts(state: &Origin, i: usize, mask: u64) -> Option<Vec<u8>> uses alloc {
+    if i >= state.roots.len() || i >= state.deltas.len() { return None; }
+    let roots = state.roots[i];
+    let deltas = state.deltas[i];
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut first = true;
+    for r in 0usize..31usize {
+        if (mask & (1u64 <<% (r as u32))) != 0 {
+            if !first { put(&mut out,b","); }
+            first = false;
+            n(&mut out,b"\xE2\x9F\xA8",r as u64);
+            put(&mut out,b",");
+            integer(&mut out,roots[r]);
+            put(&mut out,b",");
+            integer(&mut out,deltas[r]);
+            put(&mut out,b"\xE2\x9F\xA9");
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+fn table(base: u64, state: &Origin, need: &Demand) -> Option<Vec<u8>> uses alloc {
+    let mut rows: Vec<Run> = vec_new();
+    for i in 0usize..need.bits.len() {
+        if i >= need.bits.len() || i > 16777216 || base > 0xffffffff { return None; }
+        let text = facts(&state,i,need.bits[i])?;
+        let size = rows.len();
+        if size == 0 || !equal(&text,&rows[size-1].text) {
+            let room = vec_try_reserve(&mut rows,1);
+            if !room { return None; }
+            vec_push(&mut rows,Run {pc:base+4*(i as u64), text:text});
+        }
+    }
+    term(&rows)
+}
+
+struct Loan { pc: u64, w: u64, dest: u64, reg: u64, width: u64, root: i64, delta: i64 }
+
+fn literal(out: &mut Writer, loan: &Loan) uses alloc {
+    n(&mut out,b"\xE2\x9F\xA8",loan.pc);
+    n(&mut out,b",",loan.w);
+    n(&mut out,b",",loan.dest);
+    n(&mut out,b",",loan.reg);
+    n(&mut out,b",",loan.width);
+    put(&mut out,b",");
+    integer(&mut out,loan.root);
+    put(&mut out,b",");
+    integer(&mut out,loan.delta);
+    put(&mut out,b"\xE2\x9F\xA9");
+}
+
+struct Collected {
+    rows: Writer,
+    claims: Writer,
+    missing: Writer,
+    gap: bool,
+    loans: u64,
+    sites: u64,
+    stack: u64,
+}
+
+fn next_item(out: &mut Collected, root: i64) -> Option<()> uses alloc {
+    let prev = out.loans;
+    if prev == u64::MAX { return None; }
+    if prev > 0 {
+        put(&mut out.rows,b",");
+        put(&mut out.claims,b",");
+    }
+    out.loans = prev+1;
+    if root == 31 {
+        let local = out.stack;
+        if local == u64::MAX { return None; }
+        out.stack = local+1;
+    }
+    Some(())
+}
+
+fn record(out: &mut Collected, loan: &Loan) -> Option<()> uses alloc {
+    next_item(&mut out,loan.root)?;
+    literal(&mut out.claims,&loan);
+    n(&mut out.rows,b"{\"pc\":",loan.pc);
+    n(&mut out.rows,b",\"word\":",loan.w);
+    n(&mut out.rows,b",\"dest\":",loan.dest);
+    n(&mut out.rows,b",\"reg\":",loan.reg);
+    n(&mut out.rows,b",\"width\":",loan.width);
+    put(&mut out.rows,b",\"root\":");
+    integer(&mut out.rows,loan.root);
+    put(&mut out.rows,b",\"offset\":");
+    integer(&mut out.rows,loan.delta);
+    put(&mut out.rows,b"}");
+    Some(())
+}
+
+fn within(loan: &Loan, sizes: &[u64;31], depth: u64, owns: bool) -> bool {
+    if owns && depth < 8 { return false; }
+    let end = (loan.delta as i128) + (loan.width as i128);
+    if loan.root == 31 {
+        let limit = if owns { -8i128 } else { 0i128 };
+        return (loan.delta as i128) >= -(depth as i128) && end <= limit;
+    }
+    if loan.root < 0 || loan.root >= 31 { return false; }
+    let reg = loan.root as usize;
+    reg < 31 && loan.delta >= 0 && end <= sizes[reg] as i128
+}
+
+fn call(out: &mut Collected, need: &mut Demand, state: &Origin, abi: &[[u64;3]],
+        parent: &[u64;31], i: usize, pc: u64, w: u64, depth: u64, owns: bool) -> Option<()> uses alloc {
+    if i >= state.roots.len() || i >= state.deltas.len() { return None; }
+    let dest = relative(pc,w & 0x3ffffff,26,2)?;
+    let roots = state.roots[i];
+    let deltas = state.deltas[i];
+    let prev = out.loans;
+    for j in 0usize..abi.len() {
+        if j >= abi.len() { return None; }
+        let row = abi[j];
+        if row[0] == dest {
+            if row[1] >= 31 { return None; }
+            let reg = row[1] as usize;
+            let loan = Loan {pc:pc, w:w, dest:dest, reg:row[1], width:row[2], root:roots[reg], delta:deltas[reg]};
+            if within(&loan,&parent,depth,owns) {
+                demand(&mut need,&state,i,reg)?;
+                record(&mut out,&loan)?;
+            } else {
+                if out.gap { put(&mut out.missing,b","); }
+                out.gap = true;
+                n(&mut out.missing,b"{\"pc\":",pc);
+                n(&mut out.missing,b",\"callee\":",dest);
+                n(&mut out.missing,b",\"reg\":",row[1]);
+                n(&mut out.missing,b",\"extent\":",row[2]);
+                put(&mut out.missing,b"}");
+            }
+        }
+    }
+    if out.loans > prev {
+        let count = out.sites;
+        if count == u64::MAX { return None; }
+        out.sites = count+1;
+    }
+    Some(())
+}
+
+// A write through a known affine origin can only claim bytes within the
+// incoming loan or below the saved stack word. Lean checks the decoded
+// write separately, including its physical register and width.
+fn store(out: &mut Collected, need: &mut Demand, state: &Origin, parent: &[u64;31],
+         i: usize, pc: u64, w: u64, owns: bool) -> Option<()> uses alloc {
+    if i >= state.roots.len() || i >= state.deltas.len() { return None; }
+    let op = match immediate(w) { Some(op) => op, None => { return Some(()); }, };
+    if op.base >= 31 || op.width < 1 { return None; }
+    let root = state.roots[i][op.base];
+    if root < 0 || root > 31 { return Some(()); }
+    let offset = (state.deltas[i][op.base] as i128)+(op.offset as i128);
+    if offset < (i64::MIN as i128) || offset > (i64::MAX as i128) { return None; }
+    let end = offset+(op.width as i128);
+    if root == 31 {
+        if end > (if owns { -8i128 } else { 0i128 }) { return Some(()); }
+    } else {
+        let r = root as usize;
+        if r >= 31 || offset < 0 || end > (parent[r] as i128) { return Some(()); }
+    }
+    demand(&mut need,&state,i,op.base)?;
+    next_item(&mut out,root)?;
+    n(&mut out.claims,b"\xE2\x9F\xA8",pc);
+    n(&mut out.claims,b",",w);
+    n(&mut out.claims,b",",op.base as u64);
+    put(&mut out.claims,b",");
+    integer(&mut out.claims,op.offset);
+    n(&mut out.claims,b",",op.width as u64);
+    n(&mut out.claims,b",",root as u64);
+    put(&mut out.claims,b",");
+    integer(&mut out.claims,offset as i64);
+    put(&mut out.claims,b"\xE2\x9F\xA9");
+    n(&mut out.rows,b"{\"pc\":",pc);
+    n(&mut out.rows,b",\"word\":",w);
+    n(&mut out.rows,b",\"base\":",op.base as u64);
+    put(&mut out.rows,b",\"offset\":");
+    integer(&mut out.rows,op.offset);
+    n(&mut out.rows,b",\"width\":",op.width as u64);
+    n(&mut out.rows,b",\"root\":",root as u64);
+    put(&mut out.rows,b",\"root_offset\":");
+    integer(&mut out.rows,offset as i64);
+    put(&mut out.rows,b"}");
+    Some(())
+}
+
+fn extents(out: &mut Writer, abi: &[[u64;3]], base: u64) -> Option<Vec<u8>> uses alloc {
+    let mut source = writer();
+    put(&mut out,b",\"incoming_loans\":{");
+    let mut first = true;
+    for j in 0usize..abi.len() {
+        if j >= abi.len() { return None; }
+        let row = abi[j];
+        if row[0] == base {
+            if !first {
+                put(&mut source,b"\n");
+                put(&mut out,b",");
+            }
+            first = false;
+            n(&mut source,b"  | ",row[1]);
+            n(&mut source,b" => ",row[2]);
+            n(&mut out,b"\"",row[1]);
+            n(&mut out,b"\":",row[2]);
+        }
+    }
+    put(&mut out,b"}");
+    finish(source)
+}
+
+pub fn propose(base: u64, code: &[u8], depths: &[u8], edges: &[[usize;2]],
+               abi: &[[u64;3]], name: &[u8], depth_source: &[u8], template: &[u8], stores: bool) -> Option<Bundle> {
+    if code.len() == 0 || code.len() != depths.len() || code.len()%4 != 0
+        || edges.len() != code.len()/4 || code.len() > 67108864 || base > 0xffffffff { return None; }
+    let mut parent = [0u64;31];
+    for j in 0usize..abi.len() {
+        if j >= abi.len() { return None; }
+        let row = abi[j];
+        if row[0] == base {
+            if row[1] >= 31 { return None; }
+            parent[row[1] as usize] = row[2];
+        }
+    }
+    let state = propagate(&code,&depths,&edges,&parent)?;
+    let mut owns = false;
+    let mut need = Demand {bits:vec_new(), queue:vec_new()};
+    for i in 0usize..edges.len() {
+        if i >= 16777216 { return None; }
+        if slot_kind(load32(&code,4*i) as u64) == 1 { owns = true; }
+        let room = vec_try_reserve(&mut need.bits,1);
+        if !room { return None; }
+        vec_push(&mut need.bits,0u64);
+    }
+    let mut out = Collected {rows:writer(), claims:writer(), missing:writer(), gap:false, loans:0, sites:0, stack:0};
+    n(&mut out.rows,b"{\"start\":",base);
+    put(&mut out.rows,b",\"name\":");
+    let label = encode(&name)?;
+    put(&mut out.rows,&label);
+    if stores { put(&mut out.rows,b",\"writes\":["); }
+    else { put(&mut out.rows,b",\"loans\":["); }
+    let mut words = writer();
+    for i in 0usize..edges.len() {
+        if i >= 16777216 { return None; }
+        let pc = base+4*(i as u64);
+        let w = load32(&code,4*i) as u64;
+        if i != 0 { put(&mut words,b","); }
+        n(&mut words,b"(",pc);
+        n(&mut words,b",",w);
+        put(&mut words,b")");
+        if stores {
+            if slot_kind(w) == 3 { store(&mut out,&mut need,&state,&parent,i,pc,w,owns)?; }
+        } else if (w >> 26) == 37 {
+            call(&mut out,&mut need,&state,&abi,&parent,i,pc,w,load32(&depths,4*i) as u64,owns)?;
+        }
+    }
+    let gaps = take(&mut out.missing)?;
+    if out.loans == 0 {
+        return Some(Bundle {source:vec_new(),rows:vec_new(),missing:gaps,sites:0,loans:0,stack:0});
+    }
+    put(&mut out.rows,b"]");
+    require_edges(&mut need,&state,&edges,&code)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,digits(base)?)?;
+    let mut depths_text = writer();
+    put(&mut depths_text,&depth_source);
+    arg(&mut args,finish(depths_text)?)?;
+    arg(&mut args,table(base,&state,&need)?)?;
+    arg(&mut args,digits(base+code.len() as u64)?)?;
+    arg(&mut args,finish(words)?)?;
+    let claims = take(&mut out.claims)?;
+    arg(&mut args,claims)?;
+    let mut flag = writer();
+    if owns { put(&mut flag,b"true"); } else { put(&mut flag,b"false"); }
+    arg(&mut args,finish(flag)?)?;
+    if stores {
+        let bytes = extents(&mut out.rows,&abi,base)?;
+        arg(&mut args,bytes)?;
+    }
+    put(&mut out.rows,b"}");
+    let rows = take(&mut out.rows)?;
+    Some(Bundle {source:render(&template,&args)?,rows:rows,missing:gaps,
+                 sites:out.sites,loans:out.loans,stack:out.stack})
+}
+
+fn value(d: &[u8], pos: usize, name: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,pos,&name))
+}
+
+fn loan(d: &[u8], pos: usize) -> Option<Loan> {
+    let at = field(&d,pos,b"offset");
+    let stop = end(&d,at);
+    if at >= stop || stop > d.len() { return None; }
+    let root = value(&d,pos,b"root")?;
+    if root > 31 { return None; }
+    Some(Loan {pc:value(&d,pos,b"pc")?, w:value(&d,pos,b"word")?,
+               dest:value(&d,pos,b"dest")?, reg:value(&d,pos,b"reg")?,
+               width:value(&d,pos,b"width")?, root:root as i64, delta:parse_i64(&d[at..stop])?})
+}
+
+// Re-read the receipt, grouping all fixed argument loans at a call site.
+// Omitting each member of a multi-argument call must fail completeness.
+pub fn joint(d: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || template.len() == 0 { return None; }
+    let imports = index(&d,field(&d,0,b"proof_modules"))?;
+    let mut source = writer();
+    put(&mut source,b"import SlotCallJoint\n");
+    for i in 0usize..imports.keys.len() {
+        if i >= imports.keys.len() { return None; }
+        let a = imports.keys[i].start;
+        let b = imports.keys[i].end;
+        if a > b || b > imports.names.len() || b-a <= 14 { return None; }
+        if !starts_with(&imports.names[a..b],b"SavedSlotCalls") { return None; }
+        let id = canonical_u64(&imports.names[a+14..b])?;
+        if id >= imports.keys.len() as u64 { return None; }
+        n(&mut source,b"import SavedSlotCalls",id);
+        put(&mut source,b"\n");
+    }
+    put(&mut source,b"open SlotArgumentImage\nopen Norito.Release.LinkSlotMemory Norito.Release.SlotArguments\n");
+    put(&mut source,b"open Norito.Release.SlotCallLoans Norito.Release.SlotCallJoint\n");
+    put(&mut source,b"set_option maxRecDepth 65536\nset_option maxHeartbeats 8000000\n");
+    let mut out = writer();
+    put(&mut out,b"[{\"rejected_argument_omissions\":[");
+    let routines = array_offsets(&d,field(&d,0,b"routines"))?;
+    let mut multiple = 0u64;
+    let mut first = true;
+    for i in 0usize..routines.len() {
+        if i >= routines.len() { return None; }
+        let start = value(&d,routines[i],b"start")?;
+        let loans = array_offsets(&d,field(&d,routines[i],b"loans"))?;
+        let mut tests = writer();
+        let mut previous = 0u64;
+        for j in 0usize..loans.len() {
+            if j >= loans.len() { return None; }
+            let x = loan(&d,loans[j])?;
+            if j > 0 && x.pc < previous { return None; }
+            let same = j > 0 && x.pc == previous;
+            previous = x.pc;
+            let more = j+1 < loans.len() && value(&d,loans[j+1],b"pc")? == x.pc;
+            if same || more {
+                if !same {
+                    if multiple == u64::MAX { return None; }
+                    multiple += 1;
+                }
+                n(&mut tests,b"example : complete inputSize (loans.filter (fun s => !(s.pc == ",x.pc);
+                n(&mut tests,b" && s.reg == ",x.reg);
+                put(&mut tests,b"))) ");
+                literal(&mut tests,&x);
+                put(&mut tests,b" = false := by decide +kernel\n");
+                if !first { put(&mut out,b","); }
+                first = false;
+                n(&mut out,b"{\"pc\":",x.pc);
+                n(&mut out,b",\"omitted_register\":",x.reg);
+                put(&mut out,b"}");
+            }
+        }
+        let mut args: Vec<Vec<u8>> = vec_new();
+        arg(&mut args,digits(start)?)?;
+        arg(&mut args,finish(tests)?)?;
+        let proof_text = render(&template,&args)?;
+        put(&mut source,&proof_text);
+    }
+    n(&mut out,b"],\"calls_with_multiple_loans\":",multiple);
+    put(&mut out,b"},");
+    let text = finish(source)?;
+    let quoted = encode(&text)?;
+    put(&mut out,&quoted);
+    put(&mut out,b"]\n");
+    finish(out)
+}

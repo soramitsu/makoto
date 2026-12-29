@@ -1,0 +1,49 @@
+// Only qualified source regeneration supplies both arguments. The
+// supported rules are sound under the checked definitions in this
+// same archive. No application or interpretation comes from evidence.
+use integers::numeric_closure;
+use optional::project_terms;
+use quantified::closed_range;
+use quantified::interpret_calls;
+use quantified::prove_quantified;
+use quantified::sampled;
+use files::bytes_equal;
+
+fn abstracted(s: &[u8], defs: &[u8]) -> bool uses alloc {
+    let mut terms: Vec<u8> = vec_new();
+    let mut output: Vec<u8> = vec_new();
+    if !interpret_calls(&s, &defs, 3, &mut terms) || !interpret_calls(&terms, &defs, 0, &mut output) { return false; }
+    if numeric_closure(&output) || prove_quantified(&output, &defs) { return true; }
+    let mut sparse: Vec<u8> = vec_new();
+    return interpret_calls(&terms, &defs, 5, &mut sparse) && numeric_closure(&sparse);
+}
+
+// Unfold one layer per step. Accept only a fully parsed and proved
+// statement. Exhausting the depth bound leaves the goal open.
+fn expand_and_prove(s: &[u8], defs: &[u8], fuel: usize) -> bool uses alloc
+    decreases fuel
+{
+    if numeric_closure(&s) { return true; }
+    let mut out: Vec<u8> = vec_new();
+    if fuel == 0 || !interpret_calls(&s, &defs, 2, &mut out) || bytes_equal(&s, &out) { return false; }
+    return expand_and_prove(&out, &defs, fuel - 1);
+}
+
+pub fn prove_aggregate(s: &[u8], defs: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    let mut expanded: Vec<u8> = vec_new();
+    let mut projected: Vec<u8> = vec_new();
+    if !interpret_calls(&s, &defs, 1, &mut expanded)
+        || !project_terms(&expanded, &defs, &mut projected) { return false; }
+    let mut fully: Vec<u8> = vec_new();
+    if closed_range(&projected, &mut fully) { return expand_and_prove(&fully, &defs, 5); }
+    let mut generic: Vec<u8> = vec_new();
+    let complete: bool = interpret_calls(&projected, &defs, 0, &mut generic);
+    if complete && (numeric_closure(&generic) || prove_quantified(&generic, &defs)) { return true; }
+    if abstracted(&projected, &defs) || prove_quantified(&projected, &defs) { return true; }
+    let mut sample: Vec<u8> = vec_new();
+    if complete && sampled(&generic, &mut sample) && numeric_closure(&sample) { return true; }
+    let mut goal: Vec<u8> = vec_new();
+    if interpret_calls(&projected, &defs, 4, &mut goal) && abstracted(&goal, &defs) { return true; }
+    return expand_and_prove(&projected, &defs, 3);
+}

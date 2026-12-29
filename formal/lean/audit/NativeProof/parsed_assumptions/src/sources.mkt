@@ -1,0 +1,104 @@
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::item;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::rust_tokens::tokenize;
+
+pub fn keywords(text: &[u8]) -> Option<Vec<[usize;2]>> {
+    let tokens = tokenize(&text)?;
+    let mut spans: Vec<[usize;2]> = vec_new();
+    for i in 0usize..tokens.len() {
+        if i >= tokens.len() { return None; }
+        let lo = tokens[i].start;
+        let hi = tokens[i].end;
+        if lo >= hi || hi > text.len() { return None; }
+        if find(&text[lo..hi],b"\"",0) < hi-lo { return None; }
+        if text.len()-lo >= 2 && text[lo] == 42 && text[lo+1] == 47 { return None; }
+        if equal(&text[lo..hi],b"assume") || equal(&text[lo..hi],b"a\x78iom") {
+            let room = vec_try_reserve(&mut spans,1);
+            if !room { return None; }
+            vec_push(&mut spans,[lo,hi]);
+        }
+    }
+    if spans.len() > text.len() { return None; }
+    Some(spans)
+}
+
+pub fn inputs(files: &[u8]) -> Option<Vec<Input>> {
+    let rows = array_offsets(&files,0)?;
+    let mut names: Vec<u8> = vec_new();
+    let mut keys: Vec<Key> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pair = array_offsets(&files,rows[i])?;
+        if pair.len() != 2 { return None; }
+        let path = string(&files,pair[0])?;
+        let start = names.len();
+        let ok = append(&mut names,&path);
+        if !ok || path.len() == 0 { return None; }
+        let room = vec_try_reserve(&mut keys,1);
+        if !room { return None; }
+        vec_push(&mut keys,Key { start:start, end:names.len(), value:rows[i] });
+    }
+    let sorted = sort_unique(&names,&mut keys);
+    if !sorted { return None; }
+    let mut out: Vec<Input> = vec_new();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let row = keys[i].value;
+        let path = string(&files,item(&files,row,0))?;
+        let text = string(&files,item(&files,row,1))?;
+        let words = keywords(&text)?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,Input { path:path, text:text, keywords:words });
+    }
+    if out.len() == 0 || out.len() > files.len() { return None; }
+    Some(out)
+}
+
+pub fn location(doc: &[u8], p: usize) -> Option<[usize;3]> {
+    let parts = array_offsets(&doc,p)?;
+    if parts.len() != 3 { return None; }
+    let file = unsigned(&doc,parts[0])? as usize;
+    let lo = unsigned(&doc,parts[1])? as usize;
+    let hi = unsigned(&doc,parts[2])? as usize;
+    if file >= 4294967296 || hi >= 4294967296 || lo >= hi { return None; }
+    Some([file,lo,hi])
+}
+
+fn inspect_one(text: &[u8], words: &[[usize;2]], trace: &[u8], row: usize, file: usize) -> Option<()> uses alloc {
+    let items = array_offsets(&trace,field(&trace,row,b"keywords"))?;
+    if items.len() != words.len() { return None; }
+    for i in 0usize..items.len() {
+        if i >= items.len() || i >= words.len() { return None; }
+        let pair = array_offsets(&trace,items[i])?;
+        if pair.len() != 2 { return None; }
+        let kind = string(&trace,pair[0])?;
+        let loc = location(&trace,pair[1])?;
+        let start = words[i][0];
+        let stop = words[i][1];
+        if start >= stop || stop > text.len() || !equal(&text[start..stop],&kind) { return None; }
+        if loc[0] != file || loc[1] != start || loc[2] != stop { return None; }
+    }
+    Some(())
+}
+
+pub fn inspect(files: &[Input], trace: &[u8]) -> Option<Vec<usize>> {
+    let rows = array_offsets(&trace,field(&trace,0,b"files"))?;
+    if rows.len() != files.len() { return None; }
+    for i in 0usize..files.len() {
+        if i >= files.len() || i >= rows.len() { return None; }
+        let path = string(&trace,field(&trace,rows[i],b"path"))?;
+        if !equal(&path,&files[i].path) { return None; }
+        inspect_one(&files[i].text,&files[i].keywords,&trace,rows[i],i)?;
+    }
+    if rows.len() != files.len() { return None; }
+    Some(rows)
+}

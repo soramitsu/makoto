@@ -1,0 +1,59 @@
+mod reports;
+mod calls;
+mod regions;
+mod reset;
+mod cases;
+mod decode;
+use std::bytes::equal;
+use std::file_args::read_argument;
+
+fn data(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,16777216)?;
+    std::json_object::checked(&raw)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"driver") {
+        let text = read_argument(2,1048576)?;
+        return reset::driver(&text);
+    }
+    if equal(&mode,b"features") {
+        let text = read_argument(2,33554432)?;
+        let code = data(3)?;
+        regions::features(&text,&code)?;
+        return std::bytes::copy(b"ok");
+    }
+    if equal(&mode,b"boot-claims") || equal(&mode,b"retry-claims") {
+        let source = read_argument(2,1048576)?;
+        let report = read_argument(3,1048576)?;
+        return reports::validate(&source,&report,equal(&mode,b"retry-claims"));
+    }
+    let first = data(2)?;
+    if equal(&mode,b"call-claims") { return reports::step(&first); }
+    if equal(&mode,b"closure") { return reports::closure(&first); }
+    if equal(&mode,b"paths") { return regions::paths(&first); }
+    if equal(&mode,b"plan") { return reset::plan(&first); }
+    if equal(&mode,b"parse") { return reset::parse(&first); }
+    if equal(&mode,b"queries") || equal(&mode,b"unconditional") {
+        return calls::queries(&first,equal(&mode,b"unconditional"));
+    }
+    let second = data(3)?;
+    if equal(&mode,b"calls") {
+        let tables = data(4)?;
+        return calls::program(&first,&second,&tables);
+    }
+    if equal(&mode,b"inspect") { return reset::inspect(&first,&second); }
+    if equal(&mode,b"examples") {
+        let forced = data(4)?;
+        return decode::examples(&first,&second,&forced);
+    }
+    cases::program(&mode,&first,&second)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid terminal dispatch proof\n"); 1 },
+    }
+}

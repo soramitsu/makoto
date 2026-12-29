@@ -1,4 +1,4 @@
--- Generated from the Rust interpreter by runtime_rvalues.py.
+-- Generated from the Rust interpreter by runtime_rvalues.sh.
 namespace NativeProof.RuntimeBits
 
 def divide (a b : Int) : Option Int := if b = 0 then none else some (Int.tdiv a b)

@@ -1,0 +1,1061 @@
+mod crc_edges;
+use crc_edges::edges;
+mod crc_vector;
+use crc_vector::vector;
+mod compressor;
+use compressor::projection;
+use compressor::compressor;
+use std::template::render_two;
+mod lookup;
+mod calls;
+mod aliases;
+mod marks;
+use marks::Env;
+use marks::graph;
+use aliases::project;
+use aliases::immediate;
+use std::byte_writer::integer;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::statistics::sort_u64;
+use calls::propose;
+use calls::sizes;
+use calls::joint;
+use std::json_value::string;
+use marks::candidate;
+use marks::slot_kind;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::little_endian::load32;
+use std::sha256::hex;
+use std::template::render;
+
+fn n(out: &mut Writer, text: &[u8], value: u64) uses alloc {
+    put(&mut out,&text);
+    number(&mut out,value);
+}
+
+fn quoted(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let s = encode(&text)?;
+    put(&mut out,&s);
+    Some(())
+}
+
+fn push(xs: &mut Vec<u64>, value: u64) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut xs,1);
+    if !room { return None; }
+    vec_push(&mut xs,value);
+    Some(())
+}
+
+fn addresses(d: &[u8], key: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let ids = array_offsets(&d,field(&d,0,&key))?;
+    let mut out: Vec<u64> = vec_new();
+    let mut last = 0u64;
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let pc = unsigned(&d,ids[i])?;
+        if pc%4 != 0 || (i > 0 && pc <= last) { return None; }
+        last = pc;
+        push(&mut out,pc)?;
+    }
+    Some(out)
+}
+
+fn literal(out: &mut Writer, xs: &[u64]) -> Option<()> uses alloc {
+    put(&mut out,b"#[");
+    for i in 0usize..xs.len() {
+        if i >= xs.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,xs[i]);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn preamble(out: &mut Writer, model: bool) uses alloc {
+    if model { put(&mut out,b"import LinkRegister\n"); }
+    else { put(&mut out,b"import LinkImage\n"); }
+    put(&mut out,b"import Lean\nnamespace Norito.Release.LinkCandidate\n");
+    put(&mut out,b"open Norito.Native.Flow Norito.Release.LinkRegister\n");
+    put(&mut out,b"set_option maxRecDepth 65536\nset_option maxHeartbeats 16000000\n");
+}
+
+fn shared_env(out: &mut Writer, env: &Env, qualified: bool) -> Option<()> uses alloc {
+    put(&mut out,b"def env : ");
+    if qualified { put(&mut out,b"Norito.Native.Flow."); }
+    put(&mut out,b"Env := \xE2\x9F\xA8");
+    literal(&mut out,&env.entries)?;
+    put(&mut out,b",");
+    literal(&mut out,&env.imports)?;
+    put(&mut out,b",");
+    literal(&mut out,&env.fatal)?;
+    put(&mut out,b",");
+    literal(&mut out,&env.probes)?;
+    put(&mut out,b"\xE2\x9F\xA9\n");
+    Some(())
+}
+
+fn environment(env: &Env) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    preamble(&mut out,true);
+    shared_env(&mut out,&env,false)?;
+    put(&mut out,b"end Norito.Release.LinkCandidate");
+    finish(out)
+}
+
+// Emit a balanced tree over runs of equal depth or link-register status.
+fn lookup(out: &mut Writer, rows: &[[u64;2]], bits: bool, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if rows.len() == 0 || fuel == 0 { return None; }
+    if rows.len() == 1 {
+        let v = rows[0][1];
+        if bits {
+            if v > 3 { return None; }
+            put(&mut out,b"\xE2\x9F\xA8");
+            if (v & 1) == 1 { put(&mut out,b"true,"); } else { put(&mut out,b"false,"); }
+            if (v & 2) == 2 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+            put(&mut out,b"\xE2\x9F\xA9");
+        } else { number(&mut out,v); }
+        return Some(());
+    }
+    let mid = rows.len()/2;
+    if mid == 0 || mid >= rows.len() { return None; }
+    n(&mut out,b"(if p < ",rows[mid][0]);
+    put(&mut out,b" then ");
+    lookup(&mut out,&rows[0..mid],bits,fuel-1)?;
+    put(&mut out,b" else ");
+    lookup(&mut out,&rows[mid..rows.len()],bits,fuel-1)?;
+    put(&mut out,b")");
+    Some(())
+}
+
+fn piecewise(out: &mut Writer, base: u64, data: &[u8], bits: bool, as_function: bool) -> Option<()> uses alloc {
+    let mut runs: Vec<[u64;2]> = vec_new();
+    let size = if bits { data.len() } else { data.len()/4 };
+    let mut prev = 0u64;
+    for i in 0usize..size {
+        if i >= data.len() || i >= 16777216 || base > 0xffffffff { return None; }
+        let x = if bits { data[i] as u64 } else { load32(&data,4*i) as u64 };
+        if i == 0 || prev != x {
+            let room = vec_try_reserve(&mut runs,1);
+            if !room { return None; }
+            vec_push(&mut runs,[base+4*(i as u64),x]);
+            prev = x;
+        }
+    }
+    if as_function {
+        if runs.len() == 1 { put(&mut out,b"fun _ => "); }
+        else { put(&mut out,b"fun p => "); }
+    }
+    lookup(&mut out,&runs,bits && as_function,26)
+}
+
+struct Controls {
+    save: u64,
+    save_depth: u64,
+    restore: u64,
+    restore_depth: u64,
+    routine: u64,
+    pc: u64,
+    reload: u64,
+}
+
+struct Totals {
+    counts: [u64;6],
+    saves: u64,
+    restores: u64,
+    control: Controls,
+}
+
+fn row(out: &mut Writer, base: u64, body: &[u8], saved: bool) uses alloc {
+    n(&mut out,b"{\"start\":",base);
+    put(&mut out,b",\"machine_sha256\":\"");
+    let digest = hex(&body);
+    put(&mut out,&digest);
+    n(&mut out,b"\",\"instructions\":",(body.len()/4) as u64);
+    if saved { put(&mut out,b",\"saved\":true}"); } else { put(&mut out,b",\"saved\":false}"); }
+}
+
+fn routine(out: &mut Writer, report: &mut Writer, totals: &mut Totals, env: &Env,
+           index: u64, base: u64, body: &[u8], depths: &[u8]) -> Option<()> uses alloc {
+    if body.len() > 67108864 || base > 0xffffffff { return None; }
+    let labels = candidate(&env,base,&body,&depths,false)?;
+    if labels.bits.len() != body.len()/4 { return None; }
+    for i in 1usize..6usize {
+        let a = labels.counts[i];
+        let b = totals.counts[i];
+        if a > u64::MAX-b { return None; }
+        totals.counts[i] = a+b;
+    }
+    let mut save = 0u64;
+    let mut saved_depth = 0u64;
+    let mut restore = 0u64;
+    let mut restored_depth = 0u64;
+    n(&mut out,b"def f",index);
+    n(&mut out,b" : Routine := \xE2\x9F\xA8",base);
+    n(&mut out,b",",base+body.len() as u64);
+    put(&mut out,b",[");
+    for j in 0usize..(body.len()/4) {
+        if j >= 16777216 || j >= labels.bits.len() { return None; }
+        let pc = base+4*(j as u64);
+        let w = load32(&body,4*j) as u64;
+        if j != 0 { put(&mut out,b","); }
+        n(&mut out,b"(",pc);
+        n(&mut out,b",",w);
+        put(&mut out,b")");
+        if (w & 0x7fff) == 0x7bfd {
+            if (w & 0x3a400000) == 0x28000000 {
+                let prev = totals.saves;
+                if prev == u64::MAX { return None; }
+                totals.saves = prev+1;
+                if save == 0 {
+                    save = w;
+                    saved_depth = load32(&depths,4*j) as u64;
+                }
+            }
+            if (w & 0x3a400000) == 0x28400000 {
+                let prev = totals.restores;
+                if prev == u64::MAX { return None; }
+                totals.restores = prev+1;
+                if restore == 0 {
+                    restore = w;
+                    restored_depth = load32(&depths,4*j) as u64;
+                }
+                if totals.control.reload == 0 && labels.bits[j] == 2
+                    && j+1 < labels.bits.len() && (labels.bits[j+1] & 1) == 1 {
+                    totals.control.routine = index;
+                    totals.control.pc = pc;
+                    totals.control.reload = w;
+                }
+            }
+        }
+    }
+    if totals.control.save == 0 && save != 0 {
+        if restore == 0 { return None; }
+        totals.control.save = save;
+        totals.control.save_depth = saved_depth;
+        totals.control.restore = restore;
+        totals.control.restore_depth = restored_depth;
+    }
+    row(&mut report,base,&body,save != 0);
+    put(&mut out,b"],");
+    piecewise(&mut out,base,&depths,false,true)?;
+    n(&mut out,b"\xE2\x9F\xA9\ndef marks",index);
+    put(&mut out,b" : Nat \xE2\x86\x92 Mark := ");
+    piecewise(&mut out,base,&labels.bits,true,true)?;
+    n(&mut out,b"\ntheorem checked",index);
+    n(&mut out,b" : Certified env f",index);
+    n(&mut out,b" marks",index);
+    put(&mut out,b" := \xE2\x9F\xA8by decide +kernel,rfl,by decide +kernel\xE2\x9F\xA9\n");
+    Some(())
+}
+
+fn arg(args: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut args,1);
+    if !room { return None; }
+    vec_push(&mut args,value);
+    Some(())
+}
+
+fn linked(template: &[u8], c: &Controls, routines: usize, batches: usize) -> Option<Vec<u8>> uses alloc {
+    if c.save == 0 || c.restore == 0 || c.reload == 0 || template.len() == 0 { return None; }
+    let mut values: Vec<Vec<u8>> = vec_new();
+    let mut imports = writer();
+    for i in 0usize..batches {
+        n(&mut imports,b"import LinkRoutines",i as u64);
+        put(&mut imports,b"\n");
+    }
+    arg(&mut values,finish(imports)?)?;
+    let mut names = writer();
+    let mut choices = writer();
+    let mut cases = writer();
+    for i in 0usize..routines {
+        if i > 0 {
+            put(&mut names,b",");
+            put(&mut choices,b" | ");
+        }
+        n(&mut names,b"f",i as u64);
+        put(&mut choices,b"rfl");
+        n(&mut cases,b"  \xC2\xB7 exact \xE2\x9F\xA8_,checked",i as u64);
+        put(&mut cases,b"\xE2\x9F\xA9\n");
+    }
+    arg(&mut values,finish(names)?)?;
+    arg(&mut values,finish(choices)?)?;
+    arg(&mut values,finish(cases)?)?;
+    arg(&mut values,digits(c.save)?)?;
+    arg(&mut values,digits(c.save_depth)?)?;
+    arg(&mut values,digits(c.save ^ 0x8000)?)?;
+    arg(&mut values,digits(c.restore)?)?;
+    arg(&mut values,digits(c.restore_depth)?)?;
+    arg(&mut values,digits(c.restore ^ 0x400000)?)?;
+    arg(&mut values,digits(c.routine)?)?;
+    arg(&mut values,digits(c.pc)?)?;
+    arg(&mut values,digits(c.reload)?)?;
+    arg(&mut values,digits(c.reload ^ 0x400000)?)?;
+    render(&template,&values)
+}
+
+fn count(out: &mut Writer, name: &[u8], value: u64) uses alloc {
+    if value > 0 { n(&mut out,&name,value); }
+}
+
+fn summary(out: &mut Writer, totals: &Totals, length: usize) uses alloc {
+    n(&mut out,b"],\"instructions\":",(length/4) as u64);
+    n(&mut out,b",\"counts\":{\"saved\":",totals.saves);
+    n(&mut out,b",\"restored\":",totals.restores);
+    count(&mut out,b",\"returns\":",totals.counts[1]);
+    count(&mut out,b",\"stack_probe_calls\":",totals.counts[2]);
+    count(&mut out,b",\"direct_calls\":",totals.counts[3]);
+    count(&mut out,b",\"tail_calls\":",totals.counts[4]);
+    count(&mut out,b",\"conditional_branches\":",totals.counts[5]);
+    put(&mut out,b"}}");
+}
+
+// A direct stack certificate has one initial condition per routine,
+// followed by one row check for each group of at most 48 instructions.
+struct Group { text: Writer, goals: Writer, witnesses: Writer }
+
+fn truth(out: &mut Writer, x: bool) uses alloc {
+    if x { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+fn category(out: &mut Writer, kind: usize) uses alloc {
+    if kind == 0 { put(&mut out,b"idle"); }
+    if kind == 1 { put(&mut out,b"save"); }
+    if kind == 2 { put(&mut out,b"stackStore"); }
+    if kind == 3 { put(&mut out,b"indirect"); }
+}
+
+fn kinds(out: &mut Writer, counts: &[u64;4]) uses alloc {
+    put(&mut out,b"{");
+    let mut first = true;
+    for i in 0usize..4usize {
+        if counts[i] > 0 {
+            if !first { put(&mut out,b","); }
+            first = false;
+            put(&mut out,b"\"");
+            category(&mut out,i);
+            n(&mut out,b"\":",counts[i]);
+        }
+    }
+    put(&mut out,b"}");
+}
+
+fn stack_row(out: &mut Writer, bits: u64, pc: u64, depth: u64, fp: bool) uses alloc {
+    n(&mut out,b"\xE2\x9F\xA8",pc);
+    n(&mut out,b",",bits);
+    n(&mut out,b",",depth);
+    put(&mut out,b",");
+    truth(&mut out,fp);
+    put(&mut out,b",.");
+    category(&mut out,slot_kind(bits) as usize);
+    put(&mut out,b"\xE2\x9F\xA9");
+}
+
+fn conclusion(g: &mut Group, goal: &[u8], first: bool, entry: bool, pc: u64) uses alloc {
+    if !first {
+        put(&mut g.goals,b" \xE2\x88\xA7\n");
+        put(&mut g.witnesses,b",");
+    }
+    put(&mut g.goals,b"(");
+    put(&mut g.goals,&goal);
+    put(&mut g.goals,b")");
+    if entry { n(&mut g.witnesses,b"entry",pc); }
+    else { n(&mut g.witnesses,b"checks",pc); }
+    if entry { n(&mut g.text,b"theorem entry",pc); }
+    else { n(&mut g.text,b"theorem checks",pc); }
+    put(&mut g.text,b" : ");
+    put(&mut g.text,&goal);
+    put(&mut g.text,b" := by decide +kernel\n");
+}
+
+fn entry_goal(g: &mut Group, first: bool, base: u64, depths: &[u8], fp: &[u8]) -> Option<()> uses alloc {
+    n(&mut g.text,b"def d",base);
+    put(&mut g.text,b" (p : Nat) : Nat := ");
+    piecewise(&mut g.text,base,&depths,false,false)?;
+    n(&mut g.text,b"\ndef fp",base);
+    put(&mut g.text,b" (p : Nat) : Bool := (");
+    piecewise(&mut g.text,base,&fp,true,false)?;
+    put(&mut g.text,b" : Nat) == 1\n");
+    let mut goal = writer();
+    n(&mut goal,b"d",base);
+    n(&mut goal,b" ",base);
+    n(&mut goal,b" = 0 \xE2\x88\xA7 fp",base);
+    n(&mut goal,b" ",base);
+    put(&mut goal,b" = false");
+    let text = finish(goal)?;
+    conclusion(&mut g,&text,first,true,base);
+    Some(())
+}
+
+fn row_goal(g: &mut Group, pc: u64, base: u64, end: u64, owns: bool) -> Option<()> uses alloc {
+    let mut goal = writer();
+    n(&mut goal,b"(rows",pc);
+    n(&mut goal,b".all (rowOK env ",base);
+    n(&mut goal,b" ",end);
+    put(&mut goal,b" ");
+    truth(&mut goal,owns);
+    n(&mut goal,b" d",base);
+    n(&mut goal,b" fp",base);
+    put(&mut goal,b")) = true");
+    let text = finish(goal)?;
+    conclusion(&mut g,&text,false,false,pc);
+    Some(())
+}
+
+fn stack_routine(g: &mut Group, report: &mut Writer, totals: &mut [u64;4], env: &Env,
+                 base: u64, body: &[u8], depths: &[u8], first: bool) -> Option<()> uses alloc {
+    let fp = candidate(&env,base,&body,&depths,true)?;
+    if body.len() > 67108864 || base > 0xffffffff { return None; }
+    entry_goal(&mut g,first,base,&depths,&fp.bits)?;
+    let size = body.len()/4;
+    let mut counts = [0u64;4];
+    let mut sites = writer();
+    for i in 0usize..size {
+        if i > 16777216 { return None; }
+        let k = slot_kind(load32(&body,4*i) as u64) as usize;
+        if k >= 4 { return None; }
+        let prev = counts[k];
+        let total = totals[k];
+        if prev == u64::MAX || total == u64::MAX { return None; }
+        counts[k] = prev+1;
+        totals[k] = total+1;
+        if k == 3 {
+            if prev > 0 { put(&mut sites,b","); }
+            number(&mut sites,base+4*(i as u64));
+        }
+    }
+    let owns = counts[1] > 0;
+    n(&mut report,b"{\"start\":",base);
+    n(&mut report,b",\"instructions\":",size as u64);
+    put(&mut report,b",\"owns_saved_lr\":");
+    truth(&mut report,owns);
+    put(&mut report,b",\"kinds\":");
+    kinds(&mut report,&counts);
+    put(&mut report,b",\"indirect_store_pcs\":[");
+    let pcs = finish(sites)?;
+    put(&mut report,&pcs);
+    put(&mut report,b"]}");
+    let mut head = base;
+    for i in 0usize..size {
+        if i >= fp.bits.len() || i > 16777216 { return None; }
+        let pc = base+4*(i as u64);
+        if i%48 == 0 {
+            head = pc;
+            n(&mut g.text,b"def rows",pc);
+            put(&mut g.text,b" : List Row := [");
+        } else {
+            put(&mut g.text,b",");
+        }
+        stack_row(&mut g.text,load32(&body,4*i) as u64,pc,load32(&depths,4*i) as u64,fp.bits[i] == 1);
+        if i%48 == 47 || i+1 == size {
+            put(&mut g.text,b"]\n");
+            row_goal(&mut g,head,base,base+body.len() as u64,owns)?;
+        }
+    }
+    Some(())
+}
+
+fn stack_group(out: &mut Writer, group: &mut Group, env: &Env, index: u64) -> Option<()> uses alloc {
+    let mut source = writer();
+    put(&mut source,b"import LinkSlotMemory\nopen Norito.Native.Flow Norito.Release.LinkSlotMemory\n");
+    put(&mut source,b"set_option maxRecDepth 65536\nset_option maxHeartbeats 3000000\n");
+    n(&mut source,b"set_option linter.unusedVariables false\nnamespace LinkSlotWords",index);
+    put(&mut source,b"\n");
+    shared_env(&mut source,&env,false)?;
+    let declarations = take(&mut group.text)?;
+    put(&mut source,&declarations);
+    put(&mut source,b"def Contract : Prop := ");
+    let clauses = take(&mut group.goals)?;
+    put(&mut source,&clauses);
+    put(&mut source,b"\ntheorem qualified : Contract := \xE2\x9F\xA8");
+    let proofs = take(&mut group.witnesses)?;
+    put(&mut source,&proofs);
+    n(&mut source,b"\xE2\x9F\xA9\n#print axioms qualified\nend LinkSlotWords",index);
+    put(&mut source,b"\n");
+    let data = finish(source)?;
+    if index != 0 { put(&mut out,b","); }
+    quoted(&mut out,&data)
+}
+
+fn aggregate(groups: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..groups {
+        n(&mut out,b"import LinkSlotWords",i as u64);
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"theorem allLinkedStackWords : ");
+    for i in 0usize..groups {
+        if i > 0 { put(&mut out,b" \xE2\x88\xA7 "); }
+        n(&mut out,b"LinkSlotWords",i as u64);
+        put(&mut out,b".Contract");
+    }
+    put(&mut out,b" :=\n  ");
+    // A singleton batch already proves the whole proposition.
+    if groups > 1 { put(&mut out,b"\xE2\x9F\xA8"); }
+    for i in 0usize..groups {
+        if i > 0 { put(&mut out,b","); }
+        n(&mut out,b"LinkSlotWords",i as u64);
+        put(&mut out,b".qualified");
+    }
+    if groups > 1 { put(&mut out,b"\xE2\x9F\xA9"); }
+    put(&mut out,b"\n#print axioms allLinkedStackWords\n");
+    finish(out)
+}
+
+fn stack(env: &Env, code: &[u8], depths: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if env.entries.len() == 0 || code.len() != depths.len() || code.len() > 67108864 { return None; }
+    let first = env.entries[0];
+    if first > 0xffffffff { return None; }
+    let limit = first + code.len() as u64;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    let mut report = writer();
+    put(&mut report,b"{\"routines\":[");
+    let mut totals = [0u64;4];
+    let mut g = Group {text: writer(), goals: writer(), witnesses: writer()};
+    let mut words = 0usize;
+    let mut groups = 0usize;
+    for i in 0usize..env.entries.len() {
+        if i >= env.entries.len() { return None; }
+        let base = env.entries[i];
+        let mut stop = limit;
+        if i+1 < env.entries.len() { stop = env.entries[i+1]; }
+        if base < first || stop <= base || stop > limit || words >= 500 { return None; }
+        let a = (base-first) as usize;
+        let b = (stop-first) as usize;
+        if b > code.len() || b > depths.len() || b <= a || b > 67108864 { return None; }
+        if i > 0 { put(&mut report,b","); }
+        stack_routine(&mut g,&mut report,&mut totals,&env,base,&code[a..b],&depths[a..b],words == 0)?;
+        words += (b-a)/4;
+        if words >= 500 || i+1 == env.entries.len() {
+            stack_group(&mut out,&mut g,&env,groups as u64)?;
+            if groups == usize::MAX { return None; }
+            groups += 1;
+            words = 0;
+        }
+    }
+    let source = aggregate(groups)?;
+    put(&mut out,b"],");
+    quoted(&mut out,&source)?;
+    n(&mut report,b"],\"entries\":",env.entries.len() as u64);
+    n(&mut report,b",\"instructions\":",(code.len()/4) as u64);
+    put(&mut report,b",\"store_kinds\":");
+    kinds(&mut report,&totals);
+    put(&mut report,b"}");
+    let metadata = finish(report)?;
+    put(&mut out,b",");
+    put(&mut out,&metadata);
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn alias_rows(env: &Env, code: &[u8], depths: &[u8], already: &[u64], template: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    if env.entries.len() == 0 || code.len() != depths.len() || code.len() > 67108864 { return None; }
+    let first = env.entries[0];
+    if first > 0xffffffff { return None; }
+    let limit = first+code.len() as u64;
+    let mut lean = writer();
+    put(&mut lean,b"import SlotArgumentEnv\nimport SlotStackAliases\nopen SlotArgumentImage\n");
+    put(&mut lean,b"set_option maxRecDepth 65536\nset_option maxHeartbeats 8000000\n");
+    let mut out = writer();
+    put(&mut out,b"[{\"routines\":[");
+    let mut sites = writer();
+    let mut empty = true;
+    for i in 0usize..env.entries.len() {
+        if i >= env.entries.len() { return None; }
+        let base = env.entries[i];
+        let mut stop = limit;
+        if i+1 < env.entries.len() { stop = env.entries[i+1]; }
+        if base < first || stop <= base || stop > limit { return None; }
+        let a = (base-first) as usize;
+        let b = (stop-first) as usize;
+        if b > code.len() || b > depths.len() || b <= a { return None; }
+        let edges = graph(&env,base,&code[a..b])?;
+        let mut table = writer();
+        piecewise(&mut table,base,&depths[a..b],false,false)?;
+        let depth_source = finish(table)?;
+        let facts = project(base,&code[a..b],&depths[a..b],&edges,&already,&depth_source,&template)?;
+        if facts.rows.len() != 0 {
+            if !empty {
+                put(&mut out,b",");
+                put(&mut sites,b",");
+            }
+            empty = false;
+            put(&mut out,&facts.rows);
+            put(&mut sites,&facts.sites);
+            put(&mut lean,&facts.source);
+        }
+    }
+    let pcs = finish(sites)?;
+    let text = finish(lean)?;
+    put(&mut out,b"],\"additional_store_pcs\":[");
+    put(&mut out,&pcs);
+    put(&mut out,b"]},");
+    quoted(&mut out,&text)?;
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn display_name(d: &[u8], names: &[usize], pc: u64) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if unsigned(&d,item(&d,names[i],0))? == pc {
+            return string(&d,item(&d,names[i],1));
+        }
+    }
+    let mut private_name = writer();
+    n(&mut private_name,b"private_",pc);
+    finish(private_name)
+}
+
+// CCMP/CCMN only change flags. Preserve the original mutation to an
+// instruction writing x0, at the first occurrence in address order.
+fn comparisons(out: &mut Writer, base: u64, code: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut values: Vec<u64> = vec_new();
+    let mut first = true;
+    let mut site = 0u64;
+    if code.len() > 67108864 || code.len()%4 != 0 || base > 0xffffffff { return None; }
+    for i in 0usize..(code.len()/4) {
+        if i >= 16777216 { return None; }
+        let w = load32(&code,4*i) as u64;
+        if (w & 0x3fe00410) == 0x3a400000 {
+            push(&mut values,w)?;
+            if first && w == 0xfa442940 {
+                site = base+4*(i as u64);
+                first = false;
+            }
+        }
+    }
+    if first || template.len() == 0 { return None; }
+    n(&mut out,b"{\"instructions\":",values.len() as u64);
+    n(&mut out,b",\"mutated_pc\":",site);
+    n(&mut out,b",\"original\":",0xfa442940);
+    n(&mut out,b",\"changed_word\":",0xb1001140);
+    put(&mut out,b"}");
+    sort_u64(&mut values);
+    let mut unique = writer();
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        if i == 0 || values[i] != values[i-1] {
+            if i != 0 { put(&mut unique,b", "); }
+            number(&mut unique,values[i]);
+        }
+    }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,finish(unique)?)?;
+    render(&template,&args)
+}
+
+// Keep generated module names in lexical order (10 precedes 2).
+fn physical_stores(modules: usize, body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut ids = pool();
+    for i in 0usize..modules {
+        let name = digits(i as u64)?;
+        let id = intern(&mut ids,&name)?;
+        if id != i { return None; }
+    }
+    let order = ordered(&ids)?;
+    let mut out = writer();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        n(&mut out,b"import SlotArgumentRoutines", order[i] as u64);
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"import SlotArgumentStore\nimport Lean\n");
+    put(&mut out,b"open SlotArgumentImage Norito.Release.SlotArguments Norito.Release.StoreEffects\n");
+    put(&mut out,&body);
+    finish(out)
+}
+
+fn immediates(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if data.len() == 0 || data.len()%4 != 0 || data.len() > 67108864 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..(data.len()/4) {
+        if i >= 16777216 { return None; }
+        let w = load32(&data,4*i) as u64;
+        if i != 0 { put(&mut out,b","); }
+        match immediate(w) {
+            Some(op) => {
+                n(&mut out,b"[",op.base as u64);
+                put(&mut out,b",");
+                integer(&mut out,op.offset);
+                put(&mut out,b",");
+                integer(&mut out,op.width);
+                put(&mut out,b"]");
+            },
+            None => { put(&mut out,b"null"); },
+        }
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn argument_rows(d: &[u8], env: &Env, code: &[u8], depths: &[u8], template: &[u8],
+                 physical: &[u8], flags: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if env.entries.len() == 0 || code.len() != depths.len() || code.len() > 67108864 || template.len() == 0 { return None; }
+    let first = env.entries[0];
+    if first > 0xffffffff { return None; }
+    let limit = first+code.len() as u64;
+    let names = array_offsets(&d,field(&d,0,b"names"))?;
+    let abi = sizes(&d)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let stores = physical.len() != 0;
+    if stores {
+        let mut source = writer();
+        put(&mut source,b"import SlotArguments\nnamespace SlotArgumentImage\n");
+        shared_env(&mut source,&env,true)?;
+        put(&mut source,b"end SlotArgumentImage\n");
+        let text = finish(source)?;
+        quoted(&mut out,&text)?;
+    } else { quoted(&mut out,&abi.source)?; }
+    put(&mut out,b",[");
+    let mut batch = writer();
+    let mut report = writer();
+    put(&mut report,b"{\"routines\":[");
+    let mut gaps = writer();
+    let mut empty = true;
+    let mut missing = false;
+    let mut batches = 0usize;
+    let mut linked = writer();
+    let mut count = 0usize;
+    let mut total = 0u64;
+    let mut local = 0u64;
+    let mut sites = 0u64;
+    for i in 0usize..env.entries.len() {
+        if i >= env.entries.len() { return None; }
+        let base = env.entries[i];
+        let mut stop = limit;
+        if i+1 < env.entries.len() { stop = env.entries[i+1]; }
+        if base < first || stop <= base || stop > limit { return None; }
+        let a = (base-first) as usize;
+        let b = (stop-first) as usize;
+        if b > code.len() || b > depths.len() || b <= a || b > 67108864 || count >= 320 { return None; }
+        let edges = graph(&env,base,&code[a..b])?;
+        let mut table = writer();
+        piecewise(&mut table,base,&depths[a..b],false,false)?;
+        let depth_source = finish(table)?;
+        let name = display_name(&d,&names,base)?;
+        let facts = propose(base,&code[a..b],&depths[a..b],&edges,&abi.table,&name,&depth_source,&template,stores)?;
+        if facts.missing.len() != 0 {
+            if missing { put(&mut gaps,b","); }
+            missing = true;
+            put(&mut gaps,&facts.missing);
+        }
+        if facts.loans != 0 {
+            if stores {
+                let mut args: Vec<Vec<u8>> = vec_new();
+                arg(&mut args,digits(base)?)?;
+                let text = render(&physical,&args)?;
+                put(&mut linked,&text);
+            }
+            if count == 0 {
+                if stores { put(&mut batch,b"import SlotArgumentEnv\n"); }
+                else { put(&mut batch,b"import SlotCallTypes\n"); }
+                put(&mut batch,b"open SlotArgumentImage\nset_option linter.unusedVariables false\n");
+                put(&mut batch,b"set_option maxRecDepth 65536\nset_option maxHeartbeats 8000000\n");
+            }
+            put(&mut batch,&facts.source);
+            if !empty { put(&mut report,b","); }
+            empty = false;
+            put(&mut report,&facts.rows);
+            if facts.loans > u64::MAX-total || facts.stack > u64::MAX-local || facts.sites > u64::MAX-sites {
+                return None;
+            }
+            total += facts.loans;
+            local += facts.stack;
+            sites += facts.sites;
+            count += (b-a)/4;
+        }
+        if count >= 320 || (count > 0 && i+1 == env.entries.len()) {
+            if batches != 0 { put(&mut out,b","); }
+            let text = take(&mut batch)?;
+            quoted(&mut out,&text)?;
+            if batches == usize::MAX { return None; }
+            batches += 1;
+            count = 0;
+        }
+    }
+    put(&mut out,b"],");
+    if stores {
+        if local > total { return None; }
+        n(&mut report,b"],\"indirect_stores\":",total);
+        n(&mut report,b",\"private_stack\":",local);
+        n(&mut report,b",\"incoming_loan\":",total-local);
+        put(&mut report,b"}");
+        let rows = finish(report)?;
+        put(&mut out,&rows);
+        put(&mut out,b",");
+        let body = finish(linked)?;
+        let source = physical_stores(batches,&body)?;
+        quoted(&mut out,&source)?;
+        put(&mut out,b",");
+        let checks = comparisons(&mut out,first,&code,&flags)?;
+        put(&mut out,b",");
+        quoted(&mut out,&checks)?;
+        put(&mut out,b"]\n");
+        return finish(out);
+    }
+    n(&mut report,b"],\"checked_arguments\":",total);
+    n(&mut report,b",\"call_sites\":",sites);
+    n(&mut report,b",\"local_stack\":",local);
+    put(&mut report,b",\"unverified_fixed_arguments\":[");
+    let omitted = finish(gaps)?;
+    put(&mut report,&omitted);
+    put(&mut report,b"]}");
+    let rows = finish(report)?;
+    put(&mut out,&rows);
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// The Core host reports layout sizes. Match the Apple ABI register walk:
+// slices carry their descriptor, and an unknown layout stops placement of
+// all following parameters, even if their individual sizes are known.
+fn parameters(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let pc = unsigned(&doc,item(&doc,pos,0))?;
+    let result_bytes = unsigned(&doc,item(&doc,pos,1))?;
+    let args = array_offsets(&doc,item(&doc,pos,2))?;
+    n(&mut out,b"[",pc);
+    put(&mut out,b",[");
+    let mut first = true;
+    if result_bytes > 16 {
+        n(&mut out,b"[8,",result_bytes);
+        put(&mut out,b"]");
+        first = false;
+    }
+    let mut reg = 0u64;
+    for j in 0usize..args.len() {
+        if reg >= 8 { break; }
+        if j >= args.len() { return None; }
+        let role = string(&doc,item(&doc,args[j],0))?;
+        if equal(&role,b"Unknown") { break; }
+        let erased = equal(&role,b"Ghost");
+        if !erased {
+            let width = unsigned(&doc,item(&doc,args[j],1))?;
+            let by_value = equal(&role,b"Value");
+            let mutable = equal(&role,b"RefMut");
+            if by_value && width <= 16 {
+                reg += (width+7)/8;
+            } else {
+                if mutable || by_value {
+                    if !first { put(&mut out,b","); }
+                    first = false;
+                    n(&mut out,b"[",reg);
+                    n(&mut out,b",",width);
+                    put(&mut out,b"]");
+                } else if !equal(&role,b"Slice") && !equal(&role,b"Ref") { return None; }
+                reg += 1;
+            }
+        }
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn registers(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,0,b"routines"))?;
+    let formatter = unsigned(&doc,field(&doc,0,b"formatter"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || unsigned(&doc,item(&doc,rows[i],0))? == formatter { return None; }
+        parameters(&mut out,&doc,rows[i])?;
+        put(&mut out,b",");
+    }
+    // Two extra (valid, value) pairs for the compiler's literal formatter.
+    n(&mut out,b"[",formatter);
+    put(&mut out,b",[[3,2],[4,2]]]]\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, fs, env {
+    let mut extra = [0u8;10];
+    let cmd = os_arg(1,&mut extra);
+    if cmd == 10 && equal(&extra[0..10],b"--crc-edge") {
+        let last = os_arg(5,&mut extra);
+        if last != -2 { return None; }
+        let code = read_argument(2,65536)?;
+        let raw = read_argument(3,1048576)?;
+        let data = compact(&raw)?;
+        let model = read_argument(4,65536)?;
+        return edges(&code,&data,&model);
+    }
+    if cmd == 9 && equal(&extra[0..9],b"--crc-vec") {
+        let last = os_arg(6,&mut extra);
+        if last != -2 { return None; }
+        let code = read_argument(2,65536)?;
+        let raw = read_argument(3,65536)?;
+        let data = compact(&raw)?;
+        let model = read_argument(4,65536)?;
+        let block = read_argument(5,65536)?;
+        return vector(&code,&data,&model,&block);
+    }
+    if cmd == 10 && equal(&extra[0..10],b"--sha-lean") {
+        let last = os_arg(4,&mut extra);
+        if last != -2 { return None; }
+        let code = read_argument(2,65536)?;
+        let model = read_argument(3,65536)?;
+        return projection(&code,&model);
+    }
+    if cmd == 9 && equal(&extra[0..9],b"--sha-cut") {
+        let last = os_arg(10,&mut extra);
+        if last != -2 { return None; }
+        let code = read_argument(2,65536)?;
+        let raw = read_argument(3,65536)?;
+        let meta = compact(&raw)?;
+        let literals = read_argument(4,16777216)?;
+        return compressor(&code,&meta,&literals);
+    }
+    if cmd == 10 && equal(&extra[0..10],b"--sha-cell") {
+        let last = os_arg(5,&mut extra);
+        if last != -2 { return None; }
+        let small = read_argument(2,65536)?;
+        let large = read_argument(3,65536)?;
+        let template = read_argument(4,65536)?;
+        return render_two(&template,&small,&large);
+    }
+    if cmd == 5 && equal(&extra[0..5],b"--abi") {
+        let last = os_arg(3,&mut extra);
+        if last != -2 { return None; }
+        let raw = read_argument(2,4194304)?;
+        let data = compact(&raw)?;
+        return registers(&data);
+    }
+    if cmd == 8 && equal(&extra[0..8],b"--decode") {
+        let last = os_arg(3,&mut extra);
+        if last != -2 { return None; }
+        let words = read_argument(2,67108864)?;
+        return immediates(&words);
+    }
+    if cmd == 7 && equal(&extra[0..7],b"--joint") {
+        let last = os_arg(4,&mut extra);
+        if last != -2 { return None; }
+        let raw = read_argument(2,67108864)?;
+        let data = compact(&raw)?;
+        let template = read_argument(3,1048576)?;
+        return joint(&data,&template);
+    }
+    let more = os_arg(5,&mut extra);
+    let calls = more == 7 && equal(&extra[0..7],b"--calls");
+    let alias = more == 9 && equal(&extra[0..9],b"--aliases");
+    let stores = more == 8 && equal(&extra[0..8],b"--stores");
+    let last = os_arg(if stores { 8 } else { 6 },&mut extra);
+    if (more != -2 && !alias && !calls && !stores) || last != -2 { return None; }
+    let image = read_argument(1,67108864)?;
+    let raw = read_argument(2,4194304)?;
+    let d = compact(&raw)?;
+    let depths = read_argument(3,67108864)?;
+    let base = unsigned(&d,field(&d,0,b"base"))?;
+    let file = unsigned(&d,field(&d,0,b"file"))?;
+    let rows = array_offsets(&d,field(&d,0,b"functions"))?;
+    if rows.len() == 0 || base > 0xffffffff || base%4 != 0 || file > image.len() as u64 { return None; }
+    let mut starts: Vec<u64> = vec_new();
+    let mut at = base;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pc = unsigned(&d,item(&d,rows[i],0))?;
+        let size = unsigned(&d,item(&d,rows[i],1))?;
+        if at != pc || pc > 0xffffffff || size == 0 || size%4 != 0 || size > 67108864 { return None; }
+        push(&mut starts,pc)?;
+        at = pc+size;
+    }
+    if at < base || at-base != depths.len() as u64 { return None; }
+    let offset = file as usize;
+    if offset > image.len() || depths.len() > image.len() - offset { return None; }
+    let env = Env {entries: starts, imports: addresses(&d,b"imports")?,
+                   probes: addresses(&d,b"probes")?, fatal: addresses(&d,b"fatal")?};
+    let mut mode = [0u8;8];
+    let size = os_arg(4,&mut mode);
+    if !alias && !calls && !stores && size == 7 && equal(&mode[0..7],b"--stack") {
+        return stack(&env,&image[offset..offset+depths.len()],&depths);
+    }
+    let template = read_argument(4,1048576)?;
+    if calls || stores {
+        let mut physical: Vec<u8> = vec_new();
+        let mut flags: Vec<u8> = vec_new();
+        if stores {
+            physical = read_argument(6,1048576)?;
+            flags = read_argument(7,1048576)?;
+            if physical.len() == 0 || flags.len() == 0 { return None; }
+        }
+        return argument_rows(&d,&env,&image[offset..offset+depths.len()],&depths,&template,&physical,&flags);
+    }
+    if alias {
+        let already = addresses(&d,b"already")?;
+        if template.len() == 0 { return None; }
+        return alias_rows(&env,&image[offset..offset+depths.len()],&depths,&already,&template);
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let env_source = environment(&env)?;
+    quoted(&mut out,&env_source)?;
+    put(&mut out,b",[");
+    let mut report = writer();
+    put(&mut report,b"{\"routines\":[");
+    let mut totals = Totals {counts: [0u64;6], saves: 0, restores: 0,
+        control: Controls {save:0, save_depth:0, restore:0, restore_depth:0, routine:0, pc:0, reload:0}};
+    let mut batch = writer();
+    let mut batches = 0usize;
+    let mut words = 0usize;
+    let mut start = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= env.entries.len() { return None; }
+        let size = unsigned(&d,item(&d,rows[i],1))?;
+        if size > 67108864 || start > 67108864 || file > 67108864 || words >= 380 { return None; }
+        let stop = start+size as usize;
+        let first = file as usize + start;
+        let end = file as usize + stop;
+        if end > image.len() || stop > depths.len() || stop <= start || end <= first { return None; }
+        if i > 0 { put(&mut report,b","); }
+        if words == 0 { preamble(&mut batch,false); }
+        routine(&mut batch,&mut report,&mut totals,&env,i as u64,env.entries[i],
+                &image[first..end],&depths[start..stop])?;
+        words += (size as usize)/4;
+        start = stop;
+        if words >= 380 || i+1 == rows.len() {
+            put(&mut batch,b"end Norito.Release.LinkCandidate\n");
+            if batches > 0 { put(&mut out,b","); }
+            let source = take(&mut batch)?;
+            quoted(&mut out,&source)?;
+            if batches == usize::MAX { return None; }
+            batches += 1;
+            words = 0;
+        }
+    }
+    if start != depths.len() { return None; }
+    let final_source = linked(&template,&totals.control,rows.len(),batches)?;
+    summary(&mut report,&totals,depths.len());
+    let header = finish(report)?;
+    put(&mut out,b"],");
+    quoted(&mut out,&final_source)?;
+    put(&mut out,b",");
+    put(&mut out,&header);
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked return observations\n"); 1 },
+    }
+}

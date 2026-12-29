@@ -1,0 +1,92 @@
+// An inferred batch uses a measured center or a grid midpoint of two
+// measurements. Keep the two successive halves separate for odd coordinates.
+pub const WIN: usize = 0;
+pub const ORIGIN: usize = 1;
+pub const HALF: usize = 2;
+pub const NEAR: usize = 3;
+pub const LAST: usize = 4;
+pub const BLEND: usize = 5;
+
+#[derive(Copy)]
+pub struct Probe {
+    pub center: usize,
+    pub scale: u64,
+    pub steps: usize,
+}
+
+pub fn low(y: &[i64; 4096], start: usize, stop: usize) -> i128
+    ensures -9223372036854775808 <= result && result <= 9223372036854775807
+    ensures (start >= stop || stop > 4096) ==> result == 9223372036854775807;
+
+pub fn high(y: &[i64; 4096], start: usize, stop: usize) -> i128
+    ensures -9223372036854775808 <= result && result <= 9223372036854775807
+    ensures (start >= stop || stop > 4096) ==> result == -9223372036854775808;
+
+pub fn peak(y: &[i64; 4096]) -> i128
+    ensures 0 <= result && result <= 18446744073709551615;
+
+pub fn stats(y: &[i64; 4096]) -> [i128; 10]
+    ensures result[0] == y[0];
+
+pub fn signal(s: &[i128; 10]) -> bool
+    ensures result
+        ==> s[1] < s[0] && s[3] < s[1] && s[3] < s[5] && s[6] >= s[3] && s[7] > s[0] && s[8] < s[3];
+
+pub fn value(y: &[i64; 4096], i: usize) -> i128
+    ensures -9223372036854775808 <= result && result <= 9223372036854775807
+    ensures i >= 4096 ==> result == 9223372036854775807
+    ensures i < 4096 ==> result == y[i];
+
+pub fn under(y: &[i64; 4096], a: usize, b: usize, mark: i128) -> usize
+    ensures result <= 4096 && result <= b;
+
+pub fn span(y: &[i64; 4096], a: usize, b: usize) -> i128
+    ensures 0 <= result && result <= 18446744073709551615;
+
+/// Infer the first balanced batch from the shared prefix, without an optimum.
+pub fn choose(
+    study: &[u8],
+    d: usize,
+    id: u64,
+    n: usize,
+    y: &[i64; 4096],
+    winner: usize,
+    same: bool,
+) -> Option<Probe>
+    uses io
+    ensures match result {
+        Some(p) => (d == 320 || d == 640)
+            && n >= 64
+            && n <= 4096
+            && p.center <= 5
+            && p.scale <= 60
+            && p.steps <= 4096,
+        None => true,
+    };
+
+example low([7i64; 4096], 0, 16) == 7;
+example low([7i64; 4096], 16, 16) != 0;
+example high([-3i64; 4096], 0, 64) == -3;
+example high([-3i64; 4096], 64, 64) != 0;
+example value([4i64; 4096], 4095) == 4;
+example value([4i64; 4096], 4096) != 4;
+example under([4i64; 4096], 4, 9, 5) == 5;
+example under([4i64; 4096], 4, 9, 4) != 10;
+example peak([4i64; 4096]) == 0;
+example peak([4i64; 4096]) != -1;
+example span([4i64; 4096], 0, 4) == 0;
+example span([4i64; 4096], 0, 4) != -1;
+example stats([4i64; 4096]) == [4, 4, 0, 4, 0, 4, 4, 4, 4, 4];
+example stats([4i64; 4096]) != [0; 10];
+example signal([30, 20, 10, 15, 5, 16, 16, 40, 12, 45]) == true;
+example signal([30, 20, 10, 15, 5, 16, 16, 40, 15, 45]) != true;
+example choose(b"continuation", 640, 1, 64, [0i64; 4096], 0, true) admits Some(Probe {
+    center: 0,
+    scale: 50,
+    steps: 0,
+});
+example choose(b"continuation", 640, 1, 32, [0i64; 4096], 0, true) forbids Some(Probe {
+    center: 0,
+    scale: 50,
+    steps: 0,
+});

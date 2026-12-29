@@ -1,6 +1,6 @@
 # Narrowing to a machine integer
 
-The [conversion reader](effect_ranges.py) accounts for 16,850 distinct
+The [conversion reader](effect_bounds/src/main.mkt) accounts for 16,850 distinct
 `CONVERT_OF(mach_int, sail_int)` expressions in the 2,509 execution
 bodies outside the count family. There are 2,146 bodies with these
 conversions. The reader counts the raw spellings, the parsed nodes
@@ -60,9 +60,30 @@ contracts. It does not verify the reader, every C intermediate
 operation, loop termination, arbitrary other uses of machine integers
 or the implementation of GMP.
 
+## Local checks
+
+Run `sh formal/native/reconciliation/effect_bounds/test.sh` with Kamotsu
+built from this checkout. Eight synthetic targets exercise 75 visits and
+32 interval trees. The fixtures check both weakened guards and 21 open
+diagnostics against the original reader. Eighteen malformed inputs must
+fail without emitting partial tables. These counts describe the fixtures.
+
+The `inventory` mode reads pinned Sail files and raw C definitions. It
+checks both register declarations and counts narrowing spellings. The
+[host](effect_ranges.py) counts parsed call sites separately and checks
+object identity before serializing the trace. The `bounds` mode takes
+the projected traces, normalized and archived bodies, conversion visits,
+predecessor conditions and ordered call labels. It assigns interval tree
+numbers in first-use order and records any unsupported operand in
+`missing`. The host rejects a report with any such entry.
+
+The [integer intervals](../../../std/integer_interval.spec.mkt) use
+mathematical integers and closed endpoints. The conversion trial reader
+retains its own arithmetic for evaluating the emitted interval trees.
+
 ## LP64 check
 
-The [native driver](effect_conversion_trials.py) checks the bodies
+The [native driver](conversion_trials/README.md) checks the bodies
 of the two Sail conversions and links the pinned library and repaired
 Arm object. It checks `int64_t` and `long` limits. Decimal GMP inputs
 pass through `mpz_get_si` and back through `mpz_set_si`. The independent
@@ -79,7 +100,7 @@ through the runtime check. The range command is part of that sequence.
 Set `object` to the repaired Arm object and `gmp` to the LP64 GMP prefix.
 
 ```bash
-python3.12 -OBS "$d/effect_conversion_trials.py" --packet "$packet" \
+python3.12 -OBS "$d/effect_ranges.py" --conversion --packet "$packet" \
   --ranges "$out/ranges" --object "$object" --gmp "$gmp" --out "$out/conversions"
 ```
 

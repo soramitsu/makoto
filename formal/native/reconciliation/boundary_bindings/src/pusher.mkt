@@ -1,0 +1,135 @@
+// A second reader checks each operand and the cold branches against the
+// push_row contract. It never runs instructions from the inspected image.
+const BASE: u32 = 0x701c;
+const GROW_BYTE: u32 = 0x3a0f4;
+const GROW_WORD: u32 = 0x39d40;
+
+fn mem(reg:u32, base:u32, off:u32) -> u32 {
+    0xf9400000 | ((off >> 3) <<% 10) | (base <<% 5) | reg
+}
+
+fn add(dest:u32, base:u32, off:u32) -> u32 {
+    0x91000000 | (off <<% 10) | (base <<% 5) | dest
+}
+
+fn pair(a:u32, b:u32, offset:u32, load:bool) -> u32 {
+    let op = if load { 0xa9400000u32 } else { 0xa9000000u32 };
+    op | ((offset >> 3) <<% 15) | (b <<% 10) | (31 <<% 5) | a
+}
+
+fn branch(index:u32, target:u32) -> u32 {
+    0x14000000 | ((target -% index) & 0x3ffffff)
+}
+
+fn cond(index:u32, target:u32, op:u32) -> u32 {
+    op | (((target -% index) & 0x7ffff) <<% 5)
+}
+
+// PCs are ordinals in the unslid helper. Indexed stores and their
+// corresponding length updates share the same column and index register.
+fn store(col:u32, index:u32, value:u32, n:u32) -> u32 {
+    let offset = 24 *% col;
+    if n == 0 { return mem(8,19,offset +% 8); }
+    if n == 1 {
+        let op = if col == 0 || col == 7 { 0x38206800u32 } else { 0xf8207800u32 };
+        return op | (index <<% 16) | (8 <<% 5) | value;
+    }
+    if n == 2 { return add(8,index,1); }
+    mem(8,19,offset +% 16) ^ 0x400000
+}
+
+fn push(col:u32, index:u32, value:u32, pc:u32, n:u32) -> u32 {
+    let base = if col == 0 { 0u32 } else { 19u32 };
+    if n == 0 { return mem(index,base,(24 *% col) +% 16); }
+    if n == 1 { return mem(8,base,24 *% col); }
+    if n == 2 { return 0xeb08001f | (index <<% 5); }
+    if n == 3 {
+        let cold = if col == 7 { 140u32 } else { 97 +% (3 *% col) };
+        return cond(pc,cold,0x54000000);
+    }
+    store(col,index,value,n -% 4)
+}
+
+fn grow(col:u32, pc:u32, n:u32) -> u32 {
+    if n == 0 {
+        if col == 0 { return 0xaa1303e0; }
+        return add(0,19,24 *% col);
+    }
+    if n == 1 {
+        let dest = if col == 0 || col == 7 { GROW_BYTE } else { GROW_WORD };
+        return 0x94000000 | (((dest -% BASE) >> 2) -% pc);
+    }
+    if col == 6 {
+        if n == 6 { return cond(pc,76,0x35000015); }
+        return store(6,22,23,n -% 2);
+    }
+    let resume = [12u32,21,30,39,48,60,71,131];
+    if col >= 8 { return 0; }
+    branch(pc,resume[col as usize])
+}
+
+fn encoding(pc:u32) -> Option<u32> {
+    if pc >= 143 { return None; }
+    if pc < 7 {
+        let frame = [0xa9bc5ff8u32,pair(22,21,16,false),pair(20,19,32,false),pair(29,30,48,false),
+                     add(29,31,48),0xaa0103f4,0xaa0003f3];
+        return Some(frame[pc as usize]);
+    }
+    if pc < 52 {
+        let n = pc-7;
+        let col = n/9;
+        if n%9 == 0 {
+            if col == 0 { return Some(0x39400000 | (120 <<% 10) | (1 <<% 5) | 22); }
+            return Some(mem(22,20,80 +% (8 *% col)));
+        }
+        return Some(push(col,21,22,pc,(n%9) -% 1));
+    }
+    if pc == 52 { return Some(0xb9400000 | (4 <<% 10) | (20 <<% 5) | 21); }
+    if pc < 75 {
+        let n = pc-53;
+        let offset = n%11;
+        if offset == 0 { return Some(mem(8,20,48 +% (8 *% (n/11)))); }
+        if offset == 1 { return Some(0x710002bf); }
+        if offset == 2 { return Some(0x9a9f1117); }
+        return Some(push(5 +% (n/11),22,23,pc,offset -% 3));
+    }
+    if pc == 75 { return Some(cond(pc,122,0x34000015)); }
+    if pc < 86 {
+        let n = pc-76;
+        if n%4 == 0 { return Some(mem(8,20,24 +% (8 *% (n/4)))); }
+        if n%4 == 1 { return Some(mem(9,20,64 +% (8 *% (n/4)))); }
+        if n%4 == 2 { return Some(0xeb09011f); }
+        return Some(cond(pc,95,0x54000001));
+    }
+    if pc < 97 {
+        let checks = [0x3941e68au32,0x3940028b,0x2a0b094a,0xeb09011f,0x52800108,
+                      0x1a9f0108,0x2a080148,0x321f0114,branch(94,127),0x52800048,branch(96,123)];
+        return Some(checks[(pc-86) as usize]);
+    }
+    if pc < 115 { return Some(grow((pc-97)/3,pc,(pc-97)%3)); }
+    if pc < 122 { return Some(grow(6,pc,pc-115)); }
+    if pc < 127 {
+        let flags = [0x52800008u32,0x3941e689,0x2a090108,0x39400289,0x2a090914];
+        return Some(flags[(pc-122) as usize]);
+    }
+    if pc < 135 { return Some(push(7,21,20,pc,pc-127)); }
+    if pc < 140 {
+        let restore = [pair(29,30,48,true),pair(20,19,32,true),pair(22,21,16,true),0xa8c45ff8u32,0xd65f03c0];
+        return Some(restore[(pc-135) as usize]);
+    }
+    Some(grow(7,pc,pc-140))
+}
+
+pub fn verify(raw: &[u8]) -> Option<u64> {
+    if raw.len() != 572 { return None; }
+    for i in 0usize..143usize {
+        if i >= 143 { return None; }
+        let value = std::little_endian::load32(&raw,i*4);
+        let wanted = encoding(i as u32)?;
+        if value != wanted { return None; }
+        for bit in 0usize..32usize {
+            if (value ^ (1u32 <<% (bit as u32))) == wanted { return None; }
+        }
+    }
+    Some(4576)
+}

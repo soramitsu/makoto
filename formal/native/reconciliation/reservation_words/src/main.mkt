@@ -1,0 +1,98 @@
+mod binding;
+use binding::bind;
+mod reports;
+use reports::projection;
+use reports::paths;
+mod instruction;
+use instruction::decode;
+mod machine;
+use machine::execute;
+use machine::tests;
+use machine::controls;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+
+fn row(data: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    if count(&data,pos)? != 2 { return None; }
+    let pc = match unsigned(&data,item(&data,pos,0)) {
+        Some(n) => n,
+        None => { return copy(b"\"invalid instruction address\""); },
+    };
+    if pc%4 != 0 { return copy(b"\"invalid instruction address\""); }
+    let word = match unsigned(&data,item(&data,pos,1)) {
+        Some(n) => n,
+        None => { return copy(b"\"invalid instruction word\""); },
+    };
+    if word > 0xffffffff { return copy(b"\"invalid instruction word\""); }
+    decode(pc,word)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let input = read_argument(2,67108864)?;
+    if equal(&mode,b"summary") { return reports::summary(&input); }
+    let data = compact(&input)?;
+    if equal(&mode,b"replay") {
+        let raw = read_argument(3,1048576)?;
+        let original = read_argument(4,67108864)?;
+        let fresh = read_argument(5,67108864)?;
+        let rules = read_argument(6,1048576)?;
+        return reports::replay(&data,&raw,&original,&fresh,&rules);
+    }
+    if equal(&mode,b"paths") { return paths(&data); }
+    if equal(&mode,b"bind") { return bind(&data); }
+    if equal(&mode,b"projection") {
+        let raw = read_argument(3,1048576)?;
+        return projection(&data,&raw);
+    }
+    if equal(&mode,b"tests") { return tests(&data); }
+    if equal(&mode,b"controls") {
+        let raw = read_argument(3,1048576)?;
+        let rules = compact(&raw)?;
+        return controls(&data,&rules);
+    }
+    if equal(&mode,b"execute") {
+        let trials = read_argument(3,1048576)?;
+        let args = compact(&trials)?;
+        return execute(&data,&args);
+    }
+    if equal(&mode,b"one") {
+        let op = row(&data,0)?;
+        if op.len() < 2 { return None; }
+        if op[0] == 34 {
+            eprint_bytes(&op[1..op.len()-1]);
+            eprint_bytes(b"\n");
+            return None;
+        }
+        return Some(op);
+    }
+    if !equal(&mode,b"table") { return None; }
+    let rows = array_offsets(&data,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let op = row(&data,rows[i])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&op);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(out) => { print_bytes(&out); print_bytes(b"\n"); 0 },
+        None => 1,
+    }
+}

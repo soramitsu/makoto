@@ -1,0 +1,1571 @@
+mod abstracted;
+mod optional;
+mod examples;
+mod number;
+mod tokens;
+mod lex;
+mod proof_frames;
+mod stream_proof;
+mod pruned_candidates;
+mod proof_stream;
+mod search;
+mod receipts;
+mod focused;
+mod observed;
+mod intro;
+mod component;
+mod countdown;
+mod focus;
+mod selection;
+mod projection;
+mod branches;
+mod lower;
+mod ranges;
+mod binding;
+mod claim;
+mod logic;
+mod reduce;
+mod statement;
+mod variant;
+mod witness;
+mod bundle;
+mod digest;
+mod files;
+
+use abstracted::choice_declarations;
+use proof_stream::choice_rule;
+use abstracted::scalar_projection;
+use abstracted::extended_formula;
+use abstracted::ground_model;
+use abstracted::storage_ranges;
+use abstracted::storage_traces;
+use proof_stream::library_profile;
+use optional::library_record_defs;
+use optional::library_record_projection;
+use proof_stream::library_record_goal;
+use logic::find_refutation;
+use stream_proof::stream_start;
+use stream_proof::stream_group;
+use stream_proof::stream_next;
+use stream_proof::stream_replay;
+use stream_proof::stream_finish;
+use proof_frames::read_payload;
+use proof_frames::read_size;
+use proof_frames::save_frame;
+use projection::focus_source;
+use projection::tree_case;
+use focused::premise_source;
+use focused::premise_unit;
+use focus::case_relation;
+use focus::singleton_class;
+use focus::stable_congruence;
+use focus::control_class_source;
+use focus::introduction_source;
+use focus::guard_intro_source;
+use focus::split_intro_source;
+use files::put_decimal;
+use pruned_candidates::produce_pruned;
+use focused::propose_pair_plan;
+use focused::propose_case_plan;
+use proof_stream::source_base;
+use proof_stream::source_evidence;
+use proof_stream::library_base;
+use proof_stream::library_evidence;
+use proof_stream::array_projection;
+use witness::witness_text;
+use search::produce_as;
+use search::produce_graph_rows;
+use search::produce_class_rows;
+use focus::propose_classes;
+use focused::comparison_plans;
+use focused::control_plans;
+use statement::read_statements;
+use statement::statement_tree;
+use logic::integer_only;
+use logic::ordered_only;
+use logic::sliced_order;
+use focused::sliced_class;
+use intro::intro_leaves;
+use intro::control_leaf;
+use component::scalar_premises;
+use focused::prepared_context_graph;
+use focused::frame_graph_open;
+use focused::sparse_graph;
+use focused::slice_length;
+use logic::congruence_only;
+use ranges::bounds_only;
+use receipts::checked_receipt;
+use focused::focused_graph;
+use focused::focused_singleton;
+use focused::grounded_graph;
+use focused::contextual_graph;
+use focused::computed_graph;
+use focused::relational_graph;
+use observed::observed_graph;
+use observed::quotient_graph;
+use bundle::bundle_field;
+use bundle::bundle_check;
+use bundle::bundle_end;
+use bundle::bundle_string;
+use bundle::bundle_is;
+use bundle::bundle_hex;
+use lower::statement_graph;
+use claim::matches_statement;
+use claim::contextual_closed;
+use claim::scalar_context;
+use receipts::repeated_context;
+use binding::statement_stop;
+use bundle::bundle_digest;
+use digest::digest_append;
+use files::argument;
+use files::argument_absent;
+use files::read_file;
+use files::bytes_equal;
+use files::append_bytes;
+
+// Candidate production for the empty-definition native profile. The
+// caller authenticates the ordered statement inventory and base. No
+// production graph, code generation trace or prior proof is an input.
+fn goal_bytes(s: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    if s.len() == 0 || s.len() > 262143 || dst.len() != 0 { return false; }
+    let mut payload: Vec<u8> = vec_new();
+    let tag = append_bytes(&mut payload, b"makoto.goal.v1");
+    if !tag { return false; }
+    let zero: [u8; 1] = [0; 1];
+    let separator = append_bytes(&mut payload, &zero);
+    if !separator { return false; }
+    let header = append_bytes(&mut payload, b"{\"definitions\":\"sha256:6ad32853a39239ba8faed87316232c3af2752e61b3981298d8bea8812167148f\",\"prelude\":\"sha256:e34334bf6cb7d4c13ab776306208f1026b99f853817a715413b9595721a603cf\",\"rules\":2,\"statement\":\"");
+    if !header { return false; }
+    let mut i: usize = 0;
+    let mut start: usize = 0;
+    while i < s.len()
+        invariant start <= i && i <= s.len()
+        decreases s.len() - i
+    {
+        if s[i] == 10 {
+            let line = append_bytes(&mut payload, &s[start..i]);
+            if !line { return false; }
+            let escaped = append_bytes(&mut payload, b"\\n");
+            if !escaped { return false; }
+            start = i + 1;
+        } else if s[i] < 32 || s[i] == 34 || s[i] == 92 { return false; }
+        i += 1;
+    }
+    let end = append_bytes(&mut payload, &s[start..i]);
+    if !end { return false; }
+    let close = append_bytes(&mut payload, b"\"}");
+    if !close { return false; }
+    let prefix = append_bytes(&mut dst, b"sha256:");
+    if !prefix { return false; }
+    let hashed = digest_append(&payload, &mut dst);
+    return hashed && matches_statement(&s, &dst);
+}
+
+fn attempt(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], prepared: bool, cert: &mut Vec<u8>) -> bool uses alloc {
+    let mut graph: Vec<u8> = vec_new();
+    let derived = statement_graph(&s, prepared, &mut graph);
+    if !derived { return false; }
+    let found = produce_as(&graph, &base, &goal, &id, prepared, &mut cert);
+    return found;
+}
+
+// Checkers receive only the original statement and serialized bytes.
+// Regenerate the graph independently, including the preparation choice.
+fn replay_one(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], cert: &[u8]) -> bool uses alloc {
+    return matches_statement(&s, &goal) && checked_receipt(&s, &cert, &base, &goal, &id);
+}
+
+fn receipt_identity(base: &[u8], goal: &[u8], id: &[u8], cert: &mut Vec<u8>) -> bool uses alloc {
+    let start = append_bytes(&mut cert, b"{\"base\":\"");
+    if !start { return false; }
+    let prefix = append_bytes(&mut cert, &base);
+    if !prefix { return false; }
+    let key = append_bytes(&mut cert, b"\",\"goal\":\"");
+    if !key { return false; }
+    let digest = append_bytes(&mut cert, &goal);
+    if !digest { return false; }
+    let field = append_bytes(&mut cert, b"\",\"id\":\"");
+    if !field { return false; }
+    let item = append_bytes(&mut cert, &id);
+    return item;
+}
+
+fn receipt_header(prepared: bool, base: &[u8], goal: &[u8], id: &[u8], cert: &mut Vec<u8>) -> bool uses alloc {
+    let bound = receipt_identity(&base, &goal, &id, &mut cert);
+    if !bound { return false; }
+    if prepared {
+        let marker = append_bytes(&mut cert, b"\",\"prepared\":true,\"profile\":\"makoto-linear/4\"");
+        return marker;
+    }
+    let profile = append_bytes(&mut cert, b"\",\"profile\":\"makoto-linear/4\"");
+    return profile;
+}
+
+fn envelope(prepared: bool, base: &[u8], goal: &[u8], id: &[u8], cert: &mut Vec<u8>) -> bool uses alloc {
+    if !receipt_header(prepared, &base, &goal, &id, &mut cert) { return false; }
+    return append_bytes(&mut cert, b",\"translation\":\"");
+}
+
+// A Vec constructor's fields are projected during statement parsing.
+// The direct translator sees the original record, and interval inference
+// alone cannot close the constructor's quantified element range. Choose
+// a rule for those terms before parsing erases the record boundary.
+// The statement grammar has no strings or comments. Only a record
+// literal opens a brace. A variable's .elems projection is unaffected.
+fn has_constructor(s: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        if s[i] == 123 { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// Prepare only the closed conjunction accepted by the constructor rule.
+// Let congruence prove a vacuous or inconsistent implication first.
+// For a remaining closed implication use contextual normalization.
+// A negated implication leaves its premise under the negation and is
+// checked by integer relations. Replay checks the chosen rule afresh.
+fn constructor_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], cert: &mut Vec<u8>) -> bool uses alloc {
+    if contextual_closed(&s, true) {
+        let bound = receipt_identity(&base, &goal, &id, &mut cert);
+        if !bound { return false; }
+        return append_bytes(&mut cert, b"\",\"prepared\":true,\"profile\":\"makoto-linear/4-closed-constructor/1\",\"translation\":\"contextual\",\"weights\":[[1]]}");
+    }
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim = statement_tree(&s, &mut a);
+    if claim == 0 || claim > 65529 || a[2] != 6 { return false; }
+    if a[claim] != 15 && a[claim] != 24 { return false; }
+    let header = envelope(false, &base, &goal, &id, &mut cert);
+    if !header { return false; }
+    if congruence_only(&s) {
+        return append_bytes(&mut cert, b"congruence\",\"weights\":[[1]]}");
+    }
+    if !integer_only(&s) { return false; }
+    if a[claim] == 24 {
+        return append_bytes(&mut cert, b"contextual\",\"weights\":[[1]]}");
+    }
+    return append_bytes(&mut cert, b"integer_relations\",\"weights\":[[1]]}");
+}
+
+// Search for rows on the graph selected by a source translation. Only
+// copy the proposed weights into the candidate. The receipt checker
+// must regenerate the graph and validate the complete new envelope.
+fn matrix_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], choice: usize, cert: &mut Vec<u8>) -> bool uses alloc {
+    let mut graph: Vec<u8> = vec_new();
+    let mut ready = false;
+    if choice == 1 { ready = contextual_graph(&s, &mut graph); }
+    else if choice == 2 { ready = focused_graph(&s, &mut graph); }
+    else if choice == 3 { ready = focused_singleton(&s, &mut graph); }
+    else if choice == 4 { ready = computed_graph(&s, &mut graph); }
+    else if choice == 5 { ready = grounded_graph(&s, &mut graph); }
+    else if choice == 6 {
+        // Mirror the first two abstract routes in receipt replay. A
+        // quotient or remainder can require a shared division variable.
+        let mut plain: Vec<u8> = vec_new();
+        if observed_graph(&s, &mut plain) {
+            ready = append_bytes(&mut graph, &plain);
+        } else { ready = quotient_graph(&s, &mut graph); }
+    }
+    else if choice == 7 { ready = relational_graph(&s, &mut graph); }
+    else if choice == 8 { ready = frame_graph_open(&s, &mut graph); }
+    else if choice == 9 { ready = prepared_context_graph(&s, &mut graph); }
+    else if choice == 10 { ready = sparse_graph(&s, &mut graph); }
+    else if choice == 11 {
+        let mut reduced: Vec<u8> = vec_new();
+        let smaller = scalar_premises(&s, &mut reduced);
+        if smaller { ready = grounded_graph(&reduced, &mut graph); }
+    }
+    if !ready { return false; }
+    let mut rows: Vec<u8> = vec_new();
+    let found = produce_as(&graph, &base, &goal, &id, false, &mut rows);
+    if !found { return false; }
+    let start = bundle_field(&rows, 0, b"weights");
+    if start >= rows.len() || rows[start] != 91 { return false; }
+    let header = envelope(choice == 9, &base, &goal, &id, &mut cert);
+    if !header { return false; }
+    let mut rule = false;
+    if choice == 1 { rule = append_bytes(&mut cert, b"contextual"); }
+    else if choice <= 3 { rule = append_bytes(&mut cert, b"focused"); }
+    else if choice == 4 { rule = append_bytes(&mut cert, b"computed"); }
+    else if choice == 5 { rule = append_bytes(&mut cert, b"grounded"); }
+    else if choice == 6 { rule = append_bytes(&mut cert, b"abstract"); }
+    else if choice == 7 { rule = append_bytes(&mut cert, b"relational"); }
+    else if choice == 8 { rule = append_bytes(&mut cert, b"frames"); }
+    else if choice == 9 { rule = append_bytes(&mut cert, b"contextual"); }
+    else if choice == 10 { rule = append_bytes(&mut cert, b"sparse"); }
+    else if choice == 11 { rule = append_bytes(&mut cert, b"sliced"); }
+    if !rule { return false; }
+    let field = append_bytes(&mut cert, b"\",\"weights\":");
+    if !field { return false; }
+    let done = append_bytes(&mut cert, &rows[start..rows.len()]);
+    return done;
+}
+
+// A reduced component can use the singleton ordered proof only if the
+// original context actually shrinks. Charge the full ordered search on
+// that component before trying a weaker frame or a derivation tree.
+fn ordered_component(s: &[u8]) -> bool uses alloc {
+    let mut reduced: Vec<u8> = vec_new();
+    let smaller = scalar_premises(&s, &mut reduced);
+    return smaller && sliced_order(&reduced) && sliced_class(&reduced);
+}
+
+// A closed bounded quantifier cannot be sent to direct arithmetic.
+// The closed checker must prove it before checking a singleton row.
+fn singleton_record(reduced_rule: bool, s: &[u8], base: &[u8], goal: &[u8], id: &[u8], cert: &mut Vec<u8>) -> bool uses alloc {
+    let profile = envelope(false, &base, &goal, &id, &mut cert);
+    if !profile { return false; }
+    let mut rule: bool = false;
+    if reduced_rule {
+        if ordered_only(&s) && singleton_class(&s, true) { rule = append_bytes(&mut cert, b"affine"); }
+    } else if scalar_context(&s) || repeated_context(&s) { rule = append_bytes(&mut cert, b"contextual"); }
+    else if bounds_only(&s) { rule = append_bytes(&mut cert, b"bounds"); }
+    else if congruence_only(&s) && singleton_class(&s, false) { rule = append_bytes(&mut cert, b"congruence"); }
+    else if integer_only(&s) && singleton_class(&s, true) { rule = append_bytes(&mut cert, b"integer_relations"); }
+    if !rule { return false; }
+    let finish = append_bytes(&mut cert, b"\",\"weights\":[[1]]}");
+    return finish;
+}
+
+// The plan comes only from the original statement. The returned rows
+// are untrusted until replay checks the complete canonical envelope.
+fn class_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], choice: usize, cert: &mut Vec<u8>) -> bool uses alloc {
+    let mut plan: Vec<u8> = vec_new();
+    let mut first: Vec<u8> = vec_new();
+    let mut rows: Vec<u8> = vec_new();
+    if choice == 7 {
+        // A disjunctive guard forcing equality of distinct integers must
+        // be impossible. Check the entire implication before choosing
+        // the control rule with one congruence component.
+        if !control_leaf(&s) || !congruence_only(&s) { return false; }
+        let unit = append_bytes(&mut rows, b"[1]");
+        if !unit { return false; }
+    } else if choice == 5 || choice == 6 {
+        let mut graph: Vec<u8> = vec_new();
+        let mut formed = false;
+        if choice == 5 { formed = comparison_plans(&s, &mut graph, &mut plan); }
+        else { formed = control_plans(&s, &mut graph, &mut plan); }
+        if !formed { return false; }
+        let direct = produce_graph_rows(&graph, &mut first);
+        if !direct || first.len() == 0 { return false; }
+    } else {
+        let built = propose_classes(&s, choice, &mut plan);
+        if !built { return false; }
+    }
+    if choice != 7 {
+        let solved = produce_class_rows(&plan, &mut rows);
+        if !solved { return false; }
+    }
+    if rows.len() == 0 { return false; }
+    if choice <= 3 {
+        let header = envelope(choice == 3, &base, &goal, &id, &mut cert);
+        if !header { return false; }
+        let rule = append_bytes(&mut cert, b"arithmetic_classes\",\"weights\":[");
+        if !rule { return false; }
+    } else {
+        let start = append_bytes(&mut cert, b"{\"base\":\"");
+        if !start { return false; }
+        let prefix = append_bytes(&mut cert, &base);
+        if !prefix { return false; }
+        let mut tags = false;
+        if choice == 4 { tags = append_bytes(&mut cert, b"\",\"components\":[\"arithmetic_classes\",\"arithmetic_classes\"],\"goal\":\""); }
+        else if choice == 7 { tags = append_bytes(&mut cert, b"\",\"components\":[\"congruence\"],\"goal\":\""); }
+        else { tags = append_bytes(&mut cert, b"\",\"components\":[\"sparse\",\"arithmetic_classes\"],\"goal\":\""); }
+        if !tags { return false; }
+        let digest = append_bytes(&mut cert, &goal);
+        if !digest { return false; }
+        let field = append_bytes(&mut cert, b"\",\"id\":\"");
+        if !field { return false; }
+        let item = append_bytes(&mut cert, &id);
+        if !item { return false; }
+        let mut tag = false;
+        if choice == 6 || choice == 7 { tag = append_bytes(&mut cert, b"\",\"profile\":\"makoto-linear/4\",\"translation\":\"control\",\"weights\":["); }
+        else { tag = append_bytes(&mut cert, b"\",\"profile\":\"makoto-linear/4\",\"translation\":\"components\",\"weights\":["); }
+        if !tag { return false; }
+        if choice == 5 || choice == 6 {
+            let part = append_bytes(&mut cert, &first);
+            if !part { return false; }
+            let comma = append_bytes(&mut cert, b",");
+            if !comma { return false; }
+        }
+    }
+    let weights = append_bytes(&mut cert, &rows);
+    if !weights { return false; }
+    let end = append_bytes(&mut cert, b"]}");
+    return end;
+}
+
+fn checked_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], cert: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    if !replay_one(&s, &base, &goal, &id, &cert) { return false; }
+    let saved = append_bytes(&mut dst, &cert);
+    if !saved { return false; }
+    let complete = append_bytes(&mut dst, b"\n");
+    return complete;
+}
+
+// Follow a proposed introduction and a sequence of left-rule decisions.
+// Path element zero selects a conjunct. Other elements contain the slot
+// of a positive disjunction. Bit 10 chooses its second disjunct.
+// next[0] is the next disjunction slot or 1024. next[1] selects
+// ordinary search (0), an opened implication (1) or an opened
+// implication followed by "left" (2).
+fn branch_source(strategy: usize, s: &[u8], route: &[u64], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026], next: &mut [u64; 2]) -> bool uses alloc {
+    if route.len() == 0 || route.len() > 12 { return false; }
+    if !focus_source(&s, &mut m, &mut ctx, &mut g) { return false; }
+    if !tree_case(true, &mut m, &mut ctx, &mut g) { return false; }
+    // An introduction under an implication places its whole antecedent
+    // after the existing hypotheses. Split the body only after opening it.
+    let claim = g[1] as usize;
+    if claim < 4 || claim > 65531 { return false; }
+    let mut mode: u64 = 0;
+    if m[claim] == 24 {
+        if strategy == 5 || g[0] >= 1024 { return false; }
+        let premise = m[claim + 1];
+        let body = m[claim + 2];
+        if premise < 4 || premise >= g[1] || body < 4 || body >= g[1] { return false; }
+        if strategy == 6 && m[premise as usize] != 23 { return false; }
+        g[g[0] as usize + 2] = premise;
+        g[0] += 1;
+        g[1] = body;
+        mode = 1;
+    } else if strategy == 6 { return false; }
+    let mut i: usize = 0;
+    while i < route.len()
+        decreases route.len() - i
+    {
+        let choice = route[i];
+        if choice >= 2048 { return false; }
+        let mut slot: usize = 1;
+        let mut connective: u64 = 22;
+        if i > 0 {
+            let hypothesis = choice % 1024;
+            if hypothesis >= g[0] { return false; }
+            slot = hypothesis as usize + 2;
+            connective = 23;
+        }
+        if slot >= 1026 { return false; }
+        let term = g[slot] as usize;
+        if term < 4 || term > 65531 || m[term] != connective { return false; }
+        let mut part = m[term + 1];
+        if choice >= 1024 { part = m[term + 2]; }
+        if part < 4 || part >= term as u64 { return false; }
+        g[slot] = part;
+        if !tree_case(true, &mut m, &mut ctx, &mut g) { return false; }
+        if mode == 1 && i == 0 {
+            let target = g[1] as usize;
+            if target < 4 || target > 65531 { return false; }
+            if m[target] == 23 {
+                let left = m[target + 1];
+                if left < 4 || left >= g[1] { return false; }
+                g[1] = left;
+                if !tree_case(true, &mut m, &mut ctx, &mut g) { return false; }
+                mode = 2;
+            }
+        }
+        i += 1;
+    }
+    next[1] = mode;
+    return true;
+}
+
+// Try the last exposed disjunction first. A choice is recomputed after
+// normalization, including facts exposed by a previous split.
+fn split_slot(m: &[u64], g: &[u64]) -> u64 {
+    if m.len() != 65535 || g.len() != 1026 || g[0] > 1024 { return 1024; }
+    let mut n = g[0] as usize;
+    while n > 0
+        invariant n <= 1024
+        decreases n
+    {
+        n -= 1;
+        let root = g[n+2] as usize;
+        if root < 4 || root > 65531 { return 1024; }
+        if m[root] == 23 { return n as u64; }
+    }
+    return 1024;
+}
+
+// Leaf translations consume their scratch graph. Construct a fresh
+// branch for every attempt, so a failed pass cannot supply later facts.
+fn search_leaf(strategy: usize, s: &[u8], route: &[u64], kind: usize, next: &mut [u64; 2], rows: &mut Vec<u8>) -> bool uses alloc {
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !branch_source(strategy, &s, &route, &mut m, &mut ctx, &mut g, &mut next) { return false; }
+    let mut graph: Vec<u8> = vec_new();
+    if strategy == 7 && (kind == 7 || kind == 8) {
+        if kind == 8 { next[0] = split_slot(&m, &g); }
+        if !premise_unit(kind == 7, &s, &mut m, &mut ctx, &mut g) { return false; }
+        return append_bytes(&mut rows, b"[1]");
+    }
+    if strategy == 6 {
+        // Only split the introduced disjunction. Each surviving
+        // alternative must close on its own regenerated frame.
+        if g[0] == 0 || g[0] > 1024 { return false; }
+        let last = g[g[0] as usize + 1] as usize;
+        if last < 4 || last > 65531 { return false; }
+        if m[last] == 23 { next[0] = g[0] - 1; return false; }
+        if !premise_source(6, &s, &mut m, &mut ctx, &mut g, &mut graph) { return false; }
+        return produce_graph_rows(&graph, &mut rows);
+    }
+    if strategy == 5 { next[0] = split_slot(&m, &g); }
+    if kind == 2 {
+        let end = case_relation(&s, &mut m, &mut ctx, &g, 2, b"[[1]]", 0);
+        if end != 4 { return false; }
+        return append_bytes(&mut rows, b"[1]");
+    }
+    if kind == 3 {
+        if !control_class_source(&s, &mut m, &mut ctx, &g, &mut graph) { return false; }
+        return produce_class_rows(&graph, &mut rows);
+    }
+    if !premise_source(kind, &s, &mut m, &mut ctx, &mut g, &mut graph) { return false; }
+    if kind == 1 { return append_bytes(&mut rows, b"[1]"); }
+    return produce_graph_rows(&graph, &mut rows);
+}
+
+fn save_leaf(kind: usize, steps: &mut Vec<u8>) -> bool uses alloc {
+    if kind == 1 { return append_bytes(&mut steps, b",{\"by\":\"bounds\"}"); }
+    if kind == 2 { return append_bytes(&mut steps, b",{\"by\":\"congruence\"}"); }
+    if kind == 3 { return append_bytes(&mut steps, b",{\"by\":\"arithmetic_classes\"}"); }
+    if kind == 4 { return append_bytes(&mut steps, b",{\"by\":\"abstract\"}"); }
+    if kind == 5 { return append_bytes(&mut steps, b",{\"by\":\"thin\"}"); }
+    if kind == 6 { return append_bytes(&mut steps, b",{\"by\":\"frames\"}"); }
+    if kind == 7 { return append_bytes(&mut steps, b",{\"by\":\"integer_relations\"}"); }
+    if kind == 8 { return append_bytes(&mut steps, b",{\"by\":\"grounded\"}"); }
+    return false;
+}
+
+// Build a preorder derivation and a separate list of matrix rows.
+// Search failures, including fuel exhaustion, never publish a prefix.
+fn search_premises(strategy: usize, s: &[u8], steps: &mut Vec<u8>, weights: &mut Vec<u8>) -> bool uses alloc {
+    if strategy < 5 || strategy > 7 { return false; }
+    let mut route: [u64; 12] = [0; 12];
+    let mut depth: usize = 0;
+    let mut used_classes = false;
+    let mut fuel: usize = 127;
+    while fuel > 0
+        invariant depth < 12
+        decreases fuel
+    {
+        fuel -= 1;
+        let mut next: [u64; 2] = [0; 2];
+        next[0] = 1024;
+        let mut found = false;
+        let mut terminal = false;
+        let mut priority: usize = 0;
+        while !found && !terminal && priority < 6
+            decreases 6 - priority
+        {
+            priority += 1;
+            let mut kind = priority;
+            if priority == 3 { kind = 5; }
+            if priority == 4 { kind = 6; }
+            if priority == 5 { kind = 4; }
+            if priority == 6 { kind = 3; }
+            // If the first conjunct required arithmetic after splitting
+            // its premises, try the same rule on the unsplit sibling
+            // before treating its comparisons as equalities.
+            if depth == 0 && route[0] >= 1024 && used_classes {
+                if priority == 2 { kind = 3; }
+                if priority == 6 { kind = 2; }
+            }
+            // Try singleton rules on each intact conjunct before the
+            // next premise split. Each attempt rebuilds the branch.
+            if strategy == 7 {
+                if priority == 1 { kind = 2; }
+                else if priority == 2 { kind = 7; }
+                else if priority == 3 { kind = 1; }
+                else { kind = 8; terminal = true; }
+            }
+            let mut rows: Vec<u8> = vec_new();
+            let made = search_leaf(strategy, &s, &route[0..depth+1], kind, &mut next, &mut rows);
+            if next[1] != 0 {
+                if strategy == 6 { terminal = true; kind = 6; }
+                if next[1] == 2 && depth == 0 && (made || terminal) && !append_bytes(&mut steps, b",\"left\"") { return false; }
+            }
+            if made {
+                if !save_leaf(kind, &mut steps) { return false; }
+                if weights.len() > 0 && !append_bytes(&mut weights, b",") { return false; }
+                if !append_bytes(&mut weights, &rows) { return false; }
+                if kind == 3 { used_classes = true; }
+                found = true;
+            }
+        }
+        if !found {
+            if depth >= 11 || next[0] >= 1024 { return false; }
+            if !append_bytes(&mut steps, b",{\"premise\":") { return false; }
+            if !put_decimal(&mut steps, next[0]) { return false; }
+            if !append_bytes(&mut steps, b"}") { return false; }
+            depth += 1;
+            route[depth] = next[0];
+        } else {
+            while depth > 0 && route[depth] >= 1024
+                invariant depth < 12
+                decreases depth
+            {
+                depth -= 1;
+            }
+            if route[depth] >= 1024 { return true; }
+            route[depth] += 1024;
+        }
+    }
+    return false;
+}
+
+// Introductions under an implication need the entire antecedent. The
+// selector can prove the first conjunct by classes or by congruence.
+fn introduction_rows(s: &[u8], mixed: bool, steps: &mut Vec<u8>, rows: &mut Vec<u8>) -> bool uses alloc {
+    let mut plan: Vec<u8> = vec_new();
+    if !introduction_source(&s, mixed, &mut plan) { return false; }
+    if !produce_class_rows(&plan, &mut rows) { return false; }
+    let mut first: usize = 3;
+    if mixed { first = 2; }
+    if !save_leaf(first, &mut steps) { return false; }
+    return save_leaf(3, &mut steps);
+}
+
+// Try an exposed disjunction on the first conjunct before recursing.
+// In this schema the left branch uses bounds and the other two leaves
+// share the class search budget of the existing premise rule.
+fn split_intro_rows(s: &[u8], steps: &mut Vec<u8>, rows: &mut Vec<u8>) -> bool uses alloc {
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !focus_source(&s, &mut m, &mut ctx, &mut g) { return false; }
+    if !tree_case(false, &mut m, &mut ctx, &mut g) { return false; }
+    let root = g[1] as usize;
+    if root < 4 || root > 65531 || m[root] != 22 { return false; }
+    let index = split_slot(&m, &g);
+    if index >= 1024 { return false; }
+    let mut plan: Vec<u8> = vec_new();
+    if !split_intro_source(&s, index as usize, &mut plan) { return false; }
+    if !produce_class_rows(&plan, &mut rows) { return false; }
+    if !append_bytes(&mut steps, b",{\"premise\":") { return false; }
+    if !put_decimal(&mut steps, index) { return false; }
+    if !append_bytes(&mut steps, b"}") { return false; }
+    if !save_leaf(1, &mut steps) { return false; }
+    if !save_leaf(3, &mut steps) { return false; }
+    return save_leaf(3, &mut steps);
+}
+
+fn guard_rows(s: &[u8], steps: &mut Vec<u8>, rows: &mut Vec<u8>) -> bool uses alloc {
+    let mut slot: [u64; 1] = [0; 1];
+    let mut plan: Vec<u8> = vec_new();
+    let ready = guard_intro_source(&s, &mut slot, &mut plan);
+    if !ready { return false; }
+    let produced = produce_class_rows(&plan, &mut rows);
+    if !produced { return false; }
+    let first = save_leaf(3, &mut steps);
+    if !first { return false; }
+    let tag = append_bytes(&mut steps, b",{\"premise\":");
+    if !tag { return false; }
+    let ordinal = put_decimal(&mut steps, slot[0]);
+    if !ordinal { return false; }
+    let end = append_bytes(&mut steps, b"}");
+    if !end { return false; }
+    let left = save_leaf(3, &mut steps);
+    if !left { return false; }
+    return save_leaf(3, &mut steps);
+}
+
+fn tree_record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], strategy: usize, cert: &mut Vec<u8>) -> bool uses alloc {
+    let mut steps: Vec<u8> = vec_new();
+    let mut rows: Vec<u8> = vec_new();
+    let mut made = false;
+    if strategy == 4 {
+        if !intro_leaves(&s, false) || !save_leaf(2, &mut steps) { return false; }
+        made = append_bytes(&mut rows, b"[1]");
+    } else if strategy < 2 { made = introduction_rows(&s, strategy == 1, &mut steps, &mut rows); }
+    else if strategy == 2 { made = guard_rows(&s, &mut steps, &mut rows); }
+    else if strategy == 3 { made = split_intro_rows(&s, &mut steps, &mut rows); }
+    else { made = search_premises(strategy, &s, &mut steps, &mut rows); }
+    if !made || rows.len() == 0 { return false; }
+    if !receipt_header(false, &base, &goal, &id, &mut cert) { return false; }
+    if !append_bytes(&mut cert, b",\"steps\":[\"intro\"") { return false; }
+    if !append_bytes(&mut cert, &steps) { return false; }
+    if !append_bytes(&mut cert, b"],\"translation\":\"tree\",\"weights\":[") { return false; }
+    if !append_bytes(&mut cert, &rows) { return false; }
+    return append_bytes(&mut cert, b"]}");
+}
+
+
+// Search case leaves using only the source. Keep selector and row output
+// local until every branch has closed. Constant leaves require a successful
+// logical proof before proposing their single unit weight.
+fn case_selector(kind: usize, selectors: &mut Vec<u8>) -> bool uses alloc {
+    if kind == 1 { return append_bytes(&mut selectors, b"\"bounds\""); }
+    if kind == 2 { return append_bytes(&mut selectors, b"\"congruence\""); }
+    if kind == 3 { return append_bytes(&mut selectors, b"\"integer_relations\""); }
+    if kind == 4 { return append_bytes(&mut selectors, b"\"arithmetic_classes\""); }
+    if kind == 5 { return append_bytes(&mut selectors, b"\"abstract\""); }
+    if kind == 6 { return append_bytes(&mut selectors, b"\"sparse\""); }
+    if kind == 7 { return append_bytes(&mut selectors, b"\"grounded\""); }
+    if kind == 8 { return append_bytes(&mut selectors, b"\"focused\""); }
+    if kind == 11 { return append_bytes(&mut selectors, b"\"direct\""); }
+    return false;
+}
+
+fn case_branch(s: &[u8], branch: usize, mode: usize, leading: usize, next: &mut [u64; 1],
+    selectors: &mut Vec<u8>, rows: &mut Vec<u8>) -> usize uses alloc {
+    let order: [u64; 9] = [1, 2, 3, 11, 4, 8, 7, 5, 6];
+    let pair: [u64; 5] = [1, 4, 6, 2, 3];
+    let mut i: usize = 0;
+    while i < 9
+        decreases 9 - i
+    {
+        let mut kind = order[i] as usize;
+        let mut plan: Vec<u8> = vec_new();
+        let mut built = false;
+        if mode == 0 || mode == 3 {
+            if mode == 3 {
+                if i >= 3 { return 0; }
+                if i == 1 && leading == 7 { kind = 12; }
+                if i == 2 { kind = 7; }
+            }
+            built = propose_case_plan(&s, branch, kind, leading == 7, &mut next, &mut plan);
+            if kind == 12 { kind = 2; }
+        } else {
+            if i >= 5 { return 0; }
+            kind = pair[i] as usize;
+            built = propose_pair_plan(&s, mode == 2, branch, kind, leading == 1, &mut next, &mut plan);
+        }
+        if next[0] <= branch as u64 || next[0] > 8 { return 0; }
+        if built {
+            let mut part: Vec<u8> = vec_new();
+            let mut proposed = false;
+            if kind <= 3 { proposed = append_bytes(&mut part, b"[1]"); }
+            else if kind == 4 { proposed = produce_class_rows(&plan, &mut part); }
+            else { proposed = produce_graph_rows(&plan, &mut part); }
+            if proposed && part.len() > 0 {
+                if branch > 0 {
+                    let sep = append_bytes(&mut selectors, b",");
+                    if !sep { return 0; }
+                    let comma = append_bytes(&mut rows, b",");
+                    if !comma { return 0; }
+                }
+                let named = case_selector(kind, &mut selectors);
+                if !named { return 0; }
+                let written = append_bytes(&mut rows, &part);
+                if !written { return 0; }
+                return kind;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+// Mode zero covers the Boolean leaves, mode one a scalar pair and
+// mode two the pair under both alternatives of an outer Boolean.
+// Mode three prefers bounds or congruence before a grounded matrix.
+// Once the first leaf uses a grounded matrix, require a separate class
+// search for each later congruence leaf. All selectors still use cases.
+fn case_record(mode: usize, s: &[u8], base: &[u8], goal: &[u8], id: &[u8], cert: &mut Vec<u8>) -> bool uses alloc {
+    let mut selectors: Vec<u8> = vec_new();
+    let mut rows: Vec<u8> = vec_new();
+    let mut branch: usize = 0;
+    let mut leading: usize = 0;
+    let mut count: usize = 8;
+    if mode == 1 { count = 2; }
+    if mode == 2 { count = 4; }
+    if mode > 3 { return false; }
+    let mut another = false;
+    while branch < count
+        decreases count - branch
+    {
+        let mut next: [u64; 1] = [0; 1];
+        let kind = case_branch(&s, branch, mode, leading, &mut next, &mut selectors, &mut rows);
+        if kind == 0 || next[0] <= branch as u64 || next[0] > count as u64 { return false; }
+        if branch == 0 {
+            if mode == 3 && kind != 2 && kind != 7 { return false; }
+            leading = kind;
+        } else if kind == 7 || kind == 2 { another = true; }
+        branch = next[0] as usize;
+    }
+    if mode == 3 && !another { return false; }
+    let open = append_bytes(&mut cert, b"{\"base\":\"");
+    if !open { return false; }
+    let prefix = append_bytes(&mut cert, &base);
+    if !prefix { return false; }
+    let fields = append_bytes(&mut cert, b"\",\"components\":[");
+    if !fields { return false; }
+    let rules = append_bytes(&mut cert, &selectors);
+    if !rules { return false; }
+    let key = append_bytes(&mut cert, b"],\"goal\":\"");
+    if !key { return false; }
+    let digest = append_bytes(&mut cert, &goal);
+    if !digest { return false; }
+    let name = append_bytes(&mut cert, b"\",\"id\":\"");
+    if !name { return false; }
+    let item = append_bytes(&mut cert, &id);
+    if !item { return false; }
+    let profile = append_bytes(&mut cert, b"\",\"profile\":\"makoto-linear/4\",\"translation\":\"");
+    if !profile { return false; }
+    let mut tagged = false;
+    if mode == 0 || mode == 3 { tagged = append_bytes(&mut cert, b"cases"); }
+    else if mode == 1 { tagged = append_bytes(&mut cert, b"components"); }
+    else { tagged = append_bytes(&mut cert, b"case_components"); }
+    if !tagged { return false; }
+    let section = append_bytes(&mut cert, b"\",\"weights\":[");
+    if !section { return false; }
+    let weights = append_bytes(&mut cert, &rows);
+    if !weights { return false; }
+    return append_bytes(&mut cert, b"]}");
+}
+
+// In contexts large enough to trigger premise selection, prefer a
+// direct arithmetic proof for inequalities over the original binders.
+// The selector makes no logical inference. Both proposals still need
+// an independently reconstructed matrix and a checked receipt.
+fn prefer_arithmetic(s: &[u8], interval: bool) -> bool uses alloc {
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !focus_source(&s, &mut m, &mut ctx, &mut g) || g[0] <= 128 { return false; }
+    let claim = g[1] as usize;
+    if claim < 4 || claim > 65531 { return false; }
+    let left = m[claim + 1] as usize;
+    let right = m[claim + 2] as usize;
+    if left < 4 || left >= claim || right < 4 || right >= claim { return false; }
+    if !interval {
+        // A closed endpoint bound can use the original equality
+        // classes without first projecting the relational context.
+        return m[claim] == 19 && m[left] == 5 && m[right] == 8;
+    }
+    // Prefer separate rows for the lower and upper bound on one
+    // arithmetic expression over a budget-sensitive gate split.
+    if m[claim] != 22 || m[left] != 19 || m[right] != 19 { return false; }
+    let value = m[left + 2] as usize;
+    if value < 4 || value >= left || m[right + 1] != value as u64 { return false; }
+    return m[value] == 10 || m[value] == 11;
+}
+
+fn record(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    if has_constructor(&s) {
+        let mut constructor: Vec<u8> = vec_new();
+        let built = constructor_record(&s, &base, &goal, &id, &mut constructor);
+        if !built { return false; }
+        return checked_record(&s, &base, &goal, &id, &constructor, &mut dst);
+    }
+    let mut cert: Vec<u8> = vec_new();
+    let direct = attempt(&s, &base, &goal, &id, false, &mut cert);
+    if direct {
+        let plain = checked_record(&s, &base, &goal, &id, &cert, &mut dst);
+        return plain;
+    }
+    let mut alternate: Vec<u8> = vec_new();
+    let prepared = attempt(&s, &base, &goal, &id, true, &mut alternate);
+    if prepared {
+        let selected = checked_record(&s, &base, &goal, &id, &alternate, &mut dst);
+        return selected;
+    }
+    let mut closed: Vec<u8> = vec_new();
+    let produced = singleton_record(false, &s, &base, &goal, &id, &mut closed);
+    if produced && replay_one(&s, &base, &goal, &id, &closed) {
+        let rule = bundle_field(&closed, 0, b"translation");
+        if bundle_is(&closed, rule, b"\"congruence\"") && prefer_arithmetic(&s, true) && !stable_congruence(&s) {
+            let mut bounds: Vec<u8> = vec_new();
+            let solved = matrix_record(&s, &base, &goal, &id, 2, &mut bounds);
+            if solved && replay_one(&s, &base, &goal, &id, &bounds) {
+                return checked_record(&s, &base, &goal, &id, &bounds, &mut dst);
+            }
+        }
+        let accepted = checked_record(&s, &base, &goal, &id, &closed, &mut dst);
+        return accepted;
+    }
+    let mut choice: usize = 0;
+    while choice < 11
+        decreases 11 - choice
+    {
+        choice += 1;
+        if choice == 6 && ordered_component(&s) {
+            // A disjunctive guard can exhaust the ordered branch budget
+            // even on a reduced context. Prefer two independently proved
+            // arithmetic leaves when the original implication admits them.
+            let mut pair: Vec<u8> = vec_new();
+            let split = tree_record(&s, &base, &goal, &id, 0, &mut pair);
+            if split && replay_one(&s, &base, &goal, &id, &pair) {
+                return checked_record(&s, &base, &goal, &id, &pair, &mut dst);
+            }
+            let mut single: Vec<u8> = vec_new();
+            let header = envelope(false, &base, &goal, &id, &mut single);
+            if !header { return false; }
+            let tail = append_bytes(&mut single, b"sliced\",\"weights\":[[1]]}");
+            if tail && replay_one(&s, &base, &goal, &id, &single) {
+                return checked_record(&s, &base, &goal, &id, &single, &mut dst);
+            }
+        }
+        let mut matrix: Vec<u8> = vec_new();
+        let formed = matrix_record(&s, &base, &goal, &id, choice, &mut matrix);
+        if formed && replay_one(&s, &base, &goal, &id, &matrix) {
+            if choice == 7 && prefer_arithmetic(&s, false) {
+                let mut endpoint: Vec<u8> = vec_new();
+                let solved = class_record(&s, &base, &goal, &id, 1, &mut endpoint);
+                if solved && replay_one(&s, &base, &goal, &id, &endpoint) {
+                    return checked_record(&s, &base, &goal, &id, &endpoint, &mut dst);
+                }
+            }
+            let proved = checked_record(&s, &base, &goal, &id, &matrix, &mut dst);
+            return proved;
+        }
+    }
+    let mut method: usize = 0;
+    while method < 7
+        decreases 7 - method
+    {
+        method += 1;
+        let mut classes: Vec<u8> = vec_new();
+        let found = class_record(&s, &base, &goal, &id, method, &mut classes);
+        if found && replay_one(&s, &base, &goal, &id, &classes) {
+            let complete = checked_record(&s, &base, &goal, &id, &classes, &mut dst);
+            return complete;
+        }
+    }
+    let mut pruned: Vec<u8> = vec_new();
+    let cut = produce_pruned(&s, &base, &goal, &id, &mut pruned);
+    if cut { return checked_record(&s, &base, &goal, &id, &pruned, &mut dst); }
+    let mut strategy: usize = 0;
+    while strategy < 6
+        decreases 6 - strategy
+    {
+        let mut tree: Vec<u8> = vec_new();
+        let built = tree_record(&s, &base, &goal, &id, strategy, &mut tree);
+        if built && strategy == 4 {
+            // Prefer separate witnesses for the guarded alternatives
+            // before trying one congruence leaf on the full context.
+            let mut split: Vec<u8> = vec_new();
+            let grounded = case_record(3, &s, &base, &goal, &id, &mut split);
+            if grounded && replay_one(&s, &base, &goal, &id, &split) {
+                return checked_record(&s, &base, &goal, &id, &split, &mut dst);
+            }
+        }
+        if built && replay_one(&s, &base, &goal, &id, &tree) {
+            return checked_record(&s, &base, &goal, &id, &tree, &mut dst);
+        }
+        strategy += 1;
+    }
+    let mut mode: usize = 0;
+    while mode < 3
+        decreases 3 - mode
+    {
+        let mut cases: Vec<u8> = vec_new();
+        let closed_cases = case_record(mode, &s, &base, &goal, &id, &mut cases);
+        if closed_cases && replay_one(&s, &base, &goal, &id, &cases) {
+            let accepted = checked_record(&s, &base, &goal, &id, &cases, &mut dst);
+            return accepted;
+        }
+        mode += 1;
+    }
+    // A prepared fixed-length slice needs both endpoint equalities
+    // and the actual upper bound on the source length.
+    if slice_length(&s) {
+        let mut slice: Vec<u8> = vec_new();
+        let header = envelope(true, &base, &goal, &id, &mut slice);
+        if !header { return false; }
+        let saved = append_bytes(&mut slice, b"focused\",\"weights\":[[1]]}");
+        if !saved { return false; }
+        if replay_one(&s, &base, &goal, &id, &slice) {
+            return checked_record(&s, &base, &goal, &id, &slice, &mut dst);
+        }
+    }
+    // Preserve the earlier choice of affine arithmetic when it succeeds.
+    let mut reduced: Vec<u8> = vec_new();
+    let reached = singleton_record(true, &s, &base, &goal, &id, &mut reduced);
+    if reached && replay_one(&s, &base, &goal, &id, &reduced) {
+        return checked_record(&s, &base, &goal, &id, &reduced, &mut dst);
+    }
+    // Only try the new implication rules after the original search.
+    // Strategy 6 splits a guard into frames. Strategy 7 tries singleton
+    // rules afresh on each conjunct and every reached alternative.
+    let mut fallback: usize = 6;
+    while fallback < 8
+        decreases 8 - fallback
+    {
+        let mut proposal: Vec<u8> = vec_new();
+        let built = tree_record(&s, &base, &goal, &id, fallback, &mut proposal);
+        if built && replay_one(&s, &base, &goal, &id, &proposal) {
+            return checked_record(&s, &base, &goal, &id, &proposal, &mut dst);
+        }
+        fallback += 1;
+    }
+    return false;
+}
+
+// Search on the projected statement. The original identity and a
+// profile dedicated to this weakening travel with the weights. Replay
+// will rebuild the projection and graph without a candidate as input.
+fn propose_array_library(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    if witness_text(&s, 0, b"((Makoto.Seq.len ([") < s.len() {
+        let bound = receipt_identity(&base, &goal, &id, &mut dst);
+        if !bound { return false; }
+        return append_bytes(&mut dst, b"\",\"profile\":\"makoto-linear/4-library-array/1\",\"translation\":\"bytes\",\"weights\":[[1]]}\n");
+    }
+    let mut projected: Vec<u8> = vec_new();
+    let made = array_projection(&s, &mut projected);
+    if !made { return false; }
+    let mut choice: usize = 0;
+    while choice < 2
+        decreases 2 - choice
+    {
+        let mut graph: Vec<u8> = vec_new();
+        let mut ready = false;
+        if choice == 0 { ready = statement_graph(&projected, false, &mut graph); }
+        else { ready = contextual_graph(&projected, &mut graph); }
+        if ready {
+            let mut rows: Vec<u8> = vec_new();
+            let found = produce_graph_rows(&graph, &mut rows);
+            if found {
+                let bound = receipt_identity(&base, &goal, &id, &mut dst);
+                if !bound { return false; }
+                let profile = append_bytes(&mut dst, b"\",\"profile\":\"makoto-linear/4-library-array/1\",\"translation\":\"");
+                if !profile { return false; }
+                let mut method = false;
+                if choice == 0 { method = append_bytes(&mut dst, b"direct\",\"weights\":["); }
+                else { method = append_bytes(&mut dst, b"contextual\",\"weights\":["); }
+                if !method { return false; }
+                let saved = append_bytes(&mut dst, &rows);
+                if !saved { return false; }
+                return append_bytes(&mut dst, b"]}\n");
+            }
+        }
+        choice += 1;
+    }
+    return false;
+}
+
+// A literal operation or a repetition can suggest an untrusted unit
+// candidate for a library source claim. The consumer evaluates the
+// original statement and checks the entire wire before publication.
+fn propose_closed_library(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut arithmetic = false;
+    let mut repetition = false;
+    let mut i: usize = 0;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        if s[i] == 37 || s[i] == 42 || s[i] == 47 { arithmetic = true; }
+        if s[i] == 76 && witness_text(&s, i, b"List.replicate (") < s.len() { repetition = true; }
+        i += 1;
+    }
+    if arithmetic == repetition { return false; }
+    let bound = receipt_identity(&base, &goal, &id, &mut dst);
+    if !bound { return false; }
+    if arithmetic {
+        return append_bytes(&mut dst, b"\",\"profile\":\"makoto-linear/4-library-closed/1\",\"translation\":\"expanded\",\"weights\":[[1]]}\n");
+    }
+    return append_bytes(&mut dst, b"\",\"profile\":\"makoto-linear/4-library-closed/1\",\"translation\":\"computed\",\"weights\":[[1]]}\n");
+}
+
+// The outer receipt binds the unmodified goal and the record declarations.
+// Reuse normal search and serialized replay for its two-integer projection.
+fn nested_record(projected: &[u8], base: &[u8], goal: &[u8], id: &[u8], mode: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut inner: Vec<u8> = vec_new();
+    let named = goal_bytes(&projected, &mut inner);
+    if !named { return false; }
+    let mut nested: Vec<u8> = vec_new();
+    let made = record(&projected, &base, &inner, &id, &mut nested);
+    if !made || nested.len() < 2 || nested[nested.len()-1] != 10 { return false; }
+    let start = receipt_identity(&base, &goal, &id, &mut dst);
+    if !start { return false; }
+    if mode == 0 {
+        if !append_bytes(&mut dst, b"\",\"profile\":\"makoto-linear/4-library-record/1\",\"proof\":") { return false; }
+    } else if mode == 1 {
+        if !append_bytes(&mut dst, b"\",\"profile\":\"makoto-linear/4-library-record/2\",\"projection\":\"scalar\",\"proof\":") { return false; }
+    } else if mode == 2 {
+        if !append_bytes(&mut dst, b"\",\"profile\":\"makoto-linear/4-library-record/2\",\"projection\":\"option\",\"proof\":") { return false; }
+    } else if mode >= 3 && mode <= 9 {
+        if !append_bytes(&mut dst, b"\",\"profile\":\"makoto-linear/4-library-choice/1\",\"projection\":") { return false; }
+        if !put_decimal(&mut dst, (mode - 2) as u64) || !append_bytes(&mut dst, b",\"proof\":") { return false; }
+    } else { return false; }
+    let body = append_bytes(&mut dst, &nested[0..nested.len()-1]);
+    if !body { return false; }
+    return append_bytes(&mut dst, b"}\n");
+}
+
+// No ID participates in selecting a rule. Only the proposal side
+// enumerates alternatives. The reader uses exactly the recorded tag.
+fn propose_choice(s: &[u8], defs: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let prior = dst.len();
+    let mut kind: u64 = 1;
+    if s.len() == 0 { return false; }
+    if s[0] != 226 { kind = 8; }
+    while kind <= 12
+        decreases 13 - kind
+    {
+        let mut projected: Vec<u8> = vec_new();
+        let ready = choice_rule(kind, &s, &defs, &mut projected);
+        if ready {
+            if kind <= 7 {
+                if projected.len() != 0 && nested_record(&projected, &base, &goal, &id, (kind as usize) + 2, &mut dst) { return true; }
+                if dst.len() != prior { return false; }
+            } else {
+                if projected.len() != 0 || !receipt_identity(&base, &goal, &id, &mut dst) { return false; }
+                if !append_bytes(&mut dst, b"\",\"profile\":\"makoto-linear/4-library-choice/1\",\"translation\":") { return false; }
+                return put_decimal(&mut dst, kind) && append_bytes(&mut dst, b",\"weights\":[[1]]}\n");
+            }
+        }
+        kind += 1;
+    }
+    return false;
+}
+
+fn propose_record_library(vectors: bool, s: &[u8], defs: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let prior = dst.len();
+    let mut flat: Vec<u8> = vec_new();
+    let ready = library_record_projection(&s, &defs, &mut flat);
+    if ready && nested_record(&flat, &base, &goal, &id, 0, &mut dst) { return true; }
+    if !vectors || prior != dst.len() { return false; }
+    let ground = ground_model(&s, &defs);
+    let ranges = !ground && storage_ranges(&s, &defs);
+    if ground || ranges || storage_traces(&s, &defs) {
+        if !receipt_identity(&base, &goal, &id, &mut dst) { return false; }
+        if !append_bytes(&mut dst, b"\",\"profile\":\"makoto-linear/4-library-record/2\",\"translation\":\"") { return false; }
+        if ground { return append_bytes(&mut dst, b"ground\",\"weights\":[[1]]}\n"); }
+        if ranges { return append_bytes(&mut dst, b"storage_ranges\",\"weights\":[[1]]}\n"); }
+        return append_bytes(&mut dst, b"storage_traces\",\"weights\":[[1]]}\n");
+    }
+    let mut scalar: Vec<u8> = vec_new();
+    if ready && scalar_projection(&flat, &mut scalar) {
+        if nested_record(&scalar, &base, &goal, &id, 1, &mut dst) { return true; }
+        if prior != dst.len() { return false; }
+    }
+    let mut option: Vec<u8> = vec_new();
+    return extended_formula(&s, &defs, &mut option) && nested_record(&option, &base, &goal, &id, 2, &mut dst);
+}
+
+fn inventory(profile: usize, s: &[u8], base: &[u8], produce: bool, report: bool, evidence: &[u8], dst: &mut Vec<u8>) -> usize uses alloc, io {
+    let library = profile != 0;
+    let end = statement_stop(&s, 0);
+    if end >= s.len() || base.len() != 71 { return 0; }
+    let choices = profile == 156 && choice_declarations(&s[0..end]);
+    let records = library && produce && !report && (choices || library_record_defs(&s[0..end]));
+    if !records && !bundle_digest(b"makoto.definitions.v1", &s[0..end], b"6ad32853a39239ba8faed87316232c3af2752e61b3981298d8bea8812167148f") { return 0; }
+    let mut missing: usize = 0;
+    let mut p = end + 1;
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    while p < s.len()
+        invariant count <= p && missing <= count
+        decreases s.len() - p
+    {
+        let id_end = statement_stop(&s, p);
+        if id_end <= p || id_end >= s.len() { return 0; }
+        let start = id_end + 1;
+        let stop = statement_stop(&s, start);
+        if stop <= start || stop >= s.len() { return 0; }
+        let mut goal: Vec<u8> = vec_new();
+        let mut named = false;
+        if records { named = library_record_goal(&s[start..stop], &s[0..end], &mut goal); }
+        else { named = goal_bytes(&s[start..stop], &mut goal); }
+        if !named { return 0; }
+        if report {
+            let mut probe: Vec<u8> = vec_new();
+            let proved = record(&s[start..stop], &base, &goal, &s[p..id_end], &mut probe);
+            if !proved {
+                eprint_bytes(b"Open ");
+                eprint_bytes(&s[p..id_end]);
+                eprint_bytes(b"\n");
+                missing += 1;
+            }
+        } else if produce {
+            let prior = dst.len();
+            let mut accepted = false;
+            if choices { accepted = propose_choice(&s[start..stop], &s[0..end], &base, &goal, &s[p..id_end], &mut dst); }
+            else if records { accepted = propose_record_library(profile == 162, &s[start..stop], &s[0..end], &base, &goal, &s[p..id_end], &mut dst); }
+            else { accepted = record(&s[start..stop], &base, &goal, &s[p..id_end], &mut dst); }
+            if !accepted && library && !records && dst.len() == prior {
+                accepted = propose_array_library(&s[start..stop], &base, &goal, &s[p..id_end], &mut dst);
+            }
+            if !accepted && library && !records && dst.len() == prior {
+                accepted = propose_closed_library(&s[start..stop], &base, &goal, &s[p..id_end], &mut dst);
+            }
+            if !accepted {
+                eprint_bytes(b"Cannot produce witness for ");
+                eprint_bytes(&s[p..id_end]);
+                eprint_bytes(b"\n");
+                return 0;
+            }
+        } else {
+            let mut next = pos;
+            while next < evidence.len() && evidence[next] != 10
+                decreases evidence.len() - next
+            {
+                next += 1;
+            }
+            if next <= pos || next >= evidence.len() { return 0; }
+            if !replay_one(&s[start..stop], &base, &goal, &s[p..id_end], &evidence[pos..next]) { return 0; }
+            pos = next + 1;
+        }
+        p = stop + 1;
+        count += 1;
+    }
+    if pos != evidence.len() { return 0; }
+    if report {
+        if missing > count { return 0; }
+        print_uint((count - missing) as u64);
+        print_str("/");
+        print_uint(count as u64);
+        print_str(" witnesses generated and replayed\n");
+        if missing > 0 { return 0; }
+    }
+    return count;
+}
+
+// Keep the authenticated release metadata byte for byte, replacing only
+// the evidence digests. The original evidence directory is never opened.
+// inventory has already replayed the complete proposed stream.
+fn tagged_hash(tag: &[u8], body: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut bytes: Vec<u8> = vec_new();
+    let prefix = append_bytes(&mut bytes, &tag);
+    if !prefix { return false; }
+    let separator: [u8; 1] = [0; 1];
+    let zero = append_bytes(&mut bytes, &separator);
+    if !zero { return false; }
+    let payload = append_bytes(&mut bytes, &body);
+    if !payload { return false; }
+    let appended = digest_append(&bytes, &mut dst);
+    return appended;
+}
+
+fn same_field(source: &[u8], item: usize, cert: &[u8], key: &[u8]) -> bool {
+    let begin = bundle_field(&source, item, &key);
+    let end = bundle_string(&source, begin);
+    if end <= begin || end > source.len() { return false; }
+    return bundle_is(&cert, bundle_field(&cert, 0, &key), &source[begin..end]);
+}
+
+fn line_end(wire: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < wire.len() && wire[i] != 10
+        decreases wire.len() - i
+    {
+        i += 1;
+    }
+    return i;
+}
+
+fn replace_evidence(source: &[u8], wire: &[u8], dst: &mut Vec<u8>) -> bool uses alloc {
+    let goals = bundle_field(&source, 0, b"obligations");
+    if goals >= source.len() || source[goals] != 91 || dst.len() != 0 { return false; }
+    let mut from: usize = 0;
+    let mut pos: usize = 0;
+    let mut item = goals + 1;
+    while item < source.len() && source[item] != 93
+        decreases source.len() - item
+    {
+        let next = line_end(&wire, pos);
+        if next <= pos || next >= wire.len() { return false; }
+        let end = bundle_end(&source, item);
+        if end <= item || end >= source.len() || source[item] != 123 { return false; }
+        let hash = bundle_hex(&source, bundle_field(&source, item, b"evidence"));
+        if hash <= item || hash < from || hash >= end || end - hash < 64 { return false; }
+        if !same_field(&source, item, &wire[pos..next], b"id")
+            || !same_field(&source, item, &wire[pos..next], b"goal") { return false; }
+        let copied = append_bytes(&mut dst, &source[from..hash]);
+        if !copied { return false; }
+        let saved = tagged_hash(b"makoto.evidence.v1", &wire[pos..next], &mut dst);
+        if !saved { return false; }
+        from = hash + 64;
+        pos = next + 1;
+        item = end;
+        if source[item] == 44 { item += 1; }
+    }
+    if item >= source.len() || pos != wire.len() || pos == 0 || from > source.len() { return false; }
+    let last = append_bytes(&mut dst, &source[from..source.len()]);
+    return last && dst.len() == source.len();
+}
+
+// Mode 1 creates a new file exclusively. A write failure can leave a
+// partial staging directory but never emits a replacement Ofuda.
+fn write_stream(h: i64, data: &[u8]) -> bool uses fs {
+    let mut pos: usize = 0;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let sent = os_write(h, &data, pos, data.len() - pos);
+        if sent <= 0 { return false; }
+        let n = sent as usize;
+        if n == 0 || n > data.len() - pos { return false; }
+        pos += n;
+    }
+    return true;
+}
+
+fn stage_evidence(directory: &[u8], wire: &[u8]) -> bool uses alloc, fs {
+    if directory.len() == 0 || directory.len() > 4030 || wire.len() == 0 { return false; }
+    let created = os_mkdir(&directory, directory.len());
+    if created != 0 { return false; }
+    let mut pos: usize = 0;
+    while pos < wire.len()
+        decreases wire.len() - pos
+    {
+        let next = line_end(&wire, pos);
+        if next <= pos || next >= wire.len() { return false; }
+        let mut path: Vec<u8> = vec_new();
+        let prefix = append_bytes(&mut path, &directory);
+        if !prefix { return false; }
+        let slash = append_bytes(&mut path, b"/");
+        if !slash { return false; }
+        let key = tagged_hash(b"makoto.evidence.v1", &wire[pos..next], &mut path);
+        if !key || path.len() > 4095 { return false; }
+        let file = os_open(&path, path.len(), 1);
+        if file <= 0 { return false; }
+        let written = write_stream(file, &wire[pos..next]);
+        let closed = os_close(file);
+        if !written || closed != 0 { return false; }
+        pos = next + 1;
+    }
+    return true;
+}
+
+// repack OFUDA PIN CLAIMS WITNESSES ARTIFACT NEW_EVIDENCE_DIR
+// Only a pin obtained independently authenticates the unchanged fields.
+fn repack(path: &[u8], pin: &[u8]) -> u8 uses alloc, fs, env, io {
+    let mut claims_path: Vec<u8> = vec_new();
+    let mut wire_path: Vec<u8> = vec_new();
+    let mut bin_path: Vec<u8> = vec_new();
+    let mut directory: Vec<u8> = vec_new();
+    let a = argument(4, &mut claims_path);
+    let b = argument(5, &mut wire_path);
+    let c = argument(6, &mut bin_path);
+    let d = argument(7, &mut directory);
+    if !a || !b || !c || !d || !argument_absent(8) { return 2; }
+    let mut source: Vec<u8> = vec_new();
+    let loaded = read_file(&path, &mut source);
+    if !loaded || source.len() == 0 || !bundle_digest(b"makoto.ofuda.v1", &source, &pin)
+        || bundle_end(&source, 0) != source.len() { return 1; }
+    let base = bundle_field(&source, 0, b"base");
+    if base >= source.len() || source.len() - base < 73 || bundle_hex(&source, base) == 0 { return 1; }
+    if !bundle_is(&source, bundle_field(&source, 0, b"definitions"),
+        b"\"sha256:6ad32853a39239ba8faed87316232c3af2752e61b3981298d8bea8812167148f\"") { return 1; }
+    let mut binary: Vec<u8> = vec_new();
+    let present = read_file(&bin_path, &mut binary);
+    if !present { return 1; }
+    let artifact = bundle_field(&source, 0, b"artifact");
+    let hash = bundle_hex(&source, bundle_field(&source, artifact, b"digest"));
+    if hash == 0 || hash > source.len() || source.len() - hash < 64 { return 1; }
+    if !bundle_digest(b"makoto.artifact.v1", &binary, &source[hash..hash+64]) { return 1; }
+    let mut claims: Vec<u8> = vec_new();
+    let mut wire: Vec<u8> = vec_new();
+    let statements = read_statements(&claims_path, &mut claims);
+    if !statements { return 1; }
+    let received = read_file(&wire_path, &mut wire);
+    if !received { return 1; }
+    let mut empty: Vec<u8> = vec_new();
+    let checked = inventory(0, &claims, &source[base+1..base+72], false, false, &wire, &mut empty);
+    if checked == 0 { return 1; }
+    let mut out: Vec<u8> = vec_new();
+    let valid = replace_evidence(&source, &wire, &mut out);
+    if !valid { return 1; }
+    let mut digest: Vec<u8> = vec_new();
+    let named = tagged_hash(b"makoto.ofuda.v1", &out, &mut digest);
+    if !named { return 1; }
+    let staged = stage_evidence(&directory, &wire);
+    if !staged || !bundle_check(&out, &digest, &binary, &directory) { return 1; }
+    print_bytes(&out);
+    return 0;
+}
+
+fn issue(pin_path: &[u8], path: &[u8], library: bool) -> u8 uses fs, alloc, io {
+    let mut pin: Vec<u8> = vec_new();
+    let mut claims: Vec<u8> = vec_new();
+    let mut base: Vec<u8> = vec_new();
+    let mut out: Vec<u8> = vec_new();
+    let named = read_file(&pin_path, &mut pin);
+    if !named { return 1; }
+    let present = read_statements(&path, &mut claims);
+    if !present { return 1; }
+    let mut count: u64 = 0;
+    if library { count = library_base(&pin, &claims, &mut base); }
+    else { count = source_base(&pin, &claims, &mut base); }
+    if count == 0 { return 1; }
+    let made = inventory(library_profile(&pin), &claims, &base, true, false, b"", &mut out);
+    if made as u64 != count { return 1; }
+    if library {
+        if !library_evidence(&pin, &claims, &out) { return 1; }
+    } else if !source_evidence(&pin, &claims, &out) { return 1; }
+    print_bytes(&out);
+    return 0;
+}
+
+// This fallback belongs only to the grouped source format. Keep the
+// producer's traversal out of the verifier and replay the actual wire
+// again in issue_frames before making the stream visible.
+fn trace_record(s: &[u8], id: &[u8], base: &[u8], goal: &[u8], out: &mut Vec<u8>) -> bool uses alloc {
+    let mut plan: [u64; 65535] = [0; 65535];
+    let n = find_refutation(&s, &mut plan);
+    if n == 0 || n > 65534 { return false; }
+    let bound = receipt_identity(&base, &goal, &id, &mut out);
+    if !bound { return false; }
+    let header = append_bytes(&mut out, b"\",\"profile\":\"makoto-source-refutation/1\",\"steps\":[");
+    if !header { return false; }
+    let mut j: usize = 0;
+    while j < n
+        decreases n - j
+    {
+        if j > 0 {
+            let comma = append_bytes(&mut out, b",");
+            if !comma { return false; }
+        }
+        let saved = put_decimal(&mut out, plan[j]);
+        if !saved { return false; }
+        j += 1;
+    }
+    return append_bytes(&mut out, b"],\"weights\":[[1]]}\n");
+}
+
+// The first frame starts with the empty package definitions. Only
+// stream_group can select the starting offset for this group.
+fn issue_group(claims: &[u8], start: usize, base: &[u8], trace_first: bool, wire: &mut Vec<u8>) -> bool uses alloc, io {
+    if start > claims.len() || wire.len() != 0 { return false; }
+    let mut p = start;
+    while p < claims.len()
+        decreases claims.len() - p
+    {
+        let mut spans: [u64; 2] = [0; 2];
+        let read = stream_next(&claims, p, &mut spans);
+        if !read { return false; }
+        let last = spans[0] as usize;
+        let end = spans[1] as usize;
+        if last <= p || last >= end || end >= claims.len() { return false; }
+        let mut goal: Vec<u8> = vec_new();
+        let named = goal_bytes(&claims[last+1..end], &mut goal);
+        if !named { return false; }
+        let prior = wire.len();
+        // The search order never enters the proof base. Both strategies
+        // must replay the exact same wire format on the reader side.
+        let mut saved = false;
+        if trace_first {
+            saved = trace_record(&claims[last+1..end], &claims[p..last], &base, &goal, &mut wire);
+        }
+        if !saved && wire.len() == prior {
+            saved = record(&claims[last+1..end], &base, &goal, &claims[p..last], &mut wire);
+        }
+        if !saved && !trace_first && wire.len() == prior {
+            saved = trace_record(&claims[last+1..end], &claims[p..last], &base, &goal, &mut wire);
+        }
+        if !saved {
+            eprint_bytes(b"Cannot produce witness for ");
+            eprint_bytes(&claims[p..last]);
+            eprint_bytes(b"\n");
+            return false;
+        }
+        p = end + 1;
+    }
+    return true;
+}
+
+// Read a group, issue its receipts and replay the serialized bytes.
+// Keep only the compact proof stream, group digests and one group of
+// statements. Do not expose a prefix on any failure.
+fn issue_frames(fd: i64, lock: &[u8], pin: &[u8], trace_first: bool, output: &mut Vec<u8>) -> bool uses alloc, fs, io {
+    if output.len() != 0 || fd <= 0 { return false; }
+    let mut header: Vec<u8> = vec_new();
+    let read = read_payload(fd, 65, &mut header);
+    if !read || header.len() != 65 || header[64] != 10 { return false; }
+    let mut base: Vec<u8> = vec_new();
+    let mut hashes: Vec<u8> = vec_new();
+    let expected = stream_start(&lock, &pin, &header[0..64], &mut base, &mut hashes);
+    if expected == 0 || expected > 262144 { return false; }
+    let mut count: [u64; 1] = [0; 1];
+    let mut available: usize = 4294967296;
+    let mut left: usize = 262144;
+    while left > 0
+        decreases left
+    {
+        let length = read_size(fd);
+        if length == 67108865 {
+            return count[0] == expected && stream_finish(&pin, &hashes, count[0]);
+        }
+        if length == 0 || length > 67108864 || length > available { return false; }
+        available -= length;
+        let mut claims: Vec<u8> = vec_new();
+        let loaded = read_payload(fd, length, &mut claims);
+        if !loaded || claims.len() > 67108864 { return false; }
+        let start = stream_group(&claims, &mut hashes);
+        if start > claims.len() { return false; }
+        let mut wire: Vec<u8> = vec_new();
+        let made = issue_group(&claims, start, &base, trace_first, &mut wire);
+        if !made { return false; }
+        let valid = stream_replay(&claims, start, &wire, &base, &mut count);
+        if !valid || count[0] > expected { return false; }
+        let stored = save_frame(&wire, &mut output);
+        if !stored { return false; }
+        left -= 1;
+    }
+    return false;
+}
+
+fn issue_locked(lock_path: &[u8], pin_path: &[u8]) -> u8 uses env, io, fs, alloc {
+    let mut path: Vec<u8> = vec_new();
+    let has_path = argument(4, &mut path);
+    if !has_path || path.len() == 0 || !argument_absent(6) { return 2; }
+    let mut option: Vec<u8> = vec_new();
+    let trace_first = argument(5, &mut option);
+    if trace_first {
+        if !bytes_equal(&option, b"--trace-first") { return 2; }
+    } else if !argument_absent(5) { return 2; }
+    let mut lock: Vec<u8> = vec_new();
+    let mut pin: Vec<u8> = vec_new();
+    let mut out: Vec<u8> = vec_new();
+    let known = read_file(&lock_path, &mut lock);
+    if !known { return 1; }
+    let pinned = read_file(&pin_path, &mut pin);
+    if !pinned { return 1; }
+    let fd = os_open(&path, path.len(), 0);
+    if fd <= 0 { return 1; }
+    let ready = issue_frames(fd, &lock, &pin, trace_first, &mut out);
+    let closed = os_close(fd);
+    if !ready || closed != 0 || out.len() == 0 { return 1; }
+    print_bytes(&out);
+    return 0;
+}
+fn main() -> u8 uses alloc, io, fs, env {
+    let mut mode: Vec<u8> = vec_new();
+    let mut base: Vec<u8> = vec_new();
+    let mut path: Vec<u8> = vec_new();
+    let mut wire: Vec<u8> = vec_new();
+    let has_mode = argument(1, &mut mode);
+    let has_base = argument(2, &mut base);
+    let has_path = argument(3, &mut path);
+    if !has_mode || !has_base || !has_path { return 2; }
+    if bytes_equal(&mode, b"issue-groups-v1") { return issue_locked(&base, &path); }
+    let library = bytes_equal(&mode, b"issue-library-v1");
+    if library || bytes_equal(&mode, b"issue-v1") {
+        if !argument_absent(4) { return 2; }
+        return issue(&base, &path, library);
+    }
+    if bytes_equal(&mode, b"repack") { return repack(&base, &path); }
+    let produce = bytes_equal(&mode, b"produce");
+    let report = bytes_equal(&mode, b"coverage");
+    if produce || report {
+        if !argument_absent(4) { return 2; }
+    } else {
+        let has_wire = argument(4, &mut wire);
+        if !bytes_equal(&mode, b"verify") || !has_wire || !argument_absent(5) { return 2; }
+    }
+    let mut claims: Vec<u8> = vec_new();
+    let mut evidence: Vec<u8> = vec_new();
+    let mut out: Vec<u8> = vec_new();
+    let present = read_statements(&path, &mut claims);
+    if !present { return 1; }
+    if !produce && !report {
+        let loaded = read_file(&wire, &mut evidence);
+        if !loaded { return 1; }
+    }
+    let checked = inventory(0, &claims, &base, produce, report, &evidence, &mut out);
+    if checked == 0 { return 1; }
+    if produce {
+        let mut unused: Vec<u8> = vec_new();
+        let replayed = inventory(0, &claims, &base, false, false, &out, &mut unused);
+        if replayed != checked { return 1; }
+        print_bytes(&out);
+    } else if !report {
+        print_uint(checked as u64);
+        println();
+    }
+    return 0;
+}

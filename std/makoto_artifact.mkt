@@ -1,0 +1,62 @@
+use std::json_order::is_canonical_integers;
+use std::bytes::equal;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::string;
+use std::makoto_digest::v1;
+
+fn check(doc: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let root = index(&doc,0)?;
+    let artifact = index(&doc,get(&root,b"artifact")?)?;
+    if artifact.keys.len() != 3 { return None; }
+    let filename = string(&doc,get(&artifact,b"name")?)?;
+    let size = std::json_value::unsigned(&doc,get(&artifact,b"size")?)?;
+    if !equal(&filename,&name) || size != data.len() as u64 { return None; }
+    let digest = string(&doc,get(&artifact,b"digest")?)?;
+    let core = string(&doc,get(&root,b"core")?)?;
+    let artifact_id = v1(b"artifact",&data)?;
+    let core_id = v1(b"core",&data)?;
+    if !equal(&artifact_id,&digest) || !equal(&core_id,&core) { return None; }
+    if !is_canonical_integers(&data,false) { return None; }
+    Some(())
+}
+
+pub fn matches_core(manifest: &[u8], name: &[u8], data: &[u8]) -> bool {
+    if manifest.len() == 0 || name.len() == 0 || data.len() == 0 || data[0] != 123 { return false; }
+    let doc = match std::json_text::compact(&manifest) { Some(d) => d, None => { return false; }, };
+    match check(&doc,&name,&data) { Some(_) => true, None => false, }
+}
+
+fn confirmation(manifest: &[u8], events: &[u8], kernel: &[u8], reviewed: bool) -> Option<()> uses alloc {
+    let doc = std::json_text::compact(&manifest)?;
+    let root = index(&doc,0)?;
+    let toolchain = index(&doc,get(&root,b"toolchain")?)?;
+    let checker = index(&doc,get(&toolchain,b"kernel")?)?;
+    let name = string(&doc,get(&checker,b"name")?)?;
+    if !equal(&name,&kernel) { return None; }
+
+    // The verifier identifies the exact file, including any whitespace.
+    let expected = v1(b"ofuda",&manifest)?;
+    let log = std::json_text::from_lines(&events)?;
+    let entries = std::json_value::array_offsets(&log,0)?;
+    let mut found = false;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let entry = index(&log,entries[i])?;
+        let kind = string(&log,get(&entry,b"kind")?)?;
+        if equal(&kind,b"verify") {
+            if found { return None; }
+            let outcome = string(&log,get(&entry,b"outcome")?)?;
+            let address = string(&log,get(&entry,b"ofuda")?)?;
+            if !equal(&outcome,b"accepted") || !equal(&address,&expected) { return None; }
+            if reviewed && !std::json_value::boolean(&log,get(&entry,b"reviewed")?)? { return None; }
+            found = true;
+        }
+    }
+    if found { Some(()) } else { None }
+}
+
+pub fn accepted_verification(manifest: &[u8], events: &[u8], kernel: &[u8], reviewed: bool) -> bool {
+    if manifest.len() == 0 || events.len() == 0 || kernel.len() == 0 { return false; }
+    match confirmation(&manifest,&events,&kernel,reviewed) { Some(_) => true, None => false, }
+}

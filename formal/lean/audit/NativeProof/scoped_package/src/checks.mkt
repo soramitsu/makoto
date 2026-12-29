@@ -1,0 +1,109 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+pub fn fixture(name: &[u8]) -> Option<Case> {
+    if name.len() == 0 { return None; }
+    if equal(&name,b"scoped") {
+        return Some(Case { assertion:copy(b"main::scoped#s0.assert.1")?, original:copy(b"m + 3")?,
+            changed:copy(b"m + 4")?, recursive:false, scoped:true });
+    }
+    if equal(&name,b"mixed") {
+        return Some(Case { assertion:copy(b"main::compare#s1.assert.1")?, original:copy(b"+ 1 >= 0")?,
+            changed:copy(b"- 1 >= 0")?, recursive:false, scoped:false });
+    }
+    if equal(&name,b"recursive") {
+        return Some(Case { assertion:copy(b"main::main#s0.assert.1")?, original:copy(b"down(3) == 0")?,
+            changed:copy(b"down(3) == 1")?, recursive:true, scoped:false });
+    }
+    None
+}
+
+fn binder(name: &[u8]) -> bool {
+    std::lean_tokens::identifier(&name,false) && find(&name,b"'",0) == name.len()
+}
+
+fn link(text: &[u8]) -> Option<()> uses alloc {
+    let prefix = b"def m_main.sf_down (";
+    let start = find(&text,&prefix,0);
+    if start >= text.len() || prefix.len() > text.len()-start { return None; }
+    let param = std::lean_tokens::next(&text,start+prefix.len())?;
+    let name = copy(&text[param.start..param.end])?;
+    if !binder(&name) || !starts_with(&text[param.end..text.len()],b" : Int) : Int :=") { return None; }
+    let local = find(&text,b"let ",param.end);
+    if local >= text.len() { return None; }
+    let clean = std::source_text::words(&text[local..text.len()])?;
+    let fields = std::template::captures(&clean,b"let @0@ : Int := @1@; let @2@ : Int := @3@ - (1 : Int); MakotoPkg.m_main.sf_down @4@")?;
+    if fields.len() != 5 || !binder(&fields[0]) || !binder(&fields[2]) { return None; }
+    if equal(&name,&fields[0]) || equal(&name,&fields[2]) || equal(&fields[0],&fields[2]) { return None; }
+    if !equal(&name,&fields[1]) || !equal(&fields[0],&fields[3]) { return None; }
+    let arg = std::lean_tokens::next(&fields[4],0)?;
+    if !equal(&fields[2],&fields[4][arg.start..arg.end]) { return None; }
+    Some(())
+}
+
+pub fn linked(definition: &[u8]) -> bool {
+    if definition.len() == 0 { return false; }
+    match link(&definition) { Some(_) => true, None => false, }
+}
+
+fn document(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_text::compact(&raw)?;
+    if !std::json_object::unique_names(&doc) { return None; }
+    Some(doc)
+}
+
+fn proved(doc: &[u8], row: usize, expected: &[u8]) -> Option<()> uses alloc {
+    let id = string(&doc,field(&doc,row,b"id"))?;
+    if !equal(&id,&expected) || !is_value(&doc,field(&doc,row,b"status"),b"\"proved\"")
+        || !is_value(&doc,field(&doc,row,b"axioms"),b"[]") { return None; }
+    Some(())
+}
+
+pub fn certificate(raw: &[u8], case: &Case) -> Option<()> {
+    if raw.len() == 0 { return None; }
+    let doc = document(&raw)?;
+    if !is_value(&doc,field(&doc,0,b"assumptions"),b"[]") { return None; }
+    let toolchain = field(&doc,0,b"toolchain");
+    let profile = string(&doc,field(&doc,toolchain,b"saniwa_profile"))?;
+    if !starts_with(&profile,b"makoto-linear/") { return None; }
+    let rows = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    if case.recursive {
+        if rows.len() != 2 { return None; }
+        proved(&doc,rows[0],b"main::down#d.termination.1")?;
+        proved(&doc,rows[1],&case.assertion)?;
+    } else {
+        if rows.len() != 1 { return None; }
+        proved(&doc,rows[0],&case.assertion)?;
+    }
+    Some(())
+}
+
+pub fn request(raw: &[u8], case: &Case) -> Option<()> {
+    if raw.len() == 0 { return None; }
+    let doc = document(&raw)?;
+    let obligation = field(&doc,0,b"obligation");
+    let id = string(&doc,field(&doc,obligation,b"id"))?;
+    let goal = field(&doc,0,b"goal");
+    let statement = string(&doc,field(&doc,goal,b"statement"))?;
+    if !equal(&id,&case.assertion) || find(&statement,b"let ",0) < statement.len() { return None; }
+    if case.scoped {
+        let claim = string(&doc,field(&doc,obligation,b"claim"))?;
+        if std::bytes::occurrences(&claim,b"let ") != 4 { return None; }
+    }
+    if case.recursive {
+        let functions = array_offsets(&doc,field(&doc,0,b"spec_functions"))?;
+        if functions.len() != 1 { return None; }
+        let src = string(&doc,field(&doc,functions[0],b"source"))?;
+        let symbol = string(&doc,field(&doc,functions[0],b"lean"))?;
+        let defn = string(&doc,field(&doc,functions[0],b"definition"))?;
+        if !equal(&src,b"main::down") || !equal(&symbol,b"MakotoPkg.m_main.sf_down") ||
+            find(&statement,&symbol,0) == statement.len() || !linked(&defn) { return None; }
+    }
+    Some(())
+}

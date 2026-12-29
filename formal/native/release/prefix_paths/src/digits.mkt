@@ -1,0 +1,201 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+
+// Registers and memory contain individual bytes. Values 256..271 track
+// the value and next-cursor bytes. Sentinel 272 is uninitialized.
+fn copy(dst: &mut [usize], at: usize, src: &[usize], start: usize, n: usize) -> Option<bool> {
+    if at >= 256 || start >= 256 || n > 16 { return None; }
+    for i in 0usize..n {
+        if i >= 16 || at+i >= dst.len() || start+i >= src.len() { return None; }
+        if src[start+i] >= 272 { return None; }
+        dst[at+i] = src[start+i];
+    }
+    Some(true)
+}
+
+fn immediate(reg: &mut [usize;256], d: usize, value: usize) -> Option<bool> {
+    if d >= 32 || value > 65535 { return None; }
+    reg[8*d] = value%256;
+    reg[8*d+1] = value/256;
+    for j in 2usize..8 { reg[8*d+j] = 0; }
+    Some(true)
+}
+
+fn shape(code: &[u32], compact: bool, ok: bool) -> Option<bool> {
+    let mut reg = [272usize;256];
+    let mut mem = [272usize;40];
+    immediate(&mut reg, 31, 0)?;
+    let mut first = 0x164usize;
+    let mut limit = 0x180usize;
+    if compact {
+        if ok { first = 0x1fc; limit = 0x210; }
+        else { first = 0x190; limit = 0x198; }
+    } else if ok { immediate(&mut reg, 12, 1)?; }
+    else {
+        immediate(&mut reg, 11, 0)?;
+        immediate(&mut reg, 12, 0)?;
+        immediate(&mut reg, 13, 0)?;
+    }
+    if ok {
+        for j in 0usize..8 {
+            if compact {
+                reg[80+j] = 256+j;
+                reg[72+j] = 264+j;
+            } else {
+                reg[88+j] = 256+j;
+                reg[104+j] = 264+j;
+            }
+        }
+    }
+    for k in first/4..limit/4 {
+        if k >= code.len() { return None; }
+        let w = code[k];
+        let d = (w & 31) as usize;
+        let n = ((w >> 5) & 31) as usize;
+        if d >= 32 { return None; }
+        if w & 0xffe00000 == 0x52800000 {
+            immediate(&mut reg, d, ((w >> 5) & 65535) as usize)?;
+            continue;
+        }
+        // The two separate regions are stack[0..16] and result[0..24].
+        let mut base = 0usize;
+        let mut length = 16usize;
+        if n == 8 { base = 16; length = 24; }
+        else if n != 31 { return None; }
+        let op = w & 0xffc00000;
+        let mut nbytes = 1usize;
+        let mut offset = 0usize;
+        let mut load = false;
+        if op == 0x39000000 || op == 0xb9000000 || op == 0xf9000000 {
+            if op == 0xb9000000 { nbytes = 4; }
+            if op == 0xf9000000 { nbytes = 8; }
+            offset = nbytes*(((w >> 10) & 4095) as usize);
+        } else if w & 0xffe00c00 == 0xb8000000 || w & 0xffe00c00 == 0xb8400000 {
+            offset = ((w >> 12) & 511) as usize;
+            nbytes = 4;
+            load = (w >> 22) & 1 == 1;
+        } else if op == 0xa9000000 {
+            offset = 8*(((w >> 15) & 127) as usize);
+            nbytes = 16;
+        } else { return None; }
+        if offset >= length || nbytes > length-offset || base > 16 || offset >= 24 { return None; }
+        if load { copy(&mut reg, d*8, &mem, base+offset, nbytes)?; }
+        else if nbytes == 16 {
+            let second = ((w >> 10) & 31) as usize;
+            if second >= 32 { return None; }
+            copy(&mut mem, base+offset, &reg, d*8, 8)?;
+            copy(&mut mem, base+offset+8, &reg, second*8, 8)?;
+        } else { copy(&mut mem, base+offset, &reg, d*8, nbytes)?; }
+    }
+    for j in 0usize..24 {
+        let mut wanted = 0usize;
+        if ok && j == 0 { wanted = 1; }
+        if ok && j >= 8 { wanted = 248+j; }
+        if mem[16+j] != wanted { return None; }
+    }
+    Some(true)
+}
+
+// The compact instructions were independently matched by read::decode.
+// Execute until the continuation, failure or completion cutpoint.
+fn classify(code: &[u32], depth: u64, byte: u64) -> Option<u64> {
+    if depth >= 10 || byte >= 256 { return None; }
+    let mut x = [0u64;32];
+    x[13] = 7*depth;
+    x[14] = byte;
+    let mut pc = 0x38usize;
+    let mut flags = 2u32;
+    for i in 0usize..18 {
+        if pc == 0x58 { return Some(2); }
+        if pc == 0x190 { return Some(0); }
+        if pc == 0x1f8 { return Some(1); }
+        if pc >= 536 || pc/4 >= code.len() { return None; }
+        let w = code[pc/4];
+        let d = (w & 31) as usize;
+        let n = ((w >> 5) & 31) as usize;
+        let m = ((w >> 16) & 31) as usize;
+        if d >= 32 || n >= 32 || m >= 32 { return None; }
+        let mut delta = 1usize;
+        if w & 0x7f00001f == 0x7100001f {
+            flags = 0;
+            if x[n] == (((w >> 10) & 4095) as u64) { flags = 1; }
+        } else if w & 0xff000010 == 0x54000000 {
+            if flags > 1 || (w & 15) > 1 { return None; }
+            if flags != (w & 1) { delta = ((w >> 5) & 0x7ffff) as usize; }
+        } else if w & 0x7f800000 == 0x12000000 {
+            // Unrotated 64-bit low mask, including the last selected bit.
+            let high = (w >> 10) & 63;
+            if m != 0 || (w >> 16) & 127 != 64 || high >= 63 { return None; }
+            x[d] = x[n] & ((2u64 <<% high)-%1);
+        } else if w & 0xffe0fc00 == 0x9ac02000 {
+            x[d] = x[n] <<% ((x[m] & 63) as u32);
+        } else if w & 0xffe0fc00 == 0xaa000000 {
+            x[d] = x[n] | x[m];
+        } else if w & 0x7e000000 == 0x36000000 {
+            let bit = (w >> 31)*32+((w >> 19) & 31);
+            if bit >= 64 { return None; }
+            if ((x[d] >> bit) & 1) == (((w >> 24) & 1) as u64) {
+                delta = ((w >> 5) & 0x3fff) as usize;
+            }
+        } else if w & 0x7e000000 == 0x34000000 {
+            if (x[d] != 0) == (((w >> 24) & 1) != 0) { delta = ((w >> 5) & 0x7ffff) as usize; }
+        } else { return None; }
+        // Every possible branch before the cutpoints is forward.
+        if delta >= 134 { return None; }
+        pc = pc+4*delta;
+    }
+    None
+}
+
+fn interval(out: &mut Writer, name: &[u8], limit: usize, value: &[u8]) uses alloc {
+    put(&mut out, b"if ");
+    put(&mut out, &name);
+    put(&mut out, b" < ");
+    number(&mut out, limit as u64);
+    put(&mut out, b" then ");
+    put(&mut out, &value);
+    put(&mut out, b" else ");
+}
+
+fn row(code: &[u32], depth: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut previous = 0u64;
+    for b in 0usize..256 {
+        let observed = classify(&code, depth as u64, b as u64)?;
+        let mut expected = 1u64;
+        if depth == 9 && b != 1 { expected = 0; }
+        else if b >= 128 { expected = 2; }
+        else if b == 0 && depth != 0 { expected = 0; }
+        if observed != expected { return None; }
+        if b != 0 && previous != observed {
+            if previous > 2 { return None; }
+            let digit = [48u8+previous as u8];
+            interval(&mut out, b"b", b, &digit);
+        }
+        previous = observed;
+    }
+    number(&mut out, previous);
+    finish(out)
+}
+
+pub fn action(code: &[u32]) -> Option<Vec<u8>> {
+    if code.len() != 134 { return None; }
+    shape(&code, true, false)?;
+    shape(&code, true, true)?;
+    shape(&code, false, true)?;
+    shape(&code, false, false)?;
+    let mut out = writer();
+    put(&mut out, b"def observedAction (d b : Nat) : Nat := ");
+    let mut last = row(&code, 0)?;
+    for d in 1usize..10 {
+        let next = row(&code, d)?;
+        if !equal(&last, &next) { interval(&mut out, b"d", d, &last); }
+        last = next;
+    }
+    put(&mut out, &last);
+    finish(out)
+}

@@ -1,0 +1,151 @@
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::occurrences;
+use std::json::field;
+use std::json_object::index;
+use std::json_value::string;
+use std::json_string::encode;
+use std::sha256::hex;
+use std::source_text::unique;
+use std::source_text::section;
+use std::source_text::replace_unique;
+use std::template::render;
+
+fn group(raw: &[u8], name: &[u8], digest: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let mut group_rows = writer();
+    let mut p = 0usize;
+    while p < raw.len()
+        decreases raw.len() - p
+    {
+        let s = line(&raw,p)?;
+        if starts_with(&raw[p..s.end],&name) && name.len() <= s.end-p
+            && starts_with(&raw[p+name.len()..s.end],b"::") {
+            put(&mut group_rows,&raw[p..s.next]);
+            let a = find(&raw,b"\t",p);
+            if a <= p || a >= s.end { return None; }
+            let b = find(&raw,b"\t",a+1);
+            if b <= a+1 || b >= s.end || s.end-b != 72
+                || !starts_with(&raw[b+1..s.end],b"sha256:") { return None; }
+            let quoted = encode(&raw[p..a])?;
+            put(&mut out,&quoted);
+            put(&mut out,b":\"");
+            put(&mut out,&raw[b+8..s.end]);
+            put(&mut out,b"\",");
+        }
+        p = s.next;
+    }
+    let data = finish(group_rows)?;
+    let actual = hex(&data);
+    if data.len() == 0 || !equal(&actual,&digest) { return None; }
+    Some(())
+}
+
+pub fn selected(raw: &[u8], pins: &[u8], error: &mut [u8; 1]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"{");
+    error[0] = 12;
+    let store = string(&pins,field(&pins,0,b"STORE_INVENTORY"))?;
+    group(&raw,b"kvstore",&store,&mut out)?;
+    error[0] = 13;
+    let caller = string(&pins,field(&pins,0,b"MAIN_INVENTORY"))?;
+    group(&raw,b"main",&caller,&mut out)?;
+    error[0] = 14;
+    let name = string(&pins,field(&pins,0,b"MAP"))?;
+    let table = string(&pins,field(&pins,0,b"MAP_INVENTORY"))?;
+    group(&raw,&name,&table,&mut out)?;
+    let mut data = finish(out)?;
+    if data.len() <= 1 { return None; }
+    let last = data.len()-1;
+    data[last] = 125;
+    // Reject duplicate obligations before any subset is selected.
+    let checked = index(&data,0)?;
+    Some(data)
+}
+
+// The edge theorem does not assume replay. The Some branch gives exactly
+// the extra equality used to specialize its input invariant.
+pub fn replay(source: &[u8], edge: &[u8], mode: u8) -> Option<Vec<u8>> {
+    let marker = b"def m_kvstore.sf_replay ";
+    if mode > 2 || source.len() == 0 || !unique(&source,&marker) { return None; }
+    let start = find(&source,&marker,0);
+    let decl = section(&source,&marker,b"\n\n")?;
+    let split = b" : (List Int) → Option (List Int) :=\n  @dite ((List Int) → Option (List Int)) ";
+    let branch = b" (Classical.propDecidable _) (fun g0 => ";
+    let n = find(&decl,&split,0);
+    if n <= marker.len() || n >= decl.len() || split.len() > decl.len()-n
+        || !unique(&decl,&split) || !unique(&decl,&branch) { return None; }
+    let d = n + split.len();
+    let limit = find(&decl,&branch,d);
+    if limit <= d || limit >= decl.len() { return None; }
+    let weak = replace_unique(&decl,b"b0_r.f_depth < w0.f_depth",b"b0_r.f_depth ≤ w0.f_depth")?;
+    let mut out = writer();
+    put(&mut out,b"import Makoto.V2\nimport Makoto.Proof.Seq\nimport audit.NativeProof.AxiomCheck\n");
+    if mode == 2 {
+        let changed = replace_unique(&source,&decl,&weak)?;
+        put(&mut out,&changed);
+        return finish(out);
+    }
+    let params = copy(&decl[marker.len()..n])?;
+    let domain = copy(&decl[d..limit])?;
+    let holes = [params,domain];
+    let theorem = render(&edge,&holes)?;
+    if mode == 1 {
+        let changed = replace_unique(&theorem,b"f_rest < m_kvstore",b"f_rest > m_kvstore")?;
+        if start >= source.len() { return None; }
+        put(&mut out,&source[0..start]);
+        put(&mut out,&changed);
+        put(&mut out,b"\nend\nend MakotoPkg\n");
+        return finish(out);
+    }
+    put(&mut out,&source);
+    put(&mut out,b"\nnamespace MakotoPkg\n");
+    put(&mut out,&theorem);
+    put(&mut out,b"\nend MakotoPkg\nrun_cmd do\n  checkNativeProofAxioms ``MakotoPkg.replayEdge\n  checkNativeProofAxioms ``MakotoPkg.m_kvstore.sf_replay\n");
+    let guard = render(b"\nnamespace NativeProof.StoreOrigin\nopen MakotoPkg\ndef admitted @0@ : Prop := @1@\nend NativeProof.StoreOrigin\n",&holes)?;
+    put(&mut out,&guard);
+    finish(out)
+}
+
+fn check_log(name: &[u8], source: &[u8], log: &[u8]) -> Option<()> uses alloc {
+    let edge = find(&source,b"cases link : b0_n.f_rest",0);
+    if edge >= source.len() { return None; }
+    let n = occurrences(&source[0..edge],b"\n");
+    if n > edge { return None; }
+    let mut out = writer();
+    put(&mut out,&name);
+    put(&mut out,b".lean:");
+    number(&mut out,(n+1) as u64);
+    put(&mut out,b":");
+    let prefix = finish(out)?;
+    let mut p = 0usize;
+    while p < log.len()
+        decreases log.len()-p
+    {
+        let s = line(&log,p)?;
+        let hit = find(&log[p..s.end],&prefix,0);
+        if hit <= s.end-p && prefix.len() <= s.end-p-hit {
+            let a = p+hit+prefix.len();
+            let b = find(&log,b": error: omega",a);
+            if b > a && b < s.end {
+                let mut digits = true;
+                for i in a..b { if log[i] < 48 || log[i] > 57 { digits = false; } }
+                if digits { return Some(()); }
+            }
+        }
+        p = s.next;
+    }
+    None
+}
+
+pub fn rejected(name: &[u8], source: &[u8], log: &[u8]) -> bool {
+    if source.len() == 0 { return false; }
+    match check_log(&name,&source,&log) { Some(_) => true, None => false, }
+}

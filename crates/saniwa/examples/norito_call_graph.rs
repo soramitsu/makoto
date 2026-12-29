@@ -1,5 +1,5 @@
 //! Produce or replay the independent release Norito AArch64 call-rank certificates.
-use saniwa::{Base, GeneratedGoals, Verdict, check_bytes, check_many, produce_many};
+use saniwa::{check_bytes, check_many, produce_many, Base, GeneratedGoals, Verdict};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -32,11 +32,11 @@ fn run(mode: &str, image: &Path, work: &Path, file: &Path) -> Result<(), String>
         "{:x}",
         Sha256::digest(fs::read(image).map_err(|e| e.to_string())?)
     );
-    let lifter = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../formal/native/release/call_graph_goals.py");
-    let output = Command::new("python3")
-        .arg("-I")
+    let lifter =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/native/release/call_graph.sh");
+    let output = Command::new("sh")
         .arg(lifter)
+        .arg("--emit")
         .arg(image)
         .output()
         .map_err(|e| e.to_string())?;

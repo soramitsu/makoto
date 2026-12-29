@@ -1,0 +1,434 @@
+mod report;
+use report::report;
+mod abi;
+use abi::abi;
+mod domains;
+use domains::domains;
+use domains::alias;
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::integer;
+use std::byte_writer::number;
+use std::byte_writer::hex_integer;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::template::render;
+
+struct Targets { first: u64, second: u64, small: u64 }
+
+fn pair(d: &[u8], row: usize) -> Option<[u64;2]> {
+    Some([unsigned(&d,item(&d,row,0))?,unsigned(&d,item(&d,row,1))?])
+}
+
+fn targets(d: &[u8]) -> Option<Targets> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"targets"))?;
+    if rows.len() != 2 { return None; }
+    let a = pair(&d,rows[0])?;
+    let b = pair(&d,rows[1])?;
+    if a[0] >= b[0] || a[0]%4 != 0 || b[0]%4 != 0 { return None; }
+    let small = if a[1] == 32 && b[1] == 64 { a[0] }
+                else if a[1] == 64 && b[1] == 32 { b[0] } else { return None; };
+    Some(Targets {first:a[0],second:b[0],small:small})
+}
+
+fn calls(code: &[u8], base: u64, targets: &Targets) -> Option<Vec<[u64;2]>> uses alloc {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 67108864 || base > u64::MAX-67108864 { return None; }
+    let mut sites: Vec<[u64;2]> = vec_new();
+    let stop = base+(code.len() as u64);
+    for i in 0usize..code.len()/4 {
+        if i >= 16777216 || 4*i+4 > code.len() || base > u64::MAX-67108864 { return None; }
+        let word = load32(&code,4*i) as u64;
+        if (word&0x7c000000) != 0x14000000 { continue; }
+        let dst = relative(base+4*(i as u64),word&0x3ffffff,26,2)?;
+        if dst != targets.first && dst != targets.second { continue; }
+        if word >> 31 == 0 && dst >= base && dst < stop { continue; }
+        if word >> 31 == 0 || i < 2 { return None; }
+        let room = vec_try_reserve(&mut sites,1);
+        if !room { return None; }
+        vec_push(&mut sites,[i as u64,dst]);
+    }
+    Some(sites)
+}
+
+// Pack at most 24 instructions per Lean declaration. The incoming-edge
+// predicate recomputes each call directly from these little-endian words.
+fn chunks(out: &mut Writer, code: &[u8], base: u64, pairs: &[[u64;2]], sites: &[[u64;2]]) -> Option<()> uses alloc {
+    if code.len() == 0 || code.len() > 67108864 || base > u64::MAX-67108864 { return None; }
+    let mut seen = 0usize;
+    for i in 0usize..(code.len()+95)/96 {
+        if i >= 699051 || base > u64::MAX-67108864 || code.len() > 67108864 { return None; }
+        let a = i*96;
+        let z = if a+96 < code.len() { a+96 } else { code.len() };
+        if a >= z || z > code.len() || a > 67108864 { return None; }
+        let pc = base+(a as u64);
+        for h in 0usize..pairs.len() {
+            if h >= pairs.len() { return None; }
+            let first = pairs[h][0];
+            let second = pairs[h][1];
+            if pairs.len() == 1 { put(&mut out,b"theorem incomingAt"); }
+            else { put(&mut out,b"theorem edge"); }
+            number(&mut out,pc);
+            if pairs.len() != 1 {
+                put(&mut out,b"_");
+                number(&mut out,first);
+            }
+            put(&mut out,b" : incoming ");
+            number(&mut out,base);
+            put(&mut out,b" ");
+            number(&mut out,base+(code.len() as u64));
+            put(&mut out,b" ");
+            number(&mut out,pc);
+            put(&mut out,b" ");
+            number(&mut out,first);
+            put(&mut out,b" ");
+            number(&mut out,second);
+            put(&mut out,b" 0x");
+            hex_integer(&mut out,&code[a..z],true);
+            put(&mut out,b" ");
+            number(&mut out,((z-a)/4) as u64);
+            put(&mut out,b" = [");
+            let mut comma = false;
+            for j in 0usize..sites.len() {
+                if j >= sites.len() { return None; }
+                let k = sites[j][0];
+                let target = sites[j][1];
+                if target != first && target != second { continue; }
+                if k < (a/4) as u64 || k >= (z/4) as u64 { continue; }
+                if k >= 16777216 || base > u64::MAX-67108864 || seen >= sites.len() { return None; }
+                seen = seen+1;
+                if comma { put(&mut out,b","); }
+                comma = true;
+                put(&mut out,b"(");
+                number(&mut out,base+4*k);
+                put(&mut out,b",");
+                number(&mut out,target);
+                put(&mut out,b")");
+            }
+            put(&mut out,b"] := by decide +kernel\n");
+        }
+    }
+    if seen != sites.len() { return None; }
+    Some(())
+}
+
+fn scan(d: &[u8], code: &[u8], targets: &Targets) -> Option<Vec<u8>> uses alloc {
+    let size = unsigned(&d,field(&d,0,b"text_size"))?;
+    if size == 0 || size > 67108864 || size != code.len() as u64 { return None; }
+    let rows = array_offsets(&d,field(&d,0,b"units"))?;
+    let mut at = 0usize;
+    let mut source = writer();
+    put(&mut source,b"import ShaLoans\nopen Norito.Native.ShaLoans\nset_option maxRecDepth 16384\n");
+    let mut groups = writer();
+    let mut previous = 0u64;
+    let mut comma = false;
+    let mut first = false;
+    let mut second = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || at > 67108864 { return None; }
+        let unit = pair(&d,rows[i])?;
+        let base = unit[0];
+        if base%4 != 0 || base < previous || unit[1] > 67108864 || base > u64::MAX-67108864 { return None; }
+        previous = base+unit[1];
+        let stop = at+(unit[1] as usize);
+        if stop <= at || stop > code.len() { return None; }
+        let sites = calls(&code[at..stop],base,&targets)?;
+        let pairs = [[targets.first,targets.second]];
+        chunks(&mut source,&code[at..stop],base,&pairs,&sites)?;
+        at = stop;
+        if sites.len() == 0 { continue; }
+        if comma { put(&mut groups,b","); }
+        comma = true;
+        put(&mut groups,b"[");
+        number(&mut groups,base);
+        put(&mut groups,b",[");
+        for j in 0usize..sites.len() {
+            if j >= sites.len() { return None; }
+            if j > 0 { put(&mut groups,b","); }
+            put(&mut groups,b"[");
+            number(&mut groups,sites[j][0]);
+            put(&mut groups,b",");
+            number(&mut groups,sites[j][1]);
+            put(&mut groups,b"]");
+            if sites[j][1] == targets.first { first = true; }
+            if sites[j][1] == targets.second { second = true; }
+        }
+        put(&mut groups,b"]]");
+    }
+    if at != code.len() || !first || !second { return None; }
+    let text = finish(source)?;
+    let args = [encode(&text)?,finish(groups)?,digits(size/4)?];
+    render(b"[@0@,[@1@],@2@]",&args)
+}
+
+fn signed(n: i64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    integer(&mut out,n);
+    finish(out)
+}
+
+fn offset(w: u64, depth: u64, fp: i64) -> Option<i64> {
+    if depth > 2147483647 || fp < -2147483647 || fp > 2147483647 { return None; }
+    let r = (w >> 5)&31;
+    let base = if r == 31 { -(depth as i64) } else if r == 29 { fp } else { return None; };
+    let distance = ((w >> 10)&4095) as i64;
+    if (w&0x40000000) != 0 { return Some(base-distance); }
+    Some(base+distance)
+}
+
+fn lookup(out: &mut Writer, rows: &[[u64;2]], fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if rows.len() == 0 || fuel == 0 { return None; }
+    if rows.len() == 1 {
+        number(&mut out,rows[0][1]);
+        return Some(());
+    }
+    let mid = rows.len()/2;
+    if mid == 0 || mid >= rows.len() { return None; }
+    put(&mut out,b"(if p < ");
+    number(&mut out,rows[mid][0]);
+    put(&mut out,b" then ");
+    lookup(&mut out,&rows[0..mid],fuel-1)?;
+    put(&mut out,b" else ");
+    lookup(&mut out,&rows[mid..rows.len()],fuel-1)?;
+    put(&mut out,b")");
+    Some(())
+}
+
+struct Frame { header: Vec<u8>, fp: i64 }
+
+fn frame(d: &[u8], code: &[u8], start: u64, depths: &[usize], sites: &[[u64;2]], model: &[u8])
+    -> Option<Frame> uses alloc {
+    let n = depths.len();
+    if n > 16777216 || code.len() != n*4 || start > u64::MAX-67108864 { return None; }
+    let mut setup = n;
+    let mut restore = n;
+    let mut fp = 0i64;
+    let mut runs: Vec<[u64;2]> = vec_new();
+    let mut last = u64::MAX;
+    let mut raw = writer();
+    for i in 0usize..n {
+        if i >= depths.len() || i >= 16777216 || i*4+4 > code.len() || start > u64::MAX-67108864 { return None; }
+        let word = load32(&code,i*4) as u64;
+        if i > 0 { put(&mut raw,b","); }
+        number(&mut raw,word);
+        let height = unsigned(&d,depths[i])?;
+        if height > 2147483647 { return None; }
+        if (word&0xffc003ff) == 0x910003fd {
+            if setup != n { return None; }
+            setup = i;
+            fp = (((word >> 10)&4095) as i64)-(height as i64);
+        }
+        if (word&0xffc07fff) == 0xa9407bfd {
+            if restore != n { return None; }
+            restore = i;
+        }
+        if height != last {
+            let room = vec_try_reserve(&mut runs,1);
+            if !room { return None; }
+            vec_push(&mut runs,[start+4*(i as u64),height]);
+            last = height;
+        }
+    }
+    let mut pcs = writer();
+    for j in 0usize..sites.len() {
+        if j >= sites.len() || sites[j][0] >= 16777216 || start > u64::MAX-67108864 { return None; }
+        if j > 0 { put(&mut pcs,b", "); }
+        number(&mut pcs,start+4*sites[j][0]);
+    }
+    let constants = string(&d,field(&d,0,b"constants"))?;
+    let mut depth = writer();
+    lookup(&mut depth,&runs,26)?;
+    if setup >= n || restore >= n || setup >= 16777216 || restore >= 16777216 || start > u64::MAX-67108864 { return None; }
+    let args = [constants,digits(start)?,finish(raw)?,finish(depth)?,digits(start+4*(setup as u64))?,
+                digits(start+4*(restore as u64))?,signed(fp)?,finish(pcs)?];
+    Some(Frame {header:render(&model,&args)?,fp:fp})
+}
+
+fn caller(d: &[u8], code: &[u8], targets: &Targets, model: &[u8], site: &[u8], controls: &[u8],
+          record: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = unsigned(&d,field(&d,0,b"start"))?;
+    let name = string(&d,field(&d,0,b"name"))?;
+    let depths = array_offsets(&d,field(&d,0,b"depths"))?;
+    let expected = array_offsets(&d,field(&d,0,b"calls"))?;
+    let sites = calls(&code,start,&targets)?;
+    if sites.len() == 0 || sites.len() != expected.len() { return None; }
+    let f = frame(&d,&code,start,&depths,&sites,&model)?;
+    let mut source = writer();
+    put(&mut source,&f.header);
+    let mut report = writer();
+    let mut negatives = writer();
+    let update = equal(&name,b"sha2::update");
+    for i in 0usize..sites.len() {
+        if i >= sites.len() || i >= expected.len() || start > u64::MAX-67108864 { return None; }
+        let observation = pair(&d,expected[i])?;
+        let k = sites[i][0] as usize;
+        let target = sites[i][1];
+        if observation[0] != sites[i][0] || observation[1] != target { return None; }
+        if k < 2 || k >= depths.len() || k >= 16777216 || 4*k+4 > code.len() { return None; }
+        let pc = start+4*(k as u64);
+        let height = unsigned(&d,depths[k])?;
+        let x0 = load32(&code,4*k-8) as u64;
+        let x1 = load32(&code,4*k-4) as u64;
+        let call = load32(&code,4*k) as u64;
+        let state = offset(x0,height,f.fp)?;
+        let block = offset(x1,height,f.fp)?;
+        let narrow = target == targets.small;
+        let size = if narrow { 32u64 } else { 64u64 };
+        let module = if narrow { copy(b"sha2")? } else { copy(b"sha512")? };
+        let args = [digits(pc)?,digits(target)?,signed(state)?,signed(block)?,digits(size)?,digits(size*2)?,signed(f.fp)?];
+        let section = render(&site,&args)?;
+        put(&mut source,&section);
+        let fields = [encode(&name)?,module,digits(pc)?,digits(target)?,digits(height)?,signed(state)?,signed(block)?,
+                      digits(size)?,digits(size*2)?];
+        let row = render(&record,&fields)?;
+        if i > 0 { put(&mut report,b","); }
+        put(&mut report,&row);
+        if update && i == 0 {
+            if pc < 12 { return None; }
+            let values = [digits(pc)?,digits(x0)?,digits(x0|1)?,digits(call)?,digits(target)?,digits(0x913fffe1)?,
+                          digits(x1)?,digits(call^1)?,digits(pc-12)?,digits(pc-8)?];
+            let mutation = render(&controls,&values)?;
+            put(&mut negatives,&mutation);
+        }
+    }
+    let tail = finish(negatives)?;
+    put(&mut source,&tail);
+    let labels = if update { copy(b"\"alias\",\"outside\",\"callee\",\"skip\",\"fp_clobber\"")? } else { copy(b"")? };
+    let text = finish(source)?;
+    let args = [encode(&text)?,finish(report)?,labels];
+    render(b"[@0@,[@1@],[@2@]]",&args)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n < 0 { return None; }
+    let raw = read_argument(2,16777216)?;
+    let d = compact(&raw)?;
+    if equal(&mode[0..n as usize],b"domains") { return domains(&d); }
+    if equal(&mode[0..n as usize],b"alias") { return alias(&d); }
+    let code = read_argument(3,67108864)?;
+    if equal(&mode[0..n as usize],b"abi") { return abi(&d,&code); }
+    if equal(&mode[0..n as usize],b"transfers") { return transfers(&d,&code); }
+    if equal(&mode[0..n as usize],b"report") {
+        let edges = read_argument(4,67108864)?;
+        let template = read_argument(5,1048576)?;
+        return report(&d,&code,&edges,&template);
+    }
+    let t = targets(&d)?;
+    if equal(&mode[0..n as usize],b"scan") { return scan(&d,&code,&t); }
+    if !equal(&mode[0..n as usize],b"caller") { return None; }
+    let model = read_argument(4,1048576)?;
+    let site = read_argument(5,1048576)?;
+    let controls = read_argument(6,1048576)?;
+    let record = read_argument(7,1048576)?;
+    caller(&d,&code,&t,&model,&site,&controls,&record)
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    match run() {
+        Some(packet) => { print_bytes(&packet); 0 },
+        None => { eprint_bytes(b"invalid SHA loan projection\n"); 1 },
+    }
+}
+
+// The independent ABI observer identifies a caller and callee by name.
+// Use its first matching transfer, and let the host check and change the
+// instruction in a temporary image before repeating symbolic execution.
+fn control(d: &[u8], edges: &[usize], owner: &[u8], name: &[u8], back: u64, old_word: u64,
+           new_word: u64, message: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut pc = u64::MAX;
+    for i in 0usize..edges.len() {
+        if i >= edges.len() { return None; }
+        let row = edges[i];
+        let caller = string(&d,item(&d,row,2))?;
+        let callee = string(&d,item(&d,row,3))?;
+        let p = unsigned(&d,item(&d,row,0))?;
+        if p < pc && equal(&caller,&owner) && equal(&callee,&name) { pc = p; }
+    }
+    if pc == u64::MAX || pc < back { return None; }
+    let fields = [digits(pc-back)?,digits(old_word)?,digits(new_word)?,encode(&message)?];
+    render(b"{\"address\":@0@,\"from\":@1@,\"to\":@2@,\"rejected\":@3@}",&fields)
+}
+
+fn transfers(d: &[u8], code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let size = unsigned(&d,field(&d,0,b"text_size"))?;
+    let addresses = array_offsets(&d,field(&d,0,b"targets"))?;
+    let units = array_offsets(&d,field(&d,0,b"units"))?;
+    let incoming = array_offsets(&d,field(&d,0,b"incoming"))?;
+    if addresses.len() != 6 || size == 0 || size != code.len() as u64 || incoming.len() != 26 { return None; }
+    let mut pairs = [[0u64;2];3];
+    let mut previous = 0u64;
+    for i in 0usize..6 {
+        if i >= addresses.len() || i >= 6 { return None; }
+        let pc = unsigned(&d,addresses[i])?;
+        if pc <= previous || pc%4 != 0 { return None; }
+        pairs[i/2][i%2] = pc;
+        previous = pc;
+    }
+    let mut source = writer();
+    put(&mut source,b"import ShaLoans\nopen Norito.Native.ShaLoans\nset_option maxRecDepth 16384\n");
+    let mut matched = [false;26];
+    let mut at = 0usize;
+    previous = 0;
+    for i in 0usize..units.len() {
+        if i >= units.len() || at > 67108864 { return None; }
+        let unit = pair(&d,units[i])?;
+        let base = unit[0];
+        if base < previous || base > u64::MAX-67108864 || unit[1] > 67108864 { return None; }
+        let stop = at+(unit[1] as usize);
+        previous = base+unit[1];
+        if stop <= at || stop > code.len() { return None; }
+        let mut sites: Vec<[u64;2]> = vec_new();
+        for j in 0usize..3 {
+            if at > stop || stop > code.len() { return None; }
+            let t = Targets {first:pairs[j][0],second:pairs[j][1],small:0};
+            let linked = calls(&code[at..stop],base,&t)?;
+            for k in 0usize..linked.len() {
+                if k >= linked.len() || linked[k][0] >= 16777216 || base > u64::MAX-67108864 { return None; }
+                let pc = base+4*linked[k][0];
+                let dst = linked[k][1];
+                let mut ok = false;
+                for h in 0usize..incoming.len() {
+                    if h >= incoming.len() || h >= 26 { return None; }
+                    let edge = pair(&d,incoming[h])?;
+                    if edge[0] == pc {
+                        if ok || matched[h] || edge[1] != dst { return None; }
+                        matched[h] = true;
+                        ok = true;
+                    }
+                }
+                if !ok || k >= linked.len() { return None; }
+                let room = vec_try_reserve(&mut sites,1);
+                if !room { return None; }
+                vec_push(&mut sites,linked[k]);
+            }
+        }
+        if at > stop || stop > code.len() { return None; }
+        chunks(&mut source,&code[at..stop],base,&pairs,&sites)?;
+        at = stop;
+    }
+    if at != code.len() { return None; }
+    for i in 0usize..26 { if !matched[i] { return None; } }
+    let text = finish(source)?;
+    let tests = [
+        encode(&text)?, digits(size/4)?,
+        control(&d,&incoming,b"sha2::sha224_known_answer",b"sha2::digest224",8,0x910073e8,0x910067e8,b"overlapping SHA test loans")?,
+        control(&d,&incoming,b"sha512::widths_and_padding",b"sha512::digest",4,0xd2800000,0xd2800080,b"invalid SHA tag")?,
+        control(&d,&incoming,b"sha256::schema_digest_block_boundaries",b"sha256::schema_hash",4,0x910143e0,0x913fffe0,b"stack bounds")?,
+        control(&d,&incoming,b"sha2::digest",b"sha2::finalize",4,0xaa1303e8,0xaa0003e8,b"output overlaps context")?
+    ];
+    render(b"[@0@,@1@,[@2@,@3@,@4@,@5@]]",&tests)
+}

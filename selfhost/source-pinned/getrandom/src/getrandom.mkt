@@ -1,0 +1,118 @@
+pub fn fill(out: &mut [u8]) -> i64 {
+    let n = out.len();
+    if n == 0 {
+        return 0;
+    }
+    let status = os_random(&mut out, n);
+    status
+}
+
+pub fn random_u32() -> Result<u32, i64> {
+    let mut bytes = [0u8; 4];
+    let status = fill(&mut bytes);
+    decode_u32(status, &bytes)
+}
+
+pub fn random_u64() -> Result<u64, i64> {
+    let mut bytes = [0u8; 8];
+    let status = fill(&mut bytes);
+    decode_u64(status, &bytes)
+}
+
+fn decode_u32(status: i64, bytes: &[u8; 4]) -> Result<u32, i64>
+    requires -4095 <= status && status <= 0
+    ensures match result {
+        Ok(word) => status == 0
+            && word == bytes[0] + 256 * bytes[1] + 65536 * bytes[2] + 16777216 * bytes[3],
+        Err(code) => status < 0 && code == status,
+    }
+{
+    if status != 0 {
+        return Err(status);
+    }
+    Ok(
+        (bytes[0] as u32)
+            + 256 * (bytes[1] as u32)
+            + 65536 * (bytes[2] as u32)
+            + 16777216 * (bytes[3] as u32),
+    )
+}
+
+fn decode_u64(status: i64, bytes: &[u8; 8]) -> Result<u64, i64>
+    requires -4095 <= status && status <= 0
+    ensures match result {
+        Ok(word) => status == 0
+            && word
+                == bytes[0]
+                    + 256 * bytes[1]
+                    + 65536 * bytes[2]
+                    + 16777216 * bytes[3]
+                    + 4294967296 * bytes[4]
+                    + 1099511627776 * bytes[5]
+                    + 281474976710656 * bytes[6]
+                    + 72057594037927936 * bytes[7],
+        Err(code) => status < 0 && code == status,
+    }
+{
+    if status != 0 {
+        return Err(status);
+    }
+    Ok(
+        (bytes[0] as u64)
+            + 256 * (bytes[1] as u64)
+            + 65536 * (bytes[2] as u64)
+            + 16777216 * (bytes[3] as u64)
+            + 4294967296 * (bytes[4] as u64)
+            + 1099511627776 * (bytes[5] as u64)
+            + 281474976710656 * (bytes[6] as u64)
+            + 72057594037927936 * (bytes[7] as u64),
+    )
+}
+
+#[test]
+fn words_preserve_high_bits_and_little_endian_order() {
+    let short = [0u8, 0xad, 0xbc, 0x8a];
+    let long = [0xffu8, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0xff];
+    let a = decode_u32(0, &short);
+    let b = decode_u64(0, &long);
+    match a {
+        Ok(word) => {
+            assert word == 0x8abcad00u32;
+        }
+        Err(_) => {
+            assert false;
+        }
+    }
+    match b {
+        Ok(word) => {
+            assert word == 0xff99aabbccddeeffu64;
+        }
+        Err(_) => {
+            assert false;
+        }
+    }
+}
+
+#[test]
+fn words_preserve_failure_codes() {
+    let short = [255u8; 4];
+    let long = [255u8; 8];
+    let a = decode_u32(-4095, &short);
+    let b = decode_u64(-1, &long);
+    match a {
+        Ok(_) => {
+            assert false;
+        }
+        Err(code) => {
+            assert code == -4095;
+        }
+    }
+    match b {
+        Ok(_) => {
+            assert false;
+        }
+        Err(code) => {
+            assert code == -1;
+        }
+    }
+}

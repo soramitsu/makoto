@@ -1,0 +1,951 @@
+// Finite execution of the linked ARM64 store demo. The simulator takes
+// image bytes and a checked disassembly. No instruction is run on the host.
+mod program;
+use program::program;
+use program::Program;
+use program::Block;
+use program::Instruction;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::append;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::argument;
+use std::decimal::canonical_u64;
+use std::file_args::read_argument;
+use std::hex::parse_u64;
+use std::little_endian::load_uint;
+use std::little_endian::store_uint;
+use std::json_text::compact;
+
+const STACK: u64 = 0x700000000;
+const BASE: u64 = 0x6ffffc000;
+const HEAP: u64 = 0x500000000;
+const IMPORTS: u64 = 0x300000000;
+const STDOUT: u64 = 0x300001000;
+const RETURN: u64 = 0x300002000;
+const SP: usize = 31;
+
+struct Frame {
+    target: u64, sp: u64, saved: [u64;11],
+}
+
+struct Allocation {
+    site: u64, size: u64, base: u64, live: bool, data: Vec<u8>,
+}
+
+struct Machine {
+    fail_at: usize, pc: u64, steps: usize, visited: Vec<u8>,
+    regs: [u128;64], known: [bool;64],
+    flags: bool, zero: bool, carry: bool,
+    depth: usize, frames: Vec<Frame>, calls: Vec<Allocation>,
+    stack: Vec<u8>, init: Vec<u8>, output: Vec<u8>, flushes: u64,
+    guards: Vec<u64>, pending: usize, returns: Vec<u64>, branch: u64,
+    had_read: bool, had_drop: bool, reads: Writer, drops: Writer,
+}
+
+fn require(ok: bool, msg: &[u8]) -> Option<()> uses io {
+    if ok { return Some(()); }
+    eprint_bytes(&msg);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn zeros(n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    let chunk = [0u8;256];
+    for i in 0usize..n/256 {
+        let ok = append(&mut data,&chunk);
+        if !ok { return None; }
+    }
+    let ok = append(&mut data,&chunk[0..n%256]);
+    if !ok { return None; }
+    Some(data)
+}
+
+fn narrow(n: u128) -> Option<u64> {
+    if n > 0xffffffffffffffff { return None; }
+    Some(n as u64)
+}
+
+fn get(m: &Machine, i: usize) -> Option<u64> {
+    if i >= 64 || !m.known[i] { return None; }
+    narrow(m.regs[i])
+}
+
+fn frame(m: &Machine, target: u64) -> Option<Frame> {
+    let mut saved = [0u64;11];
+    for i in 0usize..11 {
+        saved[i] = get(&m,i+19)?;
+    }
+    Some(Frame { target: target, sp: get(&m,SP)?, saved: saved })
+}
+
+fn call(m: &mut Machine, target: u64) -> Option<()> uses alloc {
+    let f = frame(&m,target)?;
+    if m.depth >= 20000 { return None; }
+    let slot = m.depth;
+    m.depth += 1;
+    if slot < m.frames.len() { m.frames[slot] = f; return Some(()); }
+    if slot != m.frames.len() { return None; }
+    let room = vec_try_reserve(&mut m.frames,1);
+    if !room { return None; }
+    vec_push(&mut m.frames,f);
+    Some(())
+}
+
+fn returned(m: &mut Machine, target: u64) -> Option<u64> uses alloc,io {
+    let actual = frame(&m,target)?;
+    if m.depth == 0 || m.depth > m.frames.len() { eprint_bytes(b"return or ABI mismatch\n"); return None; }
+    m.depth -= 1;
+    if m.depth >= m.frames.len() { return None; }
+    require(m.frames[m.depth].target == target && m.frames[m.depth].sp == actual.sp,b"return or ABI mismatch")?;
+    for i in 0usize..11 {
+        require(m.frames[m.depth].saved[i] == actual.saved[i],b"return or ABI mismatch")?;
+    }
+    Some(target)
+}
+
+fn machine(p: &Program, failure: usize) -> Option<Machine> uses alloc {
+    let mut regs = [0u128;64];
+    let mut known = [false;64];
+    for i in 19usize..30 {
+        regs[i] = 0x12340000 + (i as u128);
+        known[i] = true;
+    }
+    regs[SP] = STACK as u128;
+    known[SP] = true;
+    regs[30] = RETURN as u128;
+    known[30] = true;
+    let mut m = Machine {
+        fail_at: failure, pc: p.entry, steps: 0, visited: zeros(p.code.len())?,
+        regs: regs, known: known, flags: false, zero: false, carry: false,
+        depth: 0, frames: vec_new(), calls: vec_new(),
+        stack: zeros(16384)?, init: zeros(16384)?, output: vec_new(), flushes: 0,
+        guards: vec_new(), pending: 0, returns: vec_new(), branch: 0,
+        had_read: false, had_drop: false, reads: writer(), drops: writer(),
+    };
+    call(&mut m,RETURN)?;
+    Some(m)
+}
+
+// X and W share a cell, as do Q, V and D. X18 is reserved on Darwin.
+// This image uses no callee-saved SIMD registers.
+struct Reg { slot: usize, size: usize }
+
+fn register(s: &[u8]) -> Option<Reg> uses io {
+    if equal(&s,b"sp") { return Some(Reg { slot: SP, size: 8 }); }
+    if s.len() < 2 { return None; }
+    let b = s[0];
+    let id = canonical_u64(&s[1..s.len()])? as usize;
+    if b == 120 || b == 119 {
+        require(id < 31 && id != 18,b"unmodeled ABI register")?;
+        let size = if b == 120 { 8usize } else { 4usize };
+        return Some(Reg { slot: id, size: size });
+    }
+    require(b == 100 || b == 113 || b == 118,b"unsupported register")?;
+    if id >= 32 || (id >= 8 && id < 16) {
+        eprint_bytes(b"unmodeled ABI register\n");
+        return None;
+    }
+    let size = if b == 100 { 8usize } else { 16usize };
+    Some(Reg { slot: 32+id, size: size })
+}
+
+fn width(s: &[u8]) -> Option<usize> uses io {
+    if equal(&s,b"wzr") { return Some(4); }
+    if equal(&s,b"xzr") { return Some(8); }
+    let r = register(&s)?;
+    Some(r.size)
+}
+
+fn masked(n: u128, size: usize) -> u128 {
+    if size == 4 { return n & 0xffffffff; }
+    if size == 8 { return n & 0xffffffffffffffff; }
+    n
+}
+
+fn magnitude(s: &[u8]) -> Option<u64> {
+    if s.len() >= 2 && starts_with(&s,b"0x") { return parse_u64(&s[2..s.len()]); }
+    if equal(&s,b"0000000000000000") { return Some(0); }
+    canonical_u64(&s)
+}
+
+fn read(m: &Machine, s: &[u8]) -> Option<u128> uses io {
+    if s.len() == 0 { return None; }
+    if s[0] == 35 {
+        if s.len() >= 2 && s[1] == 45 {
+            return Some(0u128 -% (magnitude(&s[2..s.len()])? as u128));
+        }
+        return Some(magnitude(&s[1..s.len()])? as u128);
+    }
+    if starts_with(&s,b"0x") { return Some(magnitude(&s)? as u128); }
+    if equal(&s,b"xzr") || equal(&s,b"wzr") { return Some(0); }
+    let r = register(&s)?;
+    if r.slot >= 64 || !m.known[r.slot] {
+        eprint_bytes(b"undefined register ");
+        eprint_bytes(&s);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    Some(masked(m.regs[r.slot],r.size))
+}
+
+fn address(m: &Machine, s: &[u8]) -> Option<u64> uses io {
+    narrow(read(&m,&s)?)
+}
+
+fn comma(out: &mut Writer, needed: bool) uses alloc {
+    if needed { put(&mut out,b","); }
+}
+
+fn hex(out: &mut Writer, data: &[u8]) uses alloc {
+    put(&mut out,b"\"");
+    hex_bytes(&mut out,&data,false);
+    put(&mut out,b"\"");
+}
+
+fn boolean(out: &mut Writer, flag: bool) uses alloc {
+    if flag { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+fn maybe_register(out: &mut Writer, m: &Machine, id: usize) uses alloc {
+    if id < m.known.len() && id < m.regs.len() && m.known[id] { number128(&mut out,m.regs[id]); }
+    else { put(&mut out,b"null"); }
+}
+
+fn registers(out: &mut Writer, m: &Machine) uses alloc {
+    put(&mut out,b"{");
+    let mut prior = false;
+    for i in 0usize..64 {
+        if m.known[i] {
+            comma(&mut out,prior);
+            prior = true;
+            if i == SP { put(&mut out,b"\"sp"); }
+            else if i < 32 {
+                put(&mut out,b"\"x");
+                number(&mut out,i as u64);
+            } else {
+                put(&mut out,b"\"v");
+                number(&mut out,(i-32) as u64);
+            }
+            put(&mut out,b"\":");
+            number128(&mut out,m.regs[i]);
+        }
+    }
+    put(&mut out,b"}");
+}
+
+fn point(m: &mut Machine, event: &[u8], pc: u64, target: u64) -> Option<()> uses alloc {
+    let f = frame(&m,get(&m,30)?)?;
+    if f.sp < BASE || f.sp > STACK { return None; }
+    let start = (f.sp-BASE) as usize;
+    if start > m.stack.len() || start > m.init.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"event\":\"");
+    put(&mut out,&event);
+    put(&mut out,b"\",\"pc\":");
+    number(&mut out,pc);
+    put(&mut out,b",\"target\":");
+    number(&mut out,target);
+    put(&mut out,b",\"pointer\":");
+    maybe_register(&mut out,&m,0);
+    put(&mut out,b",\"sp\":");
+    number(&mut out,f.sp);
+    put(&mut out,b",\"link\":");
+    number(&mut out,f.target);
+    put(&mut out,b",\"depth\":");
+    number(&mut out,m.depth as u64);
+    put(&mut out,b",\"saved\":[");
+    for i in 0usize..11 {
+        comma(&mut out,i != 0);
+        number(&mut out,f.saved[i]);
+    }
+    put(&mut out,b"],\"stack\":");
+    hex(&mut out,&m.stack[start..m.stack.len()]);
+    put(&mut out,b",\"initialized\":");
+    hex(&mut out,&m.init[start..m.init.len()]);
+    put(&mut out,b",\"heap\":{");
+    let mut prior = false;
+    for i in 0usize..m.calls.len() {
+        if i >= m.calls.len() { return None; }
+        if m.calls[i].live {
+            comma(&mut out,prior);
+            prior = true;
+            put(&mut out,b"\"");
+            number(&mut out,m.calls[i].base);
+            put(&mut out,b"\":");
+            hex(&mut out,&m.calls[i].data);
+        }
+    }
+    put(&mut out,b"},\"allocations\":");
+    number(&mut out,m.calls.len() as u64);
+    put(&mut out,b",\"output\":");
+    hex(&mut out,&m.output);
+    put(&mut out,b",\"flushes\":");
+    number(&mut out,m.flushes);
+    put(&mut out,b",\"registers\":");
+    registers(&mut out,&m);
+    put(&mut out,b",\"flags\":");
+    if m.flags {
+        put(&mut out,b"[");
+        boolean(&mut out,m.zero);
+        put(&mut out,b",");
+        boolean(&mut out,m.carry);
+        put(&mut out,b"]");
+    } else { put(&mut out,b"null"); }
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    comma(&mut m.drops,m.had_drop);
+    m.had_drop = true;
+    put(&mut m.drops,&data);
+    Some(())
+}
+
+fn effect(m: &mut Machine, addr: u64, data: &[u8]) uses alloc {
+    comma(&mut m.drops,m.had_drop);
+    m.had_drop = true;
+    if data.len() == 0 { put(&mut m.drops,b"[\"sp\","); }
+    else { put(&mut m.drops,b"[\"store\","); }
+    number(&mut m.drops,m.pc);
+    put(&mut m.drops,b",");
+    number(&mut m.drops,addr);
+    if data.len() > 0 {
+        put(&mut m.drops,b",");
+        hex(&mut m.drops,&data);
+    }
+    put(&mut m.drops,b"]");
+}
+
+fn guard(m: &Machine, target: u64) -> bool {
+    for i in 0usize..m.guards.len() {
+        if m.guards[i] == target { return true; }
+    }
+    false
+}
+
+fn observed(m: &mut Machine, event: &[u8], target: u64, id: usize) uses alloc {
+    comma(&mut m.reads,m.had_read);
+    m.had_read = true;
+    put(&mut m.reads,b"[\"");
+    put(&mut m.reads,&event);
+    put(&mut m.reads,b"\",");
+    number(&mut m.reads,m.pc);
+    put(&mut m.reads,b",");
+    number(&mut m.reads,target);
+    put(&mut m.reads,b",");
+    number(&mut m.reads,m.depth as u64);
+    put(&mut m.reads,b",");
+    if id < m.known.len() && id < m.regs.len() && m.known[id] { number128(&mut m.reads,m.regs[id]); }
+    else { put(&mut m.reads,b"null"); }
+    put(&mut m.reads,b",");
+    number(&mut m.reads,m.calls.len() as u64);
+    put(&mut m.reads,b",");
+    hex(&mut m.reads,&m.output);
+    put(&mut m.reads,b",");
+    number(&mut m.reads,m.flushes);
+    put(&mut m.reads,b"]");
+}
+
+// Capture the executed edges, including the outcomes of edited images.
+// The separate readers decide whether those observations are acceptable.
+fn observe(m: &mut Machine, p: &Program, op: &[u8], target: u64) -> Option<()> uses alloc {
+    let pc = m.pc;
+    if pc > u64::MAX-4 || p.entry > u64::MAX-0x41c { return None; }
+    if target == p.show {
+        let room = vec_try_reserve(&mut m.guards,1);
+        if !room { return None; }
+        vec_push(&mut m.guards,pc+4);
+        observed(&mut m,b"call",target,2);
+    } else if guard(&m,target) {
+        observed(&mut m,b"return",target,0);
+    } else if guard(&m,pc) {
+        let reg = if equal(&op,b"eor") { 19usize } else { 0usize };
+        observed(&mut m,b"guard",target,reg);
+    }
+    if equal(&op,b"b") || equal(&op,b"bl") { m.branch = pc; }
+    if target == p.entry+0x41c { point(&mut m,b"detach",pc,target)?; }
+    if target == p.node || target == p.boxed {
+        let link = get(&m,30)?;
+        let slot = m.pending;
+        if slot >= 20000 || slot > m.returns.len() { return None; }
+        if slot < m.returns.len() { m.returns[slot] = link; }
+        else {
+            let room = vec_try_reserve(&mut m.returns,1);
+            if !room { return None; }
+            vec_push(&mut m.returns,link);
+        }
+        m.pending = slot+1;
+        point(&mut m,b"call",pc,target)?;
+    } else if m.pending != 0 && m.pending <= m.returns.len() && m.returns[m.pending-1] == target {
+        m.pending -= 1;
+        point(&mut m,b"return",pc,target)?;
+    }
+    Some(())
+}
+
+fn write(m: &mut Machine, reg: &[u8], n: u128) -> Option<()> uses io,alloc {
+    let r = register(&reg)?;
+    if r.slot == SP {
+        let sp = narrow(n)?;
+        if m.pending != 0 { effect(&mut m,sp,b""); }
+        require(sp >= BASE && sp <= STACK && sp % 16 == 0,b"invalid SP")?;
+        let prior = get(&m,SP)?;
+        if prior < BASE || sp < BASE { return None; }
+        // Mark popped stack bytes unreadable. Reusing that address later
+        // cannot resurrect the initialization from an earlier frame.
+        if prior < sp {
+            let first = (prior-BASE) as usize;
+            let last = (sp-BASE) as usize;
+            for i in first..last {
+                if i >= m.init.len() { return None; }
+                m.init[i] = 0;
+            }
+        }
+    }
+    if r.slot >= m.regs.len() || r.slot >= m.known.len() { return None; }
+    m.regs[r.slot] = masked(n,r.size);
+    m.known[r.slot] = true;
+    Some(())
+}
+
+fn offset(base: u64, length: usize, addr: u64, n: usize) -> Option<usize> {
+    if base > addr { return None; }
+    let pos = (addr-base) as usize;
+    if pos > length || n > length-pos { return None; }
+    Some(pos)
+}
+
+fn fetch(data: &[u8], pos: usize, n: usize) -> Option<Vec<u8>> uses alloc {
+    if pos > data.len() || n > data.len()-pos { return None; }
+    copy(&data[pos..pos+n])
+}
+
+fn unmapped(kind: &[u8], addr: u64, n: usize) -> Option<()> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"unmapped ");
+    put(&mut out,&kind);
+    put(&mut out,b" at 0x");
+    hexadecimal(&mut out,addr,1);
+    put(&mut out,b" of ");
+    number(&mut out,n as u64);
+    put(&mut out,b" bytes");
+    let text = finish(out)?;
+    require(false,&text)
+}
+
+fn load(m: &Machine, p: &Program, addr: u64, n: usize) -> Option<Vec<u8>> uses alloc,io {
+    if get(&m,SP)? <= addr && addr <= STACK && n as u64 <= STACK-addr {
+        let pos = offset(BASE,m.stack.len(),addr,n)?;
+        if pos > m.init.len() || n > m.init.len()-pos { return None; }
+        for i in pos..pos+n {
+            if i >= m.init.len() { return None; }
+            require(m.init[i] != 0,b"uninitialized stack read")?;
+        }
+        return fetch(&m.stack,pos,n);
+    }
+    for i in 0usize..m.calls.len() {
+        if i >= m.calls.len() { return None; }
+        if m.calls[i].live {
+            match offset(m.calls[i].base,m.calls[i].data.len(),addr,n) {
+                Some(pos) => { return fetch(&m.calls[i].data,pos,n); },
+                None => {},
+            }
+        }
+    }
+    for i in 0usize..p.readonly.len() {
+        if i >= p.readonly.len() { return None; }
+        match offset(p.readonly[i].base,p.readonly[i].data.len(),addr,n) {
+            Some(pos) => { return fetch(&p.readonly[i].data,pos,n); },
+            None => {},
+        }
+    }
+    unmapped(b"read",addr,n)?;
+    None
+}
+
+fn update(dest: &mut [u8], pos: usize, src: &[u8]) -> Option<()> {
+    if pos > dest.len() || src.len() > dest.len()-pos { return None; }
+    for i in 0usize..src.len() {
+        if i >= src.len() || pos+i >= dest.len() { return None; }
+        dest[pos+i] = src[i];
+    }
+    Some(())
+}
+
+fn store(m: &mut Machine, addr: u64, data: &[u8]) -> Option<()> uses alloc,io {
+    let n = data.len();
+    if get(&m,SP)? <= addr && addr <= STACK && n as u64 <= STACK-addr {
+        let pos = offset(BASE,m.stack.len(),addr,n)?;
+        if pos > m.init.len() || n > m.init.len()-pos { return None; }
+        for i in pos..pos+n {
+            if i >= m.init.len() { return None; }
+            m.init[i] = 1;
+        }
+        update(&mut m.stack,pos,&data)?;
+        return Some(());
+    }
+    for i in 0usize..m.calls.len() {
+        if i >= m.calls.len() { return None; }
+        if m.calls[i].live {
+            match offset(m.calls[i].base,m.calls[i].data.len(),addr,n) {
+                Some(pos) => {
+                    update(&mut m.calls[i].data,pos,&data)?;
+                    return Some(());
+                },
+                None => {},
+            }
+        }
+    }
+    unmapped(b"write",addr,n)?;
+    None
+}
+
+// Parse the bracketed operand and distinguish pre-index from post-index
+// writeback. Pair operations validate the entire range before any transfer.
+fn memory(m: &mut Machine, p: &Program, op: &[u8], args: &[Vec<u8>]) -> Option<()> uses alloc,io {
+    let pair = equal(&op,b"ldp") || equal(&op,b"stp");
+    let n = if pair { 2usize } else { 1usize };
+    if args.len() <= n || args.len() > n+2 || args.len() == 0 { return None; }
+    let post = args.len() > n+1;
+    let operand = copy(&args[n])?;
+    let len = operand.len();
+    if len < 3 || operand[0] != 91 { return None; }
+    let pre = operand[len-1] == 33;
+    let close = if pre { len-2 } else { len-1 };
+    if close <= 1 || close >= len || operand[close] != 93 { return None; }
+    let split = find(&operand,b", ",1);
+    let limit = if split < close { split } else { close };
+    if limit < 1 || limit >= operand.len() { return None; }
+    let base = copy(&operand[1..limit])?;
+    let initial = address(&m,&base)?;
+    let mut addr = initial;
+    if split < close {
+        if post || close-split <= 2 || close > operand.len() { return None; }
+        let delta = read(&m,&operand[split+2..close])?;
+        addr = narrow((initial as u128) +% delta)?;
+    }
+    if pre { write(&mut m,&base,addr as u128)?; }
+    let size = if equal(&op,b"ldrb") || equal(&op,b"strb") || equal(&op,b"sturb") { 1usize }
+               else if equal(&op,b"sturh") { 2usize } else { width(&args[0])? };
+    if size == 0 || size > 16 || n > 2 { return None; }
+    let length = size*n;
+    if starts_with(&op,b"ld") {
+        let data = load(&m,&p,addr,length)?;
+        for i in 0usize..n {
+            if i >= args.len() || i >= 2 { return None; }
+            let val = load_uint(&data,i*size,size)?;
+            write(&mut m,&args[i],val)?;
+        }
+    } else {
+        let mut data = zeros(length)?;
+        for i in 0usize..n {
+            if i >= args.len() || i >= 2 { return None; }
+            let val = read(&m,&args[i])?;
+            let ok = store_uint(&mut data,i*size,size,val);
+            if !ok { return None; }
+        }
+        store(&mut m,addr,&data)?;
+        if m.pending != 0 { effect(&mut m,addr,&data); }
+    }
+    if post {
+        if n+1 >= args.len() { return None; }
+        let delta = read(&m,&args[n+1])?;
+        write(&mut m,&base,(addr as u128) +% delta)?;
+    }
+    Some(())
+}
+
+fn allocate(m: &mut Machine) -> Option<u64> uses alloc,io {
+    let total = (get(&m,0)? as u128) *% (get(&m,1)? as u128);
+    let link = get(&m,30)?;
+    if total == 0 || total > 4096 || m.calls.len() >= 64 || link < 4 {
+        eprint_bytes(b"allocation bound\n");
+        return None;
+    }
+    let id = m.calls.len()+1;
+    let live = id != m.fail_at;
+    let base = if live { HEAP+8192*(id as u64) } else { 0u64 };
+    let size = total as u64;
+    let data = if live { zeros(size as usize)? } else { vec_new() };
+    let room = vec_try_reserve(&mut m.calls,1);
+    if !room { return None; }
+    vec_push(&mut m.calls,Allocation { site: link-4, size: size, base: base, live: live, data: data });
+    Some(base)
+}
+
+fn release(m: &mut Machine) -> Option<()> uses alloc,io {
+    let addr = get(&m,0)?;
+    let mut found = addr == 0;
+    let mut record = m.pending != 0;
+    if addr != 0 {
+        for i in 0usize..m.calls.len() {
+            if i >= m.calls.len() { return None; }
+            if m.calls[i].base == addr && m.calls[i].live {
+                record = record || m.calls[i].size == 72;
+                m.calls[i].live = false;
+                found = true;
+            }
+        }
+    }
+    require(found,b"invalid free")?;
+    if record {
+        let pc = m.branch;
+        let link = get(&m,30)?;
+        point(&mut m,b"free",pc,link)?;
+    }
+    Some(())
+}
+
+// The import summaries leave callee-saved registers and SP in place.
+// All volatile registers and flags become undefined, except a real result.
+fn host(m: &mut Machine, p: &Program, name: &[u8]) -> Option<u64> uses io,alloc {
+    let mut actual = 0u64;
+    let mut has_value = true;
+    if equal(&name,b"_calloc") {
+        actual = allocate(&mut m)?;
+    } else if equal(&name,b"_free") {
+        release(&mut m)?;
+        has_value = false;
+    } else if equal(&name,b"_memmove") || equal(&name,b"_memcpy") {
+        actual = get(&m,0)?;
+        let src = get(&m,1)?;
+        let n = get(&m,2)?;
+        let gap = if src > actual { src-actual } else { actual-src };
+        require(equal(&name,b"_memmove") || gap >= n,b"overlapping memcpy")?;
+        if n > 0 {
+            let data = load(&m,&p,src,n as usize)?;
+            store(&mut m,actual,&data)?;
+        }
+    } else if equal(&name,b"_fwrite") {
+        require(get(&m,3)? == STDOUT && get(&m,1)? == 1,b"unexpected output stream or unit")?;
+        actual = get(&m,2)?;
+        let data = load(&m,&p,get(&m,0)?,actual as usize)?;
+        let ok = append(&mut m.output,&data);
+        if !ok { return None; }
+    } else if equal(&name,b"_fflush") {
+        require(get(&m,0)? == STDOUT,b"unexpected flush")?;
+        if m.flushes == u64::MAX { return None; }
+        m.flushes += 1;
+    } else {
+        eprint_bytes(b"unexpected host operation ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    m.flags = false;
+    for i in 0usize..64 {
+        if i < 19 || i >= 32 {
+            if i >= m.known.len() { return None; }
+            m.known[i] = false;
+        }
+    }
+    if has_value { write(&mut m,b"x0",actual as u128)?; }
+    get(&m,30)
+}
+
+fn cond(m: &Machine, name: &[u8]) -> Option<bool> uses io {
+    require(m.flags,b"undefined flags")?;
+    if equal(&name,b"eq") { return Some(m.zero); }
+    if equal(&name,b"ne") { return Some(!m.zero); }
+    if equal(&name,b"lo") { return Some(!m.carry); }
+    if equal(&name,b"hs") { return Some(m.carry); }
+    if equal(&name,b"hi") { return Some(m.carry && !m.zero); }
+    if equal(&name,b"ls") { return Some(!m.carry || m.zero); }
+    None
+}
+
+fn shift(s: &[u8]) -> Option<u32> uses io
+    ensures match result { Some(n) => n < 64, None => true, }
+{
+    require(starts_with(&s,b"lsl #"),b"unsupported shift")?;
+    if s.len() <= 5 { return None; }
+    let n = magnitude(&s[5..s.len()])?;
+    if n > 63 { return None; }
+    Some(n as u32)
+}
+
+fn binary(m: &mut Machine, op: &[u8], a: &[Vec<u8>]) -> Option<()> uses io,alloc {
+    if a.len() != 3 && a.len() != 4 {
+        eprint_bytes(b"unsupported arithmetic operands\n");
+        return None;
+    }
+    let amount = if a.len() == 4 { shift(&a[3])? } else { 0u32 };
+    if a.len() < 3 { return None; }
+    let x = read(&m,&a[1])?;
+    let y = read(&m,&a[2])? <<% amount;
+    let plus = equal(&op,b"add") || equal(&op,b"adds");
+    let minus = equal(&op,b"sub") || equal(&op,b"subs");
+    let v = if plus { x +% y } else if minus { x -% y }
+            else if equal(&op,b"and") { x & y } else if equal(&op,b"eor") { x ^ y } else { x | y };
+    write(&mut m,&a[0],v)?;
+    if equal(&op,b"adds") || equal(&op,b"subs") {
+        let size = width(&a[0])?;
+        let zero = read(&m,&a[0])? == 0;
+        m.flags = true;
+        m.zero = zero;
+        m.carry = if minus { x >= y } else { masked(v,size) != v };
+    }
+    Some(())
+}
+
+fn arithmetic(m: &mut Machine, op: &[u8], a: &[Vec<u8>]) -> Option<()> uses io,alloc {
+    if equal(&op,b"add") || equal(&op,b"adds") || equal(&op,b"sub") || equal(&op,b"subs") ||
+       equal(&op,b"and") || equal(&op,b"eor") || equal(&op,b"orr") {
+        binary(&mut m,&op,&a)?;
+        return Some(());
+    }
+    if a.len() < 2 { return None; }
+    if equal(&op,b"cmp") || equal(&op,b"ccmp") {
+        let conditional = equal(&op,b"ccmp");
+        if (conditional && a.len() != 4) || (!conditional && a.len() != 2) { return None; }
+        if conditional && a.len() == 4 && !cond(&m,&a[3])? {
+            let flags = read(&m,&a[2])?;
+            m.zero = flags & 4 != 0;
+            m.carry = flags & 2 != 0;
+        } else {
+            let x = read(&m,&a[0])?;
+            let y = read(&m,&a[1])?;
+            m.zero = x == y;
+            m.carry = x >= y;
+        }
+        m.flags = true;
+        return Some(());
+    }
+    let mut val = 0u128;
+    if equal(&op,b"cset") && a.len() == 2 {
+        if cond(&m,&a[1])? { val = 1; }
+    } else if (equal(&op,b"csel") || equal(&op,b"csinc")) && a.len() == 4 {
+        if cond(&m,&a[3])? { val = read(&m,&a[1])?; }
+        else {
+            val = read(&m,&a[2])?;
+            if equal(&op,b"csinc") { val = val +% 1; }
+        }
+    } else if a.len() == 2 {
+        let x = read(&m,&a[1])?;
+        if equal(&op,b"mov") || equal(&op,b"adrp") { val = x; }
+        else if equal(&op,b"movi.2d") || equal(&op,b"dup.2d") { val = x *% 0x10000000000000001; }
+        else if equal(&op,b"mvn") { val = u128::MAX ^ x; }
+        else { return None; }
+    } else if a.len() == 3 && equal(&op,b"movk") {
+        let amount = shift(&a[2])?;
+        let mask = 0xffffu128 <<% amount;
+        val = (read(&m,&a[0])? & (u128::MAX ^ mask)) | (read(&m,&a[1])? <<% amount);
+    } else if a.len() >= 3 {
+        let x = read(&m,&a[1])?;
+        let y = read(&m,&a[2])?;
+        if a.len() == 3 && (equal(&op,b"lsl") || equal(&op,b"lsr")) {
+            if y >= 128 { return None; }
+            val = if equal(&op,b"lsl") { x <<% (y as u32) } else { x >> (y as u32) };
+        } else if a.len() == 3 && equal(&op,b"mul") { val = x *% y; }
+        else if a.len() == 3 && equal(&op,b"udiv") {
+            if y != 0 { val = x/y; }
+        } else if a.len() == 4 && (equal(&op,b"madd") || equal(&op,b"msub") || equal(&op,b"umaddl")) {
+            let z = read(&m,&a[3])?;
+            val = if equal(&op,b"msub") { z -% (x *% y) } else { z +% (x *% y) };
+        } else { return None; }
+    } else { return None; }
+    write(&mut m,&a[0],val)?;
+    Some(())
+}
+
+fn memory_op(op: &[u8]) -> bool {
+    equal(&op,b"ldr") || equal(&op,b"ldrb") || equal(&op,b"ldur") || equal(&op,b"ldp") ||
+    equal(&op,b"str") || equal(&op,b"strb") || equal(&op,b"stp") || equal(&op,b"stur") ||
+    equal(&op,b"sturb") || equal(&op,b"sturh")
+}
+
+fn step(m: &mut Machine, p: &Program, op: &[u8], a: &[Vec<u8>]) -> Option<u64> uses alloc,io {
+    if m.pc > u64::MAX-4 { return None; }
+    let next = m.pc+4;
+    if equal(&op,b"ret") && a.len() == 0 {
+        let link = get(&m,30)?;
+        let pc = returned(&mut m,link)?;
+        return Some(pc);
+    }
+    if a.len() == 0 { return None; }
+    if (equal(&op,b"b") || equal(&op,b"bl")) && a.len() == 1 {
+        if equal(&op,b"bl") {
+            call(&mut m,next)?;
+            write(&mut m,b"x30",next as u128)?;
+        }
+        return address(&m,&a[0]);
+    }
+    if equal(&op,b"br") && a.len() == 1 {
+        let target = address(&m,&a[0])?;
+        if target < IMPORTS || (target-IMPORTS)%16 != 0 {
+            eprint_bytes(b"unknown indirect branch\n");
+            return None;
+        }
+        let i = ((target-IMPORTS)/16) as usize;
+        if i >= p.hosts.len() || equal(&p.hosts[i],b"___stdoutp") {
+            eprint_bytes(b"unknown indirect branch\n");
+            return None;
+        }
+        let link = host(&mut m,&p,&p.hosts[i])?;
+        let pc = returned(&mut m,link)?;
+        return Some(pc);
+    }
+    if starts_with(&op,b"b.") && op.len() == 4 && a.len() == 1 {
+        if cond(&m,&op[2..4])? { return address(&m,&a[0]); }
+        return Some(next);
+    }
+    if (equal(&op,b"cbz") || equal(&op,b"cbnz")) && a.len() == 2 {
+        let nonzero = read(&m,&a[0])? != 0;
+        if nonzero == equal(&op,b"cbnz") { return address(&m,&a[1]); }
+        return Some(next);
+    }
+    if (equal(&op,b"tbz") || equal(&op,b"tbnz")) && a.len() == 3 {
+        let bit = read(&m,&a[1])?;
+        if bit >= 128 { return None; }
+        let set = (read(&m,&a[0])? & (1u128 <<% (bit as u32))) != 0;
+        if set == equal(&op,b"tbnz") { return address(&m,&a[2]); }
+        return Some(next);
+    }
+    if memory_op(&op) { memory(&mut m,&p,&op,&a)?; }
+    else { arithmetic(&mut m,&op,&a)?; }
+    Some(next)
+}
+
+fn lookup(code: &[Instruction], pc: u64) -> Option<usize> {
+    let mut lo = 0usize;
+    let mut hi = code.len();
+    while lo < hi
+        invariant lo <= hi && hi <= code.len()
+        decreases hi-lo
+    {
+        let mid = lo+(hi-lo)/2;
+        if mid >= code.len() { return None; }
+        if code[mid].pc == pc { return Some(mid); }
+        if code[mid].pc < pc { lo = mid+1; } else { hi = mid; }
+    }
+    None
+}
+
+fn execute(m: &mut Machine, p: &Program) -> Option<()> uses alloc,io {
+    for cycle in 0usize..20000 {
+        if m.pc == RETURN { break; }
+        let i = match lookup(&p.code,m.pc) {
+            Some(index) => index,
+            None => { eprint_bytes(b"execution outside bound\n"); return None; },
+        };
+        if i >= p.code.len() || i >= m.visited.len() || cycle >= 20000 { return None; }
+        m.visited[i] = 1;
+        m.steps = cycle+1;
+        let result_pc = step(&mut m,&p,&p.code[i].op,&p.code[i].args);
+        let target = match result_pc {
+            Some(dest) => dest,
+            None => {
+                let mut out = writer();
+                put(&mut out,b"at 0x");
+                hexadecimal(&mut out,m.pc,1);
+                put(&mut out,b" ");
+                put(&mut out,&p.code[i].op);
+                put(&mut out,b"\n");
+                let diagnostic = finish(out)?;
+                eprint_bytes(&diagnostic);
+                return None;
+            },
+        };
+        observe(&mut m,&p,&p.code[i].op,target)?;
+        m.pc = target;
+    }
+    require(m.pc == RETURN,b"execution outside bound")?;
+    for i in 0usize..m.calls.len() {
+        if i >= m.calls.len() { return None; }
+        require(!m.calls[i].live,b"allocated blocks remain at exit")?;
+    }
+    require(m.depth == 0,b"missing return")?;
+    Some(())
+}
+
+fn report(m: &mut Machine, p: &Program) -> Option<Vec<u8>> uses alloc,io {
+    let status = read(&m,b"w0")?;
+    let reads = take(&mut m.reads)?;
+    let drops = take(&mut m.drops)?;
+    let mut out = writer();
+    put(&mut out,b"{\"observed\":");
+    if m.fail_at == 0 { put(&mut out,b"null"); } else { number(&mut out,m.fail_at as u64); }
+    put(&mut out,b",\"steps\":");
+    number(&mut out,m.steps as u64);
+    put(&mut out,b",\"visited\":[");
+    let mut more = false;
+    for i in 0usize..m.visited.len() {
+        if i >= p.code.len() || i >= m.visited.len() { return None; }
+        if m.visited[i] != 0 {
+            comma(&mut out,more);
+            more = true;
+            number(&mut out,p.code[i].pc);
+        }
+    }
+    put(&mut out,b"],\"calls\":[");
+    for i in 0usize..m.calls.len() {
+        if i >= m.calls.len() { return None; }
+        comma(&mut out,i != 0);
+        put(&mut out,b"[");
+        number(&mut out,m.calls[i].site);
+        put(&mut out,b",");
+        number(&mut out,m.calls[i].size);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"output\":");
+    hex(&mut out,&m.output);
+    put(&mut out,b",\"flushes\":");
+    number(&mut out,m.flushes);
+    put(&mut out,b",\"status\":");
+    number128(&mut out,status);
+    put(&mut out,b",\"events\":[");
+    put(&mut out,&drops);
+    put(&mut out,b"],\"pending\":[");
+    for i in 0usize..m.pending {
+        if i >= m.returns.len() { return None; }
+        comma(&mut out,i != 0);
+        number(&mut out,m.returns[i]);
+    }
+    put(&mut out,b"],\"granted\":[");
+    more = false;
+    for i in 0usize..m.calls.len() {
+        if i >= m.calls.len() || i >= 64 { return None; }
+        if m.calls[i].base != 0 {
+            comma(&mut out,more);
+            more = true;
+            put(&mut out,b"[");
+            number(&mut out,(i+1) as u64);
+            put(&mut out,b",");
+            number(&mut out,m.calls[i].base);
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b"],\"read_events\":[");
+    put(&mut out,&reads);
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,io,alloc {
+    let image = read_argument(1,16*1024*1024)?;
+    let listing = read_argument(2,8*1024*1024)?;
+    let failure = argument(3,28)?;
+    let data = compact(&listing)?;
+    let p = program(&data,&image)?;
+    let mut m = machine(&p,failure as usize)?;
+    execute(&mut m,&p)?;
+    let out = report(&mut m,&p)?;
+    Some(out)
+}
+
+fn main() -> u8 uses fs,env,io,alloc {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid linked store execution\n"); 1 },
+    }
+}

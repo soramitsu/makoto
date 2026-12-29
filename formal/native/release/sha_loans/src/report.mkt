@@ -1,0 +1,76 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use std::template::render;
+
+pub fn report(d: &[u8], claims: &[u8], edges: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if claims.len() == 0 || edges.len() == 0 { return None; }
+    let image = string(&d,field(&d,0,b"image_sha256"))?;
+    let words = unsigned(&d,field(&d,0,b"count"))?;
+    let incoming = array_offsets(&d,field(&d,0,b"incoming"))?;
+    let records = array_offsets(&d,field(&d,0,b"records"))?;
+    let changes = field(&d,0,b"controls");
+    let controls = array_offsets(&d,changes)?;
+    if incoming.len() != 26 || words == 0 || controls.len() != 4 || image.len() != 64 { return None; }
+    let mut sites = writer();
+    let mut seen = 0usize;
+    let mut previous = 0u64;
+    for i in 0usize..incoming.len() {
+        if i >= incoming.len() { return None; }
+        let row = incoming[i];
+        let pc = unsigned(&d,item(&d,row,0))?;
+        if pc <= previous || pc%4 != 0 { return None; }
+        previous = pc;
+        if i > 0 { put(&mut sites,b","); }
+        put(&mut sites,b"{\"pc\":");
+        number(&mut sites,pc);
+        put(&mut sites,b",\"caller\":");
+        put_json(&mut sites,&d,item(&d,row,2))?;
+        put(&mut sites,b",\"target\":");
+        put_json(&mut sites,&d,item(&d,row,1))?;
+        let callee = item(&d,row,3);
+        put(&mut sites,b",\"callee\":");
+        put_json(&mut sites,&d,callee)?;
+        put(&mut sites,b",\"domains\":[");
+        let mut found = false;
+        for j in 0usize..records.len() {
+            if j >= records.len() { return None; }
+            let case = records[j];
+            if unsigned(&d,item(&d,case,0))? != pc { continue; }
+            if seen >= records.len() || !same_encoded(&d,callee,&d,item(&d,case,2)) { return None; }
+            seen = seen+1;
+            if found { put(&mut sites,b","); }
+            found = true;
+            put(&mut sites,b"{\"tag\":");
+            put_json(&mut sites,&d,item(&d,case,3))?;
+            put(&mut sites,b",\"output_capacity\":");
+            put_json(&mut sites,&d,item(&d,case,4))?;
+            put(&mut sites,b",\"stack_lower_offset\":");
+            put_json(&mut sites,&d,item(&d,case,1))?;
+            put(&mut sites,b",\"loans\":");
+            put_json(&mut sites,&d,item(&d,case,5))?;
+            put(&mut sites,b"}");
+        }
+        if !found { return None; }
+        put(&mut sites,b"]}");
+    }
+    if seen != records.len() { return None; }
+    let mut tests = writer();
+    put_json(&mut tests,&d,changes)?;
+    let a = hex(&claims);
+    let b = hex(&edges);
+    let args = [encode(&image)?,finish(sites)?,digits(seen as u64)?,digits(words)?,finish(tests)?,copy(&a)?,copy(&b)?];
+    render(&template,&args)
+}

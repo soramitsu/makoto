@@ -1,0 +1,116 @@
+use patterns::Decision;
+use patterns::compact;
+use patterns::lift;
+use patterns::selected;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::template::render;
+use std::template::render_one;
+
+pub fn method(source: &[u8], name: &[u8], following: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    let header = render_one(b"fn @0@(",&name)?;
+    let p = find(&source,&header,0);
+    if p >= source.len() || header.len() > source.len()-p { return None; }
+    let start = p+header.len();
+    let stop = if following.len() == 0 { source.len() } else {
+        let next = render_one(b"fn @0@(",&following)?;
+        find(&source,&next,start)
+    };
+    if stop < start || stop > source.len() { return None; }
+    compact(&source[start..stop])
+}
+
+fn fields(source: &[u8], rules: &[u8]) -> Option<Vec<Decision>> uses alloc {
+    let start = find(&source,b"struct Descent<",0);
+    let stop = find(&source,b"\n}",start);
+    if stop <= start || stop >= source.len() || source.len()-stop < 2 { return None; }
+    let body = compact(&source[start..stop+2])?;
+    lift(&body,&rules,b"FIELDS")
+}
+
+fn fixed(source: &[u8], rules: &[u8], name: &[u8], following: &[u8], key: &[u8], public: bool)
+    -> Option<()> uses alloc {
+    let body = method(&source,&name,&following)?;
+    let expected = string(&rules,field(&rules,0,&key))?;
+    if equal(&body,&expected) { return Some(()); }
+    if !public || body.len() < 3 || !ends_with(&body,b"pub") { return None; }
+    if !equal(&body[0..body.len()-3],&expected) { return None; }
+    Some(())
+}
+
+fn flag(rules: &[u8], decisions: &[Decision], key: &[u8]) -> Option<bool> {
+    boolean(&rules,selected(&decisions,&key)?)
+}
+
+fn spelling(value: bool) -> Option<Vec<u8>> uses alloc {
+    if value { copy(b"true") } else { copy(b"false") }
+}
+
+fn decision(rules: &[u8], decisions: &[Decision], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    spelling(flag(&rules,&decisions,&key)?)
+}
+
+// A historical walk has no scope field, scope methods, entries or
+// exits. Require the complete policy wherever any of its pieces appear.
+fn binders(descent: &[u8], rules: &[u8], decisions: &[Decision]) -> Option<[bool;3]> uses alloc {
+    let local = selected(&decisions,b"_let")?;
+    let quant = selected(&decisions,b"_quant")?;
+    let scope = boolean(&rules,item(&rules,local,1))?;
+    if scope != boolean(&rules,item(&rules,quant,1))? { return None; }
+    let keys = [copy(b"_witnessEnter")?,copy(b"_witnessLeave")?,copy(b"_patternEnter")?,
+                copy(b"_patternLeave")?,copy(b"_quantLeave")?];
+    for i in 0usize..keys.len() {
+        if flag(&rules,&decisions,&keys[i])? != scope { return None; }
+    }
+    let members = fields(&descent,&rules)?;
+    let init = method(&descent,b"new",b"intern")?;
+    let constructor = lift(&init,&rules,b"NEW")?;
+    if flag(&rules,&members,b"_fieldScope")? != scope || flag(&rules,&constructor,b"_newScope")? != scope {
+        return None;
+    }
+    if scope {
+        fixed(&descent,&rules,b"enter",b"leave",b"ENTER",false)?;
+        fixed(&descent,&rules,b"leave",b"assume",b"LEAVE",false)?;
+        fixed(&descent,&rules,b"number",b"enter",b"NUMBER",false)?;
+    } else {
+        if find(&descent,b"fn enter(",0) < descent.len() || find(&descent,b"fn leave(",0) < descent.len() { return None; }
+        fixed(&descent,&rules,b"number",b"assume",b"NUMBER",false)?;
+    }
+    Some([boolean(&rules,item(&rules,local,0))?,boolean(&rules,item(&rules,quant,0))?,scope])
+}
+
+pub fn module(descent: &[u8], countdown: &[u8], rules: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if template.len() == 0 { return None; }
+    let walk = method(&descent,b"walk",b"")?;
+    let decisions = lift(&walk,&rules,b"WALK")?;
+    let intern = method(&descent,b"intern",b"number")?;
+    let symbols = lift(&intern,&rules,b"INTERN")?;
+    let scope = binders(&descent,&rules,&decisions)?;
+    fixed(&descent,&rules,b"check_requires",b"scoped",b"REQUIRES",true)?;
+    fixed(&descent,&rules,b"scoped",b"walk",b"SCOPED",true)?;
+    let assumptions = method(&descent,b"assume",b"at_least")?;
+    let limit = admission::facts(&assumptions,&rules)?;
+    let policy = admission::read(&countdown,&rules)?;
+    let values = [
+        digits(policy[0])?,digits(policy[1])?,digits(limit)?,digits(policy[2])?,
+        decision(&rules,&symbols,b"internsUnknown")?,
+        decision(&rules,&decisions,b"infixSwap")?,
+        decision(&rules,&decisions,b"prefixSwap")?,
+        decision(&rules,&decisions,b"letReturnsBody")?,
+        spelling(scope[0])?,spelling(scope[1])?,
+        decision(&rules,&decisions,b"bareSelfRejected")?,
+        decision(&rules,&decisions,b"selfCallChecked")?,
+        decision(&rules,&decisions,b"fallbackHead")?,
+        decision(&rules,&decisions,b"quantifierBody")?,
+        spelling(scope[2])?,
+    ];
+    render(&template,&values)
+}

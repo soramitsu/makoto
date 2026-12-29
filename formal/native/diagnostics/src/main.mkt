@@ -1,0 +1,995 @@
+// Check the lifted function table before generating Lean source. All addresses
+// refer to the linked image. Offsets within a routine count AArch64 words.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::json_string::encode;
+use std::little_endian::load32;
+
+struct Buffer {
+    data: Vec<u8>,
+    ok: bool,
+    region: usize,
+}
+
+fn buffer() -> Buffer
+    uses alloc
+{
+    Buffer { data: vec_new(), ok: true, region: 0 }
+}
+
+fn put(out: &mut Buffer, text: &[u8])
+    uses alloc
+{
+    let done = append(&mut out.data, &text);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn number(out: &mut Buffer, n: u64)
+    uses alloc
+{
+    let done = append_decimal(&mut out.data, n);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn flag(out: &mut Buffer, value: bool)
+    uses alloc
+{
+    if value {
+        put(&mut out, b"true");
+    } else {
+        put(&mut out, b"false");
+    }
+}
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn num(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    parse_u64(&d[p..q])
+}
+
+fn string(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    decode(&d[p..q])
+}
+
+fn same(a: &[u8], i: usize, b: &[u8], j: usize) -> bool {
+    let x = end(&a, i);
+    let y = end(&b, j);
+    i < x && x <= a.len() && j < y && y <= b.len() && equal(&a[i..x], &b[j..y])
+}
+
+fn token(out: &mut Buffer, d: &[u8], i: usize)
+    uses alloc
+{
+    let q = end(&d, i);
+    if q <= i || q > d.len() {
+        out.ok = false;
+        return;
+    }
+    put(&mut out, &d[i..q]);
+}
+
+fn routine(d: &[u8], name: &[u8]) -> usize {
+    field(&d, field(&d, 0, b"functions"), &name)
+}
+
+fn address(d: &[u8], name: &[u8]) -> Option<u64> {
+    if name.len() > 0 && name[0] == 95 {
+        return num(&d, field(&d, field(&d, 0, b"symbols"), &name));
+    }
+    num(&d, item(&d, routine(&d, &name), 0))
+}
+
+fn fingerprints(p: &[u8], d: &[u8]) -> Option<bool>
+    uses alloc, io
+{
+    let table = field(&p, 0, b"fingerprints");
+    for i in 0usize..28 {
+        let row = item(&p, table, i);
+        if i == 27 {
+            return Some(row == p.len());
+        }
+        let name = string(&p, item(&p, row, 0))?;
+        let actual = item(&d, routine(&d, &name), 2);
+        if !same(&p, item(&p, row, 1), &d, actual) {
+            eprint_bytes(b"changed checked Core for ");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+            return None;
+        }
+    }
+    None
+}
+
+// A linked observation is [address, Core id, digest, byte offset, length,
+// [[site, address], ...]]. The formatter uses the private reuse body.
+struct Window {
+    entry: u64,
+    id: u64,
+    base: usize,
+    size: usize,
+    body: usize,
+    sites: [usize; 16],
+    offsets: [usize; 16],
+    count: usize,
+    encoder: bool,
+    private_entry: bool,
+}
+
+fn observe(d: &[u8], name: &[u8], length: usize) -> Option<Window> {
+    let row = routine(&d, &name);
+    let entry = num(&d, item(&d, row, 0))?;
+    let id = num(&d, item(&d, row, 1))?;
+    let base = num(&d, item(&d, row, 3))? as usize;
+    let n = num(&d, item(&d, row, 4))? as usize;
+    if entry % 4 != 0
+        || base > length
+        || n > length - base
+        || n % 4 != 0
+        || n == 0
+        || entry > u64::MAX - n as u64 {
+        return None;
+    }
+    let mut w = Window {
+        entry: entry,
+        id: id,
+        base: base,
+        size: n / 4,
+        body: n / 4,
+        sites: [0usize; 16],
+        offsets: [0usize; 16],
+        count: 0,
+        encoder: find(&name, b"encoder::", 0) == 0,
+        private_entry: equal(&name, b"collections::open_entries"),
+    };
+    let points = item(&d, row, 5);
+    let mut prev = 0u64;
+    for i in 0usize..17 {
+        let pair = item(&d, points, i);
+        if pair == d.len() {
+            w.count = i;
+            return Some(w);
+        }
+        let dest = num(&d, item(&d, pair, 1))?;
+        if i >= 16
+            || dest < entry
+            || dest % 4 != 0
+            || dest >= entry + n as u64
+            || (i > 0 && dest <= prev) {
+            return None;
+        }
+        w.sites[i] = item(&d, pair, 0);
+        w.offsets[i] = ((dest - entry) / 4) as usize;
+        if i == 0 {
+            w.body = w.offsets[i];
+        }
+        prev = dest;
+    }
+    None
+}
+
+fn validate(p: &[u8], row: usize, d: &[u8], length: usize, kind: &[u8]) -> Option<Window>
+    uses alloc
+{
+    let caller = string(&p, field(&p, row, b"caller"))?;
+    let mut w = observe(&d, &caller, length)?;
+    if equal(&kind, b"format") {
+        let private_code = observe(&d, b"private literal::format", length)?;
+        if w.id != private_code.id {
+            return None;
+        }
+        w = private_code;
+    }
+    if equal(&kind, b"utf") {
+        if w.count != 11 {
+            return None;
+        }
+        return Some(w);
+    }
+    let sites = field(&p, row, b"sites");
+    let first = field(&p, row, b"first");
+    if first < p.len() && num(&p, first)? != w.body as u64 {
+        return None;
+    }
+    // Five header obligations are identified by their source order among
+    // the eleven emitted blocks. Keep their reporting order independent of PC.
+    if equal(&kind, b"header") {
+        if w.count != 11 || w.size != 262 {
+            return None;
+        }
+        let mut ordered = [0usize; 16];
+        let mut offsets = [0usize; 16];
+        for i in 0usize..5 {
+            let mut found = false;
+            for k in 0usize..11 {
+                if same(&p, item(&p, sites, i), &d, w.sites[k]) {
+                    ordered[i] = w.sites[k];
+                    offsets[i] = w.offsets[k];
+                    found = true;
+                }
+            }
+            if !found {
+                return None;
+            }
+        }
+        w.sites = ordered;
+        w.offsets = offsets;
+        w.count = 5;
+        return Some(w);
+    }
+    if w.count == 0 || w.count > 16 || item(&p, sites, w.count) != p.len() {
+        return None;
+    }
+    // The compact prefix has one interior error block before its final pair.
+    let skip = if equal(&kind, b"prefix") { 1usize } else { 0usize };
+    if skip >= w.count {
+        return None;
+    }
+    w.body = w.offsets[skip];
+    for i in 0usize..w.count {
+        if i >= 16 || !same(&p, item(&p, sites, i), &d, w.sites[i]) {
+            return None;
+        }
+        if i >= skip && (w.size < w.offsets[i] || w.size - w.offsets[i] != (w.count - i) * 10) {
+            return None;
+        }
+    }
+    Some(w)
+}
+
+fn words(out: &mut Buffer, raw: &[u8], w: &Window, lo: usize, hi: usize)
+    uses alloc
+{
+    if lo > hi || hi > w.size || w.base > raw.len() || hi > (raw.len() - w.base) / 4 {
+        out.ok = false;
+        return;
+    }
+    put(&mut out, b"[");
+    for i in lo..hi {
+        if i > lo {
+            put(&mut out, b", ");
+        }
+        number(&mut out, load32(&raw, w.base + i * 4) as u64);
+    }
+    put(&mut out, b"]");
+}
+
+fn offsets(out: &mut Buffer, w: &Window)
+    uses alloc
+{
+    for i in 0usize..w.count {
+        if i >= 16 {
+            out.ok = false;
+            return;
+        }
+        if i > 0 {
+            put(&mut out, b" ");
+        }
+        number(&mut out, w.offsets[i] as u64);
+    }
+}
+
+// The formatter invariant and the UTF fast path use the same immediate
+// encodings. Lean independently decodes and checks the proposed PC sets.
+fn branch(pc: u64, bits: u64, range: u64) -> u64 {
+    if bits >= range || range > 0x4000000 {
+        return u64::MAX;
+    }
+    if bits < range / 2 {
+        if pc > u64::MAX - bits * 4 {
+            return u64::MAX;
+        }
+        pc + bits * 4
+    } else {
+        let distance = (range - bits) * 4;
+        if distance > pc {
+            return u64::MAX;
+        }
+        pc - distance
+    }
+}
+
+// 0 follows both edges, 1 takes only the branch, 2 only the fallthrough.
+// Modes 0 to 2 reject before copying. Modes 3 to 6 cover each tag/body pair.
+fn decision(mode: usize, i: usize) -> u8 {
+    if mode > 6 {
+        return 0;
+    }
+    if i == 13 {
+        return if mode == 0 { 1 } else { 2 };
+    }
+    if mode == 0 {
+        return 0;
+    }
+    if i == 16 {
+        return if mode == 1 { 1 } else { 2 };
+    }
+    if mode == 1 {
+        return 0;
+    }
+    if i == 19 {
+        return if mode == 2 { 2 } else { 1 };
+    }
+    if mode == 2 {
+        return 0;
+    }
+    if i == 61 || i == 193 || i == 198 || i == 208 || i == 217 || i == 226 {
+        return 2;
+    }
+    let tag = mode >= 5;
+    let text = mode == 4 || mode == 6;
+    if i == 65 {
+        return if tag { 1 } else { 2 };
+    }
+    if i == 76 && tag || i == 73 && !tag {
+        return 1;
+    }
+    if i == 68 && !tag {
+        return 2;
+    }
+    if i == 130 {
+        return if text { 1 } else { 2 };
+    }
+    if !text && i == 134 {
+        return 2;
+    }
+    if !text && i == 139 {
+        return 1;
+    }
+    0
+}
+
+fn enqueue(mark: &mut [u8], entry: u64, pc: u64, strict: bool) -> bool {
+    if pc < entry || (pc - entry) % 4 != 0 || (pc - entry) / 4 >= mark.len() as u64 {
+        return !strict;
+    }
+    let i = ((pc - entry) / 4) as usize;
+    if i >= mark.len() {
+        return false;
+    }
+    if mark[i] == 0 {
+        mark[i] = 1;
+    }
+    true
+}
+
+fn root_word(i: usize) -> usize {
+    match i {
+        0 => 13,
+        1 => 16,
+        2 => 187,
+        _ => 83,
+    }
+}
+
+fn graph(raw: &[u8], w: &Window, mode: usize, helper: u64, memcpy: u64) -> Option<Vec<u8>>
+    uses alloc, io
+{
+    let utf = mode == 7;
+    let n = if utf { w.size } else { w.body };
+    if w.base > raw.len()
+        || n > (raw.len() - w.base) / 4
+        || n == 0
+        || n as u64 > (u64::MAX - w.entry) / 4 {
+        return None;
+    }
+    let mut mark: Vec<u8> = vec_new();
+    let space = vec_try_reserve(&mut mark, n);
+    if !space {
+        return None;
+    }
+    for i in 0usize..n
+        invariant capacity(mark) >= n
+    {
+        if mark.len() >= n {
+            return None;
+        }
+        vec_push(&mut mark, 0u8);
+    }
+    if mark.len() != n {
+        return None;
+    }
+    if utf {
+        for k in 0usize..4 {
+            let i = root_word(k);
+            if i >= mark.len() {
+                return None;
+            }
+            mark[i] = 1;
+        }
+    } else {
+        mark[0] = 1;
+    }
+    // Mark on discovery and expand once. A nonempty pass consumes at
+    // least one new vertex, so n passes suffice even for backward edges.
+    for pass in 0usize..n {
+        let mut any = false;
+        for i in 0usize..n {
+            if i >= mark.len() {
+                return None;
+            }
+            if mark[i] != 1 {
+                continue;
+            }
+            mark[i] = 2;
+            any = true;
+            let pc = w.entry + 4 * i as u64;
+            let code = load32(&raw, w.base + 4 * i) as u64;
+            if code == 0xd65f03c0 {
+                continue;
+            }
+            let group = code & 0x7e000000;
+            if code >> 26 == 5 || (utf && code >> 26 == 37) {
+                let target = branch(pc, code & 0x3ffffff, 0x4000000);
+                if code >> 26 == 37 {
+                    if target != memcpy {
+                        eprint_bytes(b"unexpected call in UTF fast region\n");
+                        return None;
+                    }
+                } else {
+                    if !utf || target != helper {
+                        let ok = enqueue(&mut mark, w.entry, target, utf);
+                        if !ok {
+                            return None;
+                        }
+                    }
+                    continue;
+                }
+            } else if code & 0xff000010 == 0x54000000
+                || group == 0x34000000
+                || (utf && group == 0x36000000) {
+                let range = if group == 0x36000000 { 16384u64 } else { 524288u64 };
+                let target = branch(pc, (code >> 5) % range, range);
+                let which = decision(mode, i);
+                if which != 2 {
+                    let ok = enqueue(&mut mark, w.entry, target, utf);
+                    if !ok {
+                        return None;
+                    }
+                }
+                if which == 1 {
+                    continue;
+                }
+            }
+            let ok = enqueue(&mut mark, w.entry, pc + 4, utf);
+            if !ok {
+                return None;
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    if utf {
+        for k in 0usize..w.count {
+            if k >= 16 || w.offsets[k] >= mark.len() || mark[w.offsets[k]] != 0 {
+                eprint_bytes(b"UTF fast region reaches diagnostic\n");
+                return None;
+            }
+        }
+    }
+    Some(mark)
+}
+
+fn format_args(out: &mut Buffer, d: &[u8], w: &Window) -> Option<bool>
+    uses alloc
+{
+    number(&mut out, address(&d, b"literal::format")?);
+    put(&mut out, b" ");
+    number(&mut out, w.entry);
+    put(&mut out, b" ");
+    number(&mut out, address(&d, b"simdutf8::valid_utf8")?);
+    put(&mut out, b" ");
+    number(&mut out, address(&d, b"literal::prefix_crc")?);
+    put(&mut out, b" ");
+    number(&mut out, address(&d, b"_memcpy")?);
+    put(&mut out, b" ");
+    number(&mut out, address(&d, b"_memmove")?);
+    Some(out.ok)
+}
+
+fn controls(out: &mut Buffer, d: &[u8], raw: &[u8], w: &Window) -> Option<bool>
+    uses alloc, io
+{
+    let positions = [12usize, 61, 139, 191, 224];
+    for k in 0usize..5 {
+        let pc = positions[k];
+        if w.base > raw.len() || pc >= (raw.len() - w.base) / 4 {
+            return None;
+        }
+        let value = load32(&raw, w.base + 4 * pc) as u64;
+        put(&mut out, b"theorem formatterReject");
+        number(&mut out, pc as u64);
+        put(&mut out, b" : FormatFaults.certificate formatterPublic (formatterBody.set! ");
+        number(&mut out, pc as u64);
+        put(&mut out, b" ");
+        if k == 0 {
+            if value < 1024 {
+                return None;
+            }
+            number(&mut out, value - 1024);
+        } else if k < 3 {
+            number(&mut out, value ^ 1);
+        } else if k == 3 {
+            number(&mut out, value + 1);
+        } else {
+            number(&mut out, value + 1024);
+        }
+        put(&mut out, b") ");
+        let args = format_args(&mut out, &d, &w);
+        args?;
+        put(&mut out, b" = false := by decide +kernel\n");
+    }
+    put(&mut out, b"def formatterNodes : FormatFaults.Mode → List Nat");
+    for mode in 0usize..7 {
+        let mark = graph(&raw, &w, mode, 0, 0)?;
+        put(&mut out, b"\n  | ");
+        if mode == 0 {
+            put(&mut out, b".small");
+        } else if mode == 1 {
+            put(&mut out, b".tagTooLong");
+        } else if mode == 2 {
+            put(&mut out, b".bodyTooLong");
+        } else {
+            put(&mut out, b".fits ");
+            flag(&mut out, mode >= 5);
+            put(&mut out, b" ");
+            flag(&mut out, mode == 4 || mode == 6);
+        }
+        put(&mut out, b" => [");
+        for i in 0usize..mark.len() {
+            if mark[i] == 2 {
+                if i > 0 {
+                    put(&mut out, b", ");
+                }
+                number(&mut out, i as u64);
+            }
+        }
+        put(&mut out, b"]");
+    }
+    Some(out.ok)
+}
+
+// Coalesce adjacent decisions from the independent linked prefix lifter.
+fn action(out: &mut Buffer, d: &[u8], p: usize)
+    uses alloc
+{
+    if is_value(&d, p, b"\"fail\"") {
+        put(&mut out, b".fail");
+    } else if is_value(&d, p, b"\"done\"") {
+        put(&mut out, b".stop");
+    } else if is_value(&d, p, b"\"more\"") {
+        put(&mut out, b".more");
+    } else {
+        out.ok = false;
+    }
+}
+
+fn actions(out: &mut Buffer, d: &[u8])
+    uses alloc
+{
+    let rows = field(&d, 0, b"actions");
+    if item(&d, rows, 10) != d.len() {
+        out.ok = false;
+        return;
+    }
+    for i in 0usize..10 {
+        let row = item(&d, rows, i);
+        if item(&d, row, 256) != d.len() {
+            out.ok = false;
+            return;
+        }
+        if i > 0 {
+            put(&mut out, b"\n");
+        }
+        put(&mut out, b"  | ");
+        number(&mut out, i as u64);
+        put(&mut out, b" => ");
+        let mut prev = item(&d, row, 0);
+        for j in 1usize..256 {
+            let current = item(&d, row, j);
+            if !same(&d, prev, &d, current) {
+                put(&mut out, b"if byte < ");
+                number(&mut out, j as u64);
+                put(&mut out, b" then ");
+                action(&mut out, &d, prev);
+                put(&mut out, b" else ");
+            }
+            prev = current;
+        }
+        action(&mut out, &d, prev);
+    }
+}
+
+fn location(w: &Window, i: usize) -> Option<u64> {
+    if i as u64 > (u64::MAX - w.entry) / 4 {
+        return None;
+    }
+    Some(w.entry + 4 * i as u64)
+}
+
+fn points(out: &mut Buffer, w: &Window, roots: bool) -> Option<bool>
+    uses alloc
+{
+    let count = if roots { 4usize } else { w.count };
+    put(&mut out, b"[");
+    for i in 0usize..count {
+        if i >= 16 {
+            return None;
+        }
+        if i > 0 {
+            put(&mut out, b", ");
+        }
+        let ix = if roots { root_word(i) } else { w.offsets[i] };
+        number(&mut out, location(&w, ix)?);
+    }
+    put(&mut out, b"]");
+    Some(out.ok)
+}
+
+fn suffix(d: &[u8], w: &Window, tail: &[u8]) -> Option<u64> {
+    for i in 0usize..w.count {
+        if i >= 16 {
+            return None;
+        }
+        let a = w.sites[i];
+        let b = end(&d, a);
+        if b > a && b <= d.len() && b - a > tail.len() && equal(&d[b - tail.len()..b], &tail) {
+            return location(&w, w.offsets[i]);
+        }
+    }
+    None
+}
+
+fn region(out: &mut Buffer, d: &[u8], raw: &[u8], w: &Window) -> Option<bool>
+    uses alloc, io
+{
+    let mark = graph(&raw, &w, 7, address(&d, b"simdutf8::utf8_block")?, address(&d, b"_memcpy")?)?;
+    if w.base > raw.len() || mark.len() > (raw.len() - w.base) / 4 {
+        return None;
+    }
+    let mut count = 0usize;
+    for i in 0usize..mark.len() {
+        if i >= mark.len() {
+            return None;
+        }
+        if mark[i] == 2 {
+            if count > 0 {
+                put(&mut out, b",");
+            }
+            put(&mut out, b"(");
+            number(&mut out, location(&w, i)?);
+            put(&mut out, b",");
+            number(&mut out, load32(&raw, w.base + 4 * i) as u64);
+            put(&mut out, b")");
+            if count >= mark.len() {
+                return None;
+            }
+            count += 1;
+        }
+    }
+    out.region = count;
+    Some(out.ok)
+}
+
+fn parameter(
+    out: &mut Buffer,
+    key: &[u8],
+    d: &[u8],
+    raw: &[u8],
+    w: &Window,
+    label: &[u8],
+) -> Option<bool>
+    uses alloc, io
+{
+    if equal(&key, b"entry") {
+        number(&mut out, w.entry);
+    } else if equal(&key, b"id") {
+        number(&mut out, w.id);
+    } else if equal(&key, b"body") {
+        words(&mut out, &raw, &w, 0, w.body);
+    } else if equal(&key, b"offset") {
+        number(&mut out, w.body as u64);
+    } else if equal(&key, b"offsets") {
+        offsets(&mut out, &w);
+    } else if equal(&key, b"encoder") {
+        flag(&mut out, w.encoder);
+    } else if equal(&key, b"private") {
+        flag(&mut out, w.private_entry);
+    } else if equal(&key, b"theorem") {
+        put(&mut out, &label);
+    } else if equal(&key, b"prefixOffsets") {
+        let prefix = observe(&d, b"payload::put_prefix", raw.len())?;
+        offsets(&mut out, &prefix);
+    } else if equal(&key, b"writerBody") || equal(&key, b"writerId") {
+        let writer = observe(&d, b"frame::write_word", raw.len())?;
+        if writer.count != 1
+            || !is_value(&d, writer.sites[0], b"\"frame::write_word#s4.bounds.1\"") {
+            return None;
+        }
+        if equal(&key, b"writerBody") {
+            words(&mut out, &raw, &writer, 0, writer.body);
+        } else {
+            number(&mut out, writer.id);
+        }
+    } else if equal(&key, b"publicBody") {
+        let public = observe(&d, b"literal::format", raw.len())?;
+        words(&mut out, &raw, &public, 0, public.size);
+    } else if equal(&key, b"controls") {
+        return controls(&mut out, &d, &raw, &w);
+    } else if equal(&key, b"formatArgs") {
+        return format_args(&mut out, &d, &w);
+    } else if equal(&key, b"fixedBody") {
+        let fixed = observe(&d, b"payload::read_word", raw.len())?;
+        if fixed.count == 0 {
+            return None;
+        }
+        words(&mut out, &raw, &fixed, 0, fixed.body);
+    } else if equal(&key, b"actions") {
+        actions(&mut out, &d);
+    } else if equal(&key, b"skip") {
+        let i = if w.private_entry { 17usize } else { 16usize };
+        if i >= w.body || w.base > raw.len() || i >= (raw.len() - w.base) / 4 {
+            return None;
+        }
+        let code = load32(&raw, w.base + i * 4);
+        let dest = branch(i as u64 * 4, ((code >> 5) & 0x7ffff) as u64, 524288);
+        if dest == u64::MAX {
+            return None;
+        }
+        number(&mut out, dest / 4);
+    } else if equal(&key, b"region") {
+        return region(&mut out, &d, &raw, &w);
+    } else if equal(&key, b"roots") {
+        return points(&mut out, &w, true);
+    } else if equal(&key, b"fatal") {
+        return points(&mut out, &w, false);
+    } else if equal(&key, b"chunk") {
+        number(&mut out, location(&w, 22)?);
+    } else if equal(&key, b"tail") {
+        number(&mut out, location(&w, 72)?);
+    } else if equal(&key, b"step") {
+        number(&mut out, location(&w, 77)?);
+    } else if equal(&key, b"overflow") {
+        number(&mut out, suffix(&d, &w, b"#s66.overflow.1\"")?);
+    } else if equal(&key, b"bounds") {
+        number(&mut out, suffix(&d, &w, b"#s67.bounds.1\"")?);
+    } else if equal(&key, b"slow") {
+        words(&mut out, &raw, &w, 0, 13);
+    } else if equal(&key, b"guards") {
+        words(&mut out, &raw, &w, 22, 50);
+    } else if equal(&key, b"block") {
+        words(&mut out, &raw, &w, 50, 58);
+    } else if equal(&key, b"dispatch") {
+        words(&mut out, &raw, &w, 68, 72);
+    } else if equal(&key, b"tailGuards") {
+        words(&mut out, &raw, &w, 72, 77);
+    } else if equal(&key, b"tailStep") {
+        words(&mut out, &raw, &w, 77, 83);
+    } else {
+        number(&mut out, address(&d, &key)?);
+    }
+    Some(out.ok)
+}
+
+fn render(
+    out: &mut Buffer,
+    text: &[u8],
+    d: &[u8],
+    raw: &[u8],
+    w: &Window,
+    label: &[u8],
+) -> Option<bool>
+    uses alloc, io
+{
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len() - pos
+    {
+        let i = find(&text, b"@", pos);
+        if i < pos {
+            return None;
+        }
+        put(&mut out, &text[pos..i]);
+        if i == text.len() {
+            break;
+        }
+        let j = find(&text, b"@", i + 1);
+        if j <= i + 1 || j >= text.len() {
+            return None;
+        }
+        let done = parameter(&mut out, &text[i + 1..j], &d, &raw, &w, &label);
+        if !done? {
+            return None;
+        }
+        pos = j + 1;
+    }
+    Some(out.ok)
+}
+
+fn metadata(out: &mut Buffer, w: &Window, region_size: usize)
+    uses alloc
+{
+    put(&mut out, b",\"from_abi\":true,\"fast_region_words\":");
+    number(&mut out, region_size as u64);
+    put(&mut out, b",\"dispatch_theorem\":\"decodeDispatch");
+    number(&mut out, w.id);
+    put(&mut out, b"\",\"chunk_theorem\":\"decodeChunk");
+    number(&mut out, w.id);
+    put(&mut out, b"\",\"tail_theorem\":\"decodeTail");
+    number(&mut out, w.id);
+    put(&mut out, b"\",\"tail_backedge\":\"tailLoop");
+    number(&mut out, w.id);
+    put(&mut out, b"\"");
+}
+
+fn window(
+    out: &mut Buffer,
+    p: &[u8],
+    row: usize,
+    d: &[u8],
+    raw: &[u8],
+    templates: &[u8],
+) -> Option<bool>
+    uses alloc, io
+{
+    let kind = string(&p, field(&p, row, b"template"))?;
+    let w = validate(&p, row, &d, raw.len(), &kind)?;
+    let pattern = string(&p, field(&p, row, b"theorem"))?;
+    let mut label = buffer();
+    let named = render(&mut label, &pattern, &d, &raw, &w, b"");
+    if !named? || label.data.len() == 0 {
+        return None;
+    }
+    let mut lean = buffer();
+    if is_value(&p, field(&p, row, b"begin"), b"true") {
+        put(
+            &mut lean,
+            b"section\nset_option maxRecDepth 65536\nset_option maxHeartbeats 4000000\n",
+        );
+        if equal(&kind, b"open") {
+            let pre = string(&templates, field(&templates, 0, b"opening"))?;
+            let reader = render(&mut lean, &pre, &d, &raw, &w, &label.data);
+            if !reader? {
+                return None;
+            }
+        }
+    }
+    let body = string(&templates, field(&templates, 0, &kind))?;
+    let emitted = render(&mut lean, &body, &d, &raw, &w, &label.data);
+    if !emitted? || body.len() == 0 {
+        return None;
+    }
+    if is_value(&p, field(&p, row, b"end"), b"true") {
+        put(&mut lean, b"end\n");
+    }
+    if !lean.ok {
+        return None;
+    }
+    let text = encode(&lean.data)?;
+    let theorem = encode(&label.data)?;
+    put(&mut out, b"{\"lean\":");
+    put(&mut out, &text);
+    put(&mut out, b",\"caller\":");
+    token(&mut out, &p, field(&p, row, b"caller"));
+    put(&mut out, b",\"source_sites\":[");
+    for i in 0usize..w.count {
+        if i >= 16 {
+            return None;
+        }
+        if i > 0 {
+            put(&mut out, b",");
+        }
+        token(&mut out, &d, w.sites[i]);
+    }
+    put(&mut out, b"],\"diagnostic_pcs\":");
+    let pcs = points(&mut out, &w, false);
+    if !pcs? {
+        return None;
+    }
+    put(&mut out, b",\"theorem\":");
+    put(&mut out, &theorem);
+    if equal(&kind, b"utf") {
+        if lean.region == 0 {
+            return None;
+        }
+        metadata(&mut out, &w, lean.region);
+    }
+    put(&mut out, b",\"domain\":");
+    token(&mut out, &p, field(&p, field(&p, 0, b"domains"), &kind));
+    put(&mut out, b"}");
+    Some(out.ok)
+}
+
+fn run() -> Option<bool>
+    uses env, fs, alloc, io
+{
+    let profile = input(1)?;
+    let observations = input(2)?;
+    let raw = input(3)?;
+    let sources = input(4)?;
+    let mut extra = [0u8; 1];
+    let n = os_arg(5, &mut extra);
+    if n != -2 {
+        return None;
+    }
+    let p = compact(&profile)?;
+    let d = compact(&observations)?;
+    let templates = compact(&sources)?;
+    if !fingerprints(&p, &d)? {
+        return None;
+    }
+    let mut out = buffer();
+    put(&mut out, b"[");
+    let rows = field(&p, 0, b"windows");
+    if item(&p, rows, 26) != p.len() {
+        return None;
+    }
+    for i in 0usize..26 {
+        let row = item(&p, rows, i);
+        if i > 0 {
+            put(&mut out, b",");
+        }
+        let done = window(&mut out, &p, row, &d, &raw, &templates);
+        if done != Some(true) {
+            let name = string(&p, field(&p, row, b"caller"))?;
+            eprint_bytes(b"rejected linked diagnostic window for ");
+            eprint_bytes(&name);
+            eprint_bytes(b"\n");
+            return None;
+        }
+    }
+    put(&mut out, b"]\n");
+    if !out.ok {
+        return None;
+    }
+    print_bytes(&out.data);
+    Some(true)
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    match run() {
+        Some(true) => 0,
+        _ => {
+            eprint_bytes(b"invalid diagnostic proof inputs\n");
+            1
+        },
+    }
+}

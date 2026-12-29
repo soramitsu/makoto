@@ -1,0 +1,72 @@
+// Match the reviewed public String encoder and its direct source calls.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn named(d: &[u8], pos: usize, module: &[u8], name: &[u8]) -> Option<bool> uses alloc {
+    let id = field(&d,pos,b"name");
+    let source = string(&d,field(&d,id,b"module"))?;
+    let item = string(&d,field(&d,id,b"name"))?;
+    Some(equal(&source,&module) && equal(&item,&name))
+}
+
+fn mode(d: &[u8], row: usize, expected: &[u8]) -> Option<()> uses alloc {
+    let value = string(&d,field(&d,row,b"mode"))?;
+    if !equal(&value,&expected) { return None; }
+    Some(())
+}
+
+pub fn abi(raw: &[u8]) -> Option<Vec<u8>> {
+    let d = std::json_object::checked(&raw)?;
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let mut entry = d.len();
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        if named(&d,fns[i],b"strings",b"encode")? {
+            if entry != d.len() { return None; }
+            entry = fns[i];
+        }
+    }
+    if entry >= d.len() || !boolean(&d,field(&d,entry,b"public"))? { return None; }
+    let params = array_offsets(&d,field(&d,entry,b"params"))?;
+    if params.len() != 4 { return None; }
+    mode(&d,params[0],b"RefMut")?;
+    mode(&d,params[1],b"Ref")?;
+    mode(&d,params[2],b"Ref")?;
+    mode(&d,params[3],b"Value")?;
+    let body = array_offsets(&d,field(&d,entry,b"body"))?;
+    let mut calls = 0usize;
+    for i in 0usize..body.len() {
+        if i >= body.len() { return None; }
+        let call = field(&d,field(&d,body[i],b"kind"),b"Call");
+        if call >= d.len() { continue; }
+        let target = unsigned(&d,field(&d,field(&d,call,b"callee"),b"Fn"))?;
+        if target >= fns.len() as u64 { return None; }
+        let index = target as usize;
+        if index >= fns.len() { return None; }
+        let ok = if calls == 0 { named(&d,fns[index],b"encoder",b"start")? }
+                 else if calls == 1 { named(&d,fns[index],b"encoder",b"write_text")? }
+                 else if calls == 2 { named(&d,fns[index],b"encoder",b"seal")? }
+                 else { return None; };
+        if !ok || calls >= 3 { return None; }
+        calls += 1;
+    }
+    if calls != 3 { return None; }
+    let symbol = copy(b"_makoto_13norito_string_7strings_encode")?;
+    if symbol.len() == 0 { return None; }
+    Some(symbol)
+}
+
+pub fn reviewed(raw: &[u8]) -> Option<Vec<u8>> {
+    let n = if raw.len() > 0 && raw[raw.len()-1] == 10 { raw.len()-1 } else { raw.len() };
+    let identity = std::makoto_digest::v1(b"core",&raw[0..n])?;
+    if !equal(&identity,b"sha256:6c23affb22e8c857a686f6170db4e6c3e880eb18fc502f7ebde8a4c90bedd273") { return None; }
+    let symbol = abi(&raw)?;
+    if symbol.len() == 0 || identity.len() != 71 { return None; }
+    Some(identity)
+}

@@ -1,0 +1,138 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::json_edit::replace_value;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+
+// Apply edits to one original fragment at a time, before comparing any
+// whole-source digest. The independent operational reader runs each case.
+pub fn edits(data: &[u8], defs: &[u8]) -> Option<Vec<u8>> {
+    let cases = array_offsets(&defs,field(&defs,0,b"controls"))?;
+    if cases.len() != 51 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let row = cases[i];
+        let side = string(&defs,item(&defs,row,0))?;
+        let key = string(&defs,item(&defs,row,1))?;
+        let before = string(&defs,item(&defs,row,3))?;
+        let after = string(&defs,item(&defs,row,4))?;
+        if equal(&before,&after) { return None; }
+        let code = string(&data,field(&data,field(&data,0,&side),&key))?;
+        let changed = std::source_text::replace_first(&code,&before,&after)?;
+        let quoted = std::json_string::encode(&changed)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&defs,item(&defs,row,0))?;
+        put(&mut out,b",");
+        put_json(&mut out,&defs,item(&defs,row,1))?;
+        put(&mut out,b",");
+        put_json(&mut out,&defs,item(&defs,row,5))?;
+        put(&mut out,b",");
+        put(&mut out,&quoted);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let doc = finish(out)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
+fn different(data: &[u8], side: &[u8], reader: &[u8], found: &[u8]) -> Option<()> uses alloc {
+    let at = field(&data,0,&side);
+    let expected = if equal(&reader,b"program") {
+        let group = encoded(&data,at)?;
+        std::json_edit::remove_member(&group,0,b"layout")?
+    } else if equal(&reader,b"layout") {
+        encoded(&data,field(&data,at,b"layout"))?
+    } else {
+        // A changed declaration must fail to parse.
+        return None;
+    };
+    let wanted = std::json_order::sorted_ascii(&expected)?;
+    let got = std::json_order::sorted_ascii(&found)?;
+    if equal(&got,&wanted) { return None; }
+    Some(())
+}
+
+// A null answer records a parse refusal. A successful parse must have
+// changed the observation, even if its source spelling has changed too.
+pub fn classify(data: &[u8], defs: &[u8], replies: &[u8]) -> Option<Vec<u8>> {
+    let cases = array_offsets(&defs,field(&defs,0,b"controls"))?;
+    let values = array_offsets(&replies,0)?;
+    if cases.len() != 51 || values.len() != cases.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..cases.len() {
+        if i >= cases.len() || i >= values.len() { return None; }
+        let found = encoded(&replies,values[i])?;
+        let row = cases[i];
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for k in 0usize..3usize {
+            put_json(&mut out,&defs,item(&defs,row,k))?;
+            put(&mut out,b",");
+        }
+        if equal(&found,b"null") {
+            put(&mut out,b"\"rejected\"]");
+        } else {
+            let side = string(&defs,item(&defs,row,0))?;
+            let reader = string(&defs,item(&defs,row,5))?;
+            different(&data,&side,&reader,&found)?;
+            put(&mut out,b"\"different\"]");
+        }
+    }
+    put(&mut out,b"]");
+    let doc = finish(out)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
+pub fn malformed(data: &[u8], defs: &[u8]) -> Option<Vec<u8>> {
+    let cases = array_offsets(&defs,field(&defs,0,b"schemas"))?;
+    if cases.len() != 10 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let row = cases[i];
+        let side = string(&defs,item(&defs,row,0))?;
+        let key = string(&defs,item(&defs,row,1))?;
+        let value = encoded(&defs,item(&defs,row,2))?;
+        let program = field(&data,0,&side);
+        let section = if equal(&side,b"sail") { field(&data,program,b"layout") } else { program };
+        let bad = replace_value(&data,field(&data,section,&key),&value)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&defs,item(&defs,row,1))?;
+        put(&mut out,b",");
+        put_json(&mut out,&defs,item(&defs,row,3))?;
+        put(&mut out,b",");
+        put(&mut out,&bad);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let doc = finish(out)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
+// The wrapper recomputes the witness and manifest after changing both
+// programs. Equality of the two changed trees cannot authenticate them.
+pub fn packet(data: &[u8]) -> Option<Vec<u8>> {
+    let targets = b"[\"observations.json\",\"security.json\",\"native.json\",\"AddressRegisters.lean\",\"ArmSecurity.lean\",\"ArmSecurityEffects.lean\",\"ArmSecurityFlow.lean\",\"SecurityTables.lean\",\"SecurityTables.log\",\"manifest.json\"]";
+    let first = field(&data,field(&data,0,b"generated"),b"el3");
+    let changed = replace_value(&data,first,b"\"mode64\"")?;
+    let second = field(&changed,field(&changed,0,b"sail"),b"el3");
+    let revised = replace_value(&changed,second,b"\"mode64\"")?;
+    let doc = std::template::render_two(b"[@0@,@1@]",&targets,&revised)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}

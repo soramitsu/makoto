@@ -1,0 +1,71 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::count;
+use std::json::is_value;
+use std::json_edit::remove_item;
+use std::json_edit::replace_value;
+use std::json_pointer::resolve;
+use std::json_order::sorted_utf8;
+use std::json_string::encode;
+use std::json_value::string;
+use std::makoto_digest::v1;
+use std::source_text::replace_first;
+
+fn update(doc: &[u8], path: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = resolve(&doc,0,&path)?;
+    replace_value(&doc,pos,&value)
+}
+
+pub fn changes(module: &[u8], contract: &[u8], artifact: &[u8], receipt: &[u8])
+    -> Option<Vec<u8>> {
+    if artifact.len() == 0 { return None; }
+    let changed_module = replace_first(&module,b"if len > 65535",b"if len > 65534")?;
+    let changed_type = replace_first(&contract,b"pub code: u8",b"pub code: u64")?;
+    let original = sorted_utf8(&receipt)?;
+    if !equal(&original,&receipt) { return None; }
+    let status = resolve(&original,0,b"/obligations/0/status")?;
+    if !is_value(&original,status,b"\"proved\"") { return None; }
+    let id = string(&original,resolve(&original,0,b"/obligations/0/id")?)?;
+    let open = replace_value(&original,status,b"\"open\"")?;
+
+    // Contracts are erased by the executable projector. Both references
+    // must agree with the new bytes to exercise the separate Core pin.
+    let doc = sorted_utf8(&artifact)?;
+    let post = resolve(&doc,0,b"/fns/6/ensures")?;
+    let n = count(&doc,post)?;
+    if n == 0 { return None; }
+    let core = remove_item(&doc,post,n-1)?;
+    let size = digits(core.len() as u64)?;
+    let digest = v1(b"artifact",&core)?;
+    let identity = v1(b"core",&core)?;
+    let quoted = encode(&digest)?;
+    let key = encode(&identity)?;
+    let sized = update(&original,b"/artifact/size",&size)?;
+    let linked = update(&sized,b"/artifact/digest",&quoted)?;
+    let altered = update(&linked,b"/core",&key)?;
+
+    let source = encode(&changed_module)?;
+    let declaration = encode(&changed_type)?;
+    let goal = encode(&id)?;
+    let reopened = encode(&open)?;
+    let changed_core = encode(&core)?;
+    let changed_receipt = encode(&altered)?;
+    let mut out = writer();
+    put(&mut out,b"{\"module\":");
+    put(&mut out,&source);
+    put(&mut out,b",\"spec\":");
+    put(&mut out,&declaration);
+    put(&mut out,b",\"goal\":");
+    put(&mut out,&goal);
+    put(&mut out,b",\"open\":");
+    put(&mut out,&reopened);
+    put(&mut out,b",\"artifact\":");
+    put(&mut out,&changed_core);
+    put(&mut out,b",\"ofuda\":");
+    put(&mut out,&changed_receipt);
+    put(&mut out,b"}");
+    finish(out)
+}

@@ -1,0 +1,119 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+
+// Branch displacement in instructions, relative to the current word.
+fn branch(i: usize, bits: usize, span: usize) -> Option<usize> {
+    if i >= 256 || bits >= span || span > 67108864 { return None; }
+    if bits < span/2 { return Some(i + bits); }
+    let back = span - bits;
+    if back > i { return None; }
+    Some(i - back)
+}
+
+// The wrapper permits only the unique call to the payload and local
+// branches. Returns use the extra zero-cost slot numbered 256.
+fn edges(code: &[u8], pc: u64, target: u64) -> Option<[[usize;2];256]> {
+    if pc > u64::MAX-1024 || code.len() <= 92 || code.len() > 1024 { return None; }
+    let count = code.len()/4;
+    let mut links = [[256usize;2];256];
+    let mut called = false;
+    for i in 0usize..count {
+        if i >= 256 { return None; }
+        let word = load32(&code, i*4);
+        if word == 0xd65f03c0 { continue; }
+        let mut a = i+1;
+        let mut b = a;
+        if (word & 0x7c000000) == 0x14000000 {
+            let bits = (word & 0x03ffffff) as usize;
+            if word >> 31 == 1 {
+                if i != 23 || !matches(pc+92, target, bits) { return None; }
+                called = true;
+            } else {
+                a = branch(i, bits, 67108864)?;
+                b = a;
+            }
+        } else if (word & 0xff000010) == 0x54000000 || (word & 0x7e000000) == 0x34000000 {
+            b = branch(i, ((word >> 5) & 0x7ffff) as usize, 524288)?;
+        } else if (word & 0x7e000000) == 0x36000000 {
+            b = branch(i, ((word >> 5) & 0x3fff) as usize, 16384)?;
+        }
+        if a >= count || b >= count { return None; }
+        links[i] = [a,b];
+    }
+    if !called { return None; }
+    Some(links)
+}
+
+fn matches(site: u64, target: u64, bits: usize) -> bool {
+    if bits >= 67108864 { return false; }
+    if bits < 33554432 {
+        if target < site { return false; }
+        return target-site == 4*(bits as u64);
+    }
+    if target > site { return false; }
+    site-target == 4*(67108864-(bits as u64))
+}
+
+fn table(out: &mut Writer, code: &[u8], pc: u64, cost: &[u64;257],
+         lo: usize, hi: usize, depth: usize) -> Option<()> uses alloc decreases depth {
+    if lo == hi {
+        put(&mut out, b".nil");
+        return Some(());
+    }
+    if lo > hi || hi > 256 || pc > u64::MAX-1024 || code.len() > 1024 || depth == 0 { return None; }
+    let mid = (lo+hi)/2;
+    if mid < lo || mid >= hi || mid >= 256 || cost[mid] == 0 { return None; }
+    put(&mut out, b"(.node ");
+    number(&mut out, pc + 4*(mid as u64));
+    put(&mut out, b" ⟨0x");
+    hexadecimal(&mut out, load32(&code, 4*mid) as u64, 0);
+    put(&mut out, b",");
+    number(&mut out, cost[mid]);
+    put(&mut out, b",");
+    number(&mut out, pc);
+    put(&mut out, b",");
+    number(&mut out, pc + code.len() as u64);
+    put(&mut out, b"⟩ ");
+    table(&mut out, &code, pc, &cost, lo, mid, depth-1)?;
+    put(&mut out, b" ");
+    table(&mut out, &code, pc, &cost, mid+1, hi, depth-1)?;
+    put(&mut out, b")");
+    Some(())
+}
+
+pub fn rank(code: &[u8], pc: u64, target: u64, limit: u64) -> Option<Ranking> {
+    if pc % 4 != 0 || pc > u64::MAX-1024 || target % 4 != 0 || limit > 4096
+        || code.len() <= 92 || code.len() > 1024 || code.len() % 4 != 0 { return None; }
+    let links = edges(&code, pc, target)?;
+    let mut cost = [0u64;257];
+    let count = code.len()/4;
+    // Repeatedly finish rows whose successors are known. A cycle leaves
+    // an unresolved row, even if it cannot be reached from the entry.
+    for pass in 0usize..count {
+        let mut progress = false;
+        for j in 0usize..count {
+            if j >= count || count > 256 { return None; }
+            let i = count-j-1;
+            if i >= 256 { return None; }
+            if cost[i] != 0 { continue; }
+            let a = links[i][0];
+            let b = links[i][1];
+            if a > 256 || b > 256 { return None; }
+            if (a != 256 && cost[a] == 0) || (b != 256 && cost[b] == 0) { continue; }
+            let high = if cost[a] > cost[b] { cost[a] } else { cost[b] };
+            if high > 4352 { return None; }
+            cost[i] = high + 1 + (if i == 23 { limit } else { 0 });
+            progress = true;
+        }
+        if !progress { break; }
+    }
+    if cost[0] == 0 { return None; }
+    let mut out = writer();
+    table(&mut out, &code, pc, &cost, 0, count, 10)?;
+    Some(Ranking { table: finish(out)?, site: pc + 92, bound: cost[0] })
+}

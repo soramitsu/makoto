@@ -1,0 +1,49 @@
+// Appending one high digit preserves the encoded lower digits. Both fixed
+// words and compact lengths use this step, with a different radix and marker.
+lemma append_digit(
+    before: Seq<u8>,
+    after: Seq<u8>,
+    at: int,
+    n: int,
+    radix: int,
+    marker: int,
+    value: int,
+)
+    requires radix == 128 || radix == 256
+    requires 0 <= at && 0 <= n && at + n < before.len() && before.len() == after.len()
+    requires digits(before, at, n, radix, marker, value)
+    requires forall |i in at..at + n| before[i] == after[i]
+    requires capacity(radix, n) > 0
+    requires after[at + n] == marker + (value / capacity(radix, n)) % radix
+    ensures digits(after, at, n + 1, radix, marker, value)
+    decreases n
+{
+    if n == 0 {
+        assert capacity(radix, n) == 1;
+    } else {
+        assert capacity(radix, n) == radix * capacity(radix, n - 1);
+        assert capacity(radix, n - 1) > 0;
+        assert (value / radix) / capacity(radix, n - 1) == value / capacity(radix, n);
+        assert after[at] == marker + value % radix;
+        append_digit(before, after, at + 1, n - 1, radix, marker, value / radix);
+    }
+}
+
+// Assemble the mathematical little-endian value from the digits written by
+// put_le. Each recursive call removes the low byte and divides the bound by 256.
+lemma digits_le(data: Seq<u8>, at: int, n: int, value: int)
+    requires 0 <= at && 0 <= n && at + n <= data.len()
+    requires 0 <= value < capacity(256, n)
+    requires digits(data, at, n, 256, 0, value)
+    ensures le_value(data, at, n) == value
+    decreases n
+{
+    if n == 0 {
+        assert capacity(256, n) == 1;
+    } else {
+        assert capacity(256, n) == 256 * capacity(256, n - 1);
+        assert data[at] == value % 256;
+        assert digits(data, at + 1, n - 1, 256, 0, value / 256);
+        digits_le(data, at + 1, n - 1, value / 256);
+    }
+}

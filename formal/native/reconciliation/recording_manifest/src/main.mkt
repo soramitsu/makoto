@@ -1,0 +1,263 @@
+// The ZIP decoder is an external tool. Authenticate its private input
+// first, then allow only the exact 105 member names as extraction targets.
+use std::byte_fields::line;
+use std::byte_fields::separated;
+use std::byte_fields::normalize_newlines;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::directory::names;
+use std::file_snapshot::read;
+use std::file_snapshot::digest;
+use std::fs::write_new;
+use std::json_order::sorted_ascii;
+use std::json_text::indented;
+use std::path::join;
+
+fn pin() -> [u8;64] {
+    b"ddc3e979d8cb1cb3ce6cc6bed8ae4871f27c71930e7682a958abd5b263129029"
+}
+
+fn argument(i: usize) -> Option<Vec<u8>> uses env, alloc {
+    let mut buf = [0u8;4096];
+    let n = os_arg(i,&mut buf);
+    if n <= 0 { return None; }
+    copy(&buf[0..n as usize])
+}
+
+fn load(file: &[u8], limit: usize) -> Option<Vec<u8>> uses fs, alloc {
+    match read(&file,limit) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn path(root: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&root,&file) {
+        Ok(full) => Some(full),
+        Err(_) => None,
+    }
+}
+
+fn slot(name: &[u8]) -> Option<usize> {
+    if equal(&name,b"bank.bin") { return Some(99); }
+    if equal(&name,b"branches.bin") { return Some(100); }
+    if equal(&name,b"control.bin") { return Some(101); }
+    if equal(&name,b"instructions.bin") { return Some(102); }
+    if equal(&name,b"opening.bin") { return Some(103); }
+    if equal(&name,b"steps.log") { return Some(104); }
+    let slash = find(&name,b"/",0);
+    if slash >= name.len() { return None; }
+    let segment = canonical_u64(&name[0..slash])?;
+    if segment > 32 { return None; }
+    let start = slash+1;
+    let base = (segment as usize)*3;
+    if equal(&name[start..name.len()],b"pc.bin") { return Some(base); }
+    if equal(&name[start..name.len()],b"out") { return Some(base+1); }
+    if equal(&name[start..name.len()],b"memory.bin") { return Some(base+2); }
+    None
+}
+
+fn mark(seen: &mut [bool;105], name: &[u8]) -> Option<usize> {
+    let i = slot(&name)?;
+    if i >= 105 || seen[i] { return None; }
+    seen[i] = true;
+    Some(i)
+}
+
+fn complete(seen: &[bool;105]) -> bool {
+    for i in 0usize..105 {
+        if !seen[i] { return false; }
+    }
+    true
+}
+
+fn plan(list: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let prefix = b"native-recordings/recordings/continuous/run/";
+    let mut out = writer();
+    let mut seen = [false;105];
+    let mut p = 0usize;
+    while p < list.len()
+        decreases list.len()-p
+    {
+        let row = line(&list,p)?;
+        p = row.next;
+        if !starts_with(&list[row.start..row.end],&prefix) ||
+            ends_with(&list[row.start..row.end],b"/") { continue; }
+        if row.end-row.start < prefix.len() { return None; }
+        let start = row.start+prefix.len();
+        let id = mark(&mut seen,&list[start..row.end])?;
+        put(&mut out,&list[start..row.end]);
+        put(&mut out,b"\n");
+    }
+    if !complete(&seen) { return None; }
+    finish(out)
+}
+
+struct Table {
+    out: Writer,
+    seen: [bool;105],
+    total: u64,
+    first: bool,
+}
+
+fn entry(t: &mut Table, file: &[u8], name: &[u8]) -> Option<()> uses fs, alloc {
+    let id = mark(&mut t.seen,&name)?;
+    let obs = match digest(&file,u64::MAX) {
+        Ok(value) => value,
+        Err(_) => { return None; },
+    };
+    if id == 102 && obs.size != 1303714456 { return None; }
+    if obs.size > u64::MAX - t.total { return None; }
+    t.total += obs.size;
+    if !t.first { put(&mut t.out,b","); }
+    t.first = false;
+    put(&mut t.out,b"\"");
+    put(&mut t.out,&name);
+    put(&mut t.out,b"\":[");
+    number(&mut t.out,obs.size);
+    put(&mut t.out,b",\"");
+    put(&mut t.out,&obs.hash);
+    put(&mut t.out,b"\"]");
+    Some(())
+}
+
+// Empty directories do not contribute to the comparison. Opening every
+// directory without following links also checks non-file entries.
+fn visit(t: &mut Table, root: &[u8], prefix: &[u8], depth: usize) -> Option<()>
+    uses fs, alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let items = match names(&root,65536) {
+        Ok(value) => value,
+        Err(_) => { return None; },
+    };
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let full = path(&root,&items[i])?;
+        let rel = concat(&prefix,&items[i])?;
+        match slot(&rel) {
+            Some(_) => { entry(&mut t,&full,&rel)?; },
+            None => {
+                let sub = concat(&rel,b"/")?;
+                visit(&mut t,&full,&sub,depth-1)?;
+            },
+        }
+    }
+    Some(())
+}
+
+struct Report {
+    data: Vec<u8>,
+    total: u64,
+}
+
+fn inventory(folder: &[u8]) -> Option<Report> uses fs, alloc {
+    let mut t = Table { out:writer(), seen:[false;105], total:0, first:true };
+    put(&mut t.out,b"{\"files\":{");
+    visit(&mut t,&folder,b"",128)?;
+    if !complete(&t.seen) { return None; }
+    put(&mut t.out,b"},\"bytes\":");
+    number(&mut t.out,t.total);
+    put(&mut t.out,b",\"recordings\":\"");
+    let hash = pin();
+    put(&mut t.out,&hash);
+    put(&mut t.out,b"\"}");
+    let total = t.total;
+    let text_out = mem_replace(&mut t.out,writer());
+    let report = finish(text_out)?;
+    let sorted = sorted_ascii(&report)?;
+    let text = indented(&sorted,2)?;
+    let data = concat(&text,b"\n")?;
+    Some(Report { data:data, total:total })
+}
+
+fn compare(report: &[u8], runs: &[u8]) -> Option<usize> uses fs, alloc, io {
+    let mut p = 0usize;
+    let mut count = 0usize;
+    while p < runs.len()
+        invariant count <= p
+        decreases runs.len()-p
+    {
+        let s = separated(&runs,p,0)?;
+        if s.end == p || s.end == runs.len() { return None; }
+        let actual = inventory(&runs[p..s.end])?;
+        if !equal(&actual.data,&report) {
+            eprint_bytes(b"different run ");
+            eprint_bytes(&runs[p..s.end]);
+            eprint_bytes(b"\n");
+            return None;
+        }
+        count += 1;
+        p = s.next;
+    }
+    Some(count)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses fs, io, env, alloc {
+    let file = argument(2)?;
+    if equal(&mode,b"authenticate") {
+        let hash = pin();
+        let obs = match digest(&file,u64::MAX) {
+            Ok(value) => value,
+            Err(_) => { return None; },
+        };
+        if !equal(&obs.hash,&hash) {
+            eprint_bytes(b"wrong companion recording archive\n");
+            return None;
+        }
+        return copy(b"");
+    }
+    if equal(&mode,b"plan") {
+        let list = load(&file,67108864)?;
+        return plan(&list);
+    }
+    let publish = equal(&mode,b"output");
+    if !publish && !equal(&mode,b"verify") { return None; }
+    let report = inventory(&file)?;
+    let list = argument(3)?;
+    let runs = load(&list,4194304)?;
+    let count = compare(&report.data,&runs)?;
+    let dest = argument(4)?;
+    let mut out = writer();
+    put(&mut out,b"Matched 105 files and ");
+    number(&mut out,report.total);
+    put(&mut out,b" bytes in the reference and ");
+    number(&mut out,count as u64);
+    put(&mut out,b" local runs.\n");
+    let message = finish(out)?;
+    if publish {
+        match write_new(&dest,&report.data) {
+            Ok(_) => {},
+            Err(_) => { return None; },
+        }
+    } else {
+        let saved = load(&dest,1048576)?;
+        let normalized = normalize_newlines(&saved)?;
+        if !equal(&normalized,&report.data) {
+            eprint_bytes(b"wrong recorded observations\n");
+            return None;
+        }
+    }
+    Some(message)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    let mode = match argument(1) {
+        Some(arg) => arg,
+        None => { return 2; },
+    };
+    match run(&mode) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid recording input or output\n"); 1 },
+    }
+}

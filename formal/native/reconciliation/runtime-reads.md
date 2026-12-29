@@ -24,7 +24,7 @@ read of `__ThisInstrEnc`. The other problem arises in
 `src/lib/jib_compile.ml`, where the code restoring `Have_exception` after
 a failed match lacks an exit from the enclosing exception region.
 
-[The experiment](runtime_reads.py) compiles [one Sail source](RuntimeReads.sail)
+[The experiment](runtime_reads/README.md) compiles [one Sail source](RuntimeReads.sail)
 with four recipes. It executes [the harness](runtime_reads.c) using the
 emitted C and the official runtime at both Clang `-O0` and `-O2`.
 All four encodings are used for each build, giving 32 trials. Each row
@@ -74,13 +74,14 @@ tar -xjf "$release" -C "$fixed" --strip-components=1
 )
 stock="$op/bin/sail"
 original="$op/share/libsail/plugins"
-python3.12 -OBS "$d/runtime_reads.py" --packet "$prior" --stock "$stock" \
+export KAMOTSU="$PWD/target/release/kamotsu"
+sh "$d/runtime_reads.sh" --packet "$prior" --stock "$stock" \
   --plugins "$original" --fixed "$fixed" --fixed-plugins "$plugins" \
   --gmp "$gmp" --z3 "$z3" --out "$work/reads"
-python3.12 -OBS "$d/regenerate_sail.py" --arm "$arm" --release "$release" \
+sh "$d/regenerate_sail.sh" --arm "$arm" --release "$release" \
   --sail "$stock" --plugins "$original" --z3 "$z3" \
   --no-constant-fold --out "$work/no-fold"
-python3.12 -OBS "$d/regenerate_sail.py" --arm "$arm" --release "$release" \
+sh "$d/regenerate_sail.sh" --arm "$arm" --release "$release" \
   --sail "$fixed/_build/default/src/bin/sail.exe" --plugins "$plugins" \
   --z3 "$z3" --out "$work/fixed"
 ```
@@ -90,7 +91,8 @@ the standard library from the original release. Only the stock control
 drops `-Oconstant_fold`. The first control run used a private copy of
 the driver with the same argument removed. The checked-in option now
 implements that change. The [execution driver](compiler_execution.py)
-compares the actual recipes and library inputs with the parent build.
+uses the [Makoto checker](compiler_inputs/README.md) to compare the actual
+recipes and library inputs with the parent build.
 It checks tool hashes against the small experiment. Rebuilt tools can
 differ in their byte identities. The saved hashes identify the measured
 toolchains. Keep each compiler and all plugins fixed across both runs.
@@ -98,12 +100,12 @@ toolchains. Keep each compiler and all plugins fixed across both runs.
 Set `evidence` to the original local service evidence root containing
 `niuepay-machine` for full continuous runs. One build object per recipe
 is used for the boot programs and any continuous replay. The check
-against [dispatch inputs](compiler_dispatch.py) re-extracts both
+against [dispatch inputs](compiler_views/README.md) re-extracts both
 selectors and actual parameters and repeats the native probes.
 
 ```sh
 for mode in no-fold fixed; do
-  "$py" -OB "$d/compiler_dispatch.py" --packet "$prior" --base "$field" \
+  "$py" -OB "$d/compiler_execution.py" --packet "$prior" --base "$field" \
     --build "$work/$mode" --tests "$work/reads" --profile "$mode" \
     --dispatch "$packet/arm64/dispatch" --gmp "$gmp" --out "$work/checked-$mode"
 done
@@ -113,7 +115,7 @@ done
 "$py" -OB "$d/compiler_execution.py" --packet "$prior" --build "$work/fixed" \
   --tests "$work/reads" --profile fixed --gmp "$gmp" --out "$work/variant-fixed" \
   --evidence "$evidence"
-"$py" -OB "$d/dispatch_corrected.py" --packet "$prior" --evidence "$evidence" \
+"$py" -OB "$d/compiler_execution.py" --profile corrected --packet "$prior" --evidence "$evidence" \
   --gmp "$gmp" --out "$work/corrected"
 ```
 
@@ -166,7 +168,7 @@ specific C digest and the pinned Sail runtime. It checks the two C
 helpers token by token, the zero initializer, `UNIT` and the conversion
 to an unsigned value. The extra interpretation is enabled only for
 the duration of this control. Its scratch inventory is checked against
-the control counts. [Regression tests](nofold_helpers_tests.py)
+the control counts. [Regression tests](reader_checks/README.md)
 reject a nonliteral width with value 12, changed runtime constants,
 changed helpers and invalid argument forms. The original reader path
 continues to reject the extra primitives.
@@ -179,8 +181,18 @@ continues to reject the extra primitives.
   export MAKOTO_NOFOLD_C="$work/no-fold/arm-v9.4-a/c/armv9.c"
   export MAKOTO_TEST_CORRESPONDENCE="$field" LEAN_BIN="$leanbin"
   cd "$d"
-  "$py" -OB -m unittest compiler_execution_tests dispatch_pending_tests \
-    nofold_helpers_tests decode_tests branch_tests
+  sh runtime_reads/test.sh
+  sh compiler_inputs/test.sh
+  sh compiler_views/test.sh
+  "$py" -OB compiler_execution.py --controls --packet "$MAKOTO_PRIOR" --tests "$MAKOTO_READS"
+  sh pending_faults/test.sh
+  "$py" -OB dispatch_pending.py --controls --packet "$MAKOTO_PRIOR" \
+    --reference "$MAKOTO_REFERENCE" --archive "$MAKOTO_PENDING"
+  sh reader_checks/test.sh
+  "$py" -OB decode_bodies.py --primitive-controls
+  "$py" -OB decode_bodies.py --reader-controls
+  sh branch_tables/test.sh
+  "$py" -OB branch_helpers.py --portable
 )
 ```
 
@@ -191,11 +203,16 @@ separate two-edit wrapper experiment each retired 20,069,979 instructions throug
 with the same 1,303,714,456 bytes of instruction observations, 96 output
 bytes and all 33 boundary records. All 105 files, totaling 1,590,398,050
 bytes, matched the recording companion. Use this command to check
-the actual file contents. Set `recordings` to the original
+the actual file contents. The [Makoto checker](recording_manifest/src/main.mkt)
+authenticates a private copy of the ZIP, checks the member list and hashes
+each file with a 32 KiB buffer. Build Kamotsu from this checkout and have
+Info-ZIP `unzip` on PATH. Allow temporary space for the ZIP and the
+105 uncompressed files. Set `recordings` to the original
 `qualification-sail-20261221-recordings.zip`.
 
 ```sh
-python3.12 -OBS "$d/recording_identity.py" --recordings "$recordings" \
+export KAMOTSU="$PWD/target/release/kamotsu"
+sh "$d/recording_identity.sh" --recordings "$recordings" \
   --verify "$packet/arm64/continuous.json" --run "$work/corrected/run" \
   --run "$work/variant-fixed/run" --run "$work/variant-no-fold/run"
 ```

@@ -1,0 +1,474 @@
+// Discover the immediate refusals in Lowering::term. Guarded App cases
+// depend on the constant head and are checked separately by the observer.
+use change::replace;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json_text::compact;
+use std::sha256::hex;
+
+fn space(c: u8) -> bool {
+    c == 32 || (c >= 9 && c <= 13)
+}
+fn letter(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+fn skip(s: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        if !space(s[i]) {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn normalized(src: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut buf: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    let mut gap = false;
+    while i < src.len()
+        decreases src.len() - i
+    {
+        if src.len() - i >= 2 && src[i] == 47 && src[i + 1] == 47 {
+            let next = find(&src, b"\n", i + 2);
+            if next <= i {
+                return None;
+            }
+            i = next;
+        } else if space(src[i]) {
+            gap = buf.len() > 0;
+            i += 1;
+        } else {
+            if gap {
+                let put = append(&mut buf, b" ");
+                if !put {
+                    return None;
+                }
+                gap = false;
+            }
+            let put = append(&mut buf, &src[i..i + 1]);
+            if !put {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    Some(buf)
+}
+
+fn after(src: &[u8], prefix: &[u8]) -> Option<usize> {
+    let i = find(&src, &prefix, 0);
+    if i >= src.len() || prefix.len() > src.len() - i {
+        return None;
+    }
+    Some(i + prefix.len())
+}
+
+// Pin the visit limit, hypothesis shortcut, ordered children and guards.
+fn visitor(src: &[u8]) -> Option<[usize; 2]>
+    uses alloc
+{
+    let a = after(&src, b"    fn visit(&mut self")?;
+    let b = find(&src, b"    fn binary(&mut self", a);
+    if a >= b || b >= src.len() {
+        return None;
+    }
+    let text = normalized(&src[a..b])?;
+    let digest = hex(&text);
+    if !equal(&digest, b"292adaa2145c347d48ecbc17a65568d7526f7fc65f214f79ae378d3ea4c7870e") {
+        return None;
+    }
+    Some([a, b])
+}
+
+fn before(a: &[u8], b: &[u8]) -> bool {
+    for i in 0usize..a.len() {
+        if i >= b.len() {
+            return false;
+        }
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    a.len() < b.len()
+}
+
+fn insert(src: &[u8], tags: &mut [[usize; 2]; 31], n: usize, a: usize, b: usize) -> bool {
+    if n >= 31 || a >= b || b > src.len() {
+        return false;
+    }
+    let mut i = n;
+    while i > 0
+        invariant i <= n
+        decreases i
+    {
+        let prev = tags[i - 1];
+        if prev[0] >= prev[1] || prev[1] > src.len() {
+            return false;
+        }
+        if equal(&src[prev[0]..prev[1]], &src[a..b]) {
+            return false;
+        }
+        if before(&src[prev[0]..prev[1]], &src[a..b]) {
+            break;
+        }
+        tags[i] = prev;
+        i -= 1;
+    }
+    tags[i] = [a, b];
+    true
+}
+
+fn constructors(src: &[u8], tags: &mut [[usize; 2]; 31]) -> bool {
+    let mut i = match after(&src, b"pub enum Term {") {
+        Some(p) => p,
+        None => {
+            return false;
+        },
+    };
+    let stop = find(&src, b"\n}", i);
+    if stop >= src.len() {
+        return false;
+    }
+    let mut n = 0usize;
+    while i < stop
+        decreases stop - i
+    {
+        let p = find(&src, b"\n    ", i);
+        if p >= stop {
+            break;
+        }
+        if p < i || src.len() - p <= 5 {
+            return false;
+        }
+        let a = p + 5;
+        i = a;
+        if src[a] < 65 || src[a] > 90 {
+            continue;
+        }
+        let mut b = a;
+        while b < stop
+            invariant b <= src.len()
+            decreases stop - b
+        {
+            if !letter(src[b]) {
+                break;
+            }
+            b += 1;
+        }
+        let j = skip(&src, b);
+        if j >= src.len() || n >= 31 || (src[j] != 40 && src[j] != 123 && src[j] != 44) {
+            return false;
+        }
+        let added = insert(&src, &mut tags, n, a, b);
+        if !added {
+            return false;
+        }
+        n += 1;
+    }
+    n == 31
+}
+
+fn tag(terms: &[u8], tags: &[[usize; 2]; 31], name: &[u8]) -> Option<usize> {
+    for i in 0usize..31 {
+        let r = tags[i];
+        if r[0] >= r[1] || r[1] > terms.len() {
+            return None;
+        }
+        if equal(&terms[r[0]..r[1]], &name) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+// Each outer match arm starts at twelve spaces. Only the alternatives
+// before its guard are heads, so a nested Term::Const does not escape.
+fn classify(src: &[u8], terms: &[u8], tags: &[[usize; 2]; 31], stops: &mut [bool; 31]) -> bool {
+    let mut i = match after(&src, b"        let child = depth + 1;\n        match t {") {
+        Some(p) => p,
+        None => {
+            return false;
+        },
+    };
+    let fallback = find(&src, b"\n            _ => unsupported(\"unsupported logic term\"),", i);
+    if fallback >= src.len() {
+        return false;
+    }
+    while i < fallback
+        decreases fallback - i
+    {
+        let arm = find(&src, b"\n            Term::", i);
+        if arm >= fallback {
+            break;
+        }
+        let arrow = find(&src, b"=>", arm);
+        if arrow <= arm || arrow >= fallback || src.len() - arrow < 2 {
+            return false;
+        }
+        let guard = find(&src, b"if matches!", arm);
+        let stop = if guard < arrow { guard } else { arrow };
+        let mut rhs = skip(&src, arrow + 2);
+        if rhs < src.len() && src[rhs] == 123 {
+            rhs = skip(&src, rhs + 1);
+        }
+        let unsupported = rhs < src.len() && find(&src, b"unsupported(", rhs) == rhs;
+        let mut pos = arm;
+        while pos < stop
+            invariant stop <= src.len()
+            decreases stop - pos
+        {
+            let p = find(&src, b"Term::", pos);
+            if p >= stop {
+                break;
+            }
+            if p < pos || src.len() - p < 6 {
+                return false;
+            }
+            let a = p + 6;
+            let mut b = a;
+            while b < stop
+                invariant b <= src.len()
+                decreases stop - b
+            {
+                if !letter(src[b]) {
+                    break;
+                }
+                b += 1;
+            }
+            if b <= a || b > src.len() {
+                return false;
+            }
+            let id = match tag(&terms, &tags, &src[a..b]) {
+                Some(k) => k,
+                None => {
+                    return false;
+                },
+            };
+            if id >= 31 {
+                return false;
+            }
+            stops[id] = unsupported && !equal(&src[a..b], b"App");
+            pos = b;
+        }
+        if arrow <= i {
+            return false;
+        }
+        i = arrow + 2;
+    }
+    true
+}
+
+fn rejects(src: &[u8], from: &[u8], to: &[u8]) -> bool
+    uses alloc
+{
+    let changed = match replace(&src, &from, &to) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    let reviewed = visitor(&changed);
+    match reviewed {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn controls(src: &[u8]) -> bool
+    uses alloc
+{
+    let a = rejects(&src, b"unsupported(\"unsupported nested quantifier\")", b"Err(TYPE.into())");
+    let b = rejects(
+        &src,
+        b"let a = self.term(left, child)?;",
+        b"let a = self.term(right, child)?;",
+    );
+    let c = rejects(
+        &src,
+        b"let value = self.term(value, child)?;",
+        b"let value = self.term(body, child)?;",
+    );
+    let d = rejects(&src, b"self.terms > MAX_TERMS", b"self.terms >= MAX_TERMS");
+    let e = rejects(&src, b"let left = self.term(left, 1)?;", b"let left = self.term(right, 1)?;");
+    let f = rejects(
+        &src,
+        b"Term::Const(\"decide\" | \"Makoto.toBool\")",
+        b"Term::Const(\"decide\")",
+    );
+    a && b && c && d && e && f
+}
+
+pub fn refusals(src: &[u8], terms: &[u8], mutations: bool) -> bool {
+    if src.len() == 0 || terms.len() == 0 {
+        return false;
+    }
+    let body = match visitor(&src) {
+        Some(range) => range,
+        None => {
+            return false;
+        },
+    };
+    if body[0] >= body[1] || body[1] > src.len() {
+        return false;
+    }
+    let mut tags = [[0usize; 2]; 31];
+    let found = constructors(&terms, &mut tags);
+    if !found {
+        return false;
+    }
+    // Unhandled tags go to the unconditional catch-all refusal.
+    let mut stops = [true; 31];
+    let valid = classify(&src[body[0]..body[1]], &terms, &tags, &mut stops);
+    if !valid {
+        return false;
+    }
+    if mutations {
+        let detected = controls(&src);
+        if !detected {
+            return false;
+        }
+        print_str("6 changed Rust refusal/visit decisions distinguished");
+        println();
+        return true;
+    }
+    print_str(
+        "-- Generated from Lowering::term and the Ukehi term enum.\nnamespace NativeProof.DirectConstructorRefusalSource\ndef stops : List String := [",
+    );
+    let mut emitted = false;
+    for i in 0usize..31 {
+        if stops[i] {
+            let r = tags[i];
+            if r[0] >= r[1] || r[1] > terms.len() || equal(&terms[r[0]..r[1]], b"App") {
+                return false;
+            }
+            if emitted {
+                print_str(",");
+            }
+            print_str("\"");
+            print_bytes(&terms[r[0]..r[1]]);
+            print_str("\"");
+            emitted = true;
+        }
+    }
+    print_str("]\nend NativeProof.DirectConstructorRefusalSource\n");
+    true
+}
+
+fn premise(data: &[u8], start: usize, keep: bool) -> bool
+    uses io
+{
+    let stop = end(&data, start);
+    if start >= stop || stop > data.len() {
+        return false;
+    }
+    if keep {
+        print_str("[true,");
+    } else {
+        print_str("[false,");
+    }
+    print_bytes(&data[start..stop]);
+    print_str("]");
+    println();
+    true
+}
+
+fn goal(data: &[u8], pos: usize) -> bool
+    uses io
+{
+    let claim = field(&data, pos, b"claim");
+    let inputs = field(&data, pos, b"premises");
+    let flags = field(&data, pos, b"supportedPremises");
+    if inputs >= data.len() || flags >= data.len() || data[inputs] != 91 || data[flags] != 91 {
+        return false;
+    }
+    let first = premise(&data, claim, true);
+    if !first {
+        return false;
+    }
+    let mut i = inputs + 1;
+    let mut j = flags + 1;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        if j >= data.len() {
+            return false;
+        }
+        if data[i] == 93 || data[j] == 93 {
+            return data[i] == 93 && data[j] == 93;
+        }
+        let keep = is_value(&data, j, b"true");
+        if !keep && !is_value(&data, j, b"false") {
+            return false;
+        }
+        let sent = premise(&data, i, keep);
+        if !sent {
+            return false;
+        }
+        let a = end(&data, i);
+        let b = end(&data, j);
+        if a <= i || a >= data.len() || b <= j || b >= data.len() || data[a] != data[b] {
+            return false;
+        }
+        if data[a] == 93 {
+            return true;
+        }
+        if data[a] != 44 {
+            return false;
+        }
+        i = a + 1;
+        j = b + 1;
+    }
+    false
+}
+
+pub fn inventory(raw: &[u8]) -> bool {
+    if raw.len() < 2 {
+        return false;
+    }
+    let data = match compact(&raw) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    if data.len() < 2 || data[0] != 91 {
+        return false;
+    }
+    let mut p = 1usize;
+    while p < data.len()
+        decreases data.len() - p
+    {
+        if data[p] == 93 {
+            return true;
+        }
+        if data[p] != 123 {
+            return false;
+        }
+        let ok = goal(&data, p);
+        if !ok {
+            return false;
+        }
+        let next = end(&data, p);
+        if next <= p || next >= data.len() {
+            return false;
+        }
+        if data[next] == 93 {
+            return true;
+        }
+        if data[next] != 44 {
+            return false;
+        }
+        p = next + 1;
+    }
+    false
+}

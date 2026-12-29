@@ -1,0 +1,226 @@
+use scalar::Binder;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::render_one;
+use std::template::render_two;
+
+struct Frame {
+    names: Vec<Binder>,
+    declarations: Vec<u8>,
+    intro: Vec<u8>,
+}
+
+struct Call {
+    application: Vec<u8>,
+    suffix: Vec<u8>,
+    output: Vec<u8>,
+    flag: Vec<u8>,
+}
+
+struct Read {
+    record: u64,
+    alias: u64,
+    pos: usize,
+}
+
+fn name(names: &[Binder], id: u64) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if names[i].id == id { return copy(&names[i].name); }
+    }
+    None
+}
+
+fn frame(d: &[u8], src: usize, statement: &[u8], n: usize) -> Option<Frame> uses alloc {
+    let declarations = array_offsets(&d,field(&d,src,b"binders"))?;
+    let names = array_offsets(&d,field(&d,src,b"names"))?;
+    let spellings = array_offsets(&d,field(&d,src,b"spellings"))?;
+    if declarations.len() != names.len() || names.len() != spellings.len() { return None; }
+    let mut binders: Vec<Binder> = vec_new();
+    let mut header = writer();
+    let mut decls = writer();
+    let mut intro = writer();
+    put(&mut header,b"\xe2\x88\x80 ");
+    put(&mut decls,b"[");
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= spellings.len() || i >= declarations.len() { return None; }
+        let row = declarations[i];
+        if count(&d,row)? != 2 { return None; }
+        let id = unsigned(&d,item(&d,row,0))?;
+        match name(&binders,id) { Some(_) => { return None; }, None => {}, }
+        let kind = string(&d,item(&d,row,1))?;
+        let quoted = std::json_string::encode_ascii(&kind)?;
+        let label = string(&d,names[i])?;
+        let spelling = string(&d,spellings[i])?;
+        if !equal(&label,&spelling) { return None; }
+        if i > 0 { put(&mut header,b" "); put(&mut intro,b" "); put(&mut decls,b", "); }
+        let binder = render_two(b"(@0@ : @1@)",&label,&kind)?;
+        put(&mut header,&binder);
+        put(&mut intro,&label);
+        put(&mut decls,b"(");
+        number(&mut decls,id);
+        put(&mut decls,b",");
+        put(&mut decls,&quoted);
+        put(&mut decls,b")");
+        let room = vec_try_reserve(&mut binders,1);
+        if !room { return None; }
+        vec_push(&mut binders,Binder { id:id, name:label });
+    }
+    put(&mut header,b",");
+    put(&mut decls,b"]");
+    let line = finish(header)?;
+    let end = std::bytes::find(&statement,b"\n",0);
+    if end >= statement.len() || !equal(&statement[0..end],&line) { return None; }
+    for i in 0usize..n {
+        put(&mut intro,b" h");
+        number(&mut intro,(i as u64)+1);
+    }
+    Some(Frame { names:binders, declarations:finish(decls)?, intro:finish(intro)? })
+}
+
+fn variable(d: &[u8], p: usize) -> Option<u64> uses alloc {
+    if count(&d,p)? != 2 || !is_value(&d,item(&d,p,0),b"\"Var\"") { return None; }
+    unsigned(&d,item(&d,p,1))
+}
+
+fn flag(d: &[u8], p: usize, names: &[Binder]) -> Option<Vec<u8>> uses alloc {
+    if is_value(&d,p,b"[\"Bool\",true]") { return copy(b"true"); }
+    if is_value(&d,p,b"[\"Bool\",false]") { return copy(b"false"); }
+    match variable(&d,p) { Some(id) => { return name(&names,id); }, None => {}, }
+    let args = item(&d,p,2);
+    let ne = item(&d,args,0);
+    let x = length_claim::column(&d,item(&d,ne,2))?;
+    let id = digits(x)?;
+    let expected = render_one(b"[\"App\",[\"Const\",\"Makoto.toBool\"],[[\"Infix\",\"Ne\",[\"App\",[\"Const\",\"Makoto.Seq.len\"],[[\"Var\",@0@]]],[\"Int\",\"0\"]]]]",&id)?;
+    if !is_value(&d,p,&expected) { return None; }
+    let label = name(&names,x)?;
+    render_one(b"(Makoto.toBool ((Makoto.Seq.len @0@) \xe2\x89\xa0 (0 : Int)))",&label)
+}
+
+fn call(d: &[u8], p: usize, names: &[Binder]) -> Option<Call> uses alloc {
+    let head = item(&d,p,1);
+    let args = item(&d,p,2);
+    if count(&d,p)? != 3 || !is_value(&d,item(&d,p,0),b"\"App\"")
+        || count(&d,head)? != 3 || !is_value(&d,item(&d,head,0),b"\"SpecFn\"")
+        || count(&d,args)? != 5 { return None; }
+    let module_name = string(&d,item(&d,head,1))?;
+    let function = string(&d,item(&d,head,2))?;
+    let head_text = render_two(b"  MakotoPkg.m_@0@.sf_@1@",&module_name,&function)?;
+    let argument = flag(&d,item(&d,args,4),&names)?;
+    let mut application = writer();
+    put(&mut application,&head_text);
+    let mut suffix = writer();
+    let module_key = std::json_string::encode_ascii(&module_name)?;
+    let function_key = std::json_string::encode_ascii(&function)?;
+    put(&mut suffix,&module_key);
+    put(&mut suffix,b",");
+    put(&mut suffix,&function_key);
+    for i in 0usize..4 {
+        let id = variable(&d,item(&d,args,i))?;
+        let label = name(&names,id)?;
+        put(&mut application,b" ");
+        put(&mut application,&label);
+        put(&mut suffix,b",");
+        number(&mut suffix,id);
+    }
+    put(&mut application,b" ");
+    put(&mut application,&argument);
+    let original = variable(&d,item(&d,args,2))?;
+    Some(Call { application:finish(application)?, suffix:finish(suffix)?,
+        output:name(&names,original)?, flag:argument })
+}
+
+fn equation(d: &[u8], p: usize) -> Option<u64> uses alloc {
+    if count(&d,p)? != 4 || !is_value(&d,item(&d,p,0),b"\"Infix\"")
+        || !is_value(&d,item(&d,p,1),b"\"Eq\"") { return None; }
+    variable(&d,item(&d,p,2))
+}
+
+fn field_read(d: &[u8], p: usize, pos: usize) -> Option<Read> uses alloc {
+    let alias = equation(&d,p)?;
+    let rhs = item(&d,p,3);
+    if count(&d,rhs)? != 3 || !is_value(&d,item(&d,rhs,0),b"\"Proj\"")
+        || !is_value(&d,item(&d,rhs,2),b"\"f_failed\"") { return None; }
+    let record = variable(&d,item(&d,rhs,1))?;
+    Some(Read { record:record, alias:alias, pos:pos })
+}
+
+fn read(d: &[u8], ps: &[usize]) -> Option<Read> uses alloc {
+    let mut pos = ps.len();
+    for i in 0usize..ps.len() {
+        if i >= ps.len() { return None; }
+        match field_read(&d,ps[i],i) {
+            None => {},
+            Some(_) => {
+                if pos != ps.len() { return None; }
+                pos = i;
+            },
+        }
+    }
+    if pos >= ps.len() { return None; }
+    field_read(&d,ps[pos],pos)
+}
+
+fn branch(d: &[u8], ps: &[usize], field: &Read) -> Option<usize> uses alloc {
+    if field.pos >= ps.len() { return None; }
+    let mut pos = ps.len();
+    for i in field.pos+1..ps.len() {
+        if i >= ps.len() { return None; }
+        if equation(&d,ps[i]) == Some(field.alias) && is_value(&d,item(&d,ps[i],3),b"[\"Bool\",true]") {
+            if pos != ps.len() { return None; }
+            pos = i;
+        }
+    }
+    if pos >= ps.len() { return None; }
+    Some(pos)
+}
+
+fn check_line(statement: &[u8], pos: usize, actual: &[u8]) -> Option<()> uses alloc {
+    if pos >= statement.len() { return None; }
+    let line = std::byte_fields::column(&statement,pos+1,10)?;
+    if line.start > line.end || line.end > statement.len() { return None; }
+    let id = digits((pos+1) as u64)?;
+    let expected = render_two(b"  (h@0@ : @1@) \xe2\x86\x92",&id,&actual)?;
+    if !equal(&statement[line.start..line.end],&expected) { return None; }
+    Some(())
+}
+
+pub fn extract(d: &[u8], source: usize, statement: &[u8]) -> Option<Write> {
+    if source >= d.len() || !is_value(&d,field(&d,source,b"matrices"),b"[[[\"-1\"]]]") { return None; }
+    let premises = array_offsets(&d,field(&d,source,b"rawPremises"))?;
+    let n = premises.len();
+    if unsigned(&d,field(&d,source,b"premises"))? != n as u64 || n >= statement.len()
+        || std::bytes::occurrences(&statement,b"\n") != n+1 { return None; }
+    let env = frame(&d,source,&statement,n)?;
+    let claim = call(&d,field(&d,source,b"claim"),&env.names)?;
+    let start = std::source_text::find_last(&statement,b"\n");
+    if start >= statement.len() || !equal(&statement[start+1..statement.len()],&claim.application) { return None; }
+    let read = read(&d,&premises)?;
+    let at = branch(&d,&premises,&read)?;
+    if at <= read.pos { return None; }
+    let w = name(&env.names,read.record)?;
+    let t = name(&env.names,read.alias)?;
+    let first = render_two(b"@0@ = @1@.f_failed",&t,&w)?;
+    let second = render_one(b"@0@ = true",&t)?;
+    check_line(&statement,read.pos,&first)?;
+    check_line(&statement,at,&second)?;
+    let parts = [copy(&env.declarations)?,digits(n as u64)?,digits(read.pos as u64)?,
+        digits(at as u64)?,digits(read.alias)?,digits(read.record)?,copy(&claim.suffix)?];
+    let site = std::template::render(b"\xe2\x9f\xa8@0@,@1@,@2@,@3@,@4@,@5@,\"f_failed\",@4@,true,@6@\xe2\x9f\xa9",&parts)?;
+    if claim.application.len() < 2 { return None; }
+    let negated = render_two(b"@0@\n  \xc2\xac (@1@)",&statement[0..start],&claim.application[2..claim.application.len()])?;
+    Some(Write { site:site, intro:copy(&env.intro)?, writer:w, alias:t, output:copy(&claim.output)?,
+        flag:copy(&claim.flag)?, read:read.pos, branch:at, negated:negated })
+}

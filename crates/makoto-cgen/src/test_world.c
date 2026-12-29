@@ -25,6 +25,11 @@ int64_t mk_test_os_steady_ms(void) {
     return tick;
 }
 
+int64_t mk_test_os_steady_ns(void) {
+    int64_t tick = mk_test_os_steady_ms();
+    return tick > INT64_MAX / 1000000 ? -34 : tick * 1000000;
+}
+
 /* Keep actual scheduling, cancellation and permits on the native runtime.
  * Only the remaining delay belongs in its clock domain. */
 extern int64_t mk_os_steady_ms(void);

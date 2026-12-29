@@ -1,0 +1,214 @@
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::little_endian::load32;
+use std::sha256::hex;
+use std::hex::decode;
+
+fn decision(offset: u64, path: usize) -> Option<bool> {
+    if offset == 0x20 {
+        return Some(path != 0);
+    }
+    if offset == 0x4c {
+        return Some(path == 1);
+    }
+    if offset == 0x50 {
+        return Some(path == 2);
+    }
+    if offset == 0x5c {
+        return Some(false);
+    }
+    if offset == 0x70 {
+        return Some(path == 3);
+    }
+    None
+}
+
+fn imported(imports: &[u64], target: u64) -> bool {
+    for i in 0usize..imports.len() {
+        if imports[i] == target {
+            return true;
+        }
+    }
+    false
+}
+
+// Only calls with returning contracts can fall through. A repeated PC
+// would invalidate the finite trace even if all other branches return.
+fn trace(code: &[u8], start: u64, validator: u64, imports: &[u64], path: usize) -> Option<usize> {
+    let mut seen = [false; 87];
+    let mut pc = start;
+    for step in 0usize..87 {
+        if pc < start || pc - start >= 348 || pc > u64::MAX - 4 || (pc - start) % 4 != 0 {
+            return None;
+        }
+        let i = ((pc - start) / 4) as usize;
+        if i >= 87 || seen[i] {
+            return None;
+        }
+        seen[i] = true;
+        let w = load32(&code, i * 4) as u64;
+        if w == 0xd65f03c0 {
+            return Some(step + 1);
+        }
+        if w & 0x7c000000 == 0x14000000 {
+            let target = relative(pc, w % 0x4000000, 26, 2)?;
+            if w >> 31 == 0 {
+                pc = target;
+            } else {
+                if target != validator && !imported(&imports, target) {
+                    return None;
+                }
+                pc += 4;
+            }
+        } else {
+            let test = w & 0x7e000000 == 0x36000000;
+            let branch = test || w & 0xff000010 == 0x54000000 || w & 0x7e000000 == 0x34000000;
+            if branch && decision(pc - start, path)? {
+                if test {
+                    pc = relative(pc, (w >> 5) & 0x3fff, 14, 2)?;
+                } else {
+                    pc = relative(pc, (w >> 5) & 0x7ffff, 19, 2)?;
+                }
+            } else {
+                pc += 4;
+            }
+        }
+    }
+    None
+}
+
+fn n(out: &mut Writer, text: &[u8], value: u64)
+    uses alloc
+{
+    put(&mut out, &text);
+    number(&mut out, value);
+}
+
+fn source(
+    code: &[u8],
+    start: u64,
+    validator: u64,
+    memcpy: u64,
+    body: &[u8],
+    audit: &[u8],
+) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    put(
+        &mut out,
+        b"import Utf8Complete\nimport ControlBounds\nimport Lean\nnamespace TextAssign\n",
+    );
+    n(&mut out, b"set_option maxRecDepth 65536\nset_option maxHeartbeats 0\ndef start := ", start);
+    put(&mut out, b"\ndef raw : Array Nat := #[");
+    for i in 0usize..87 {
+        if i > 0 {
+            put(&mut out, b", ");
+        }
+        number(&mut out, load32(&code, 4 * i) as u64);
+    }
+    n(&mut out, b"]\ndef validatorPC := ", validator);
+    n(&mut out, b"\ndef memcpyPC := ", memcpy);
+    n(&mut out, b"\ndef env : Norito.Native.Flow.Env := ⟨#[", validator);
+    n(&mut out, b"],#[", memcpy);
+    put(&mut out, b"],#[],#[]⟩\n");
+    put(&mut out, &body);
+    put(&mut out, b"\n");
+    put(&mut out, &audit);
+    finish(out)
+}
+
+pub fn progress(doc: &[u8], code: &[u8], body: &[u8], audit: &[u8]) -> Option<Vec<u8>> {
+    if code.len() != 348 {
+        return None;
+    }
+    let start = unsigned(&doc, field(&doc, 0, b"pc"))?;
+    let validator = unsigned(&doc, field(&doc, 0, b"validator"))?;
+    let memcpy = unsigned(&doc, field(&doc, 0, b"memcpy"))?;
+    let image = string(&doc, field(&doc, 0, b"image_sha256"))?;
+    if image.len() != 64
+        || start % 4 != 0
+        || start > u64::MAX - 348
+        || validator % 4 != 0
+        || memcpy % 4 != 0 {
+        return None;
+    }
+    let hash = decode(&image)?;
+    if hash.len() != 32 {
+        return None;
+    }
+    if !is_value(&doc, field(&doc, 0, b"bound"), b"\"88*(end-start)+404\"") {
+        return None;
+    }
+    let positions = array_offsets(&doc, field(&doc, 0, b"imports"))?;
+    let mut imports: Vec<u64> = vec_new();
+    for i in 0usize..positions.len() {
+        if i >= positions.len() {
+            return None;
+        }
+        let pc = unsigned(&doc, positions[i])?;
+        let ok = vec_try_reserve(&mut imports, 1);
+        if !ok {
+            return None;
+        }
+        vec_push(&mut imports, pc);
+    }
+    if !imported(&imports, memcpy) {
+        return None;
+    }
+    let text = source(&code, start, validator, memcpy, &body, &audit)?;
+    let quoted = encode(&text)?;
+    let digest = hex(&text);
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &quoted);
+    put(&mut out, b",{\"image_sha256\":\"");
+    put(&mut out, &image);
+    put(&mut out, b"\",\"proof_sha256\":\"");
+    put(&mut out, &digest);
+    n(&mut out, b"\",\"entries\":{\"text::assign\":{\"pc\":", start);
+    let mut lengths = [0u64; 4];
+    let mut max = 0u64;
+    for path in 0usize..4 {
+        let length = trace(&code, start, validator, &imports, path)? as u64;
+        lengths[path] = length;
+        if length > max {
+            max = length;
+        }
+    }
+    if max > 87 {
+        return None;
+    }
+    n(&mut out, b",\"instruction_bound_including_ret\":", 88 * 65535 + 404 + max);
+    put(&mut out, b",\"caller_path_lengths\":[");
+    for path in 0usize..4 {
+        if path > 0 {
+            put(&mut out, b",");
+        }
+        number(&mut out, lengths[path]);
+    }
+    n(&mut out, b"]}},\"callee\":", validator);
+    n(&mut out, b",\"memcpy\":", memcpy);
+    n(&mut out, b",\"theorem\":\"TextAssign.finishes\",\"mutation\":{\"address\":", start + 0x70);
+    n(&mut out, b",\"original\":", load32(&code, 0x70) as u64);
+    n(&mut out, b",\"replacement\":", 0x54000002);
+    put(
+        &mut out,
+        b"},\"domain\":\"valid disjoint mutable Text and immutable slice, normal private Darwin stack and returning memcpy\"}]",
+    );
+    let packet = finish(out)?;
+    if packet.len() == 0 {
+        return None;
+    }
+    Some(packet)
+}

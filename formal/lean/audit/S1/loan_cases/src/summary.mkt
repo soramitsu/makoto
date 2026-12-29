@@ -1,0 +1,421 @@
+use std::source_text::replace_exact;
+use core_tree::tree;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::canonical_u64;
+use std::fs::read;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::path::join;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+
+struct Fact {
+    term: usize,
+    path: Vec<u8>,
+}
+
+struct Selector {
+    root: usize,
+    pos: usize,
+    labels: Vec<u8>,
+}
+
+fn digits(value: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,value as u64);
+    finish(out)
+}
+
+fn named(doc: &[u8], expr: usize, op: &[u8]) -> bool {
+    is_value(&doc,item(&doc,expr,0),&op)
+}
+
+pub fn tagged(domain: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"makoto.");
+    put(&mut out,&domain);
+    put(&mut out,b".v1\x00");
+    put(&mut out,&raw);
+    let framed = take(&mut out)?;
+    let digest = hex(&framed);
+    put(&mut out,b"sha256:");
+    put(&mut out,&digest);
+    let key = finish(out)?;
+    if key.len() != 71 { return None; }
+    Some(key)
+}
+
+// Resolve facts through positive conjunctions only. Preserve their
+// paths so each rewritten length points to exactly one original premise.
+fn descend(facts: &mut Vec<Fact>, doc: &[u8], term: usize, path: &[u8], fuel: usize)
+    -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    if named(&doc,term,b"\"and\"") {
+        if count(&doc,term)? != 3 { return None; }
+        for k in 1usize..3 {
+            let mut name = writer();
+            put(&mut name,&path);
+            put(&mut name,b".");
+            number(&mut name,k as u64);
+            let child = finish(name)?;
+            let ok = descend(&mut facts,&doc,item(&doc,term,k),&child,fuel-1)?;
+        }
+    } else {
+        let mut name = writer();
+        put(&mut name,&path);
+        let text = finish(name)?;
+        let ok = vec_try_reserve(&mut facts,1);
+        if !ok { return None; }
+        vec_push(&mut facts,Fact { term: term, path: text });
+    }
+    Some(())
+}
+
+fn unique(facts: &[Fact], doc: &[u8], expected: &[u8], kind: &[u8]) -> Option<usize> {
+    let mut found = facts.len();
+    for i in 0usize..facts.len() {
+        let eq = facts[i].term;
+        if named(&doc,eq,b"\"eq\"") && is_value(&doc,item(&doc,eq,1),&expected)
+           && named(&doc,item(&doc,eq,2),&kind) {
+            if found < facts.len() { return None; }
+            found = i;
+        }
+    }
+    if found == facts.len() { return None; }
+    Some(found)
+}
+
+fn root(doc: &[u8], expr: usize) -> Option<Selector> uses alloc {
+    if !named(&doc,expr,b"\"app\"") || !is_value(&doc,item(&doc,expr,1),b"\"Makoto.Seq.len\"")
+        || count(&doc,item(&doc,expr,2))? != 1 { return None; }
+    let mut p = item(&doc,item(&doc,expr,2),0);
+    let mut names: Vec<usize> = vec_new();
+    while p < doc.len() && named(&doc,p,b"\"proj\"")
+        decreases doc.len()-p
+    {
+        if count(&doc,p)? != 3 { return None; }
+        let ok = vec_try_reserve(&mut names,1);
+        if !ok { return None; }
+        vec_push(&mut names,item(&doc,p,2));
+        let next = item(&doc,p,1);
+        if next <= p || next >= doc.len() { return None; }
+        p = next;
+    }
+    if !named(&doc,p,b"\"var\"") || count(&doc,p)? != 2 { return None; }
+    let mut labels = writer();
+    put(&mut labels,b"[");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let label = string(&doc,names[names.len()-1-i])?;
+        let text = encode(&label)?;
+        if i != 0 { put(&mut labels,b", "); }
+        put(&mut labels,&text);
+    }
+    put(&mut labels,b"]");
+    let id = unsigned(&doc,item(&doc,p,1))?;
+    Some(Selector { root: id as usize, pos: p, labels: finish(labels)? })
+}
+
+// The denied direct receipts retain the same length argument. They
+// stop at refusal and have no positive rewrite or source theorem.
+fn positive(template: &[u8], key: &[u8], data: &[u8], direct: bool) -> Option<Vec<u8>> uses alloc {
+    if direct {
+        if find(&template,&key,0) != template.len() { return None; }
+        return std::bytes::copy(&template);
+    }
+    replace_unique(&template,&key,&data)
+}
+
+fn length(doc: &[u8], expr: usize, selector: &Selector, facts: &[Fact],
+          alias: bool, template: &[u8], direct: bool) -> Option<Vec<u8>> uses alloc
+{
+    let p = selector.pos;
+    let last = end(&doc,p);
+    let stop = end(&doc,expr);
+    if expr >= p || last <= p || last > stop || stop > doc.len() { return None; }
+    let mut target = writer();
+    put(&mut target,&doc[expr..p]);
+    let mut path = writer();
+    let mut via = writer();
+    put(&mut via,b"[");
+    if alias {
+        let i = unique(&facts,&doc,&doc[p..last],b"\"var\"")?;
+        if i >= facts.len() { return None; }
+        let source = item(&doc,facts[i].term,2);
+        let value = unsigned(&doc,item(&doc,source,1))?;
+        let limit = end(&doc,source);
+        if limit <= source || limit > doc.len() { return None; }
+        put(&mut target,&doc[source..limit]);
+        put(&mut path,&facts[i].path);
+        put(&mut path,b",");
+        number(&mut via,value);
+    } else { put(&mut target,&doc[p..last]); }
+    put(&mut via,b"]");
+    put(&mut target,&doc[last..stop]);
+    let wanted = finish(target)?;
+    let j = unique(&facts,&doc,&wanted,b"\"int\"")?;
+    if j >= facts.len() { return None; }
+    put(&mut path,&facts[j].path);
+    let width = string(&doc,item(&doc,item(&doc,facts[j].term,2),1))?;
+    let bounded = canonical_u64(&width)?;
+    let rewrite = finish(path)?;
+    let via_list = finish(via)?;
+    let id = digits(selector.root)?;
+    let a = replace_unique(&template,b"@root@",&id)?;
+    let b = replace_unique(&a,b"@via@",&via_list)?;
+    let c = positive(&b,b"@rewrite@",&rewrite,direct)?;
+    let d = replace_unique(&c,b"@names@",&selector.labels)?;
+    let e = replace_all(&d,b"@width@",&width)?;
+    if alias { return positive(&e,b"@route@",b"congruence",direct); }
+    positive(&e,b"@route@",b"bounds",direct)
+}
+
+fn syntax(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&doc,pos);
+    if stop <= pos || stop > doc.len() { return None; }
+    tree(&doc[pos..stop])
+}
+
+fn cap(doc: &[u8], expr: usize, template: &[u8], direct: bool) -> Option<Vec<u8>> uses alloc {
+    let bound = item(&doc,expr,1);
+    if !named(&doc,bound,b"\"int\"") || count(&doc,expr)? != 3 { return None; }
+    let high = string(&doc,item(&doc,bound,1))?;
+    let bounded = canonical_u64(&high)?;
+    let a = replace_all(&template,b"@high@",&high)?;
+    if named(&doc,expr,b"\"lt\"") {
+        let b = positive(&a,b"@op@",b"<",direct)?;
+        let c = replace_unique(&b,b"@strict@",b"true")?;
+        return positive(&c,b"@cast@",b"Int.ofNat_lt.mpr",direct);
+    }
+    if !named(&doc,expr,b"\"le\"") { return None; }
+    let b = positive(&a,b"@op@",b"\xe2\x89\xa4",direct)?;
+    let c = replace_unique(&b,b"@strict@",b"false")?;
+    positive(&c,b"@cast@",b"Int.ofNat_le.mpr",direct)
+}
+
+pub fn proof_text(doc: &[u8], g: usize, template: &[u8], alias: bool, direct: bool) -> Option<Vec<u8>> {
+    if g >= doc.len() || template.len() == 0 { return None; }
+    let binders = array_offsets(&doc,field(&doc,g,b"binders"))?;
+    let hyps = array_offsets(&doc,field(&doc,g,b"hyps"))?;
+    let claim = field(&doc,g,b"claim");
+    let expr = item(&doc,claim,2);
+    let selector = root(&doc,expr)?;
+    let mut facts: Vec<Fact> = vec_new();
+    let mut intro = writer();
+    let mut args = writer();
+    put(&mut args,b"[");
+    for i in 0usize..binders.len() {
+        if i >= binders.len() { return None; }
+        if i != 0 {
+            put(&mut intro,b" ");
+            put(&mut args,b", ");
+        }
+        let name = string(&doc,binders[i])?;
+        put(&mut intro,&name);
+        let quoted = encode(&name)?;
+        put(&mut args,&quoted);
+    }
+    put(&mut args,b"]");
+    let names = take(&mut args)?;
+    put(&mut args,b"[");
+    for i in 0usize..hyps.len() {
+        if i >= hyps.len() { return None; }
+        let mut label = writer();
+        put(&mut label,b"h");
+        number(&mut label,(i+1) as u64);
+        let path = finish(label)?;
+        put(&mut intro,b" ");
+        put(&mut intro,&path);
+        let scanned = descend(&mut facts,&doc,hyps[i],&path,128)?;
+        let term = syntax(&doc,hyps[i])?;
+        if i != 0 { put(&mut args,b", "); }
+        put(&mut args,&term);
+    }
+    put(&mut args,b"]");
+    let index = selector.root;
+    if index >= binders.len() { return None; }
+    let name = string(&doc,binders[index])?;
+    let quoted = encode(&name)?;
+    let id = string(&doc,field(&doc,g,b"id"))?;
+    let key = encode(&id)?;
+    let terms = finish(args)?;
+    let introductions = finish(intro)?;
+    let conclusion = syntax(&doc,claim)?;
+    let statement = string(&doc,field(&doc,g,b"statement"))?;
+    let a = length(&doc,expr,&selector,&facts,alias,&template,direct)?;
+    let b = cap(&doc,claim,&a,direct)?;
+    let c = replace_all(&b,b"@name@",&quoted)?;
+    let d = replace_all(&c,b"@label@",&key)?;
+    let e = replace_unique(&d,b"@binders@",&names)?;
+    let f = replace_unique(&e,b"@hyps@",&terms)?;
+    let h = replace_unique(&f,b"@claim@",&conclusion)?;
+    let j = positive(&h,b"@intro@",&introductions,direct)?;
+    positive(&j,b"@statement@",&statement,direct)
+}
+
+pub fn evidence(doc: &[u8], goal: usize, manifest: &[u8], entry: usize, folder: &[u8])
+    -> Option<Vec<u8>>
+{
+    if goal >= doc.len() || entry >= manifest.len() { return None; }
+    let id = string(&doc,field(&doc,goal,b"id"))?;
+    let expected = string(&manifest,field(&manifest,entry,b"id"))?;
+    let claim = string(&doc,field(&doc,goal,b"digest"))?;
+    let target = string(&manifest,field(&manifest,entry,b"goal"))?;
+    let key = string(&manifest,field(&manifest,entry,b"evidence"))?;
+    if !equal(&id,&expected) || !equal(&claim,&target)
+       || key.len() != 71 || find(&key,b"sha256:",0) != 0 { return None; }
+    for j in 7usize..key.len() {
+        if j >= key.len() { return None; }
+        let c = key[j];
+        if !(48 <= c && c <= 57 || 97 <= c && c <= 102) { return None; }
+    }
+    if key.len() < 7 { return None; }
+    let path = match join(&folder,&key[7..key.len()]) {
+        Ok(value) => value, Err(_) => { return None; },
+    };
+    let contents = match read(&path,16*1024*1024) {
+        Ok(value) => value, Err(_) => { return None; },
+    };
+    let digest = tagged(b"evidence",&contents)?;
+    if !equal(&digest,&key) { return None; }
+    Some(contents)
+}
+
+pub fn arguments(doc: &[u8], g: usize) -> Option<Vec<u8>> {
+    if g >= doc.len() { return None; }
+    let expr = item(&doc,field(&doc,g,b"claim"),2);
+    let selector = root(&doc,expr)?;
+    let name = string(&doc,item(&doc,field(&doc,g,b"binders"),selector.root))?;
+    let label = string(&doc,field(&doc,g,b"id"))?;
+    let a = encode(&label)?;
+    let b = encode(&name)?;
+    let mut out = writer();
+    put(&mut out,&a);
+    put(&mut out,b" ");
+    put(&mut out,&b);
+    finish(out)
+}
+
+fn receipt(doc: &[u8], goal: usize, manifest: &[u8], entry: usize, folder: &[u8])
+    -> Option<bool> uses alloc, fs
+{
+    let contents = evidence(&doc,goal,&manifest,entry,&folder)?;
+    let cert = compact(&contents)?;
+    if !is_value(&cert,field(&cert,0,b"weights"),b"[[1]]") { return None; }
+    let route = field(&cert,0,b"translation");
+    if is_value(&cert,route,b"\"bounds\"") { return Some(false); }
+    if is_value(&cert,route,b"\"congruence\"") { return Some(true); }
+    None
+}
+
+pub fn summary(index: &[u8], raw: &[u8], inventory: &[u8], manifest: &[u8], folder: &[u8],
+               source: &[u8], ticket: &[u8]) -> Option<Vec<u8>>
+{
+    if raw.len() == 0 || index.len() == 0 || canonical_u64(&index)? > 5 { return None; }
+    let info = compact(&inventory)?;
+    let published = compact(&manifest)?;
+    let tag = tagged(b"core",&raw)?;
+    let core = string(&info,field(&info,0,b"core"))?;
+    let released = string(&published,field(&published,0,b"core"))?;
+    if !equal(&tag,&core) || !equal(&core,&released) { return None; }
+    let goals = array_offsets(&info,field(&info,0,b"goals"))?;
+    let entries = array_offsets(&published,field(&published,0,b"obligations"))?;
+    if goals.len() != 16 || entries.len() != 16 { return None; }
+    let selected = [4usize,5,7,11,12,13,14];
+    let mut out = writer();
+    for j in 0usize..7 {
+        let n = selected[j];
+        if n == 0 || n > goals.len() || n > entries.len() { return None; }
+        let goal = goals[n-1];
+        let alias = receipt(&info,goal,&published,entries[n-1],&folder)?;
+        let position = digits(n)?;
+        let model = replace_all(&ticket,b"@i@",&position)?;
+        let text = proof_text(&info,goal,&model,alias,false)?;
+        put(&mut out,&text);
+    }
+    let papers = finish(out)?;
+    let data = tree(&raw)?;
+    let a = replace_unique(&source,b"@tickets@",&papers)?;
+    let b = replace_all(&a,b"@index@",&index)?;
+    replace_unique(&b,b"@tree@",&data)
+}
+
+fn effect(out: &mut Writer, doc: &[u8], pos: usize, stage: usize, x: u64) -> Option<()> uses alloc {
+    if stage >= 5 || x > 255 || count(&doc,pos)? != 5 { return None; }
+    let costs = [3u64,3,11,17,35];
+    let index = (stage+5) as u64;
+    if unsigned(&doc,item(&doc,pos,0))? != index || unsigned(&doc,item(&doc,pos,1))? != costs[stage]
+        || unsigned(&doc,item(&doc,pos,2))? != 0 { return None; }
+    put(&mut out,b"[");
+    number(&mut out,index);
+    for side in 3usize..5 {
+        let image = array_offsets(&doc,item(&doc,pos,side))?;
+        if image.len() != 22 { return None; }
+        for j in 0usize..22 {
+            if j >= image.len() { return None; }
+            let mut expected = (x+89*(j as u64))%256;
+            if side == 4 {
+                if j == 10 && stage != 1 { expected = 101; }
+                if j == 15 && stage != 0 { expected = 197; }
+                if j == 2 && stage >= 2 { expected = 79; }
+            }
+            let observed = unsigned(&doc,image[j])?;
+            if expected != observed { return None; }
+            put(&mut out,b",");
+            number(&mut out,observed);
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn effects(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = compact(&raw)?;
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 1280 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..1280 {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let checked = effect(&mut out,&doc,rows[i],i/256,(i%256) as u64)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn forwarding(header: &[u8], first: &[u8], second: &[u8], third: &[u8]) -> Option<Vec<u8>> {
+    if header.len() == 0 || third.len() == 0 { return None; }
+    if find(&first,b"collapsed .bounds",0) == first.len()
+       || find(&second,b"collapsed .bounds",0) == second.len() { return None; }
+    let a = replace_exact(&third,b"witness4",b"witness12",2)?;
+    let b = replace_unique(&a,b"ran4",b"ran12")?;
+    let c = replace_exact(&b,b"firstUpper",b"(finalWrite 1)",2)?;
+    let d = replace_unique(&c,b"collapsed .bounds",b"collapsed .congruence")?;
+    let mut out = writer();
+    put(&mut out,&header);
+    put(&mut out,&first);
+    put(&mut out,&second);
+    put(&mut out,&d);
+    put(&mut out,b"end Makoto.S1.Loans.Nested.Borrow.Lengths.ForwardExample\n");
+    finish(out)
+}

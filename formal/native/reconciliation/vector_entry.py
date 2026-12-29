@@ -15,24 +15,23 @@ output pointer and to provide the final private ledger and progress bounds.
 No assumption about a column's contents or capacity is needed at entry.
 """
 import argparse
+import sys
 from hashlib import sha256
 import json
 from pathlib import Path
-import struct
 from tempfile import TemporaryDirectory
 
 import z3 as z
 
 if __package__:
-    from . import arm, driver, image_integrity as integrity, isa_memory as mem, path_evidence
-    from .vector_step import entry72
+    from . import arm, image_integrity as integrity, isa_memory as mem, path_evidence
+    from .vector_step import entry72, path_cases, path_edits
 else:
     import arm
-    import driver
     import image_integrity as integrity
     import isa_memory as mem
     import path_evidence
-    from vector_step import entry72
+    from vector_step import entry72, path_cases, path_edits
 
 check, const = mem.check, mem.const
 PINS = {
@@ -240,38 +239,14 @@ class Entry(mem.Analysis):
                     handoffs={"381": [0, 255], "72": [256, 65535]}, returns=[49, 412, 414])
 
 
-# Corrupt one instruction at a time *after* identifying the input, so each
-# negative control has to be caught by its designated semantic check.
-MUTATIONS = (
-    (0, 0xd10703ff, 0xd106c3ff, "wrong frame"),
-    (13, 0xf9400420, 0xf9400020, "descriptor address"),
-    (14, 0xd350fc08, 0xd351fc08, "wrong edge at word 15"),
-    (18, 0x540003e1, 0x540003e0, "wrong edge at word 18"),
-    (34, 0xf9400bb0, 0xf9400fb0, "descriptor address"),
-    (37, 0x54000181, 0x540001a1, "wrong edge at word 37"),
-    (38, 0xad410660, 0xad400660, "ledger address"),
-    (45, 0xf104001f, 0xf104041f, "wrong edge at word 46"),
-    (47, 0xd2800016, 0xd2800036, "wrong initial batch state"),
-    (48, 0x1400014d, 0x1400014e, "wrong edge at word 48"),
-    (50, 0x528000e1, 0x528000c1, "wrong result"),
-    (51, 0xa95b7bfd, 0xa95a7bfd, "wrong edge at word 62"),
-    (60, 0x6d523bef, 0x6d533bef, "restore q14"),
-    (63, 0xf90023f0, 0xf90023e1, "vector handoff"),
-    (67, 0xa94ca3e9, 0xa94d23e9, "vector handoff"),
-    (412, 0x8b160000, 0x8b130000, "wrong result"),
-    (414, 0xd2800001, 0xd2800021, "wrong result"),
-    (416, 0xad010660, 0xad010260, "wrong published ledger"),
-    (420, 0xad000660, 0xad010660, "ledger address"),
-    (421, 0x17fffe8e, 0x17fffe8f, "wrong edge at word 421"),
-)
-
-
 def controls(code, base):
-    rejected = {}
-    for pc, old, new, reason in MUTATIONS:
-        check(bytes(code[pc].ins.bytes) == struct.pack("<I", old), f"stale mutation at {pc}")
+    raw = bytearray(422*4)
+    for pc, op in code.items():
+        raw[pc*4:pc*4+4] = op.ins.bytes
+
+    def replay(_, pc, word):
         altered = code.copy()
-        altered[pc], = mem.decode(struct.pack("<I", new), base+4*pc)
+        altered[pc], = mem.decode(word, base+4*pc)
         proof = Entry(altered, base)
         try:
             if pc >= 412:
@@ -280,13 +255,57 @@ def controls(code, base):
                 proof.reject()
             else:
                 proof.enter()
-        except ValueError as e:
-            check(pc in proof.visited and reason in str(e) and "unknown" not in str(e),
-                  f"unexpected failure at {pc}: {e}")
-            rejected[str(pc)] = str(e)
-        else:
-            raise ValueError(f"accepted mutation at {pc}")
-    return rejected
+        except ValueError as exc:
+            return pc in proof.visited, str(exc)
+        return pc in proof.visited, None
+
+    return path_edits("entry", raw, replay)
+
+
+class EntryObserver:
+    def __call__(self, raw, action, *args):
+        if action == "link":
+            spans()
+            base, _ = PINS[args[0]]
+            self.paths = {}
+
+            class Trace(Entry):
+                def handoff(proof, state, vector):
+                    super().handoff(state, vector)
+                    self.paths[vector] = z.And(*state.facts)
+
+            self.proof = Trace(decode(raw, base), base)
+            values = self.proof.run()
+            return [values["words"], values["frame"], len(values["rejections"])]
+        if action == "lengths":
+            replacements = list(zip(mem.LENGTHS, map(const, args), strict=True))
+            return [key for key, path in self.paths.items()
+                    if z.is_true(mem.evaluate(path, replacements))]
+        if action == "mutations":
+            base, _ = PINS[args[0]]
+            return len(controls(decode(raw, base), base))
+        if action == "erase":
+            state = return_frame()
+            del state.memory[args[0]]
+            return self.proof.step(state, args[1])
+        if action == "damage":
+            state = return_frame()
+            state.write(args[0], const(args[1], 8))
+            return self.proof.saved(state)
+        if action == "short":
+            return decode(raw[:-args[0]], 0)
+        if action in ("large", "symlink"):
+            with TemporaryDirectory() as tmp:
+                file = Path(tmp) / "measure"
+                if action == "symlink":
+                    file.write_bytes(raw)
+                    link = file.with_name("alias")
+                    link.symlink_to(file)
+                    file = link
+                else:
+                    file.write_bytes(bytes(args[1]))
+                return audit(file, args[0])
+        raise ValueError("unknown entry request")
 
 
 def load_image(image: Path, kind: str):
@@ -297,7 +316,7 @@ def load_image(image: Path, kind: str):
         path = Path(tmp) / "measure"
         path.write_bytes(data)
         linked = arm.Image(path)
-    base, raw = driver.unique(linked, arm.SYMBOL)
+    base, raw = arm.unique(linked, arm.SYMBOL)
     digest = sha256(raw).hexdigest()
     check((base, digest) == PINS[kind] and not any(base-8 < p < base+len(raw)
                                                   for p in linked.patches), "wrong grouped batch")
@@ -321,6 +340,9 @@ def audit(image: Path, kind: str, *, mutations=False):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--controls"]:
+        print(path_cases("entry", EntryObserver()))
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True)
     parser.add_argument("--kind", choices=PINS, required=True)

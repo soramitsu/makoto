@@ -3,35 +3,27 @@
 
 Only read data from the bundle. Rebuild every import from source in a new
 directory, checking each module before using it in a downstream proof.
-See grouped_run.py for the separate native replay and locked rebuild.
+See carry_run.py --variant grouped for the separate native replay and locked rebuild.
 """
 import argparse
 import json
 from pathlib import Path
-import re
 import shutil
 import struct
 import tempfile
 
 if __package__:
-    from . import grouped_arm, grouped_core, grouped_iteration, grouped_run, room_verify
+    from . import grouped_core, carry_run, room_verify
 else:
-    import grouped_arm
     import grouped_core
-    import grouped_iteration
-    import grouped_run
+    import carry_run
     import room_verify
 
 import mixes
 
 HERE = Path(__file__).resolve().parent
-room_run = room_verify.room_run
-compare_batches = room_verify.compare_batches
 verify = room_verify.verify
 expect, require = room_verify.source.expect, verify.require
-PARTS = (("AdapterGuard", "guardWords", 0, 34),
-         ("DescriptorMemory", "adapterWords", 34, 71),
-         ("AdapterExit", "returnWords", 72, 77))
 FRAME = "linkedSlots slotAddress preserveCaller transferBytes spillDomain blockBytes headSpills saveRestore"
 PRINTS = {
     "FrameBytes": ("", ""),
@@ -59,7 +51,7 @@ MODULES = ["GroupedEntry", *PRINTS]
 
 def checked(name, out):
     if name == "GroupedEntry":
-        return grouped_arm.checked_axioms(out)
+        return verify.arm.entry_axioms("grouped", out / "GroupedEntry.log")
     namespace, targets = PRINTS[name]
     text = (out / (name + ".log")).read_text()
     require("error:" not in text and "sorry" not in text, "incomplete proof in " + name)
@@ -84,10 +76,9 @@ def prove(names, report, out, lean_bin):
 
 
 def check_adapter(image, out):
-    # wrapper.lift also checks the omitted BL at PC 71, including its target.
-    wrapper = verify.wrapper
-    start, target, raw = wrapper.linked(image)
-    require(len(raw) == 77 * 4 and wrapper.lift(image)["start"] == hex(start), "wrong adapter")
+    start, target, raw = verify.arm.adapter_link(image)
+    plan = verify.arm.adapter_project(start, target, raw)
+    require(plan["start"] == hex(start), "wrong adapter")
     bl, = struct.unpack_from("<I", raw, 71 * 4)
     require(bl >> 26 == 0b100101 and
             start + 4 * (71 + verify.arm.signed(bl & 0x3ffffff, 26)) == target,
@@ -96,28 +87,18 @@ def check_adapter(image, out):
 
 
 def bind_words(raw, out):
-    require(len(raw) == 77 * 4, "wrong wrapper extent")
-    report = {}
-    for module, decl, first, end in PARTS:
-        text = (out / (module + ".lean")).read_text()
-        [values] = re.findall(r"def " + decl + r" : List Nat := \[([^\]]+)\]", text)
-        actual = [int(token.strip(), 0) for token in values.split(",") if token.strip()]
-        data = raw[first * 4:end * 4]
-        require(len(actual) == end - first, "wrong number of words in " + module)
-        encoded = struct.pack("<" + "I" * len(actual), *actual)
-        require(encoded == data, module + " linked words changed")
-        report[decl] = {"first": first, "words": len(actual), "sha256": verify.digest(data)}
-    return report
+    sources = [out / (name + ".lean") for name in ("AdapterGuard", "DescriptorMemory", "AdapterExit")]
+    return json.loads(verify.run_checker(verify.arm.ADAPTER, ["spans"], [raw], trailing=sources))
 
 
 def generate(base, previous, current, out, objdump=None):
     raw = mixes.check_inputs(current, mixes.grouped_fixture(current))
     code, core = grouped_core.generate(current / "package", previous / "package")
-    expect("baseline Core", core["baseline"], room_run.CORE)
+    expect("baseline Core", core["baseline"], carry_run.RELEASES["room"]["core"])
     expect("projected sites", sum(core["sites"].values()), 450)
     expect("bounds checks", core["bounds_checks"], 16)
-    entry = grouped_arm.generate(current / "measure", out, objdump)
-    loop, iteration = grouped_iteration.generate(raw)
+    entry = verify.arm.entry("grouped", current / "measure", out, objdump)
+    loop, iteration = verify.arm.generated("grouped", raw, "GroupedIteration.lean.in")
     expect("loop bytes", iteration["sha256"], entry["body_sha256"])
     expect("loop sites", iteration["sites"], 208)
     expect("function extent", entry["instructions"], 280)
@@ -132,7 +113,7 @@ def generate(base, previous, current, out, objdump=None):
         expect("shared adapter", check_adapter(older / "measure", out), adapter)
     report = {"manifest_sha256": mixes.digest(current / "manifest.json"), "core": core,
               "entry": entry, "iteration": iteration, "adapter": adapter}
-    compare_batches.check_driver(current, report, out)
+    verify.check_driver(current, report, out)
     return report
 
 
@@ -149,16 +130,16 @@ def main():
         earlier = room_verify.freeze(b / "run", b / "carry", b / "pay-run", b / "room-run",
                                      args.tools, work)
         current = shutil.copytree(b / "grouped-run", work / "grouped", symlinks=True)
-        verify.inputs(current, args.tools, expected_obligations=grouped_run.TOTAL)
+        verify.inputs(current, args.tools, expected_obligations=carry_run.RELEASES["grouped"]["total"])
         base, carry, payment, previous = earlier
         names, report = room_verify.prepare(*earlier, out, work, args.objdump)
-        report["grouped_projection"] = grouped_run.check_source(
+        report["grouped_projection"] = carry_run.project("grouped",
             current / "package", base, work / "expected-grouped", previous)
         report["grouped"] = generate(base, previous, current, out, args.objdump)
         for run in (carry, payment):
             expect("shared adapter", check_adapter(run / "measure", out), report["grouped"]["adapter"])
         report["source"] = verify.inventory(out)
-    report["modules"] = compare_batches.build(names + MODULES, out, args.lean_bin.absolute(), prove=prove)
+    report["modules"] = verify.prove_modules(names + MODULES, out, args.lean_bin.absolute(), prove=prove)
     for name, digest in report["source"].items():
         expect("generated file " + name, mixes.digest(out / name), digest)
     (out / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")

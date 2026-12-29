@@ -1,0 +1,99 @@
+use guard::method;
+use guard::schedule;
+use guard::body;
+use guard::fragment;
+use guard::fold;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::source_text::compact;
+use std::source_text::replace_unique;
+use std::template::captures;
+use std::template::render;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+pub fn carriers(guards: &[u8], constants: &[u8], types: &[u8], value: &[u8]) -> Option<()> {
+    if constants.len() == 0 || types.len() == 0 || value.len() == 0 { return None; }
+    method(&constants,&guards,b"@@as_int_big\n",b"pub fn as_int_big(",b"")?;
+    method(&types,&guards,b"@@contains_big\n",b"pub fn contains_big(",b"")?;
+    method(&types,&guards,b"@@min_big\n",b"pub fn min_big(",b"")?;
+    method(&types,&guards,b"@@max_big\n",b"pub fn max_big(",b"")?;
+    method(&value,&guards,b"@@int_big\n",b"pub fn int_big(",b"")?;
+    method(&value,&guards,b"@@shared_loan\n",b"pub fn shared_loan(",b"")?;
+    Some(())
+}
+
+// Extract the two comparisons, stored integer and result carrier. No
+// other variation is admitted in the checked statement arm.
+pub fn bounds(arm: &[u8]) -> Option<Vec<u8>> {
+    if arm.len() == 0 { return None; }
+    let code = compact(&arm)?;
+    let p = captures(&code,b"leti=matchself.operand(fr,index)?{Value::Int(i,_)=>i,Value::Big(..)=>-1,_=>returninternal(\"anintegeroperandisnotaninteger\"),};letlen=Self::array_len(fr,place)?;ifi@0@0||i@1@lenasi128{returnErr(Self::fault(fr,s,FaultClass::Bounds));}fr.slots[dst.index()]=Slot::Val(Value::Int(@2@,IntTy::@3@));Ok(Step::Next)")?;
+    if p.len() != 4 { return None; }
+    let lo = if equal(&p[0],b"<") { copy(b"<")? } else {
+        if !equal(&p[0],b"<=") { return None; }
+        copy(b"\xe2\x89\xa4")?
+    };
+    let hi = if equal(&p[1],b">") { copy(b">")? } else {
+        if !equal(&p[1],b">=") { return None; }
+        copy(b"\xe2\x89\xa5")?
+    };
+    let stored = if equal(&p[2],b"i") { copy(b"i.toNat")? } else {
+        if !equal(&p[2],b"lenasi128") { return None; }
+        copy(b"n")?
+    };
+    let tag = if equal(&p[3],b"Usize") { copy(b".size")? } else {
+        if !equal(&p[3],b"U64") { return None; }
+        copy(b".word")?
+    };
+    let parts = [lo,hi,tag,stored];
+    render(b"if i @0@ 0 \xe2\x88\xa8 i @1@ (n : Int) then none else some (.number @2@ @3@)",&parts)
+}
+
+pub fn translated(source: &[u8], guards: &[u8]) -> Option<Vec<u8>> {
+    if source.len() == 0 { return None; }
+    schedule(&source,&guards)?;
+    method(&source,&guards,b"@@slot_value\n",b"fn slot_value<'a>(",b"")?;
+    method(&source,&guards,b"@@Let\n",b"StmtKind::Let { dst, rv } => {",b"")?;
+    method(&source,&guards,b"@@Assign\n",b"StmtKind::Assign { place, src } => {",b"")?;
+    method(&source,&guards,b"@@index_value\n",b"fn index_value(",b"")?;
+    method(&source,&guards,b"@@borrow_place\n",b"fn borrow_place<'a>(",b"")?;
+    method(&source,&guards,b"@@project\n",b"fn project<'a>(",b"(Proj::Variant(k), value) => {\n(Proj::Range(lo, hi), Value::Array(xs) | Value::Vec(xs, _)) => {")?;
+    method(&source,&guards,b"@@read_place\n",b"fn read_place(",b"")?;
+    method(&source,&guards,b"@@to_value\n",b"fn to_value(&self)",b"")?;
+    method(&source,&guards,b"@@write_place\n",b"fn write_place(",b"Proj::Range(lo, hi) => {\n(Proj::Variant(k), value, _) => {\n(Proj::Range(..), Value::Array(xs) | Value::Vec(xs, _), Ix::Window(lo, hi)) => {")?;
+    method(&source,&guards,b"@@elements\n",b"fn elements(",b"")?;
+    method(&source,&guards,b"@@len\n",b"fn len(&self)",b"")?;
+    method(&source,&guards,b"@@array_len\n",b"fn array_len(",b"")?;
+    method(&source,&guards,b"@@operand\n",b"fn operand(",b"")?;
+    method(&source,&guards,b"@@big_constant\n",b"fn big_constant(",b"")?;
+    method(&source,&guards,b"@@Ghost\n",b"StmtKind::Ghost(k) => {",b"")?;
+    method(&source,&guards,b"@@Return\n",b"StmtKind::Return { value } => {",b"")?;
+    method(&source,&guards,b"@@check_consumed\n",b"fn check_consumed(",b"")?;
+    fragment(&source,&guards,b"@@dispatch_0\n")?;
+    fragment(&source,&guards,b"@@dispatch_1\n")?;
+    fragment(&source,&guards,b"@@dispatch_2\n")?;
+    let arm = body(&source,b"StmtKind::BoundsCheck { dst, index, place } => {")?;
+    bounds(&arm)
+}
+
+pub fn controls(source: &[u8], guards: &[u8], edits: &[u8], borrowed: bool) -> Option<()> {
+    if source.len() == 0 { return None; }
+    let rows = array_offsets(&edits,0)?;
+    let count = if borrowed { 4usize } else { 17usize };
+    if rows.len() != count { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let before = string(&edits,item(&edits,row,0))?;
+        let after = string(&edits,item(&edits,row,1))?;
+        let altered = replace_unique(&source,&before,&after)?;
+        if borrowed {
+            match fold(&altered,&guards) { Some(_) => { return None; }, None => {}, }
+        } else {
+            match translated(&altered,&guards) { Some(_) => { return None; }, None => {}, }
+        }
+    }
+    Some(())
+}

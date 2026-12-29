@@ -1,0 +1,84 @@
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_pointer::resolve;
+use std::bytes::equal;
+use std::json_members::add;
+
+pub fn record(capture: &mut Capture, name: &[u8], data: &[u8]) -> Option<()> {
+    if name.len() == 0 { return None; }
+    let hash = std::sha256::hex(&data);
+    add(&mut capture.files,&name,&data,true)?;
+    add(&mut capture.hashes,&name,&hash,true)
+}
+
+
+fn change(edits: &mut Capture, doc: &[u8], key: &[u8], at: usize, pointer: &[u8], value: &[u8])
+    -> Option<()> uses alloc
+{
+    let pos = resolve(&doc,at,&pointer)?;
+    let updated = std::json_edit::replace_value(&doc,pos,&value)?;
+    if equal(&doc,&updated) { return None; }
+    // Each edit replaces exactly one disjoint JSON value. Distinct
+    // positions and nontrivial replacements give distinct test inputs.
+    if pos >= edits.prior.len() || edits.prior[pos] != 0 { return None; }
+    edits.prior[pos] = 1;
+    let path = std::template::render_one(b"mutations/@0@.json",&key)?;
+    record(&mut edits,&path,&updated)
+}
+
+fn while_node(doc: &[u8], statements: &[usize]) -> Option<usize> uses alloc {
+    for i in 0usize..statements.len() {
+        if i >= statements.len() { return None; }
+        let p = field(&doc,field(&doc,statements[i],b"kind"),b"While");
+        if p < doc.len() { return Some(p); }
+    }
+    None
+}
+
+fn count_edits(edits: &mut Capture, doc: &[u8], routine: usize) -> Option<()> uses alloc {
+    let statements = array_offsets(&doc,field(&doc,routine,b"body"))?;
+    if statements.len() == 0 { return None; }
+    let tail = statements[statements.len()-1];
+    let cycle = while_node(&doc,&statements)?;
+    change(&mut edits,&doc,b"width",routine,b"/locals/3/ty/Int",b"\"U8\"")?;
+    change(&mut edits,&doc,b"increment",cycle,b"/body/2/kind/Let/rv/Binary/rhs/Const/Int/value",b"\"2\"")?;
+    change(&mut edits,&doc,b"guard",cycle,b"/head/0/kind/Let/rv/Binary/op",b"\"Ge\"")?;
+    change(&mut edits,&doc,b"variant",cycle,b"/decreases",b"[]")?;
+    change(&mut edits,&doc,b"header",cycle,b"/invariants",b"[]")?;
+    change(&mut edits,&doc,b"argument",cycle,b"/body/0/kind/Call/args/0/Value/Copy",b"0")?;
+    change(&mut edits,&doc,b"exit",tail,b"/kind/Return/value/Copy",b"2")?;
+    let block = array_offsets(&doc,field(&doc,cycle,b"body"))?;
+    if block.len() <= 4 { return Some(()); }
+    let last = field(&doc,block[block.len()-1],b"kind");
+    let nested = if field(&doc,last,b"If") < doc.len() {
+        change(&mut edits,&doc,b"branch",last,b"/If/cond/Copy",b"4")?;
+        resolve(&doc,last,b"/If/then_block/0/kind")?
+    } else { last };
+    let choice = resolve(&doc,nested,b"/While/body/1/kind/If")?;
+    change(&mut edits,&doc,b"continue",choice,b"/else_block/0/kind/Continue/depth",b"0")?;
+    change(&mut edits,&doc,b"break",choice,b"/then_block/1/kind/Break/depth",b"1")
+}
+
+pub fn edits(raw: &[u8]) -> Option<Capture> {
+    if raw.len() == 0 { return None; }
+    let doc = std::json_order::sorted_utf8(&raw)?;
+    if !equal(&doc,&raw) { return None; }
+    let routines = array_offsets(&doc,field(&doc,0,b"fns"))?;
+    if routines.len() != 12 { return None; }
+    let mut group = Capture {
+        prior:std::bytes::repeat(0,doc.len())?, files:vec_new(), hashes:vec_new(),
+    };
+    change(&mut group,&doc,b"entry",0,b"/entry",b"9")?;
+    change(&mut group,&doc,b"positive",routines[5],b"/requires",b"[]")?;
+    change(&mut group,&doc,b"source",routines[5],b"/body/0/kind/BoundsCheck/index/Const/Int/value",b"\"1\"")?;
+    change(&mut group,&doc,b"overlap",routines[6],b"/body/0/kind/RangeCheck/hi/Const/Int/value",b"\"3\"")?;
+    change(&mut group,&doc,b"callee",routines[7],b"/body/6/kind/Call/callee/Fn",b"7")?;
+    change(&mut group,&doc,b"shared",routines[8],b"/body/1/kind/BoundsCheck/index/Const/Int/value",b"\"1\"")?;
+    count_edits(&mut group,&doc,routines[9])?;
+    change(&mut group,&doc,b"pre",routines[10],b"/requires",b"[]")?;
+    change(&mut group,&doc,b"promise",routines[10],b"/ensures",b"[]")?;
+    change(&mut group,&doc,b"step",routines[10],b"/body/1/kind/Let/rv/Binary/op",b"\"Add\"")?;
+    change(&mut group,&doc,b"destination",routines[10],b"/body/0/kind/Call/args/0/Mut/local",b"0")?;
+    change(&mut group,&doc,b"main",routines[11],b"/body",b"[]")?;
+    Some(group)
+}

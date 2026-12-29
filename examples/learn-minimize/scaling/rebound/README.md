@@ -88,7 +88,7 @@ unchanged. Only this rejected pilot allows worse values in the audit.
 
 ## Coverage and remaining misses
 
-The [archive audit](../rebound.py) compares every best-so-far value,
+The [archive audit](../study.sh) compares every best-so-far value,
 the gap at each checkpoint, final cost and first hits at 50%, 90%
 and 99% closure. It counts a repeated problem once. The scaled cap
 is 3.2 calls per dimension, or 1,024 calls at 320D and 2,048 at 640D.
@@ -130,7 +130,7 @@ Combined mean fixed charges fell from 628.956 to 628.801 evaluations.
 
 ## Wall time to return
 
-The [timing driver](../target_time.py) gives the [native API](../plateau/target.rs)
+The [timing driver](../target_time.sh) gives the [native API](../plateau/target.rs)
 a target ceiling and verifies how many evaluations it used. Timing
 includes the COCO objective, Python callback, returning the result
 and dropping the model. The previous optimizer exhausted its budget
@@ -289,8 +289,8 @@ targets and 77 of 80 with a scaled budget.
 
 ## Reproduce
 
-Start in `examples/learn-minimize/scaling`. The [archive audit](../rebound.py)
-uses only the Python standard library. To verify the actual trajectories,
+Start in `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
+uses Kamotsu, gzip and shell utilities. To verify the actual trajectories,
 build both solvers from source with the [pinned packages](../requirements.txt).
 The live replay reconstructs the first changed probe batch from the common
 history, checks that each axis has eight steps in each direction and
@@ -298,12 +298,12 @@ compares every incumbent. These runs used Python 3.12.16 and rustc 1.95.0
 on an Apple M2 Ultra.
 
 ```sh
-python3 -S rebound.py
+./study.sh rebound
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 # Restore both versions in a temporary source tree.
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -326,9 +326,10 @@ patch -d "$src" -p1 < sweep/previous.patch
 patch -d "$src" -p1 < rescue/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < rebound/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R rebound recall "$runner/"
-python "$runner/rebound.py" --replay "$old"
+"$runner/study.sh" rebound --replay "$old"
 ```
 
 The [reverse patch](previous.patch) restores the optimizer measured by

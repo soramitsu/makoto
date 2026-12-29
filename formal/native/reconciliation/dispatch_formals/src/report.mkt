@@ -1,0 +1,236 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::concat;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_object::Index;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::decimal::digits;
+use std::sha256::hex;
+
+struct Tables {
+    groups: Index,
+    sites: Index,
+    calls: Index,
+}
+
+struct Inventory {
+    keys: Pool,
+    tags: Pool,
+    formals: Vec<u8>,
+    bindings: Vec<u8>,
+    groups: Vec<u8>,
+    arities: [usize;13],
+    widths: [usize;27],
+    fields: usize,
+    escaped: usize,
+    renamed: usize,
+    cases: controls::Cases,
+}
+
+fn unique(names: &mut Pool, key: &[u8]) -> Option<()> uses alloc {
+    let n = size(&names);
+    let slot = intern(&mut names,&key)?;
+    if n != slot { return None; }
+    Some(())
+}
+
+fn add_count(out: &mut Vec<u8>, key: &[u8], value: usize) -> Option<()> uses alloc {
+    let data = digits(value as u64)?;
+    add(&mut out,&key,&data,false)
+}
+
+fn histogram(values: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        if values[i] == 0 { continue; }
+        let key = digits(i as u64)?;
+        add_count(&mut out,&key,values[i])?;
+    }
+    object(&out)
+}
+
+fn joined(group: &[u8], source: &[u8], a: usize, generated: &[u8], b: usize,
+          sail: &[u8], s: usize, c: &[u8], t: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let key = std::json_string::encode(&group)?;
+    put(&mut out,b"[");
+    put(&mut out,&key);
+    put(&mut out,b",");
+    put_json(&mut out,&source,a)?;
+    put(&mut out,b",");
+    put_json(&mut out,&generated,b)?;
+    put(&mut out,b",");
+    put_json(&mut out,&sail,s)?;
+    put(&mut out,b",");
+    put_json(&mut out,&c,t)?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn observe(inv: &mut Inventory, binding: &[u8], c: &[u8], t: usize)
+    -> Option<usize> uses alloc {
+    let names = array_offsets(&binding,item(&binding,0,0))?;
+    let args = array_offsets(&c,field(&c,t,b"args"))?;
+    let n = names.len();
+    if n >= 13 || inv.arities[n] >= 3939 { return None; }
+    inv.arities[n] += 1;
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= args.len() { return None; }
+        let name = string(&binding,item(&binding,names[i],0))?;
+        let param = string(&binding,item(&binding,names[i],1))?;
+        let width = unsigned(&binding,item(&binding,names[i],2))?;
+        if width > 26 || width == 0 || inv.fields >= 21597 { return None; }
+        let k = width as usize;
+        if k >= 27 || inv.widths[k] >= 21597 { return None; }
+        inv.widths[k] += 1;
+        inv.fields += 1;
+        if find(&name,b"z",0) < name.len() {
+            if inv.escaped >= 21597 { return None; }
+            inv.escaped += 1;
+        }
+        let local = string(&c,args[i])?;
+        if !equal(&local,&param) {
+            if inv.renamed >= 21597 { return None; }
+            inv.renamed += 1;
+        }
+    }
+    Some(n)
+}
+
+fn record(inv: &mut Inventory, group: &[u8], key: &[u8], binding: &[u8],
+          sail: &[u8], s: usize, c: &[u8], t: usize) -> Option<usize> uses alloc {
+    let mark = field(&sail,s,b"tag");
+    let tag = unsigned(&sail,mark)?;
+    if tag == 0 || tag > 3939 { return None; }
+    let number = digits(tag)?;
+    unique(&mut inv.tags,&number)?;
+    unique(&mut inv.keys,&key)?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"group",&group,true)?;
+    add_value(&mut data,b"tag",&sail,mark)?;
+    add_value(&mut data,b"file",&sail,field(&sail,s,b"file"))?;
+    add_value(&mut data,b"name",&sail,field(&sail,s,b"name"))?;
+    add_value(&mut data,b"actuals",&c,field(&c,t,b"args"))?;
+    add_value(&mut data,b"slices",&sail,field(&sail,s,b"slices"))?;
+    add_value(&mut data,b"unit_formal",&binding,item(&binding,0,1))?;
+    let info = object(&data)?;
+    add(&mut inv.bindings,&key,&info,false)?;
+    add_value(&mut inv.formals,&key,&binding,item(&binding,0,0))?;
+    observe(&mut inv,&binding,&c,t)
+}
+
+fn group(inv: &mut Inventory, tables: &Tables, name: &[u8], source: &[u8], pos: usize,
+         generated: &[u8], sail: &[u8], c: &[u8]) -> Option<()> uses alloc {
+    let a = array_offsets(&source,pos)?;
+    let b = array_offsets(&generated,get(&tables.groups,&name)?)?;
+    if a.len() != b.len() { return None; }
+    let mut fields = 0usize;
+    let mut units = 0usize;
+    for i in 0usize..a.len() {
+        if i >= a.len() || i >= b.len() { return None; }
+        let key = string(&source,field(&source,a[i],b"target"))?;
+        let s = get(&tables.sites,&key)?;
+        let t = get(&tables.calls,&key)?;
+        let row = joined(&name,&source,a[i],&generated,b[i],&sail,s,&c,t)?;
+        let binding = checks::bind(&row)?;
+        if binding.len() == 0 || binding[0] != 91 { return None; }
+        controls::select(&mut inv.cases,&row)?;
+        let n = record(&mut inv,&name,&key,&binding,&sail,s,&c,t)?;
+        if n > 12 || fields > 21597 || units >= 3939 { return None; }
+        fields += n;
+        if n == 0 { units += 1; }
+    }
+    let mut totals: Vec<u8> = vec_new();
+    add_count(&mut totals,b"handlers",a.len())?;
+    add_count(&mut totals,b"nullary",units)?;
+    add_count(&mut totals,b"fields",fields)?;
+    let doc = object(&totals)?;
+    add(&mut inv.groups,&name,&doc,false)
+}
+
+fn summary(inv: &Inventory, inputs: &[u8], formal: &[u8], bindings: &[u8])
+    -> Option<Vec<u8>> uses alloc {
+    let formals = hex(&formal);
+    if !equal(&formals,b"abd527e3a207b3ec5f12d48bada309f4259748971247875646b60fc309156c7d") {
+        return None;
+    }
+    let actuals = hex(&bindings);
+    let mut files: Vec<u8> = vec_new();
+    add(&mut files,b"formals.json",&formals,true)?;
+    add(&mut files,b"bindings.json",&actuals,true)?;
+    let hashes = object(&files)?;
+    let changes = controls::run(&inv.cases)?;
+    let arities = histogram(&inv.arities)?;
+    let widths = histogram(&inv.widths)?;
+    let groups = object(&inv.groups)?;
+    let mut info: Vec<u8> = vec_new();
+    add_value(&mut info,b"model",&inputs,field(&inputs,0,b"model"))?;
+    add_value(&mut info,b"instructions",&inputs,field(&inputs,0,b"instructions"))?;
+    add(&mut info,b"groups",&groups,false)?;
+    add_count(&mut info,b"handlers",size(&inv.keys))?;
+    add_count(&mut info,b"nullary",inv.arities[0])?;
+    add_count(&mut info,b"fields",inv.fields)?;
+    add_count(&mut info,b"escaped_names",inv.escaped)?;
+    add_count(&mut info,b"renamed_call_locals",inv.renamed)?;
+    add(&mut info,b"arities",&arities,false)?;
+    add(&mut info,b"widths",&widths,false)?;
+    add(&mut info,b"controls",&changes,false)?;
+    add(&mut info,b"scope",b"Formal parameters, positional call operands and return signatures only. Handler bodies and execution semantics are separate obligations.",true)?;
+    add(&mut info,b"files",&hashes,false)?;
+    let doc = object(&info)?;
+    let text = std::json_text::indented(&doc,2)?;
+    concat(&text,b"\n")
+}
+
+pub fn documents(source: &[u8], generated: &[u8], sail: &[u8], c: &[u8],
+                 inputs: &[u8]) -> Option<Vec<u8>> {
+    let names = member_offsets(&source,0)?;
+    let tables = Tables { groups:index(&generated,0)?, sites:index(&sail,0)?, calls:index(&c,0)? };
+    if names.len() != tables.groups.keys.len() || tables.sites.keys.len() != 3939 ||
+       tables.calls.keys.len() != 3939 { return None; }
+    let cases = controls::Cases { empty:vec_new(), single:vec_new(), equal_width:vec_new(), escaped:vec_new() };
+    let mut inv = Inventory { keys:pool(), tags:pool(), formals:vec_new(), bindings:vec_new(),
+        groups:vec_new(), arities:[0usize;13], widths:[0usize;27], fields:0, escaped:0, renamed:0,
+        cases:cases };
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let key = string(&source,names[i].key)?;
+        group(&mut inv,&tables,&key,&source,names[i].value,&generated,&sail,&c)?;
+    }
+    if size(&inv.keys) != 3939 || size(&inv.tags) != 3939 || inv.fields != 21597 ||
+       inv.arities[0] != 33 || inv.arities[1] != 54 { return None; }
+    let raw = object(&inv.formals)?;
+    let pretty = std::json_text::indented(&raw,2)?;
+    let formals = concat(&pretty,b"\n")?;
+    let compact = object(&inv.bindings)?;
+    let bindings = concat(&compact,b"\n")?;
+    let report = summary(&inv,&inputs,&formals,&bindings)?;
+    let mut out = writer();
+    let separator = [0u8];
+    put(&mut out,&formals);
+    put(&mut out,&separator);
+    put(&mut out,&bindings);
+    put(&mut out,&separator);
+    put(&mut out,&report);
+    let data = finish(out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

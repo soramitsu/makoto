@@ -1330,10 +1330,15 @@ operation, existing and new, to its effect:
 | --- | --- |
 | `env` | `os_arg`, `os_env_get(name: &[u8], out: &mut [u8]) -> i64` (the value's full length, with `min(result, out.len())` bytes written; `-ENOENT` when unset), `os_harden_process() -> i64` (§6.4, D-206), `os_signal_wait(timeout_ms: u32) -> i64` (§6.4, D-215) |
 | `fs` | `os_open`, `os_read_at`, `os_read`, `os_write`, `os_sync`, `os_close`, `os_mkdir`, `os_unlink`, `os_link`, `os_file_snapshot`, `os_dir_next`, `os_tempfile`, `os_file_stat(h: i64, out: &mut [u8]) -> i64` (§6.4, D-206), `os_path_stat(path: &[u8], n: usize, out: &mut [u8]) -> i64` (§6.4, D-214) |
-| `time` | `os_steady_ms`, `os_unix_seconds`, `os_unix_ms() -> i64`, `os_sleep_ms`, `os_sleep_until(deadline_ms: u64) -> i64` |
+| `time` | `os_steady_ms`, `os_steady_ns() -> i64`, `os_unix_seconds`, `os_unix_ms() -> i64`, `os_sleep_ms`, `os_sleep_until(deadline_ms: u64) -> i64` |
 | `rand` | `os_random` |
 | `net` | `os_connect`, `os_tls_connect`, `os_tls_verified`, `os_tls_peer_der`, and the operations below |
 | none | `os_wipe`; the crypto operations (contracts with uninterpreted results, D-181) |
+
+**Elapsed time.** `os_steady_ns()` reads a steady clock in nanoseconds or
+returns a negative status. Its origin is unspecified and its resolution
+depends on the host. Compare two successful readings of the same clock
+before subtracting them. Deadlines remain in `os_steady_ms()` units.
 
 **Environment snapshots.** With `use std::env;`, `env::snapshot() -> Result<env::Snapshot, AllocError>`
 requires `env` and `alloc`. It captures an owned, read-only environment. Failure to

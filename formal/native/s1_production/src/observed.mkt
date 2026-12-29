@@ -1,0 +1,143 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_string::encode;
+use std::makoto_digest::v1;
+
+fn token(s: &[u8]) -> usize {
+    if s.len() == 0 { return 0; }
+    let c = s[0];
+    if (48 <= c && c <= 57) || c == 10 || c == 32 || c == 40 || c == 41 ||
+       c == 43 || c == 44 || c == 58 || c == 61 { return 1; }
+    if c == 104 && s.len() >= 2 && 49 <= s[1] && s[1] <= 53 { return 2; }
+    if starts_with(&s,b"\xc2\xac") { return 2; }
+    if starts_with(&s,b"\xe2\x88\x80") || starts_with(&s,b"\xe2\x89\xa4") || starts_with(&s,b"\xe2\x86\x92") ||
+       starts_with(&s,b"\xe2\x88\xa7") || starts_with(&s,b"Int") { return 3; }
+    if starts_with(&s,b"x0_x") || starts_with(&s,b"x0_y") || starts_with(&s,b"t0_0") { return 4; }
+    0
+}
+pub fn arithmetic(text: &[u8]) -> bool {
+    if text.len() == 0 { return false; }
+    let mut i = 0usize;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let n = token(&text[i..text.len()]);
+        if n == 0 || n > text.len()-i { return false; }
+        i += n;
+    }
+    true
+}
+
+fn goal(definitions: &[u8], prelude: &[u8], quoted: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"{\"definitions\":\"");
+    put(&mut w,&definitions);
+    put(&mut w,b"\",\"prelude\":\"");
+    put(&mut w,&prelude);
+    put(&mut w,b"\",\"rules\":2,\"statement\":");
+    put(&mut w,&quoted);
+    put(&mut w,b"}");
+    let data = finish(w)?;
+    v1(b"goal",&data)
+}
+
+pub fn inventory(core: &[u8], info: &[u8], definitions: &[u8], expected: &[u8],
+                 prelude: &[u8], size: usize, addition: bool) -> Option<Vec<u8>> {
+    if core.len() == 0 || !equal(&definitions,&expected) { return None; }
+    let canonical = std::json_order::sorted_utf8(&core)?;
+    if !equal(&core,&canonical) || !is_value(&info,field(&info,0,b"rules"),b"2") { return None; }
+    let digest = v1(b"core",&core)?;
+    let observed = string(&info,field(&info,0,b"core"))?;
+    if !equal(&observed,&digest) { return None; }
+    if std::json::count(&info,field(&info,0,b"goals"))? != size { return None; }
+    statements(&info,&definitions,&prelude,addition)
+}
+
+pub fn statements(info: &[u8], definitions: &[u8], prelude: &[u8], addition: bool)
+    -> Option<Vec<u8>>
+{
+    let goals = array_offsets(&info,field(&info,0,b"goals"))?;
+    if addition && goals.len() != 8 { return None; }
+    let d = v1(b"definitions",&definitions)?;
+    let p = v1(b"prelude",&prelude)?;
+    let mut ids = std::byte_pool::pool();
+    let mut w = writer();
+    let text = encode(&definitions)?;
+    put(&mut w,b"{\"definitions\":");
+    put(&mut w,&text);
+    put(&mut w,b",\"statements\":[");
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let at = goals[i];
+        let id = string(&info,field(&info,at,b"id"))?;
+        let index = std::byte_pool::intern(&mut ids,&id)?;
+        if index != i { return None; }
+        let statement = string(&info,field(&info,at,b"statement"))?;
+        if addition && !arithmetic(&statement) { return None; }
+        let quoted = encode(&statement)?;
+        let computed = goal(&d,&p,&quoted)?;
+        let reported = string(&info,field(&info,at,b"digest"))?;
+        if !equal(&computed,&reported) { return None; }
+        let name = encode(&id)?;
+        if i != 0 { put(&mut w,b","); }
+        put(&mut w,b"[");
+        put(&mut w,&name);
+        put(&mut w,b",");
+        put(&mut w,&quoted);
+        put(&mut w,b"]");
+    }
+    put(&mut w,b"]}");
+    let out = finish(w)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+fn rows(w: &mut Writer, info: &[u8]) -> Option<()> uses alloc {
+    let goals = array_offsets(&info,field(&info,0,b"goals"))?;
+    put(&mut w,b"[");
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let at = goals[i];
+        if i > 0 { put(&mut w,b","); }
+        put(&mut w,b"[");
+        put_json(&mut w,&info,field(&info,at,b"id"))?;
+        put(&mut w,b",");
+        put_json(&mut w,&info,field(&info,at,b"class"))?;
+        put(&mut w,b",");
+        put_json(&mut w,&info,field(&info,at,b"binders"))?;
+        put(&mut w,b",");
+        put_json(&mut w,&info,field(&info,at,b"carriers"))?;
+        put(&mut w,b",");
+        put_json(&mut w,&info,field(&info,at,b"digest"))?;
+        put(&mut w,b"]");
+    }
+    put(&mut w,b"]");
+    Some(())
+}
+
+pub fn comparison(baseline: &[u8], observed: &[u8], changes: &[u8]) -> Option<Vec<u8>> {
+    let mut w = writer();
+    put(&mut w,b"[");
+    put_json(&mut w,&baseline,field(&baseline,0,b"core"))?;
+    put(&mut w,b",");
+    put_json(&mut w,&observed,field(&observed,0,b"core"))?;
+    put(&mut w,b",");
+    put_json(&mut w,&changes,0)?;
+    put(&mut w,b",");
+    rows(&mut w,&baseline)?;
+    put(&mut w,b",");
+    rows(&mut w,&observed)?;
+    put(&mut w,b"]");
+    let out = finish(w)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}

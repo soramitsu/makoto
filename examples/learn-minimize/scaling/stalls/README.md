@@ -48,7 +48,7 @@ winner, starts with probes at 3.5% of the span and varies the signs
 over 32 batches. Earlier recovery rules take priority.
 
 The [algorithm description](../../../../docs/learn-minimize.md#how-the-search-works)
-gives the thresholds. The [diagnostic replay](../stalls.py) reconstructs
+gives the thresholds. The [diagnostic replay](../study.sh) reconstructs
 the measured centers and record counts, checks the first changed batch
 of 16 probes against its expected center, radius and clipping, then
 compares best costs after each call.
@@ -70,7 +70,7 @@ also reached all 91 fixed targets, but the hit count concealed delays.
 
 ## Does evaluation efficiency hold as the search grows?
 
-The [COCO runner](../benchmark.py) uses the direct Learn library on a
+The [COCO runner](../benchmark.sh) uses the direct Learn library on a
 48-bit grid per axis. The CLI remains limited to 256 inputs. The
 starting point is the box midpoint and counts as call one. The scorer
 uses the known continuous optimum to measure gap closure. The solver
@@ -245,17 +245,17 @@ workload.
 
 ## Reproduce
 
-Run from `examples/learn-minimize/scaling`. The [archive checker](../stalls.py)
-uses the Python standard library. For live trials we used Python 3.12,
+Run from `examples/learn-minimize/scaling`. The [archive checker](../study.sh)
+uses Kamotsu, gzip and shell utilities. For live trials we used Python 3.12,
 the [pinned dependencies](../requirements.txt) and rustc 1.95.0.
 
 ```sh
-python3 stalls.py
+./study.sh stalls
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 # Restore the optimizer and its baseline in a disposable tree.
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -282,9 +282,10 @@ patch -d "$src" -p1 < turns/previous.patch
 patch -d "$src" -p1 < plateau/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < stalls/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R stalls continuation "$runner/"
-python "$runner/stalls.py" --replay "$old"
+"$runner/study.sh" stalls --replay "$old"
 ```
 
 The [reverse patch](previous.patch) reconstructs the previous optimizer.

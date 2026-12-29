@@ -1,0 +1,24 @@
+import Lean
+import LoanRecognizeRefuse
+open Lean
+set_option maxHeartbeats 400000000 in
+run_cmd do
+  let env := (← getEnv).setExporting false
+  for (root,need,excluded) in #[CASES] do
+    let mut seen : NameSet := {}
+    let mut work := [root]
+    for _ in [:1000000] do
+      let key :: tail := work | break
+      work := tail
+      if seen.contains key then continue
+      let some decl := env.find? key | throwError "unknown dependency {key}"
+      seen := seen.insert key
+      for dep in decl.getUsedConstantsAsSet do
+        unless seen.contains dep do work := dep :: work
+    unless work.isEmpty do throwError "incomplete dependency scan"
+    for n in need do
+      unless seen.contains n do throwError "missing dependency {n}"
+    for n in excluded do
+      unless env.contains n do throwError "unknown exclusion {n}"
+      if seen.contains n then throwError "unexpected dependency {n}"
+    logInfo m!"Verified {need.size} dependencies and {excluded.size} exclusions for {root}."

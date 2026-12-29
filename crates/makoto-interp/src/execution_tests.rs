@@ -4,6 +4,61 @@ use makoto_validate::{build::find_fn, samples};
 use std::io;
 
 #[test]
+fn comparison_feedback_observes_machine_equality_in_operand_order() {
+    for (op, ty, a, b) in [
+        (BinOp::Eq, IntTy::Usize, u64::MAX as i128, 1),
+        (BinOp::Ne, IntTy::I64, -1, 0),
+        (BinOp::Ne, IntTy::U32, 1, 1),
+        (BinOp::Lt, IntTy::I32, -1, 0),
+        (BinOp::Eq, IntTy::I128, 0, 1),
+    ] {
+        let (program, f) = samples::binary_op(op, ty);
+        let interpreter = Interpreter::new(&program).unwrap();
+        let args = [Value::int(a, ty), Value::int(b, ty)];
+        let expected = interpreter
+            .run_function(f, &args, &[], &mut io::sink())
+            .unwrap();
+        interpreter
+            .with_comparison_runner(f, |call| {
+                assert!(matches!(call(&[]), Err(Error::BadArguments(_))));
+                let (run, orders) = call(&args).unwrap();
+                assert_eq!(run, expected);
+                if op == BinOp::Lt || ty.is_wide() {
+                    assert!(orders.is_empty());
+                } else {
+                    assert_eq!(orders, [a.cmp(&b)]);
+                }
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn comparison_feedback_is_bounded_and_resets_after_a_fault() {
+    use std::cmp::Ordering::{Equal, Greater};
+    let program = samples::factorial();
+    let f = find_fn(&program, "main", "fact").unwrap();
+    let interpreter = Interpreter::new(&program).unwrap();
+    let inputs = [36, 2, 0].map(|n| (vec![Value::int(n, IntTy::U64)], vec![]));
+    let expected = interpreter.run_function_batch(f, &inputs).unwrap();
+    assert!(matches!(expected[0].outcome, Outcome::Fault(_)));
+    interpreter
+        .with_comparison_runner(f, |call| {
+            let traces = [
+                vec![Greater; 32],
+                vec![Greater, Greater, Equal],
+                vec![Equal],
+            ];
+            for (((args, _), ordinary), trace) in inputs.iter().zip(expected).zip(traces) {
+                let (run, orders) = call(args).unwrap();
+                assert_eq!(run, ordinary);
+                assert_eq!(orders, trace);
+            }
+        })
+        .unwrap();
+}
+
+#[test]
 fn streaming_and_buffered_runs_agree_at_the_exact_output_limit() {
     for (name, program) in samples::all() {
         let (expected, status): (&[u8], u8) = match name {

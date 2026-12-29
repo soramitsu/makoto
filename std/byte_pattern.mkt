@@ -1,0 +1,136 @@
+use std::bytes::copy;
+
+fn valid(pattern: &[u8]) -> bool {
+    let mut consumes = false;
+    let mut i = 0usize;
+    while i < pattern.len()
+        decreases pattern.len()-i
+    {
+        if pattern[i] != 64 {
+            consumes = true;
+            i += 1;
+            continue;
+        }
+        if pattern.len()-i < 2 { return false; }
+        let code = pattern[i+1];
+        if code == 64 {
+            consumes = true;
+            i += 2;
+            continue;
+        }
+        if pattern.len()-i < 3 || pattern[i+2] != 64 { return false; }
+        i += 3;
+        if code == 115 || code == 87 { continue; }
+        if code == 42 {
+            if i >= pattern.len() || pattern[i] == 64 { return false; }
+        } else if code != 119 && code != 100 && code != 108 { return false; }
+        consumes = true;
+    }
+    consumes
+}
+
+fn member(c: u8, code: u8, delimiter: u8) -> bool {
+    if code == 108 { return c != 10 && c != 13; }
+    if code == 42 { return c != 10 && c != 13 && c != delimiter; }
+    if code == 115 { return c == 32 || (c >= 9 && c <= 13); }
+    if c >= 48 && c <= 57 { return true; }
+    if code == 100 { return false; }
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+// On mismatch return start. The first pass records no bytes, even if
+// a long captured prefix matches at many failed positions.
+fn attempt(text: &[u8], pattern: &[u8], start: usize, keep: bool,
+           fields: &mut Vec<Vec<u8>>) -> Option<usize> uses alloc {
+    let mut i = 0usize;
+    let mut p = start;
+    while i < pattern.len()
+        decreases pattern.len()-i
+    {
+        let c = pattern[i];
+        i += 1;
+        if c == 64 {
+            if i >= pattern.len() { return None; }
+            let code = pattern[i];
+            i += 1;
+            if code != 64 {
+                if i >= pattern.len() { return None; }
+                i += 1;
+                let limit = if i < pattern.len() { pattern[i] } else { 0u8 };
+                let from = p;
+                while p < text.len() && member(text[p],code,limit)
+                    decreases text.len()-p
+                {
+                    p += 1;
+                }
+                if code == 115 || code == 87 { continue; }
+                if from >= p || p > text.len() { return Some(start); }
+                if keep {
+                    let item = copy(&text[from..p])?;
+                    let room = vec_try_reserve(&mut fields,1);
+                    if !room { return None; }
+                    vec_push(&mut fields,item);
+                }
+                continue;
+            }
+        }
+        if p >= text.len() || text[p] != c { return Some(start); }
+        p += 1;
+    }
+    Some(p)
+}
+
+pub fn search(text: &[u8], pattern: &[u8], offset: usize) -> Option<Hit> {
+    if offset > text.len() || !valid(&pattern) { return None; }
+    let mut fields: Vec<Vec<u8>> = vec_new();
+    let mut start = offset;
+    while start < text.len()
+        invariant offset <= start && start <= text.len()
+        decreases text.len()-start
+    {
+        let end = attempt(&text,&pattern,start,false,&mut fields)?;
+        if start < end && end <= text.len() {
+            let actual = attempt(&text,&pattern,start,true,&mut fields)?;
+            if end != actual { return None; }
+            return Some(Hit { start:start, end:end, captures:fields });
+        }
+        // If a run leads the pattern, any shorter suffix of this run
+        // reaches the same failing next atom.
+        if pattern.len() >= 3 && pattern[0] == 64 && pattern[1] != 64 {
+            let limit = if pattern.len() > 3 { pattern[3] } else { 0u8 };
+            if member(text[start],pattern[1],limit) {
+                let before = start;
+                start += 1;
+                while start < text.len() && member(text[start],pattern[1],limit)
+                    invariant before < start && offset <= start && start <= text.len()
+                    decreases text.len()-start
+                {
+                    start += 1;
+                }
+                continue;
+            }
+        }
+        start += 1;
+    }
+    Some(Hit { start:text.len(), end:text.len(), captures:fields })
+}
+
+pub fn all(text: &[u8], pattern: &[u8]) -> Option<Vec<Hit>> {
+    if !valid(&pattern) { return None; }
+    let mut found: Vec<Hit> = vec_new();
+    let mut p = 0usize;
+    while p < text.len()
+        invariant found.len() <= p && p <= text.len()
+        decreases text.len()-p
+    {
+        let hit = search(&text,&pattern,p)?;
+        if hit.start == hit.end { break; }
+        if hit.end <= p || hit.end > text.len() { return None; }
+        p = hit.end;
+        let room = vec_try_reserve(&mut found,1);
+        if !room { return None; }
+        vec_push(&mut found,hit);
+        if found.len() > p { return None; }
+    }
+    Some(found)
+}

@@ -1,0 +1,64 @@
+
+pub fn decoded_len(input: &[u8], profile: Profile) -> Option<usize> {
+    let mut end: usize = input.len();
+    if profile == Profile::Standard {
+        if end % 4 != 0 { return None; }
+        if end >= 4 && input[end - 1] == 61 {
+            end -= 1;
+            if end > 0 && input[end - 1] == 61 { end -= 1; }
+        }
+    }
+    let tail: usize = end % 4;
+    if tail == 1 { return None; }
+    let mut i: usize = 0;
+    let mut last: u8 = 0;
+    while i < end
+        invariant i <= end && end <= input.len()
+        decreases end - i
+    {
+        last = sextet(input[i], profile);
+        if last >= 64 { return None; }
+        i += 1;
+    }
+    if tail == 2 && (last & 15) != 0 { return None; }
+    if tail == 3 && (last & 3) != 0 { return None; }
+    let full: usize = (end / 4) * 3;
+    if tail == 2 { return Some(full + 1); }
+    if tail == 3 { return Some(full + 2); }
+    Some(full)
+}
+
+fn compare_lengths(text: &[u8], profile: Profile)
+    requires text.len() <= 24
+{
+    let mut out = [0u8; 24];
+    let expected = decode(&text, &mut out, profile);
+    let actual = decoded_len(&text, profile);
+    assert actual == expected;
+}
+
+#[test]
+fn canonical_tail_lengths() {
+    let mut padded = [65u8, 65, 61, 61];
+    let mut plain = [65u8, 65, 65, 65];
+    let mut i: usize = 0;
+    while i < 256
+        invariant i <= 256
+        decreases 256 - i
+    {
+        padded[1] = i as u8;
+        plain[2] = i as u8;
+        compare_lengths(&padded, Profile::Standard);
+        compare_lengths(&padded[0..2], Profile::UrlSafeNoPad);
+        compare_lengths(&plain[0..3], Profile::UrlSafeNoPad);
+        compare_lengths(&plain, Profile::Standard);
+        plain[3] = 61;
+        compare_lengths(&plain, Profile::Standard);
+        plain[3] = 65;
+        i += 1;
+    }
+    compare_lengths(b"", Profile::Standard);
+    compare_lengths(b"A", Profile::UrlSafeNoPad);
+    compare_lengths(b"AAAA====", Profile::Standard);
+    compare_lengths(b"dGhlIHNhbXBsZSBub25jZQ==", Profile::Standard);
+}

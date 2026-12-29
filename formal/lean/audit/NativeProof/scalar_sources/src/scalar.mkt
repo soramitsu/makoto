@@ -1,0 +1,114 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::count;
+use std::json::item;
+use std::json_value::string;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn symbol(op: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&op,b"Add") { return copy(b"+"); }
+    if equal(&op,b"Sub") { return copy(b"-"); }
+    if equal(&op,b"Mul") { return copy(b"*"); }
+    if equal(&op,b"Div") { return copy(b"/"); }
+    if equal(&op,b"Mod") { return copy(b"%"); }
+    if equal(&op,b"Eq") { return copy(b"="); }
+    if equal(&op,b"Ne") { return copy(b"\xe2\x89\xa0"); }
+    if equal(&op,b"Le") { return copy(b"\xe2\x89\xa4"); }
+    if equal(&op,b"Lt") { return copy(b"<"); }
+    if equal(&op,b"Ge") { return copy(b"\xe2\x89\xa5"); }
+    if equal(&op,b"Gt") { return copy(b">"); }
+    if equal(&op,b"And") { return copy(b"\xe2\x88\xa7"); }
+    if equal(&op,b"Or") { return copy(b"\xe2\x88\xa8"); }
+    if equal(&op,b"Iff") { return copy(b"\xe2\x86\x94"); }
+    if equal(&op,b"Imp") { return copy(b"\xe2\x86\x92"); }
+    None
+}
+
+pub fn operand(t: &Term) -> Option<Vec<u8>> {
+    if t.atomic { return copy(&t.text); }
+    let text = render_one(b"(@0@)",&t.text)?;
+    if text.len() < t.text.len() { return None; }
+    Some(text)
+}
+
+fn variable(id: u64, names: &[Binder]) -> Option<Term> uses alloc {
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if names[i].id == id {
+            let s = std::decimal::digits(id)?;
+            let lean = render_one(b"(.var @0@)",&s)?;
+            return Some(Term { text:copy(&names[i].name)?, lean:lean, atomic:true });
+        }
+    }
+    None
+}
+
+fn leaf(d: &[u8], tag: &[u8], pos: usize, names: &[Binder]) -> Option<Term> uses alloc {
+    if equal(&tag,b"Var") { return variable(std::json_value::unsigned(&d,pos)?,&names); }
+    if equal(&tag,b"Int") {
+        let n = string(&d,pos)?;
+        let value = std::signed_decimal::parse_integer(&n)?;
+        let canonical = std::signed_decimal::format_integer(value)?;
+        if !equal(&canonical,&n) { return None; }
+        let text = render_one(b"(@0@ : Int)",&n)?;
+        let lean = render_one(b"(.int (@0@))",&n)?;
+        return Some(Term { text:text, lean:lean, atomic:true });
+    }
+    if !equal(&tag,b"Bool") && !equal(&tag,b"Prop") { return None; }
+    let truth = std::json_value::boolean(&d,pos)?;
+    let word = if truth { copy(b"true")? } else { copy(b"false")? };
+    let kind = std::bytes::ascii_lowercase(&tag)?;
+    let lean = render_two(b"(.@0@ @1@)",&kind,&word)?;
+    if equal(&tag,b"Bool") { return Some(Term { text:word, lean:lean, atomic:true }); }
+    let prop = if truth { copy(b"True")? } else { copy(b"False")? };
+    Some(Term { text:prop, lean:lean, atomic:true })
+}
+
+fn parse(d: &[u8], p: usize, names: &[Binder], lengths: bool, fuel: usize) -> Option<Term> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let n = count(&d,p)?;
+    let tag = string(&d,item(&d,p,0))?;
+    let first = item(&d,p,1);
+    if n == 2 { return leaf(&d,&tag,first,&names); }
+    if n == 4 && equal(&tag,b"Infix") {
+        let op = string(&d,first)?;
+        let sign = symbol(&op)?;
+        let kind = std::bytes::ascii_lowercase(&op)?;
+        let a = parse(&d,item(&d,p,2),&names,lengths,fuel-1)?;
+        let b = parse(&d,item(&d,p,3),&names,lengths,fuel-1)?;
+        let left = operand(&a)?;
+        let right = operand(&b)?;
+        let text = render_three(b"@0@ @1@ @2@",&left,&sign,&right)?;
+        let lean = render_three(b"(.infixOp .@0@ @1@ @2@)",&kind,&a.lean,&b.lean)?;
+        return Some(Term { text:text, lean:lean, atomic:false });
+    }
+    if n == 3 && equal(&tag,b"App") {
+        let args = item(&d,p,2);
+        if count(&d,args)? != 1 || count(&d,first)? != 2 { return None; }
+        let tag_name = string(&d,item(&d,first,0))?;
+        let name = string(&d,item(&d,first,1))?;
+        if !equal(&tag_name,b"Const") { return None; }
+        if lengths && equal(&name,b"Makoto.Seq.len") {
+            let arg = item(&d,args,0);
+            if !std::json::is_value(&d,item(&d,arg,0),b"\"Var\"") { return None; }
+        } else if !equal(&name,b"decide") && !equal(&name,b"Makoto.toBool") { return None; }
+        let inner = parse(&d,item(&d,args,0),&names,lengths,fuel-1)?;
+        let expression = operand(&inner)?;
+        let text = render_two(b"@0@ @1@",&name,&expression)?;
+        let lean = render_two(b"(.app (.const \"@0@\") [@1@])",&name,&inner.lean)?;
+        return Some(Term { text:text, lean:lean, atomic:false });
+    }
+    None
+}
+
+pub fn term(d: &[u8], node: usize, names: &[Binder]) -> Option<Term> {
+    if node >= d.len() { return None; }
+    parse(&d,node,&names,false,d.len())
+}
+
+pub fn length_term(d: &[u8], node: usize, names: &[Binder]) -> Option<Term> {
+    if node >= d.len() { return None; }
+    parse(&d,node,&names,true,d.len())
+}

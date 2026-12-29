@@ -1,0 +1,207 @@
+// The LLVM listing is obtained independently. Decode only SP forms
+// from the measured word and compare the complete operand spelling.
+use std::byte_fields::word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json_edit::replace_value;
+use std::json_order::sorted_ascii;
+use std::json_text::indented;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::little_endian::load32;
+
+const PCS: usize = 354;
+
+fn form(w: u32) -> usize {
+    let adjust = w & 0xffc003ff;
+    if adjust == 0xd10003ff { return 0; }
+    if adjust == 0x910003ff { return 1; }
+    match w & 0xffc003e0 {
+        0xa90003e0 => 2,
+        0xa94003e0 => 3,
+        0xf90003e0 => 4,
+        0xf94003e0 => 5,
+        _ => 6,
+    }
+}
+
+fn name(k: usize) -> Option<Vec<u8>> uses alloc {
+    match k {
+        0 => copy(b".subSp"),
+        1 => copy(b".addSp"),
+        2 => copy(b".stp"),
+        3 => copy(b".ldp"),
+        4 => copy(b".str"),
+        5 => copy(b".ldr"),
+        _ => None,
+    }
+}
+
+fn decode(w: u32) -> Option<Vec<u8>> uses alloc {
+    let kind = form(w);
+    if kind == 6 { return copy(b""); }
+    let mut out = writer();
+    let op = name(kind)?;
+    put(&mut out,&op);
+    put(&mut out,b" ");
+    let imm = ((w >> 10) & 4095) as u64;
+    if kind <= 1 {
+        number(&mut out,imm);
+        return finish(out);
+    }
+    number(&mut out,(w & 31) as u64);
+    if kind <= 3 {
+        put(&mut out,b" ");
+        number(&mut out,((w >> 10) & 31) as u64);
+        put(&mut out,b" 31 ");
+        let distance = ((w >> 15) & 127) as u64;
+        if distance >= 64 {
+            put(&mut out,b"-");
+            number(&mut out,(128-distance)*8);
+        } else {
+            number(&mut out,distance*8);
+        }
+    } else {
+        put(&mut out,b" 31 ");
+        number(&mut out,imm*8);
+    }
+    finish(out)
+}
+
+fn uses_stack(op: &[u8]) -> Option<bool> {
+    let first = word(&op,0)?;
+    if first.start >= first.end || first.end > op.len() { return None; }
+    if equal(&op[first.start..first.end],b".subSp") || equal(&op[first.start..first.end],b".addSp") {
+        return Some(true);
+    }
+    if !(equal(&op[first.start..first.end],b".stp") || equal(&op[first.start..first.end],b".ldp") ||
+         equal(&op[first.start..first.end],b".ldr") || equal(&op[first.start..first.end],b".str") ||
+         equal(&op[first.start..first.end],b".indexed")) { return Some(false); }
+    let mut pos = first.next;
+    let mut last = false;
+    let mut base = false;
+    while pos < op.len()
+        decreases op.len()-pos
+    {
+        let token = match word(&op,pos) { Some(s) => s, None => { break; }, };
+        if token.start >= token.end || token.end > op.len() || token.next <= pos { return None; }
+        base = last;
+        last = equal(&op[token.start..token.end],b"31");
+        pos = token.next;
+    }
+    Some(base)
+}
+
+fn emit(out: &mut Writer, pc: usize, w: u32, op: &[u8]) uses alloc {
+    put(&mut out,b"{\"pc\":");
+    number(&mut out,pc as u64);
+    put(&mut out,b",\"word\":\"0x");
+    hexadecimal(&mut out,w as u64,1);
+    put(&mut out,b"\",\"operands\":\"");
+    put(&mut out,&op);
+    put(&mut out,b"\"}");
+}
+
+// Return the failing PC. A complete scan returns 354, with distinct
+// higher values for extent, coverage or an ineffective bit change.
+fn scan(raw: &[u8], listing: &[u8], out: &mut Writer) -> Option<usize> uses alloc {
+    let ops = array_offsets(&listing,0)?;
+    if raw.len() != 1416 || ops.len() != PCS { return Some(355); }
+    let mut counts = [0usize;6];
+    let mut sites = 0usize;
+    put(&mut out,b"{\"sites\":[");
+    for pc in 0usize..354usize {
+        if pc >= ops.len() { return None; }
+        let op = string(&listing,ops[pc])?;
+        let w = load32(&raw,4*pc);
+        let kind = form(w);
+        let stack = uses_stack(&op)?;
+        if !stack && kind == 6 { continue; }
+        if !stack || kind >= 6 { return Some(pc); }
+        let decoded = decode(w)?;
+        if !equal(&decoded,&op) { return Some(pc); }
+        if sites >= PCS || counts[kind] >= PCS { return None; }
+        if sites > 0 { put(&mut out,b","); }
+        emit(&mut out,pc,w,&op);
+        sites += 1;
+        counts[kind] += 1;
+        for bit in 0usize..32usize {
+            let edited = decode(w^(1u32 <<% (bit as u32)))?;
+            if equal(&edited,&op) { return Some(357); }
+        }
+    }
+    let expected = [1usize,1,10,6,0,17];
+    put(&mut out,b"],\"counts\":{");
+    for i in 0usize..6usize {
+        if counts[i] != expected[i] { return Some(356); }
+        if counts[i] == 0 { continue; }
+        if i > 0 { put(&mut out,b","); }
+        let label = name(i)?;
+        put(&mut out,b"\"");
+        put(&mut out,&label);
+        put(&mut out,b"\":");
+        number(&mut out,counts[i] as u64);
+    }
+    if sites != 35 { return Some(356); }
+    put(&mut out,b"},\"changed_bits\":");
+    number(&mut out,(32*sites) as u64);
+    put(&mut out,b"}");
+    Some(PCS)
+}
+
+fn controls(raw: &[u8], listing: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pcs = [0usize,6,6,31,346,352];
+    let bits = [10usize,15,10,5,0,10];
+    for i in 0usize..6usize {
+        let pc = pcs[i];
+        let bit = bits[i];
+        if pc >= PCS || bit >= 32 { return None; }
+        let index = pc*4+bit/8;
+        let mut input = copy(&raw)?;
+        if index >= input.len() { return None; }
+        input[index] = input[index]^(1u8 <<% ((bit%8) as u32));
+        let mut other = writer();
+        let verdict = scan(&input,&listing,&mut other)?;
+        if verdict != pc { return None; }
+    }
+    let ops = array_offsets(&listing,0)?;
+    if ops.len() <= 6 || raw.len() < 4 { return None; }
+    let wrong = replace_value(&listing,ops[6],b"\".stp 29 19 31 128\"")?;
+    let mut first = writer();
+    let bad = scan(&raw,&wrong,&mut first)?;
+    if bad != 6 { return None; }
+    let mut next = writer();
+    let short = scan(&raw[0..raw.len()-4],&listing,&mut next)?;
+    if short != 355 { return None; }
+    copy(b"[\"allocation\",\"pair displacement\",\"second register\",\"argument base\",\"restore\",\"release\",\"reference operand\",\"missing word\"]")
+}
+
+pub fn inventory(raw: &[u8], listing: &[u8], mutations: bool) -> Option<Vec<u8>> {
+    if listing.len() == 0 { return None; }
+    let mut out = writer();
+    let pc = scan(&raw,&listing,&mut out)?;
+    if pc < PCS {
+        let text = digits(pc as u64)?;
+        eprint_bytes(b"SP operands at ");
+        eprint_bytes(&text);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    if pc == 355 { eprint_bytes(b"ARM64 extent\n"); return None; }
+    if pc == 356 { eprint_bytes(b"stack forms\n"); return None; }
+    if pc != PCS { eprint_bytes(b"undetected SP operand edit\n"); return None; }
+    if raw.len() != 1416 { return None; }
+    if mutations { return controls(&raw,&listing); }
+    let doc = finish(out)?;
+    let sorted = sorted_ascii(&doc)?;
+    let text = indented(&sorted,2)?;
+    concat(&text,b"\n")
+}

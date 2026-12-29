@@ -1,0 +1,51 @@
+use claim::matches_statement;
+use observed::prefix_graph;
+use search::produce_prefix_rows;
+use receipts::checked_receipt;
+use files::append_bytes;
+
+// The only search input is the graph regenerated from this statement.
+// Identities are supplied by the caller's authenticated statement stream.
+fn prefix_candidate(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], cert: &mut Vec<u8>) -> bool uses alloc {
+    let mut graph: Vec<u8> = vec_new();
+    let derived = prefix_graph(&s, &mut graph);
+    if !derived { return false; }
+    let mut cuts: Vec<u8> = vec_new();
+    let mut rows: Vec<u8> = vec_new();
+    let found = produce_prefix_rows(&graph, &mut cuts, &mut rows);
+    if !found { return false; }
+    let start = append_bytes(&mut cert, b"{\"base\":\"");
+    if !start { return false; }
+    let identity = append_bytes(&mut cert, &base);
+    if !identity { return false; }
+    let field = append_bytes(&mut cert, b"\",\"cuts\":[");
+    if !field { return false; }
+    let selections = append_bytes(&mut cert, &cuts);
+    if !selections { return false; }
+    let key = append_bytes(&mut cert, b"],\"goal\":\"");
+    if !key { return false; }
+    let digest = append_bytes(&mut cert, &goal);
+    if !digest { return false; }
+    let name = append_bytes(&mut cert, b"\",\"id\":\"");
+    if !name { return false; }
+    let item = append_bytes(&mut cert, &id);
+    if !item { return false; }
+    let rule = append_bytes(&mut cert, b"\",\"profile\":\"makoto-linear/4\",\"translation\":\"pruned\",\"weights\":[");
+    if !rule { return false; }
+    let proposals = append_bytes(&mut cert, &rows);
+    if !proposals { return false; }
+    return append_bytes(&mut cert, b"]}");
+}
+
+pub fn produce_pruned(s: &[u8], base: &[u8], goal: &[u8], id: &[u8], dst: &mut Vec<u8>) -> bool {
+    if dst.len() != 0 || s.len() == 0 || s.len() > 262143 || base.len() != 71
+        || goal.len() != 71 || id.len() == 0 || id.len() > 1048576 || !matches_statement(&s, &goal) { return false; }
+    let mut cert: Vec<u8> = vec_new();
+    let built = prefix_candidate(&s, &base, &goal, &id, &mut cert);
+    if !built || cert.len() == 0 || cert.len() > 1048576 { return false; }
+    // Regenerate every selected prefix from the original statement using
+    // the regular receipt dispatcher. No search state crosses this boundary.
+    if !checked_receipt(&s, &cert, &base, &goal, &id) { return false; }
+    let saved = append_bytes(&mut dst, &cert);
+    return saved && dst.len() == cert.len();
+}

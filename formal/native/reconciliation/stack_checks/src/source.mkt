@@ -1,0 +1,106 @@
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::occurrences;
+use std::source_text::replace_all;
+use std::source_text::replace_exact;
+use std::source_text::replace_unique;
+use std::source_text::section;
+use std::source_text::unique;
+use std::unicode::trim;
+
+// Keep the whole dispatch and simulation paragraphs in sync with the
+// record-only proof. Both markers must be unique and in source order.
+fn part(source: &[u8], first: &[u8], stop: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if !unique(&source,&first) || !unique(&source,&stop) {
+        eprint_bytes(b"ambiguous declaration DeferredStoreRun.lean\n");
+        return None;
+    }
+    let block = match section(&source,&first,&stop) {
+        Some(v) => v,
+        None => { eprint_bytes(b"changed declaration order in DeferredStoreRun.lean\n"); return None; },
+    };
+    trim(&block)
+}
+
+pub fn run_source(raw: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || template.len() == 0 { return None; }
+    let dispatch = part(&raw,b"private def condition ",b"/-- Replay the same segment")?;
+    let branch = part(&raw,b"private theorem picked ",b"private theorem dispatchEq ")?;
+    if occurrences(&branch,b"Related x mem out") != 9 {
+        eprint_bytes(b"changed replay relation\n");
+        return None;
+    }
+    let changed = replace_all(&branch,b"Related x mem out",b"Related e n mem out")?;
+    let one = match replace_unique(&template,b"@DISPATCH@",&dispatch) {
+        Some(v) => v,
+        None => { eprint_bytes(b"missing or repeated token @DISPATCH@\n"); return None; },
+    };
+    match replace_unique(&one,b"@BRANCH@",&changed) {
+        Some(v) => Some(v),
+        None => { eprint_bytes(b"missing or repeated token @BRANCH@\n"); None },
+    }
+}
+
+fn edit(raw: &[u8], before: &[u8], after: &[u8], count: usize) -> Option<Vec<u8>> uses alloc,io {
+    if occurrences(&raw,&before) != count {
+        eprint_bytes(b"changed caller projection ");
+        eprint_bytes(&before);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    replace_exact(&raw,&before,&after,count)
+}
+
+// Pass the preserved register bank to the physical handoff and keep
+// its restoration premises explicit in each lifted return case.
+fn live_send(p0: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let p1 = edit(&p0,b"import SpillHandoff",
+                  b"import SpillLive",1)?;
+    let p2 = edit(&p1,b"open Path (args link lengths)",
+                  b"open Path (link lengths)",1)?;
+    let p3 = edit(&p2,b"args s c ",
+                  b"Live.args x s c ",4)?;
+    let p4 = edit(&p3,b"Path.counterEq (s := s)",
+                  b"Live.counterEq (x := x) (s := s)",1)?;
+    let p5 = edit(&p4,b"r.fp = s.fp \xe2\x88\xa7",
+                  b"r.fp = s.fp \xe2\x88\xa7 Live.retained y z = true \xe2\x88\xa7",1)?;
+    let p6 = edit(&p5,b"y 29 = s.fp \xe2\x88\xa7",
+                  b"y 29 = s.fp \xe2\x88\xa7 Live.retained y z = true \xe2\x88\xa7",2)?;
+    let p7 = edit(&p6,b"\xe2\x9f\xa8rfl, rfl, rfl, rfl, rfl, rfl\xe2\x9f\xa9",
+                  b"\xe2\x9f\xa8rfl, rfl, rfl, rfl, Live.restored y slide out, rfl, rfl\xe2\x9f\xa9",1)?;
+    Some(p7)
+}
+
+fn dependency(i: usize) -> Option<Vec<u8>> uses alloc {
+    match i {
+        0 => copy(b"Handoff\n"),
+        1 => copy(b"Send\n"),
+        2 => copy(b"Sequence\n"),
+        3 => copy(b"Verdict\n"),
+        4 => copy(b"Trace\n"),
+        5 => copy(b"Failure\n"),
+        _ => None,
+    }
+}
+
+pub fn lift(raw: &[u8], suffix: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || suffix.len() == 0 { return None; }
+    let scope = concat(b"NiuePay.A64.Deferred.",&suffix)?;
+    let target = concat(b"NiuePay.A64.Deferred.Physical.",&suffix)?;
+    if occurrences(&raw,&scope) != 2 {
+        eprint_bytes(b"ambiguous caller module Deferred");
+        eprint_bytes(&suffix);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    let mut text = replace_all(&raw,&scope,&target)?;
+    for i in 0usize..6usize {
+        let dep = dependency(i)?;
+        let prior = concat(b"import Deferred",&dep)?;
+        let next = concat(b"import Spill",&dep)?;
+        text = replace_all(&text,&prior,&next)?;
+    }
+    if equal(&suffix,b"Send") { return live_send(&text); }
+    Some(text)
+}

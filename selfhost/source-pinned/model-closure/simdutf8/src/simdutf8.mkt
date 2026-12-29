@@ -1,0 +1,187 @@
+// Bits 7, 15, ... of a word represent eight independent UTF-8 bytes.
+// Adding a bias <= 0x7f to each lane's low seven bits cannot carry into
+// its neighbor. For a non-ASCII byte, the sum's high bit is set exactly
+// when the byte >= 0x100 - bias. For example, bias 0x20 selects E0..FF.
+const UTF8_HIGH: u64 = 0x8080808080808080;
+const UTF8_LOW: u64 = 0x7f7f7f7f7f7f7f7f;
+
+// Set the high bit of each lane equal to the given repeated byte.
+fn equal_byte(word: u64, repeated: u64) -> u64
+    ensures result == equal_mask(word, repeated)
+{
+    let diff = word ^ repeated;
+    !(((diff & UTF8_LOW) +% UTF8_LOW) | diff)
+}
+
+fn utf8_block(word: u64, previous: u64) -> bool
+    ensures result == block_ok(word, previous)
+{
+    if ((word | (previous >> 40)) & UTF8_HIGH) == 0 {
+        return true;
+    }
+    let p1 = (word <<% 8) | (previous >> 56);
+    let p2 = (word <<% 16) | (previous >> 48);
+    let p3 = (word <<% 24) | (previous >> 40);
+    // A continuation is required one lane after C0..FF, two after E0..FF,
+    // and three after F0..FF. Forbidden lead bytes are rejected below.
+    let want = (p1 & (p1 <<% 1))
+        | (p2 & ((p2 & UTF8_LOW) +% 0x2020202020202020))
+        | (p3 & ((p3 & UTF8_LOW) +% 0x1010101010101010));
+    let have = word & !(word <<% 1);
+    let low = word & UTF8_LOW;
+    let bad_lead = word
+        & (((word <<% 1) & !(low +% 0x3e3e3e3e3e3e3e3e)) | (low +% 0x0b0b0b0b0b0b0b0b));
+    // E0 and ED bound the second byte at A0; F0 and F4 bound it at 90.
+    let at_a0 = word <<% 2;
+    let at_90 = at_a0 | (word <<% 3);
+    let previous_low = p1 & UTF8_LOW;
+    let long_leads = p1 & (previous_low +% 0x2020202020202020) & UTF8_HIGH;
+    let bad_second = if long_leads == 0 {
+        0
+    } else {
+        // E0/F0 share every bit except bit 4. With that bit set (F0)
+        // the lower bound for the next byte is 90 instead of A0.
+        let starts_range = equal_byte(p1 & 0xefefefefefefefef, 0xe0e0e0e0e0e0e0e0);
+        let below_min = starts_range & !(at_a0 | ((p1 & word) <<% 3));
+        // F5 and larger are already illegal independently of their suffix.
+        let f4_or_higher = p1 & (previous_low +% 0x0c0c0c0c0c0c0c0c);
+        below_min | (equal_byte(p1, 0xedededededededed) & at_a0) | (f4_or_higher & at_90)
+    };
+    (((want ^ have) | bad_lead | bad_second) & UTF8_HIGH) == 0
+}
+
+fn utf8_words(data: &[u8], start: usize, end: usize) -> bool
+    requires start <= end && end <= data.len()
+    ensures start <= end && end <= data.len()
+        ==> result == scan(data, start as int, end as int, 0)
+{
+    let mut pos = start;
+    let mut previous: u64 = 0;
+    while end - pos >= 8
+        invariant start <= pos <= end <= data.len()
+        invariant scan(data, start as int, end as int, 0) == scan(data, pos as int, end as int, previous)
+        decreases end - pos
+    {
+        let word = (data[pos] as u64)
+            | ((data[pos + 1] as u64) <<% 8)
+            | ((data[pos + 2] as u64) <<% 16)
+            | ((data[pos + 3] as u64) <<% 24)
+            | ((data[pos + 4] as u64) <<% 32)
+            | ((data[pos + 5] as u64) <<% 40)
+            | ((data[pos + 6] as u64) <<% 48)
+            | ((data[pos + 7] as u64) <<% 56);
+        if !utf8_block(word, previous) {
+            return false;
+        }
+        previous = word;
+        pos += 8;
+    }
+    // Pad the tail with ASCII. At least one zero lane follows the last
+    // input byte, even at an exact multiple of eight, so a missing
+    // continuation is observable when checking against the previous word.
+    let mut tail: u64 = 0;
+    let mut i = end - pos;
+    while i > 0
+        invariant i <= end - pos
+        invariant tail == padded(data, pos as int + i as int, end as int)
+        decreases i
+    {
+        i -= 1;
+        tail = (tail <<% 8) | (data[pos + i] as u64);
+    }
+    utf8_block(tail, previous)
+}
+
+pub fn valid_utf8(data: &[u8], at: usize, end: usize) -> bool {
+    if end > data.len() || at > end {
+        return false;
+    }
+    let mut pos = at;
+    while pos < end
+        invariant at <= pos <= end <= data.len()
+        invariant pos > at ==> data[at] < 128 || end as int < at as int + 16
+        invariant pos > at ==> data[at] < 128 || 194 <= data[at] <= 244
+        invariant pos as int == at as int + 1 ==> data[at] < 128
+        invariant end as int == at as int + 2 && pos == end
+            ==> valid_pair(data[at], data[at as int + 1])
+        invariant walk(data, at as int, end as int) == walk(data, pos as int, end as int)
+        decreases end - pos
+    {
+        let lead = data[pos];
+        pos += 1;
+        if lead >= 0x80 {
+            if end - pos >= 15 {
+                return utf8_words(&data, pos - 1, end);
+            }
+            if lead < 0xc2 || lead > 0xf4 {
+                return false;
+            }
+            let tail: usize = if lead < 0xe0 { 1 } else if lead < 0xf0 { 2 } else { 3 };
+            if tail > end - pos {
+                return false;
+            }
+            let second = data[pos];
+            if (lead == 0xe0 && second < 0xa0)
+                || (lead == 0xed && second >= 0xa0)
+                || (lead == 0xf0 && second < 0x90)
+                || (lead == 0xf4 && second >= 0x90) {
+                return false;
+            }
+            let stop = pos + tail;
+            while pos < stop
+                invariant at < pos <= stop <= end <= data.len()
+                invariant data[at] < 128 || end as int < at as int + 16
+                invariant data[at] < 128 || 194 <= data[at] <= 244
+                invariant pos as int > at as int + 1 || pos < stop
+                invariant end as int > at as int + 1
+                invariant !(forall |i in at..end| data[i] < 128)
+                invariant end as int == at as int + 2
+                    ==> 194 <= data[at] <= 223 && stop == end
+                        && (pos == stop ==> 128 <= data[at as int + 1] <= 191)
+                invariant walk(data, at as int, end as int)
+                    == ((forall |i in pos..stop| 128 <= data[i] <= 191)
+                        && walk(data, stop as int, end as int))
+                decreases stop - pos
+            {
+                let byte = data[pos];
+                if byte < 0x80 || byte > 0xbf {
+                    return false;
+                }
+                pos += 1;
+            }
+        }
+    }
+    true
+}
+
+#[test]
+fn utf8_cross_word_and_bounded_tail() {
+    let mut data = [0x20u8; 27];
+    data[0] = 0xff;
+    data[1] = 0xc2;
+    data[2] = 0xa2;
+    data[8] = 0xf0;
+    data[9] = 0x90;
+    data[10] = 0x80;
+    data[11] = 0x80;
+    data[24] = 0xe0;
+    data[25] = 0xa0;
+    data[26] = 0x80;
+    let good = valid_utf8(&data, 1, 27);
+    let truncated = valid_utf8(&data, 1, 25);
+    data[9] = 0x8f;
+    let overlong = valid_utf8(&data, 1, 27);
+    data[8] = 0xf4;
+    data[9] = 0x90;
+    let too_high = valid_utf8(&data, 1, 27);
+    assert good && !truncated && !overlong && !too_high;
+}
+
+#[test]
+fn invalid_span_and_empty_span() {
+    let data = b"x";
+    let reversed = valid_utf8(&data, 1, 0);
+    let outside = valid_utf8(&data, 0, 2);
+    let empty = valid_utf8(&data, 1, 1);
+    assert !reversed && !outside && empty;
+}

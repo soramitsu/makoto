@@ -1,0 +1,286 @@
+use objective::Objective;
+use objective::cost;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+
+// Coordinates, targets and costs in a minimization report are quoted
+// decimals. i64::MIN is outside the domain of all three.
+fn integer(data: &[u8], pos: usize) -> i64 {
+    let stop = end(&data, pos);
+    if pos >= data.len() || data[pos] != 34 || stop > data.len() || stop <= pos + 1 {
+        return i64::MIN;
+    }
+    let negative = data[pos + 1] == 45;
+    let start = if negative { pos + 2 } else { pos + 1 };
+    if start >= stop - 1 {
+        return i64::MIN;
+    }
+    let n = match parse_u64(&data[start..stop - 1]) {
+        Some(k) => k,
+        None => {
+            return i64::MIN;
+        },
+    };
+    if n > 2147483648 {
+        return i64::MIN;
+    }
+    if negative { -(n as i64) } else { n as i64 }
+}
+
+// Evaluate the original objective, independently of the fitted guide.
+fn observation(data: &[u8], pos: usize, obj: &Objective) -> i64 {
+    let input = field(&data, pos, b"input");
+    let mut point = [0i64; 3];
+    if obj.dimension == 0 || obj.dimension > 3 || item(&data, input, obj.dimension) != data.len() {
+        return i64::MIN;
+    }
+    for j in 0usize..obj.dimension {
+        let x = integer(&data, item(&data, input, j));
+        if j >= 3 || x < -32768 || x > 32767 {
+            return i64::MIN;
+        }
+        point[j] = x;
+    }
+    let value = cost(&obj, &point);
+    if value < obj.floor || value != integer(&data, field(&data, pos, b"value")) {
+        return i64::MIN;
+    }
+    value
+}
+
+// A fresh search has one observation per evaluation and no resumed rows.
+fn evaluations(data: &[u8], obj: &Objective, target: i64, hit: bool, fitted: bool) -> u64 {
+    let r = field(&data, 0, b"report");
+    if !is_value(&data, field(&data, r, b"item"), b"\"model::cost\"")
+        || integer(&data, field(&data, r, b"at_most")) != target {
+        return 0;
+    }
+    let met = field(&data, r, b"target_met");
+    if hit {
+        if !is_value(&data, met, b"true") {
+            return 0;
+        }
+    } else if !is_value(&data, met, b"false") {
+        return 0;
+    }
+    let guide = field(&data, r, b"guide");
+    if fitted {
+        if !is_value(&data, field(&data, guide, b"item"), b"\"model::cost_learned\"") {
+            return 0;
+        }
+    } else if !is_value(&data, guide, b"null") {
+        return 0;
+    }
+    let p = field(&data, r, b"evaluations");
+    let stop = end(&data, p);
+    if p >= stop || stop > data.len() {
+        return 0;
+    }
+    let count = match parse_u64(&data[p..stop]) {
+        Some(n) => n,
+        None => {
+            return 0;
+        },
+    };
+    if count == 0 || count > 256 {
+        return 0;
+    }
+    let model = field(&data, r, b"model");
+    let rows = field(&data, model, b"observations");
+    let mut pos = item(&data, rows, 0);
+    let mut found = false;
+    for i in 0usize..count as usize {
+        let value = observation(&data, pos, &obj);
+        if value == i64::MIN {
+            return 0;
+        }
+        if value <= target {
+            found = true;
+        }
+        let next = end(&data, pos);
+        if next <= pos || next >= data.len() {
+            return 0;
+        }
+        if data[next] == 93 {
+            if i + 1 == count as usize && hit == found {
+                return count;
+            }
+            return 0;
+        }
+        if data[next] != 44 {
+            return 0;
+        }
+        pos = next + 1;
+    }
+    0
+}
+
+fn search_calls(log: &[u8], obj: &Objective, target: i64, hit: bool, fitted: bool) -> u64
+    uses alloc
+{
+    let mut start = 0usize;
+    let mut calls = 0u64;
+    while start < log.len()
+        decreases log.len() - start
+    {
+        let stop = find(&log, b"\n", start);
+        if stop < start || stop > log.len() {
+            return 0;
+        }
+        if log[start] == 123 {
+            let data = match compact(&log[start..stop]) {
+                Some(v) => v,
+                None => {
+                    return 0;
+                },
+            };
+            if is_value(&data, field(&data, 0, b"kind"), b"\"learn\"") {
+                if calls != 0 {
+                    return 0;
+                }
+                calls = evaluations(&data, &obj, target, hit, fitted);
+                if calls == 0 {
+                    return 0;
+                }
+            }
+        }
+        if stop == log.len() {
+            break;
+        }
+        start = stop + 1;
+    }
+    calls
+}
+
+// Extract the fit's model family only after checking it can be printed
+// verbatim in a single CSV field.
+fn model_name(learned: &[u8], name: &mut [u8; 64]) -> usize
+    uses alloc
+{
+    let data = match compact(&learned) {
+        Some(v) => v,
+        None => {
+            return 0;
+        },
+    };
+    if !is_value(&data, field(&data, 0, b"item"), b"\"model::cost\"") {
+        return 0;
+    }
+    let pos = field(&data, field(&data, 0, b"model"), b"family");
+    let stop = end(&data, pos);
+    if pos >= data.len() || data[pos] != 34 || stop > data.len() || stop <= pos + 1 {
+        return 0;
+    }
+    let n = stop - pos - 2;
+    if n > 64 {
+        return 0;
+    }
+    for i in 0usize..n {
+        if i >= 64 || pos + 1 + i >= data.len() {
+            return 0;
+        }
+        let c = data[pos + 1 + i];
+        if !(c == 45
+            || c == 95
+            || (48 <= c && c <= 57)
+            || (65 <= c && c <= 90)
+            || (97 <= c && c <= 122)) {
+            return 0;
+        }
+        name[i] = c;
+    }
+    n
+}
+
+pub fn report(
+    family: &[u8],
+    dimension: usize,
+    case_id: u64,
+    exact: bool,
+    search: &[u8],
+    obj: &Objective,
+    rows: &[i64; 192],
+    size: usize,
+    target: i64,
+    status: u64,
+    log: &[u8],
+    learned: &[u8],
+) -> bool {
+    if dimension < 1 || dimension > 3 || dimension != obj.dimension || size > 64 || status > 2 {
+        return false;
+    }
+    let mut training_hit = 0usize;
+    for i in 0usize..size {
+        if i >= 64 {
+            return false;
+        }
+        let point = [rows[i * 3], rows[i * 3 + 1], rows[i * 3 + 2]];
+        let value = cost(&obj, &point);
+        if value == i64::MIN || value < obj.floor {
+            return false;
+        }
+        if value <= target && training_hit == 0 {
+            training_hit = i + 1;
+        }
+    }
+    let mut name = [0u8; 64];
+    let mut n = 0usize;
+    let mut calls = 0u64;
+    if status == 2 {
+        if size == 0 {
+            return false;
+        }
+    } else {
+        if size > 0 {
+            n = model_name(&learned, &mut name);
+            if n == 0 || n > 64 {
+                return false;
+            }
+        }
+        if log.len() == 0 {
+            return false;
+        }
+        calls = search_calls(&log, &obj, target, status == 0, size > 0);
+        if calls == 0 {
+            return false;
+        }
+    }
+    print_bytes(&family);
+    print_str(",");
+    print_uint(dimension as u64);
+    print_str(",");
+    print_uint(case_id);
+    if exact {
+        print_str(",exact,");
+    } else {
+        print_str(",99%,");
+    }
+    print_bytes(&search);
+    print_str(",");
+    if status == 2 {
+        print_str("none");
+    } else {
+        print_bytes(&name[0..n]);
+    }
+    print_str(",");
+    print_uint(size as u64);
+    print_str(",");
+    if training_hit != 0 {
+        print_uint(training_hit as u64);
+    }
+    print_str(",");
+    if status != 2 {
+        print_uint(calls);
+    }
+    print_str(",");
+    if status == 0 {
+        print_uint(calls);
+    }
+    print_str("\r\n");
+    true
+}

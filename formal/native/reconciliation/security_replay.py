@@ -14,19 +14,19 @@ from tempfile import TemporaryDirectory
 
 if __package__:
     from . import regenerated_replay as replay, regenerated_projection as existing
-    from . import security_paths as paths, security_tests as tests, security_native as native
+    from . import security_paths as paths
 else:
     import regenerated_replay as replay
     import regenerated_projection as existing
     import security_paths as paths
-    import security_tests as tests
-    import security_native as native
 
 HERE = Path(__file__).resolve().parent
 registers = paths.registers
 pin = registers.census.pin
 check, digest, canonical = replay.check, replay.digest, replay.canonical
 MANIFEST = "ba8dd0cd3b4af262335a43e43a45af84afd43dd1cc3c78ddafdd8178bde42544"
+
+READER_TABLE = "e62e2ffd4ec0fbfa1419d41cd72ec28ed70ae0e810c23e343ed5f989b85d57af"
 
 OLD = ("AddressFlow","AddressInstances","EmulatorCallbacks","EmulatorReadback",
        "AddressContext","AddressRegisters","ContextTables","RegisterTables")
@@ -40,24 +40,133 @@ NEW = {
 }
 MODULES = (*OLD,*NEW)
 GENERATED = ("AddressInstances","EmulatorReadback","ContextTables","RegisterTables","SecurityTables")
-READERS = ("security_paths","security_tests","security_native","security_replay","sail_preflight",
-           "regenerated_census","regenerated_projection","regenerated_replay","decode_syntax",
-           "translation_flow","translation_registers","register_modes","register_runtime",
+READERS = ("security_paths","security_replay","sail_preflight",
+           "regenerated_tokens","regenerated_binding","regenerated_projection","regenerated_replay","decode_syntax",
+           "translation_flow","translation_registers",
            "emulator_callbacks","translation_context")
 OPTIONS = ("-j1","-s262144","-DautoImplicit=false","-DwarningAsError=true")
 
 
-def readers():
+RUNTIME = {**registers.RUNTIME_INPUTS,
+           "sail_failure.h":"6efe77b0649475421578068a22b40807af896281233e12a0a02c9061b3bdaaf4"}
+
+
+def trial(mode, *args):
+    inputs = [arg if isinstance(arg,bytes) else registers.encoded(arg) for arg in args]
+    return json.loads(registers.run_checker("reconciliation/security_trials", [mode], inputs))
+
+
+def fixture(name):
+    return pin.read(HERE/"security_trials"/name,1<<20)
+
+
+def execute(model, code, library, obs, result, compiler, gmp):
+    check(digest(model)==existing.MODEL,"native inputs must be pinned")
+    data = dict(registers=registers.c_parts(model),observed=code,
+                register_digests=obs["registers"]["generated_sha256"],
+                observed_digests=result["generated_sha256"])
+    control = trial("unit",data,fixture("components.json"),model,fixture("control.c.in"))
+    unit = control["unit"].encode()
+    with TemporaryDirectory() as directory:
+        work = Path(directory)
+        for name,expected_hash in RUNTIME.items():
+            (work/name).write_bytes(pin.read(library/name,1<<20,expected_hash))
+        (work/"check.c").write_bytes(unit)
+        opts = ["-std=gnu11","-O1","-fno-strict-aliasing","-Wall","-Wno-unused-function",
+                "-Wno-unused-label","-Wno-unused-variable","-Wno-unused-but-set-variable"]
+        if gmp:
+            opts.extend(["-I"+str(gmp/"include"),"-L"+str(gmp/"lib")])
+        args = [compiler,*opts,"check.c","sail.c","sail_failure.c","-lgmp","-lm","-o","check"]
+        run = subprocess.run(args,cwd=work,capture_output=True,timeout=120)
+        check(run.returncode==0,"native control failed: "+run.stderr.decode()[:2600])
+        observed = []
+        for i in trial("starts",result):
+            cp = subprocess.run([work/"check",str(i)],capture_output=True,timeout=15)
+            observed.append([cp.returncode,cp.stdout.decode(),cp.stderr.decode()])
+        return dict(functions=control["functions"],runtime=RUNTIME,unit_sha256=digest(unit),
+                    **trial("observe",result,observed))
+
+
+def exercise(src, code, loc, previous, expected):
+    cases = fixture("changes.json")
+    replies = []
+    for side,key,reader,changed in trial("edits",dict(sail=src,generated=code),cases):
+        c = side=="generated"
+        parts = (code if c else src) | {key:changed}
+        try:
+            if reader=="program":
+                value,_ = paths.program(parts,c,loc)
+            elif reader=="layout":
+                value = paths.layout(parts,c,previous["registers"][side]["enumeration"])
+            else:
+                value = paths.decls(src if c else parts,parts if c else code)
+        except ValueError:
+            value = None
+        replies.append(value)
+    return trial("classify",expected,cases,replies)
+
+
+def malformed(data):
+    labels = []
+    for key,label,case in trial("malformed",data,fixture("changes.json")):
+        try:
+            paths.witness(case)
+        except ValueError:
+            labels.append([key,label])
+        else:
+            raise ValueError("accepted malformed security evidence")
+    return labels
+
+
+def packet_controls(files, *, current=False):
+    names, revised = trial("packet",files["security.json"])
+    forged = {**files,"security.json":canonical(revised),
+              "SecurityTables.lean":paths.witness(revised).encode()}
+    del forged["manifest.json"]
+    forged["manifest.json"] = canonical(summary(forged,current=current))
+    for name in names:
+        try:
+            verify(files | {name:files[name]+b" "},current=current)
+        except ValueError:
+            continue
+        raise ValueError("accepted altered file "+name)
+    try:
+        verify(forged,current=current)
+    except ValueError:
+        return names+["rehash with missing reads"]
+    raise ValueError("accepted unissued program and manifest")
+
+
+def current_readers():
     result = {}
     for key in READERS:
         data = pin.read(HERE/(key+".py"),1<<20)
         if key == "security_replay":
-            # The expected digest of this manifest is the sole excluded field.
-            pattern = rb'^MANIFEST = "[a-f0-9]{64}"$'
-            data,n = re.subn(pattern,b'MANIFEST = "<digest>"',data,flags=re.M)
-            check(n==1,"missing manifest pin")
+            # Exclude the two self-referential digest constants.
+            pattern = rb'^(MANIFEST|READER_TABLE) = "[a-f0-9]{64}"$'
+            data,n = re.subn(pattern,rb'\1 = "<digest>"',data,flags=re.M)
+            check(n==2,"missing manifest or reader pin")
         result[key] = digest(data)
+    for package,files in (("compiler_views",()),("register_paths",("modes.json","library.json")),
+                          ("security_trials",("changes.json","components.json","control.c.in"))):
+        root = HERE/package
+        for path in (root/"Kamotsu.toml",*(root/k for k in files),*sorted((root/"src").rglob("*.mkt"))):
+            result[path.relative_to(HERE).as_posix()] = digest(pin.read(path,1<<20))
     return result
+
+
+def issued_readers():
+    """Return the historical identities only after checking every current reader."""
+    table = pin.read(HERE/"security_trials/issued-readers.json",1<<18,READER_TABLE)
+    return json.loads(existing.tokens.run_checker(existing.tokens.EMISSIONS, ["readers"],
+                                                  [table,canonical(current_readers())]))
+
+
+def checked_manifest(raw, current):
+    table = pin.read(HERE/"security_trials/issued-readers.json",1<<18,READER_TABLE)
+    action = "current" if current else "issued"
+    data = [table,canonical(current_readers()),raw,MANIFEST.encode("ascii")]
+    return json.loads(existing.tokens.run_checker(existing.tokens.EMISSIONS,[action],data))
 
 
 def lean_sources(obs, record):
@@ -104,13 +213,14 @@ def cold(src, directory):
     return out
 
 
-def summary(files):
+def summary(files, *, current=False):
     result = json.loads(files["security.json"])
     native_data = json.loads(files["native.json"])
     return {
         "arm":pin.ARM["new"][0],"sail":pin.SAIL["0.19"][0],
         "model":existing.MODEL,"observations":existing.REPORT,
-        "readers_sha256":readers(),"files_sha256":{k:digest(v) for k,v in files.items()},
+        "readers_sha256":current_readers() if current else issued_readers(),
+        "files_sha256":{k:digest(v) for k,v in files.items()},
         "lean":"4.30.0","options":list(OPTIONS),"leanchecker":list(MODULES),
         "conclusions":sum(len(expected(k)) for k in MODULES),
         "new_conclusions":sum(len(expected(k)) for k in NEW),
@@ -144,40 +254,41 @@ def build(args):
           address["current"] == address["output"] and
           flow.controls(a,b,rows) == address["controls"],"wrong current wrappers")
     extra = paths.project(src,code,loc,obs)
-    extra.update(controls=tests.exercise(src,code,loc,obs,extra),malformed=tests.malformed(extra))
+    extra.update(controls=exercise(src,code,loc,obs,extra),malformed=malformed(extra))
     print("Checked projection and mutation controls",len(extra["controls"]),len(extra["malformed"]),flush=True)
-    differential = native.execute(model,code,args.library,obs,extra,args.compiler,args.gmp)
+    differential = execute(model,code,args.library,obs,extra,args.compiler,args.gmp)
     print("Generated C runtime",differential["results"],flush=True)
     srcs = lean_sources(obs,extra)
     logs = cold(srcs,args.lean_bin)
     files = {"observations.json":packet,"security.json":canonical(extra),"native.json":canonical(differential),
              **srcs,**logs}
-    return {**files,"manifest.json":canonical(summary(files))}
+    return {**files,"manifest.json":canonical(summary(files,current=True))}
 
 
-def verify(files):
+def verify(files, *, current=False):
     files = files.copy()
     manifest = files.pop("manifest.json")
-    check(digest(manifest)==MANIFEST,"changed security manifest "+digest(manifest))
-    expected_files = json.loads(manifest)["files_sha256"]
+    checked = checked_manifest(manifest,current)
+    expected_files = checked["files_sha256"]
     check({k:digest(v) for k,v in files.items()}==expected_files,"changed packet file")
     check(digest(files["observations.json"])==existing.REPORT,"changed observations")
-    check(summary(files)==json.loads(manifest),"wrong summary or reader sources")
+    check(summary(files,current=current)==checked,"wrong summary or reader sources")
     obs, result = (json.loads(files[k+".json"]) for k in ("observations","security"))
     check(result["sail"]==result["generated"],"different semantic programs")
-    check(tests.malformed(result)==result["malformed"],"bad schema controls")
+    check(malformed(result)==result["malformed"],"bad schema controls")
     src = lean_sources(obs,result)
     for k in MODULES:
         name = k+".lean"
         check(files[name]==src[name],"different Lean proof "+k)
         check(files[k+".log"].decode().splitlines()==expected(k),"wrong conclusion list "+k)
-    return json.loads(manifest)
+    return checked
 
 
-def load(folder):
-    manifest = pin.read(folder/"manifest.json",1<<18,MANIFEST)
+def load(folder, *, current=False):
+    manifest = pin.read(folder/"manifest.json",1<<18,None if current else MANIFEST)
+    checked = checked_manifest(manifest,current)
     files = {"manifest.json":manifest}
-    for key, expected_hash in json.loads(manifest)["files_sha256"].items():
+    for key, expected_hash in checked["files_sha256"].items():
         files[key] = pin.read(folder/key,1<<20,expected_hash)
     return files
 
@@ -188,22 +299,31 @@ def main():
     for arg in ("source","model","library","observations","lean-bin","gmp","out"):
         p.add_argument("--"+arg,type=Path)
     p.add_argument("--compiler",type=Path,default=Path("/usr/bin/clang"))
+    p.add_argument("--controls",action="store_true",help="reject changes to the offline evidence")
+    p.add_argument("--current",action="store_true",help="verify a locally rebuilt packet with the current reader identities")
     args = p.parse_args()
+    if args.current and not args.bundle:
+        p.error("--current requires --bundle")
+    if args.controls and not args.bundle:
+        p.error("--controls requires --bundle")
     inputs = (args.source,args.model,args.library,args.observations,args.lean_bin,args.out)
     if args.bundle:
         if any(inputs) or args.gmp:
             p.error("--bundle is an offline operation")
-        record = verify(load(args.bundle))
+        files = load(args.bundle,current=args.current)
+        record = verify(files,current=args.current)
+        if args.controls:
+            print("Rejected",len(packet_controls(files,current=args.current)),"changes to the evidence.")
     else:
         if not all(inputs) or args.out.exists():
             p.error("supply --source --model --library --observations --lean-bin and a fresh --out")
         files = build(args)
-        record = verify(files)
+        record = verify(files,current=True)
         args.out.mkdir()
         for key,value in files.items():
             (args.out/key).write_bytes(value)
-        verify(load(args.out))
-    print(MANIFEST,record["conclusions"],"conclusions,",record["native_cases"],"native inputs")
+        verify(load(args.out,current=True),current=True)
+    print(digest(files["manifest.json"]),record["conclusions"],"conclusions,",record["native_cases"],"native inputs")
 
 
 if __name__ == "__main__":

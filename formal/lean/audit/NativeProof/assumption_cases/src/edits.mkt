@@ -1,0 +1,83 @@
+use ledger::sites;
+use ledger::matches;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+use std::json_edit::remove_item;
+use std::json_edit::replace_value;
+use std::json_edit::swap_values;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::source_text::replace_span;
+
+fn twin(data: &[u8], first: usize, next: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let value = field(&data,next,&key);
+    let stop = end(&data,value);
+    if value >= stop || stop > data.len() { return None; }
+    replace_value(&data,field(&data,first,&key),&data[value..stop])
+}
+
+fn changes(text: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&data,0)?;
+    let mut declared = data.len();
+    let mut first = data.len();
+    let mut second = data.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let k = rows[i];
+        if is_value(&data,field(&data,k,b"kind"),b"\"assume\"") {
+            if first == data.len() { first = k; } else if second == data.len() { second = k; }
+        } else {
+            if declared != data.len() { return None; }
+            declared = k;
+        }
+    }
+    if declared >= data.len() || first >= data.len() || second >= data.len() { return None; }
+    let kind = field(&data,first,b"kind");
+    let edits = [
+        swap_values(&data,field(&data,declared,b"kind"),kind)?,
+        replace_value(&data,kind,b"\"unknown\"")?,
+        replace_value(&data,field(&data,first,b"id"),b"\"\"")?,
+        twin(&data,first,second,b"id")?,
+        twin(&data,first,second,b"span")?,
+    ];
+    for i in 0usize..edits.len() {
+        match sites(&text,&edits[i]) { Some(_) => { return None; }, None => {}, }
+    }
+    Some(())
+}
+
+pub fn controls(text: &[u8], entries: &[u8], messages: &[u8], number: &[u8]) -> Option<()> {
+    if entries.len() == 0 { return None; }
+    changes(&text,&entries)?;
+    let rows = array_offsets(&messages,0)?;
+    let mut index = rows.len();
+    let mut second = messages.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let k = rows[i];
+        if is_value(&messages,field(&messages,k,b"kind"),b"\"diagnostic\"") {
+            let code = string(&messages,field(&messages,k,b"code"))?;
+            if equal(&code,&number) {
+                if index == rows.len() { index = i; } else { second = k; break; }
+            }
+        }
+    }
+    if index >= rows.len() || second >= messages.len() { return None; }
+    let first = rows[index];
+    let stop = end(&messages,first);
+    if first >= stop || stop > messages.len() { return None; }
+    let extra = concat(&messages[first..stop],b",")?;
+    let edits = [
+        remove_item(&messages,0,index)?,
+        replace_span(&messages,first,first,&extra)?,
+        twin(&messages,first,second,b"location")?,
+        twin(&messages,first,second,b"message")?,
+    ];
+    for i in 0usize..edits.len() {
+        match matches(&edits[i],&entries,&number) { Some(_) => { return None; }, None => {}, }
+    }
+    Some(())
+}

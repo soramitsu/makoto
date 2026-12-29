@@ -1,0 +1,43 @@
+mod changes;
+mod projection;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::bytes::equal;
+use std::json_order::sorted_utf8;
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env,io {
+    let mode = path_argument(1)?;
+    let family = path_argument(2)?;
+    let raw = read_argument(3,65536)?;
+    let digest = std::sha256::hex(&raw);
+    if !equal(&digest,b"9ded7b6fb7d7a8d4bf183efa85bef213e41ea0d1d857f3a067ef4f2cd283e923") {
+        eprint_bytes(b"release catalogue changed\n");
+        return None;
+    }
+    let catalog = std::json_object::checked(&raw)?;
+    let mut extra = [0u8;1];
+    if equal(&mode,b"project") {
+        let end = os_arg(7,&mut extra);
+        if end != -2 { return None; }
+        let package = path_argument(4)?;
+        let expected = path_argument(5)?;
+        let previous = path_argument(6)?;
+        return projection::project(&family,&catalog,&package,&expected,&previous);
+    }
+    let argc = os_arg(6,&mut extra);
+    if equal(&mode,b"compare") && argc == -2 {
+        let left = read_argument(4,67108864)?;
+        let right = read_argument(5,67108864)?;
+        let before = sorted_utf8(&left)?;
+        let after = sorted_utf8(&right)?;
+        return changes::compare(&family,&catalog,&before,&after);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { 1 },
+    }
+}

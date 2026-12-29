@@ -147,11 +147,14 @@ From the repository root, set `prior` to the extracted ownership
 directory or its enclosing bundle. Set `artifacts` to the directory
 containing `combined`, `rebase` and `lengths`. This command checks
 the pinned reports, ordinary inputs, evidence, decompressed traces,
-proof sources and theorem audit without invoking Lean or native tools.
+proof sources and theorem audit without executing Lean or rebuilding
+the releases. Use a Kamotsu built from this checkout. To reuse already
+built readers, set `S1_LOAN_OBSERVER` and `S1_LOAN_DRIVER` to the absolute
+paths of `s1_loans` and `s1_loan_cases`, respectively.
 
 ```sh
-audit=formal/lean/audit/S1/loan_lengths.py
-python3.12 -OBS "$audit" --bundle "$prior" --artifacts "$artifacts" \
+audit=formal/lean/audit/S1/loan_lengths.sh
+bash "$audit" --bundle "$prior" --artifacts "$artifacts" \
   --check-report "$artifacts/lengths/report.json"
 ```
 
@@ -160,7 +163,7 @@ search path. The driver uses a single worker.
 
 ```sh
 work="$(mktemp -d)"
-nice -n 14 python3.12 -OBS "$audit" --bundle "$prior" --artifacts "$artifacts" \
+nice -n 14 bash "$audit" --bundle "$prior" --artifacts "$artifacts" \
   --report "$work/report.json" --emit "$work/sources"
 cmp "$work/report.json" "$artifacts/lengths/report.json"
 ```
@@ -179,8 +182,8 @@ arguments to the kernel command, choosing an unused packet directory.
 --packet "$work/lengths" --compiler "$kamotsu" --observer "$inventory" --harness "$harness"
 ```
 
-The binaries must match the pins in `loan_counter.py` and
-`nested_loan/borrow_cert_observe.py`. The harness has the older
+The binaries must match the pins in [the release checks](open_cases/src/actions.mkt) and
+`nested_loan/observer/observations.json`. The harness has the older
 constant profile in its diagnostic expected record. Actual profile,
 selection and canonical wire data come from the released bytes.
 
@@ -192,7 +195,7 @@ consumes an expected identity and raw syntax. It does not derive a
 digest from an arbitrary expression. For the combined release the
 parent proves the ordered identities in Lean. The association of
 the observer's syntax with the Ukehi statement printer is still an
-external check. For the four new samples the Python validator
+external check. For the four new samples the Makoto release reader
 recomputes release and evidence identities. Lean checks Core
 encoding and projection, canonical evidence and the positive
 receipt replays. Full digest reduction of those additional release

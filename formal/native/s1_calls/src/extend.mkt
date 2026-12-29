@@ -1,0 +1,180 @@
+use std::byte_fields::identifier;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_fields::separated;
+use std::byte_fields::Span;
+use std::byte_fields::normalize_newlines;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::json_string::encode;
+use std::path::join;
+use std::fs::read;
+
+fn known_names(list: &[u8]) -> Option<Pool> uses alloc {
+    let mut seen = pool();
+    let mut pos = 0usize;
+    while pos < list.len() decreases list.len()-pos {
+        let s = match word(&list,pos) { Some(v) => v, None => { break; }, };
+        let n = size(&seen);
+        let inserted = intern(&mut seen,&list[s.start..s.end]);
+        if inserted? != n { return None; }
+        pos = s.next;
+    }
+    Some(seen)
+}
+
+// Generated Lean sources have precedence over local files. Index the
+// original bytes instead of encoding each source again for each root.
+struct Basis {
+    names: Pool,
+    entries: Vec<Span>,
+}
+
+fn basis(data: &[u8]) -> Option<Basis> uses alloc {
+    let mut names = pool();
+    let mut entries: Vec<Span> = vec_new();
+    let mut pos = 0usize;
+    while pos < data.len() decreases data.len()-pos {
+        let n = separated(&data,pos,0)?;
+        let text = separated(&data,n.next,0)?;
+        if n.end == n.start || n.end >= n.next || text.end >= text.next { return None; }
+        let added = intern(&mut names,&data[n.start..n.end]);
+        if added? != entries.len() { return None; }
+        let room = vec_try_reserve(&mut entries,1);
+        if !room { return None; }
+        pos = text.next;
+        vec_push(&mut entries,text);
+    }
+    Some(Basis { names:names, entries:entries })
+}
+
+fn load(directory: &[u8], name: &[u8], sources: &Basis, data: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    match locate(&sources.names,&name) {
+        Some(i) => {
+            if i >= sources.entries.len() { return None; }
+            let a = sources.entries[i].start;
+            let b = sources.entries[i].end;
+            if a > b || b > data.len() { return None; }
+            return copy(&data[a..b]);
+        },
+        None => {},
+    }
+    // Fully qualified names belong to the previously checked sources.
+    // Only local, single-component module names are opened here.
+    let s = identifier(&name,0)?;
+    if s.start != 0 || s.end != name.len() { return None; }
+    let file = concat(&name,b".lean")?;
+    let path = match join(&directory,&file) { Ok(v) => v, Err(_) => { return None; }, };
+    let raw = match read(&path,4194304) { Ok(v) => v, Err(_) => { return None; }, };
+    normalize_newlines(&raw)
+}
+
+fn push(stack: &mut Vec<Vec<u8>>, name: &[u8]) -> Option<()> uses alloc {
+    let n = find(&name,b".",0);
+    if n > name.len() { return None; }
+    if equal(&name[0..n],b"Init") || equal(&name[0..n],b"Std") || equal(&name[0..n],b"Lean") {
+        return Some(());
+    }
+    let value = copy(&name)?;
+    let room = vec_try_reserve(&mut stack,1);
+    if !room { return None; }
+    vec_push(&mut stack,value);
+    Some(())
+}
+
+fn imports(stack: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let s = line(&text,pos)?;
+        if starts_with(&text[s.start..s.end],b"import ") && s.end-s.start >= 7 {
+            let mut start = s.start+7;
+            while start < s.end && s.end <= text.len() decreases s.end-start {
+                let w = match word(&text[0..s.end],start) { Some(v) => v, None => { break; }, };
+                let ok = push(&mut stack,&text[w.start..w.end]);
+                ok?;
+                start = w.next;
+            }
+        }
+        pos = s.next;
+    }
+    Some(())
+}
+
+fn expand(seen: &mut Pool, directory: &[u8], roots: &[u8], data: &[u8]) -> Option<(Vec<u8>,Vec<u8>)>
+    uses fs, alloc
+{
+    let sources = basis(&data)?;
+    let mut object = writer();
+    let mut names = writer();
+    let mut first = true;
+    put(&mut object,b"{");
+    let mut pos = 0usize;
+    let mut budget = 65536usize;
+    while pos < roots.len() decreases roots.len()-pos {
+        let s = match word(&roots,pos) { Some(v) => v, None => { break; }, };
+        pos = s.next;
+        let mut stack: Vec<Vec<u8>> = vec_new();
+        let start = push(&mut stack,&roots[s.start..s.end]);
+        start?;
+        while stack.len() > 0 decreases budget {
+            if budget == 0 { return None; }
+            budget -= 1;
+            let last = stack.len()-1;
+            let name = vec_remove(&mut stack,last);
+            match locate(&seen,&name) {
+                Some(_) => { continue; },
+                None => {},
+            }
+            let added = intern(&mut seen,&name);
+            added?;
+            let text = load(&directory,&name,&sources,&data)?;
+            let key = encode(&name)?;
+            let value = encode(&text)?;
+            if !first { put(&mut object,b","); }
+            first = false;
+            put(&mut object,&key);
+            put(&mut object,b":");
+            put(&mut object,&value);
+            put(&mut names,&name);
+            put(&mut names,b"\n");
+            let ok = imports(&mut stack,&text);
+            ok?;
+        }
+    }
+    put(&mut object,b"}");
+    let files = finish(object)?;
+    let modules = finish(names)?;
+    Some((files,modules))
+}
+
+pub fn extend(directory: &[u8], known: &[u8], parents: &[u8], roots: &[u8]) -> Option<Extension> {
+    if directory.len() == 0 { return None; }
+    let mut seen = known_names(&known)?;
+    let old_group = expand(&mut seen,&directory,&parents,b"");
+    let (before,_) = old_group?;
+    let new_group = expand(&mut seen,&directory,&roots,b"");
+    let (after,list) = new_group?;
+    let names = copy(&list)?;
+    if names.len() == 0 { return None; }
+    Some(Extension { checked:copy(&before)?, pending:copy(&after)?, modules:names })
+}
+
+pub fn sources(directory: &[u8], data: &[u8], roots: &[u8]) -> Option<Vec<u8>> {
+    if directory.len() == 0 || roots.len() == 0 { return None; }
+    let mut seen = pool();
+    let run = expand(&mut seen,&directory,&roots,&data);
+    let (json,order) = run?;
+    if order.len() == 0 { return None; }
+    copy(&json)
+}

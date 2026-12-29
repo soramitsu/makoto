@@ -1,0 +1,46 @@
+mod replay;
+mod controls;
+use replay::check;
+use controls::mutations;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json_text::compact;
+
+// Missing or unreadable files fail the same format and digest checks as
+// the previous archive reader. The launcher also rejects indirect paths.
+fn file(index: usize) -> Vec<u8> uses alloc, fs, env {
+    match read_argument(index,67108864) {
+        Some(data) => data,
+        None => vec_new(),
+    }
+}
+
+fn main() -> u8 uses alloc, fs, env, io {
+    let raw = file(1);
+    let manifest = match compact(&raw) {
+        Some(doc) => doc,
+        None => { eprint_bytes(b"invalid archive format\n"); return 1; },
+    };
+    let csv = file(2);
+    let log = file(3);
+    let mut report: Vec<u8> = vec_new();
+    let accepted = check(&mut report,&manifest,&csv,&log);
+    if !accepted {
+        eprint_bytes(&report);
+        eprint_bytes(b"\n");
+        return 1;
+    }
+    let mut flag = [0u8;32];
+    let n = os_arg(4,&mut flag);
+    if n > 0 {
+        if !equal(&flag[0..n as usize],b"--mutations") { return 2; }
+        match mutations(&manifest,&csv,&log) {
+            Some(data) => { print_bytes(&data); },
+            None => { eprint_bytes(b"timing mutation or synthetic replay failed\n"); return 1; },
+        }
+    } else {
+        print_bytes(&report);
+    }
+    println();
+    0
+}

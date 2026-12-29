@@ -1,0 +1,70 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::c_tokens::template_token;
+
+fn numbered(text: &[u8], prefix: &[u8]) -> bool {
+    if !starts_with(&text,&prefix) { return false; }
+    match std::byte_fields::digit_run(&text,prefix.len(),10) {
+        Some(span) => span.end == text.len(),
+        None => false,
+    }
+}
+
+fn local(text: &[u8], decoder: bool) -> bool {
+    numbered(&text,b"zgsz3") || numbered(&text,b"zghz3") ||
+    numbered(&text,b"zgaz3") || numbered(&text,b"zcbz3") ||
+    numbered(&text,b"end_function_") || numbered(&text,b"cleanup_") ||
+    numbered(&text,b"end_cleanup_") || numbered(&text,b"end_block_exception_") ||
+    (decoder && (numbered(&text,b"case_") || numbered(&text,b"finish_match_")))
+}
+
+pub fn roles(expected: &[u8], actual: &[u8], decoder: bool) -> Option<Vec<u8>> {
+    let mut names = pool();
+    let mut locals = pool();
+    let mut members: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < expected.len()
+        invariant i <= expected.len() && j <= actual.len()
+        decreases expected.len()-i
+    {
+        let a = template_token(&expected,i)?;
+        if a.start == a.end { break; }
+        let b = template_token(&actual,j)?;
+        if b.start == b.end || a.next <= i || b.next <= j { return None; }
+        if expected[a.start] == 64 {
+            if !local(&actual[b.start..b.end],decoder) { return None; }
+            // Intern in occurrence order on both sides. A name reused
+            // with a different local, or vice versa, gets a different ID.
+            let before = size(&names);
+            let id = intern(&mut names,&expected[a.start+1..a.end])?;
+            let binding = intern(&mut locals,&actual[b.start..b.end])?;
+            if id != binding { return None; }
+            if id == before {
+                std::json_members::add(&mut members,&expected[a.start+1..a.end],&actual[b.start..b.end],true)?;
+            }
+        } else if !equal(&expected[a.start..a.end],&actual[b.start..b.end]) { return None; }
+        i = a.next;
+        j = b.next;
+    }
+    let tail = template_token(&actual,j)?;
+    if tail.start != actual.len() { return None; }
+    let data = std::json_members::object(&members)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}
+
+pub fn function(text: &[u8], head: &[u8]) -> Option<Vec<u8>> {
+    if head.len() == 0 { return None; }
+    let start = find(&text,&head,0);
+    let stop = find(&text,b"\n}",start);
+    if start > stop || stop > text.len() || text.len()-stop < 2 { return None; }
+    let body = copy(&text[start..stop+2])?;
+    if body.len() < 2 || body.len() > text.len() { return None; }
+    Some(body)
+}

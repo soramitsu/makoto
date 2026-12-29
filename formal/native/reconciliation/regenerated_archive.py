@@ -152,7 +152,7 @@ def recordings(folder):
     """Bind saved summaries to the two probed objects and four native recordings.
 
     The separate recording archive carries the actual channels. Use
-    regenerated_compare.py for a byte-by-byte replay against those channels.
+    regenerated_run.py --compare for a byte-by-byte replay against those channels.
     """
     native = folder/"native"
     info = json.loads(pin.read(native/"comparison.json", 2 << 20, COMPARISON))
@@ -259,13 +259,16 @@ def companion(folder, path):
 
 
 def scalar(bundle, folder):
+    subprocess.run(["sh", S1/"corevc_scalar.sh", "identity", "--bundle", bundle,
+                    "--check-report", folder/"scalar/identity.json"], cwd=ROOT, check=True)
+    subprocess.run(["sh", S1/"corevc_entry.sh", "--bundle", bundle,
+                    "--check-report", folder/"entry/entry.json"], cwd=ROOT, check=True)
+    subprocess.run(["bash", S1/"corevc_mixed.sh", "--bundle", folder/"mixed",
+                    "--check-report", folder/"mixed/report.json"], cwd=ROOT, check=True)
+    subprocess.run(["bash", S1/"corevc_structured.sh", "--bundle", folder/"structured/bundle",
+                    "--check-report", folder/"structured/structured.json"], cwd=ROOT, check=True)
     for tool, args in [
-        ("corevc_identity", ["--bundle",bundle,"--check-report",folder/"scalar/identity.json"]),
-        ("corevc_entry", ["--bundle",bundle,"--check-report",folder/"entry/entry.json"]),
-        ("corevc_mixed", ["--bundle",folder/"mixed","--check-report",folder/"mixed/report.json"]),
-        ("corevc_structured", ["--bundle",folder/"structured/bundle","--check-report",
-                               folder/"structured/structured.json"]),
-        ("nested_loan/borrow_archive", ["--bundle",folder/"ownership"]),
+        ("nested_loan/borrow_chain", ["--audit","archive","--bundle",folder/"ownership"]),
         ("nested_loan/borrow_certificate", ["--bundle",folder/"ownership"]),
         ("nested_loan/borrow_certificate_link", ["--bundle",folder/"ownership"])]:
         subprocess.run([sys.executable,"-OB",S1/(tool+".py"),*args], cwd=ROOT, check=True)

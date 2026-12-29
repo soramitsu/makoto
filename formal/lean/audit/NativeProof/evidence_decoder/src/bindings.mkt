@@ -1,0 +1,171 @@
+// Restrict this observer to identity and addressing. The two readers
+// decide wire validity themselves, including for malformed controls.
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::bytes::equal;
+use std::fs::read;
+use std::fs::write_new;
+use std::hex::is_lowercase;
+use std::json::item;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json_edit::overlay;
+use std::json_order::sorted_utf8;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::string;
+use std::makoto_digest::v1;
+use std::path::join;
+
+struct Expected {
+    profile: Vec<u8>,
+    base: Vec<u8>,
+    id: Vec<u8>,
+    goal: Vec<u8>,
+}
+
+fn matches(doc: &[u8], expected: &Expected, registry: &[u8]) -> Option<bool> uses alloc {
+    let prepared = field(&doc,0,b"prepared");
+    if prepared < doc.len() && (!equal(&expected.profile,b"makoto-linear/4")
+            || !is_value(&doc,prepared,b"true")) { return Some(false); }
+    let profile = string(&doc,field(&doc,0,b"profile"))?;
+    if !equal(&profile,&expected.profile) {
+        if prepared == doc.len() { return Some(false); }
+        let profiles = array_offsets(&registry,item(&registry,0,1))?;
+        if profiles.len() == 0 { return None; }
+        let mut known = false;
+        for i in 1usize..profiles.len() {
+            if i >= profiles.len() { return None; }
+            let name = string(&registry,profiles[i])?;
+            if equal(&name,&profile) { known = true; }
+        }
+        if !known { return Some(false); }
+    }
+    let base = string(&doc,field(&doc,0,b"base"))?;
+    let id = string(&doc,field(&doc,0,b"id"))?;
+    let goal = string(&doc,field(&doc,0,b"goal"))?;
+    Some(equal(&base,&expected.base) && equal(&id,&expected.id) && equal(&goal,&expected.goal))
+}
+
+fn refused(cert: &[u8], change: &[u8], expected: &Expected, registry: &[u8]) -> Option<()> uses alloc {
+    let altered = overlay(&cert,&change)?;
+    if matches(&altered,&expected,&registry)? { return None; }
+    Some(())
+}
+
+fn manifest_bytes(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    sorted_utf8(&data)
+}
+
+pub fn controls(dir: &[u8], cases: &[u8], registry: &[u8]) -> Option<()> {
+    if dir.len() == 0 || cases.len() == 0 { return None; }
+    // A last-member-wins decoder would silently turn this into a proof.
+    match manifest_bytes(b"{\"obligations\":[{\"status\":1,\"status\":\"proved\"}]}") {
+        Some(_) => { return None; },
+        None => {},
+    }
+    let entries = array_offsets(&cases,field(&cases,0,b"bindings"))?;
+    if entries.len() != 31 { return None; }
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&cases,entries[i])?;
+        let file = match join(&dir,&name) { Ok(p) => p, Err(_) => { return None; }, };
+        let doc = match read(&file,1048576) { Ok(data) => data, Err(_) => { return None; }, };
+        let legacy = equal(&name,b"direct");
+        let profile = if legacy { copy(b"makoto-linear/3")? } else { copy(b"makoto-linear/4")? };
+        let base = string(&doc,field(&doc,0,b"base"))?;
+        let id = string(&doc,field(&doc,0,b"id"))?;
+        let goal = string(&doc,field(&doc,0,b"goal"))?;
+        let expected = Expected { profile:profile, base:base, id:id, goal:goal };
+        if !matches(&doc,&expected,&registry)? { return None; }
+        let opposite = if legacy { copy(b"{\"profile\":\"makoto-linear/4\"}")? } else { copy(b"{\"profile\":\"makoto-linear/3\"}")? };
+        let wrong_base = concat(b"{\"base\":\"",&expected.goal)?;
+        let wrong_goal = concat(b"{\"goal\":\"",&expected.base)?;
+        let base_patch = concat(&wrong_base,b"\"}")?;
+        let goal_patch = concat(&wrong_goal,b"\"}")?;
+        refused(&doc,b"{\"id\":\"other\"}",&expected,&registry)?;
+        refused(&doc,&base_patch,&expected,&registry)?;
+        refused(&doc,&goal_patch,&expected,&registry)?;
+        refused(&doc,&opposite,&expected,&registry)?;
+        refused(&doc,b"{\"prepared\":false}",&expected,&registry)?;
+        refused(&doc,b"{\"profile\":\"makoto-linear/4-contiguous/1\",\"prepared\":false}",&expected,&registry)?;
+    }
+    Some(())
+}
+
+fn optional(doc: &[u8], p: usize, value: &[u8]) -> bool {
+    p == doc.len() || is_value(&doc,p,&value)
+}
+
+fn toolchain(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let tc = field(&doc,0,b"toolchain");
+    let kernel = field(&doc,tc,b"kernel");
+    let build = field(&doc,tc,b"build");
+    if build == doc.len() || !same(&doc,build,field(&doc,kernel,b"build"))
+        || !is_value(&doc,field(&doc,kernel,b"name"),b"\"makoto-linear\"") { return None; }
+    let profile = string(&doc,field(&doc,tc,b"saniwa_profile"))?;
+    let version = field(&doc,kernel,b"version");
+    let rules = field(&doc,tc,b"ukehi_rules");
+    let language = field(&doc,tc,b"makoto");
+    let portfolio = field(&doc,tc,b"portfolio");
+    if equal(&profile,b"makoto-linear/3") {
+        if !is_value(&doc,rules,b"1") || !is_value(&doc,version,b"\"3\"")
+            || !optional(&doc,language,b"\"0.1.0\"") || !optional(&doc,portfolio,b"\"linear-elimination/3\"") { return None; }
+    } else if equal(&profile,b"makoto-linear/4") {
+        if !is_value(&doc,rules,b"2") || !is_value(&doc,version,b"\"4\"")
+            || !optional(&doc,language,b"\"0.2.0\"") || !optional(&doc,portfolio,b"\"linear-elimination/4\"") { return None; }
+    } else { return None; }
+    Some(profile)
+}
+
+fn capture(dir: &[u8], evidence: &[u8], address: &[u8], expected: &Expected, registry: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    if address.len() != 71 || !starts_with(&address,b"sha256:") || !is_lowercase(&address[7..71]) { return None; }
+    let file = match join(&evidence,&address[7..71]) { Ok(p) => p, Err(_) => { return None; }, };
+    let data = match read(&file,1048576) { Ok(bytes) => bytes, Err(_) => { return None; }, };
+    let actual = v1(b"evidence",&data)?;
+    if !equal(&actual,&address) { return None; }
+    let doc = compact(&data)?;
+    if !matches(&doc,&expected,&registry)? { return None; }
+    let name = concat(b"released-",&address[7..71])?;
+    let target = match join(&dir,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match write_new(&target,&data) { Ok(_) => {}, Err(_) => { return None; }, }
+    encode(&target)
+}
+
+pub fn snapshot(dir: &[u8], evidence: &[u8], manifest: &[u8], registry: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 || manifest.len() == 0 { return None; }
+    let doc = manifest_bytes(&manifest)?;
+    let profile = toolchain(&doc)?;
+    let base = string(&doc,field(&doc,0,b"base"))?;
+    let goals = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let mut seen: Vec<Key> = vec_new();
+    let mut out = writer();
+    for i in 0usize..goals.len() {
+        if i >= goals.len() { return None; }
+        let g = goals[i];
+        if !is_value(&doc,field(&doc,g,b"status"),b"\"proved\"") { return None; }
+        let pos = field(&doc,g,b"id");
+        let id = string(&doc,pos)?;
+        let room = vec_try_reserve(&mut seen,1);
+        if !room { return None; }
+        vec_push(&mut seen,Key { start:pos, end:end(&doc,pos), value:i });
+        let goal = string(&doc,field(&doc,g,b"goal"))?;
+        let address = string(&doc,field(&doc,g,b"evidence"))?;
+        let expected = Expected { profile:copy(&profile)?, base:copy(&base)?, id:id, goal:goal };
+        let path = capture(&dir,&evidence,&address,&expected,&registry)?;
+        put(&mut out,&path);
+        put(&mut out,b"\n");
+    }
+    let unique = sort_unique(&doc,&mut seen);
+    if !unique { return None; }
+    finish(out)
+}

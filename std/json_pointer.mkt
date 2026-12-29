@@ -1,0 +1,60 @@
+use std::utf8::valid;
+use std::decimal::canonical_u64;
+use std::json::item;
+use std::json_object::index;
+use std::json_object::get;
+
+// A single pass keeps ~01 as the name "~1", distinct from "/".
+fn decode(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    let mut escape = false;
+    for i in 0usize..raw.len() {
+        let c = raw[i];
+        if !escape && c == 126 {
+            escape = true;
+        } else {
+            let byte = if !escape { c } else if c == 48 { 126u8 }
+                else if c == 49 { 47u8 } else { return None; };
+            let ok = vec_try_reserve(&mut name,1);
+            if !ok { return None; }
+            vec_push(&mut name,byte);
+            escape = false;
+        }
+    }
+    if escape { return None; }
+    Some(name)
+}
+
+pub fn resolve(doc: &[u8], start: usize, pointer: &[u8]) -> Option<usize> {
+    if start >= doc.len() || !valid(&pointer) { return None; }
+    let mut at = start;
+    let mut i = 0usize;
+    while i < pointer.len()
+        invariant i <= pointer.len()
+        invariant start <= at && at < doc.len()
+        decreases pointer.len()-i
+    {
+        if pointer[i] != 47 { return None; }
+        let first = i+1;
+        i = first;
+        while i < pointer.len() && pointer[i] != 47
+            invariant first <= i && i <= pointer.len()
+            decreases pointer.len()-i
+        {
+            i += 1;
+        }
+        if doc[at] == 123 {
+            let name = decode(&pointer[first..i])?;
+            let table = index(&doc,at)?;
+            at = get(&table,&name)?;
+        } else if doc[at] == 91 {
+            let n = canonical_u64(&pointer[first..i])?;
+            if n > usize::MAX as u64 { return None; }
+            at = item(&doc,at,n as usize);
+        } else {
+            return None;
+        }
+        if at < start || at >= doc.len() { return None; }
+    }
+    Some(at)
+}

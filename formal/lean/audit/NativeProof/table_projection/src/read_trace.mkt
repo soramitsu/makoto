@@ -1,0 +1,425 @@
+// Project provenance and reservation events independently of table writes.
+// Keep a distinct fact for a checked index into each level of the table.
+// Neither the bucket number nor the hit index can serve in both places.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+
+const INPUT: u8 = 1;
+const STORE: u8 = 2;
+const TABLE: u8 = 3;
+const BUCKETS: u8 = 4;
+const CHAIN: u8 = 5;
+const ENTRY: u8 = 6;
+const PAYLOAD: u8 = 7;
+const BUCKET: u8 = 8;
+const INDEX: u8 = 9;
+const CHECKED_BUCKET: u8 = 10;
+const CHECKED_HIT: u8 = 11;
+const BAD_INDEX: u8 = 12;
+const INPUT_LENGTH: u8 = 13;
+const DATA_LENGTH: u8 = 14;
+const OTHER_LENGTH: u8 = 15;
+const EMPTY: u8 = 16;
+const RESERVED: u8 = 17;
+const FILLED: u8 = 18;
+const OWNED: u8 = 19;
+const ERROR: u8 = 20;
+const ABSENT: u8 = 21;
+const PRESENT: u8 = 22;
+const SEARCH: u8 = 23;
+const CONVERSION: u8 = 24;
+const CONVERTED: u8 = 25;
+const OK_KEY: u8 = 26;
+const OK_NONE: u8 = 27;
+const OK_VALUE: u8 = 28;
+const FAILED: u8 = 29;
+const LOOKUP: u8 = 30;
+// A guard is GUARD plus the number of pending Boolean negations.
+const GUARD: u8 = 64;
+
+struct Facts {
+    slot: [u8;64],
+    trace: [u8;32],
+    events: usize,
+}
+
+fn fork(f: &Facts) -> Facts {
+    Facts { slot: f.slot, trace: f.trace, events: f.events }
+}
+
+fn event(f: &mut Facts, kind: u8) -> Option<()> {
+    let index = f.events;
+    if index >= 32 { return None; }
+    f.trace[index] = kind;
+    f.events = index+1;
+    Some(())
+}
+
+fn returned(w: &mut Writer, f: &Facts, value: u8, err: &mut Writer) -> Option<()> uses alloc {
+    put(&mut w,b"(");
+    if value == OK_KEY { put(&mut w,b"(.ok input)"); }
+    else if value == OK_NONE { put(&mut w,b"(.ok none)"); }
+    else if value == OK_VALUE { put(&mut w,b"(.ok (some (table.bytes (table.bucket input) i)))"); }
+    else if value == FAILED { put(&mut w,b"(.error ())"); }
+    else if value == LOOKUP { put(&mut w,b"(copyValue table converted value).1"); }
+    else { put(&mut err,b"wrong read return"); return None; }
+    put(&mut w,b", []");
+    for i in 0usize..f.events {
+        if i >= 32 { return None; }
+        let action = f.trace[i];
+        if action == INPUT { put(&mut w,b" ++ [.key input.length key]"); }
+        else if action == PAYLOAD { put(&mut w,b" ++ [.value (table.bytes (table.bucket input) i).length value]"); }
+        else if action == SEARCH { put(&mut w,b" ++ [.find (table.bucket input) input (table.find (table.bucket input) input)]"); }
+        else if action == CONVERSION { put(&mut w,b" ++ (copyKey input key).2"); }
+        else if action == LOOKUP { put(&mut w,b" ++ (copyValue table converted value).2"); }
+        else { return None; }
+    }
+    put(&mut w,b")");
+    Some(())
+}
+
+fn id(ids: &[u8], index: usize) -> Option<u64> {
+    unsigned(&ids,item(&ids,0,index))
+}
+
+fn slot(d: &[u8], p: usize) -> Option<usize> {
+    let i = unsigned(&d,p)?;
+    if i >= 64 { return None; }
+    Some(i as usize)
+}
+
+fn operand(f: &mut Facts, d: &[u8], p: usize, err: &mut Writer) -> Option<u8> uses alloc {
+    let cp = field(&d,p,b"Copy");
+    let mv = field(&d,p,b"Move");
+    if (cp >= d.len() && mv >= d.len()) || count(&d,p)? != 1 {
+        put(&mut err,b"expected a tracked local operand"); return None;
+    }
+    let at = if cp < d.len() { cp } else { mv };
+    let i = slot(&d,at)?;
+    if i >= 64 || f.slot[i] == 0 { put(&mut err,b"expected a tracked local operand"); return None; }
+    let value = f.slot[i];
+    if mv < d.len() { f.slot[i] = 0; }
+    Some(value)
+}
+
+fn place(f: &Facts, d: &[u8], p: usize, err: &mut Writer) -> Option<u8> uses alloc {
+    let local = slot(&d,field(&d,p,b"local"))?;
+    if local >= 64 || f.slot[local] == 0 { return None; }
+    let mut root = f.slot[local];
+    let path = array_offsets(&d,field(&d,p,b"proj"))?;
+    for i in 0usize..path.len() {
+        if i >= path.len() { return None; }
+        let step = path[i];
+        let member = field(&d,step,b"Field");
+        if member < d.len() {
+            let index = unsigned(&d,member)?;
+            if root == STORE && index == 0 { root = TABLE; }
+            else if root == TABLE && index == 0 { root = BUCKETS; }
+            else if root == ENTRY && index == 1 { root = PAYLOAD; }
+            else { put(&mut err,b"wrong read field"); return None; }
+        } else {
+            if root != BUCKETS && root != CHAIN { put(&mut err,b"unexpected indexed place"); return None; }
+            let index = slot(&d,field(&d,step,b"Index"))?;
+            let expected = if root == BUCKETS { CHECKED_BUCKET } else { CHECKED_HIT };
+            if index >= 64 || f.slot[index] != expected { put(&mut err,b"wrong checked index"); return None; }
+            root = if root == BUCKETS { CHAIN } else { ENTRY };
+        }
+    }
+    Some(root)
+}
+
+fn shared(f: &Facts, d: &[u8], p: usize, err: &mut Writer) -> Option<u8> uses alloc {
+    let ref_place = field(&d,p,b"Shared");
+    if ref_place >= d.len() { put(&mut err,b"expected a shared read argument"); return None; }
+    place(&f,&d,ref_place,&mut err)
+}
+
+fn expression(f: &mut Facts, d: &[u8], p: usize, ids: &[u8], method: usize, err: &mut Writer)
+    -> Option<u8> uses alloc
+{
+    if is_value(&d,p,b"\"None\"") { return Some(ABSENT); }
+    if count(&d,p)? != 1 { return None; }
+    let source = field(&d,p,b"Use");
+    let length = field(&d,p,b"Len");
+    let unary = field(&d,p,b"Unary");
+    let structure = field(&d,p,b"Struct");
+    let some = field(&d,p,b"Some");
+    let variant = field(&d,p,b"Variant");
+    if source < d.len() { return operand(&mut f,&d,source,&mut err); }
+    if length < d.len() {
+        let root = place(&f,&d,length,&mut err)?;
+        if root == INPUT { return Some(INPUT_LENGTH); }
+        if root == PAYLOAD { return Some(DATA_LENGTH); }
+        return Some(OTHER_LENGTH);
+    }
+    if unary < d.len() && is_value(&d,field(&d,unary,b"op"),b"\"Not\"") {
+        let fact = operand(&mut f,&d,field(&d,unary,b"arg"),&mut err)?;
+        if fact < GUARD || fact == 255 { put(&mut err,b"expected a Boolean guard"); return None; }
+        return Some(fact+1);
+    }
+    if structure < d.len() {
+        let ty = unsigned(&d,field(&d,structure,b"ty"))?;
+        let args = field(&d,structure,b"fields");
+        if ty == id(&ids,14)? && is_value(&d,args,b"[]") { return Some(ERROR); }
+        if method == 0 && ty == id(&ids,12)? && count(&d,args)? == 1 {
+            let bytes = operand(&mut f,&d,item(&d,args,0),&mut err)?;
+            if bytes == FILLED { return Some(OWNED); }
+        }
+        put(&mut err,b"String does not contain the copied key"); return None;
+    }
+    if some < d.len() {
+        let bytes = operand(&mut f,&d,some,&mut err)?;
+        if method != 1 || bytes != FILLED { put(&mut err,b"wrong returned vector"); return None; }
+        return Some(PRESENT);
+    }
+    if variant < d.len() {
+        let ty = unsigned(&d,field(&d,variant,b"ty"))?;
+        let result_type = if method == 0 { 16usize } else { 15usize };
+        if ty != id(&ids,result_type)? { put(&mut err,b"wrong Result type"); return None; }
+        let args = field(&d,variant,b"fields");
+        if count(&d,args)? != 1 { return None; }
+        let value = operand(&mut f,&d,item(&d,args,0),&mut err)?;
+        let tag = unsigned(&d,field(&d,variant,b"index"))?;
+        if tag == 1 {
+            if value != ERROR { put(&mut err,b"expected the allocation error"); return None; }
+            return Some(FAILED);
+        }
+        if tag == 0 {
+            if method == 0 && value == OWNED { return Some(OK_KEY); }
+            if method != 0 && value == ABSENT { return Some(OK_NONE); }
+            if method != 0 && value == PRESENT { return Some(OK_VALUE); }
+        }
+        put(&mut err,b"unexpected Ok payload"); return None;
+    }
+    None
+}
+
+fn assign(f: &mut Facts, d: &[u8], p: usize, value: u8) -> Option<()> {
+    let dst = slot(&d,p)?;
+    if dst >= 64 { return None; }
+    f.slot[dst] = value;
+    Some(())
+}
+
+fn call(f: &mut Facts, d: &[u8], p: usize, ids: &[u8], method: usize, err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let op = unsigned(&d,field(&d,field(&d,p,b"callee"),b"Fn"))?;
+    let dst = field(&d,p,b"dst");
+    let args = array_offsets(&d,field(&d,p,b"args"))?;
+    if method != 2 && op == id(&ids,8)? {
+        if args.len() != 0 { put(&mut err,b"expected a fresh byte vector"); return None; }
+        return assign(&mut f,&d,dst,EMPTY);
+    }
+    if method != 2 && (op == id(&ids,9)? || op == id(&ids,10)?) {
+        if args.len() != 2 { return None; }
+        let target = field(&d,args[0],b"Mut");
+        if !is_value(&d,field(&d,target,b"proj"),b"[]") {
+            put(&mut err,b"expected a local copy destination"); return None;
+        }
+        let local = slot(&d,field(&d,target,b"local"))?;
+        if local >= 64 { return None; }
+        let source = if method == 0 { INPUT } else { PAYLOAD };
+        if op == id(&ids,9)? {
+            if f.slot[local] != EMPTY { put(&mut err,b"reservation must target a fresh vector"); return None; }
+            let measured = operand(&mut f,&d,field(&d,args[1],b"Value"),&mut err)?;
+            let expected = if method == 0 { INPUT_LENGTH } else { DATA_LENGTH };
+            if measured != expected { put(&mut err,b"wrong reservation length"); return None; }
+            f.slot[local] = RESERVED;
+            assign(&mut f,&d,dst,GUARD)?;
+            return event(&mut f,source);
+        }
+        let actual = shared(&f,&d,args[1],&mut err)?;
+        if !is_value(&d,dst,b"null") || f.slot[local] != RESERVED || actual != source {
+            put(&mut err,b"copy must use the reserved vector and the measured bytes"); return None;
+        }
+        f.slot[local] = FILLED;
+        return Some(());
+    }
+    if method == 2 && (op == id(&ids,0)? || op == id(&ids,1)?) {
+        let mut kind = 0u8;
+        if op == id(&ids,0)? && args.len() == 1 {
+            let input = shared(&f,&d,args[0],&mut err)?;
+            if input == INPUT { kind = CONVERSION; }
+        }
+        if op == id(&ids,1)? && args.len() == 2 {
+            let table = shared(&f,&d,args[0],&mut err)?;
+            let key = shared(&f,&d,args[1],&mut err)?;
+            if table == TABLE && key == CONVERTED { kind = LOOKUP; }
+        }
+        if kind == 0 { put(&mut err,b"wrong read argument"); return None; }
+        assign(&mut f,&d,dst,kind)?;
+        return event(&mut f,kind);
+    }
+    if method == 1 && op == id(&ids,5)? && args.len() == 1 {
+        let key = shared(&f,&d,args[0],&mut err)?;
+        if key != INPUT { put(&mut err,b"wrong hash key"); return None; }
+        return assign(&mut f,&d,dst,BUCKET);
+    }
+    if method == 1 && op == id(&ids,7)? && args.len() == 2 {
+        let chain = shared(&f,&d,args[0],&mut err)?;
+        let key = shared(&f,&d,args[1],&mut err)?;
+        if chain != CHAIN || key != INPUT { put(&mut err,b"wrong search arguments"); return None; }
+        assign(&mut f,&d,dst,SEARCH)?;
+        return event(&mut f,SEARCH);
+    }
+    None
+}
+
+fn step(f: &mut Facts, d: &[u8], p: usize, ids: &[u8], method: usize, err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let bind = field(&d,p,b"Let");
+    let invoke = field(&d,p,b"Call");
+    let bounds = field(&d,p,b"BoundsCheck");
+    let release = field(&d,p,b"Drop");
+    if bind < d.len() {
+        let value = expression(&mut f,&d,field(&d,bind,b"rv"),&ids,method,&mut err)?;
+        return assign(&mut f,&d,field(&d,bind,b"dst"),value);
+    }
+    if invoke < d.len() { return call(&mut f,&d,invoke,&ids,method,&mut err); }
+    if bounds < d.len() {
+        let root = place(&f,&d,field(&d,bounds,b"place"),&mut err)?;
+        let index = operand(&mut f,&d,field(&d,bounds,b"index"),&mut err)?;
+        let checked = if root == BUCKETS && index == BUCKET { CHECKED_BUCKET }
+                      else if root == CHAIN && index == INDEX { CHECKED_HIT } else { BAD_INDEX };
+        return assign(&mut f,&d,field(&d,bounds,b"dst"),checked);
+    }
+    if release < d.len() {
+        let object = field(&d,release,b"place");
+        if !is_value(&d,field(&d,object,b"proj"),b"[]") {
+            put(&mut err,b"unexpected projected drop"); return None;
+        }
+        let local = slot(&d,field(&d,object,b"local"))?;
+        if local >= 64 || f.slot[local] == 0 { return None; }
+        f.slot[local] = 0;
+        return Some(());
+    }
+    None
+}
+
+// Join the remainder of the outer block to each arm. A return within
+// that arm consumes the branch before the continuation is reached.
+fn continuation(d: &[u8], p: usize, rows: &[usize], next: usize) -> Option<Vec<usize>> uses alloc {
+    let mut branch = array_offsets(&d,p)?;
+    if next > rows.len() { return None; }
+    for j in next..rows.len() {
+        if j >= rows.len() { return None; }
+        let room = vec_try_reserve(&mut branch,1);
+        if !room { return None; }
+        vec_push(&mut branch,rows[j]);
+    }
+    Some(branch)
+}
+
+fn binding(f: &mut Facts, d: &[u8], p: usize, tag: usize, err: &mut Writer) -> Option<()> uses alloc {
+    let bind = field(&d,p,b"Bind");
+    let slots = field(&d,bind,b"binds");
+    if unsigned(&d,field(&d,bind,b"variant"))? != tag as u64 || count(&d,slots)? != 1 {
+        put(&mut err,b"wrong key conversion arms"); return None;
+    }
+    let value = if tag == 0 { CONVERTED } else { ERROR };
+    assign(&mut f,&d,item(&d,slots,0),value)
+}
+
+fn block(w: &mut Writer, f: &mut Facts, d: &[u8], rows: &[usize], ids: &[u8], method: usize,
+         err: &mut Writer, fuel: usize) -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        let cond = field(&d,p,b"If");
+        let choice = field(&d,p,b"Switch");
+        let exit = field(&d,p,b"Return");
+        if cond < d.len() {
+            let guard = operand(&mut f,&d,field(&d,cond,b"cond"),&mut err)?;
+            if guard < GUARD || method == 2 { put(&mut err,b"expected a reservation test"); return None; }
+            put(&mut w,b"(if ");
+            for n in GUARD..guard { put(&mut w,b"(!"); }
+            if method == 0 { put(&mut w,b"key"); } else { put(&mut w,b"value"); }
+            for n in GUARD..guard { put(&mut w,b")"); }
+            for j in 0usize..2 {
+                let mut state = fork(&f);
+                let mut body = field(&d,cond,b"then_block");
+                if j == 0 { put(&mut w,b" then "); }
+                else { put(&mut w,b" else "); body = field(&d,cond,b"else_block"); }
+                let branch = continuation(&d,body,&rows,i+1)?;
+                block(&mut w,&mut state,&d,&branch,&ids,method,&mut err,fuel-1)?;
+            }
+            put(&mut w,b")");
+            return Some(());
+        }
+        if choice < d.len() {
+            let subject = operand(&mut f,&d,field(&d,choice,b"scrutinee"),&mut err)?;
+            let arms = array_offsets(&d,field(&d,choice,b"arms"))?;
+            if arms.len() != 2 { return None; }
+            if method == 2 {
+                if subject != CONVERSION { put(&mut err,b"wrong key conversion arms"); return None; }
+                put(&mut w,b"(match (copyKey input key).1 with");
+            } else {
+                if method != 1 || subject != SEARCH { put(&mut err,b"wrong search arms"); return None; }
+                put(&mut w,b"(match (table.find (table.bucket input) input) with");
+            }
+            for j in 0usize..2 {
+                if j >= arms.len() { return None; }
+                let mut state = fork(&f);
+                let pattern = field(&d,arms[j],b"pattern");
+                if method == 2 {
+                    binding(&mut state,&d,pattern,j,&mut err)?;
+                    if j == 0 { put(&mut w,b" | .ok converted => "); }
+                    else { put(&mut w,b" | .error _ => "); }
+                } else if j == 0 {
+                    let dst = field(&d,pattern,b"Some");
+                    if dst >= d.len() { put(&mut err,b"wrong search arms"); return None; }
+                    assign(&mut state,&d,dst,INDEX)?;
+                    put(&mut w,b" | some i => ");
+                } else {
+                    if !is_value(&d,pattern,b"\"None\"") { put(&mut err,b"wrong search arms"); return None; }
+                    put(&mut w,b" | none => ");
+                }
+                let branch = continuation(&d,field(&d,arms[j],b"body"),&rows,i+1)?;
+                block(&mut w,&mut state,&d,&branch,&ids,method,&mut err,fuel-1)?;
+            }
+            put(&mut w,b")");
+            return Some(());
+        }
+        if exit < d.len() {
+            let value = operand(&mut f,&d,field(&d,exit,b"value"),&mut err)?;
+            return returned(&mut w,&f,value,&mut err);
+        }
+        step(&mut f,&d,p,&ids,method,&mut err)?;
+    }
+    put(&mut err,b"missing read return");
+    None
+}
+
+fn project(d: &[u8], ids: &[u8], method: usize, err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let mut f = Facts { slot: [0u8;64], trace: [0u8;32], events: 0 };
+    f.slot[0] = if method == 0 { INPUT } else if method == 1 { TABLE } else { STORE };
+    if method != 0 { f.slot[1] = INPUT; }
+    let mut w = writer();
+    block(&mut w,&mut f,&d,&rows,&ids,method,&mut err,6)?;
+    finish(w)
+}
+
+pub fn read_path(d: &[u8], ids: &[u8], method: usize) -> Result<Vec<u8>,Vec<u8>> {
+    let mut err = writer();
+    if method <= 2 && d.len() > 0 {
+        let answer = project(&d,&ids,method,&mut err);
+        match answer { Some(code) => { return Ok(code); }, None => {}, }
+    }
+    match finish(err) {
+        Some(msg) => Err(msg),
+        None => { let empty: Vec<u8> = vec_new(); Err(empty) },
+    }
+}

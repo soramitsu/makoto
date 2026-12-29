@@ -1,0 +1,332 @@
+// Produce Lean statements from one execution at a time. Relocated objects
+// are reconstructed from that execution's grants, including the controls.
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_text::compact;
+use std::json::count;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::source_text::replace_unique;
+use std::source_text::replace_exact;
+
+fn natural(d: &[u8], p: usize, i: usize) -> Option<u64> {
+    unsigned(&d, item(&d, p, i))
+}
+
+fn sep(w: &mut Writer, i: usize) uses alloc {
+    if i != 0 { put(&mut w, b", "); }
+}
+
+// A descriptor contains three 64-bit fields. Preserve the decimal spelling
+// of the entire natural, without truncating it to the machine word.
+fn words(w: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let fields = array_offsets(&d, p)?;
+    put(&mut w, b"[");
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let a = fields[i];
+        let b = end(&d, a);
+        if a >= b || b > d.len() { return None; }
+        for j in a..b {
+            if d[j] < 48 || d[j] > 57 { return None; }
+        }
+        sep(&mut w, i);
+        put(&mut w, &d[a..b]);
+    }
+    put(&mut w, b"]");
+    Some(())
+}
+
+fn events(w: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let es = array_offsets(&d, p)?;
+    put(&mut w, b"[");
+    for i in 0usize..es.len() {
+        if i >= es.len() { return None; }
+        let q = es[i];
+        if count(&d, q)? != 4 { return None; }
+        let tag = item(&d, q, 0);
+        sep(&mut w, i);
+        if is_value(&d, tag, b"\"A\"") { put(&mut w, b".grant "); }
+        else if is_value(&d, tag, b"\"F\"") { put(&mut w, b".free "); }
+        else { return None; }
+        put(&mut w, b"\xe2\x9f\xa8");
+        for j in 0usize..3usize {
+            sep(&mut w, j);
+            number(&mut w, natural(&d, q, j+1)?);
+        }
+        put(&mut w, b"\xe2\x9f\xa9");
+    }
+    put(&mut w, b"]");
+    Some(())
+}
+
+fn grant(d: &[u8], calls: &[usize], owner: u64) -> Option<u64> uses alloc {
+    if calls.len() != 36 { return None; }
+    let mut found = 0u64;
+    for i in 0usize..35usize {
+        let row = array_offsets(&d, calls[i])?;
+        for j in 0usize..row.len() {
+            if j >= row.len() { return None; }
+            let e = row[j];
+            if is_value(&d, item(&d, e, 0), b"\"A\"") && natural(&d, e, 1)? == owner {
+                if found != 0 { return None; }
+                found = natural(&d, e, 2)?;
+            }
+        }
+    }
+    if found == 0 || found > 18446744073709551423u64 { return None; }
+    Some(found)
+}
+
+fn same(d: &[u8], a: usize, b: usize) -> bool {
+    let x = end(&d, a);
+    let y = end(&d, b);
+    a < x && x <= d.len() && b < y && y <= d.len() && equal(&d[a..x], &d[b..y])
+}
+
+fn changed(d: &[u8], original: usize, bad: usize) -> Option<usize> uses alloc {
+    let before = array_offsets(&d, original)?;
+    let after = array_offsets(&d, bad)?;
+    if before.len() != after.len() { return None; }
+    let mut found = 0usize;
+    for i in 0usize..before.len() {
+        if i >= before.len() || i >= after.len() { return None; }
+        if !same(&d, before[i], after[i]) {
+            if found != 0 { return None; }
+            found = after[i];
+        }
+    }
+    if found == 0 { return None; }
+    Some(found)
+}
+
+struct Request {
+    row: usize,
+    transfer: bool,
+    base: u64,
+}
+
+// There are thirteen single-record controls, followed by five executions
+// with substituted C operands. The latter cannot share process addresses.
+fn request(d: &[u8], i: usize, good: usize, bad: usize, calls: &[usize]) -> Option<Request> uses alloc {
+    if i < 13 {
+        let q = changed(&d, good, bad)?;
+        let tag = item(&d, q, 0);
+        let transfer = is_value(&d, tag, b"\"T\"");
+        if !transfer && !is_value(&d, tag, b"\"F\"") { return None; }
+        return Some(Request { row: natural(&d, q, 1)? as usize, transfer: transfer, base: 0 });
+    }
+    if !is_value(&d, good, b"null") { return None; }
+    let key = if i == 13 { 13u64 } else { 28u64 };
+    let n = if i == 13 { 10usize } else if i == 14 { 22usize } else { 23usize };
+    Some(Request { row: n, transfer: true, base: grant(&d, &calls, key)? })
+}
+
+fn transfer(w: &mut Writer, d: &[u8], p: usize, r: &Request, i: usize) -> Option<()> uses alloc {
+    if count(&d, p)? != 9 { return None; }
+    let mut left = natural(&d, p, 4)?;
+    let mut right = natural(&d, p, 6)?;
+    let mut width = natural(&d, p, 5)?;
+    let mut empty = false;
+    if r.base != 0 {
+        if r.base > 18446744073709551423u64 { return None; }
+        if r.row == 10 && i == 0 { left = r.base; }
+        if r.row == 22 && i == 1 { left = r.base + 144; }
+        if r.row == 23 && i == 1 {
+            left = r.base + 192;
+            right = r.base + 144;
+            width = 0;
+            empty = true;
+        }
+    }
+    number(&mut w, natural(&d, p, 3)?);
+    put(&mut w, b", ");
+    number(&mut w, natural(&d, p, 2)?);
+    put(&mut w, b", ");
+    number(&mut w, left);
+    put(&mut w, b", ");
+    number(&mut w, right);
+    put(&mut w, b", ");
+    number(&mut w, width);
+    if empty { put(&mut w, b", [], []"); }
+    else {
+        for j in 7usize..9usize {
+            put(&mut w, b", ");
+            let ok = words(&mut w, &d, item(&d, p, j))?;
+        }
+    }
+    Some(())
+}
+
+fn affected(d: &[u8], sites: usize, r: &Request) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d, sites)?;
+    let mut w = writer();
+    let mut k = 0usize;
+    put(&mut w, b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let q = rows[i];
+        let tag = item(&d, q, 0);
+        let select = if r.transfer { is_value(&d, tag, b"\"T\"") } else { is_value(&d, tag, b"\"F\"") };
+        if select && natural(&d, q, 1)? == r.row as u64 {
+            sep(&mut w, k);
+            put(&mut w, b"\xe2\x9f\xa8");
+            if r.transfer {
+                let ok = transfer(&mut w, &d, q, &r, k)?;
+            } else {
+                if count(&d, q)? != 7 { return None; }
+                for j in 0usize..5usize {
+                    sep(&mut w, j);
+                    number(&mut w, natural(&d, q, j+2)?);
+                }
+            }
+            put(&mut w, b"\xe2\x9f\xa9");
+            if k >= rows.len() { return None; }
+            k = k + 1;
+        }
+    }
+    put(&mut w, b"]");
+    finish(w)
+}
+
+fn arguments(d: &[u8], calls: &[usize], r: &Request) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    let n = r.row;
+    if n == 0 || n > calls.len() { return None; }
+    if r.transfer {
+        put(&mut w, b"row [");
+        for i in 0usize..n-1 {
+            if i != 0 { put(&mut w, b",\n"); }
+            let ok = events(&mut w, &d, calls[i])?;
+        }
+        put(&mut w, b"] ");
+    } else { put(&mut w, b"frees "); }
+    let ok = events(&mut w, &d, calls[n-1])?;
+    finish(w)
+}
+
+fn cases(d: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let records = array_offsets(&d, 0)?;
+    if records.len() != 18 { return None; }
+    let mut out = writer();
+    for i in 0usize..18usize {
+        if i >= records.len() { return None; }
+        let p = records[i];
+        if count(&d, p)? != 3 { return None; }
+        let calls = array_offsets(&d, item(&d, p, 0))?;
+        let good = item(&d, p, 1);
+        let bad = item(&d, p, 2);
+        let r = request(&d, i, good, bad, &calls)?;
+        let args = arguments(&d, &calls, &r)?;
+        let fixed = affected(&d, if i < 13 { good } else { bad }, &r)?;
+        let raw = Request { row: r.row, transfer: r.transfer, base: 0 };
+        let wrong = affected(&d, bad, &raw)?;
+        if equal(&fixed, &wrong) { return None; }
+        put(&mut out, b"\ntheorem case");
+        number(&mut out, (i+1) as u64);
+        put(&mut out, b" :\n    ");
+        put(&mut out, &args);
+        put(&mut out, b" ");
+        put(&mut out, &fixed);
+        put(&mut out, b" = true \xe2\x88\xa7\n    ");
+        put(&mut out, &args);
+        put(&mut out, b" ");
+        put(&mut out, &wrong);
+        put(&mut out, b" = false := by decide +kernel\n\nrun_cmd checkNativeProofAxioms ``case");
+        number(&mut out, (i+1) as u64);
+        put(&mut out, b"\n");
+    }
+    let rows = finish(out)?;
+    replace_unique(&template, b"@cases@", &rows)
+}
+
+fn groups(d: &[u8], p: usize, movement: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d, p)?;
+    let n = if movement { 35usize } else { 36usize };
+    let width = if movement { 7usize } else { 5usize };
+    if rows.len() != n { return None; }
+    let mut w = writer();
+    let mut total = 0usize;
+    put(&mut w, b"[\n    ");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut w, b",\n    "); }
+        put(&mut w, b"[");
+        let samples = array_offsets(&d, rows[i])?;
+        for j in 0usize..samples.len() {
+            if j >= samples.len() || total >= 50 { return None; }
+            total = total + 1;
+            sep(&mut w, j);
+            let q = samples[j];
+            if count(&d, q)? != width { return None; }
+            put(&mut w, b"\xe2\x9f\xa8");
+            for k in 0usize..5usize {
+                sep(&mut w, k);
+                number(&mut w, natural(&d, q, k)?);
+            }
+            if movement {
+                for k in 5usize..7usize {
+                    put(&mut w, b", ");
+                    let ok = words(&mut w, &d, item(&d, q, k))?;
+                }
+            }
+            put(&mut w, b"\xe2\x9f\xa9");
+        }
+        put(&mut w, b"]");
+    }
+    if (movement && total != 45) || (!movement && total != 50) { return None; }
+    put(&mut w, b"]");
+    finish(w)
+}
+
+fn observation(out: &mut Writer, d: &[u8], i: usize, name: &[u8], template: &[u8])
+    -> Option<()> uses alloc
+{
+    let record = item(&d, 0, i);
+    if count(&d, record)? != 2 { return None; }
+    let moves = groups(&d, item(&d, record, 0), true)?;
+    let releases = groups(&d, item(&d, record, 1), false)?;
+    let named = replace_exact(&template, b"@name@", &name, 2)?;
+    let moved = replace_unique(&named, b"@transfers@", &moves)?;
+    let text = replace_unique(&moved, b"@releases@", &releases)?;
+    put(&mut out, &text);
+    Some(())
+}
+
+fn capture(d: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if count(&d, 0)? != 3 { return None; }
+    let mut out = writer();
+    put(&mut out, b"import PlainExecution\nimport TransferOrigin\nnamespace NativeProof.PlainCapture\n");
+    let system = observation(&mut out, &d, 0, b"System", &template)?;
+    let reuse = observation(&mut out, &d, 1, b"Reuse", &template)?;
+    let fresh = observation(&mut out, &d, 2, b"Fresh", &template)?;
+    put(&mut out, b"end NativeProof.PlainCapture\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, env, fs {
+    let mut mode = [0u8;32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return None; }
+    let raw = read_argument(2, 64 * 1024 * 1024)?;
+    let d = compact(&raw)?;
+    let template = read_argument(3, 1024 * 1024)?;
+    if equal(&mode[0..n as usize], b"cases") { return cases(&d, &template); }
+    if equal(&mode[0..n as usize], b"capture") { return capture(&d, &template); }
+    None
+}
+
+fn main() -> u8 uses alloc, fs, env, io {
+    match run() {
+        Some(text) => { print_bytes(&text); 0 },
+        None => { eprint_bytes(b"invalid transfer control or template\n"); 1 },
+    }
+}

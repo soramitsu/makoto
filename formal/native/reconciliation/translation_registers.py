@@ -6,17 +6,46 @@ only a bijective renaming within the same compiler name family.
 See REGISTER-SOURCE-NOTICES.txt for terms on the source fragments.
 """
 from hashlib import sha256
+import json
+from pathlib import Path
 import re
+import sys
 
 if __package__:
-    from . import register_modes, register_runtime
-    from . import decode_syntax, regenerated_census as census, translation_context as context
+    from . import decode_syntax, regenerated_tokens as census, translation_context as context
 else:
-    import register_modes
-    import register_runtime
     import decode_syntax
-    import regenerated_census as census
+    import regenerated_tokens as census
     import translation_context as context
+
+READERS = Path(__file__).resolve().parent/"register_paths"
+sys.path.insert(0, str(READERS.parent.parent))
+try:
+    from core_binding import encoded, run_checker
+finally:
+    sys.path.pop(0)
+
+MODE_TEMPLATES = census.pin.read(READERS/"modes.json", 1 << 20,
+    "aafbca4ffdd526a232f09b7a9678103460eee8e1aa16831bed6648c3181930b8")
+LIBRARY = census.pin.read(READERS/"library.json", 1 << 20,
+    "0dbeeb86705461f8609184cc039eb897d3c992b13619cfa15570968aa292b209")
+MODE_SAIL = tuple(json.loads(MODE_TEMPLATES)["sail"])
+MODE_C = tuple(json.loads(MODE_TEMPLATES)["generated"])
+RUNTIME_INPUTS = json.loads(LIBRARY)["inputs"]
+
+
+def mode_paths(code, generated):
+    names = MODE_C if generated else MODE_SAIL
+    group = encoded({name: code[name] for name in names})
+    mode = "generated" if generated else "sail"
+    return json.loads(run_checker("reconciliation/register_paths", [mode], [MODE_TEMPLATES, group]))
+
+
+def runtime(library):
+    files = [census.pin.read(library/name, 1 << 20, RUNTIME_INPUTS[name])
+             for name in ("sail.c", "sail_failure.c", "sail.h")]
+    return json.loads(run_checker("reconciliation/register_paths", ["project"], [LIBRARY, *files]))
+
 
 check = census.check
 BANKS = ("TTBR0", "TTBR1")
@@ -50,7 +79,7 @@ def getter(r, field):
 
 
 C_FUNCTIONS += [getter(r, field) for r, field in GETTERS]
-C_FUNCTIONS += list(register_modes.C)
+C_FUNCTIONS += list(MODE_C)
 MANAGED = {"z" + r + "_read": ["z" + r + "_Type", "lbits", "lbits", "sail_int", "sail_int", "lbits"]
            for r in LOADS}
 MANAGED.update({"z_get_" + r + "_Type_" + s: ["lbits", "sail_int", "sail_int", "lbits"]
@@ -162,8 +191,7 @@ def load(v, c):
 
 def source(code):
     constants(code, False)
-    for key, template in register_modes.SAIL.items():
-        recognize(template, code[key], False)
+    mode_paths(code, False)
     recognize("function HaveEL(el) = true", code["HaveEL"], False)
     for key, feature in EXTRA_FEATURES.items():
         recognize("function "+key+" () = {return(IsFeatureImplemented("+feature+"))}", code[key], False)
@@ -557,15 +585,11 @@ def generated(code):
     def run(name, body):
         found = recognize(body, code[name], True)
         if name in MANAGED:
-            start = 2 if name == "zSCR_GEN_read" else 1
-            slots[name] = [found["zghz3" + str(i+start)] for i in range(len(MANAGED[name]))]
+            slots[name] = [found["zghz3" + str(i+1)] for i in range(len(MANAGED[name]))]
         return found
 
     constants(code, True)
-    for name, spec in register_modes.C.items():
-        if name == "zSCR_GEN_read":
-            spec = spec.replace("SOURCE_POSITION", register_modes.reader_location(code[name]))
-        run(name, spec)
+    slots["zSCR_GEN_read"] = mode_paths(code, True)
     run("zHaveEL", HAVE_EL)
     run("zVMID_read", VMID_C)
     for key, feature in EXTRA_FEATURES.items():
@@ -607,7 +631,7 @@ def sail_parts(text, impdefs):
     for key in ENUMS:
         out[key] = exact(text, "enum "+key+" = .+")
     out["SCRType"] = exact(text, r"bitfield SCRType\s*:[^{}]+\{[^{}]+\}")
-    for name in ROUTINES + list(SITES) + list(register_modes.SAIL):
+    for name in ROUTINES + list(SITES) + list(MODE_SAIL):
         out[name] = exact(text, r"function " + name + r" [\s\S]*?^\}")
     for reg in TYPES:
         out[reg + "_Type"] = exact(text, r"bitfield " + reg + r"_Type\s*:[^{}]+\{[^{}]+\}")
@@ -859,17 +883,17 @@ def project(source_text, model, impdefs, library):
     sites = caller_fields(src, code, slots)
     controls = mutate(src, code, left)
     return dict(sail=left, generated=right, sites=sites, scratch=slots, controls=controls,
-                runtime=register_runtime.project(library),
+                runtime=runtime(library),
                 source_sha256=hashes(src), generated_sha256=hashes(code))
 
 
 def linked(data, tables):
     check(data.keys() == {"sail", "generated", "source_sha256", "generated_sha256", "controls", "scratch", "sites", "runtime"},
           "register projection schema")
-    register_runtime.verify(data["runtime"])
+    run_checker("reconciliation/register_paths", ["verify"], [LIBRARY, encoded(data["runtime"])])
     check(data["sites"] == SITES_EXPECTED, "wrong register field site")
     src, gen = data["source_sha256"], data["generated_sha256"]
-    check(src.keys() == {"Feature", "HaveEL", "SCRType", *register_modes.SAIL, *CONSTANTS, *ENUMS, *ROUTINES, *SITES, *(r+"_Type" for r in TYPES),
+    check(src.keys() == {"Feature", "HaveEL", "SCRType", *MODE_SAIL, *CONSTANTS, *ENUMS, *ROUTINES, *SITES, *(r+"_Type" for r in TYPES),
                          *("register "+r for r in (*REGISTERS, "FeatureImpl"))}, "wrong Sail inventory")
     check(gen.keys() == {"Feature", *CONSTANTS, *ENUMS, *C_FUNCTIONS, *CALLERS, *auxiliary(),
                          *(label+" "+n for n in (*MANAGED, *CALLERS) for label in ("globals", "startup", "finish"))},

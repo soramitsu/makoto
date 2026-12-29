@@ -1,0 +1,323 @@
+mod joined;
+use std::byte_fields::contains_word;
+use std::byte_fields::separated;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_members::add;
+use std::json_members::object;
+use std::lean_tokens::module_path;
+use std::sha256::hex;
+
+fn join(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(v) => Some(v), Err(_) => None, }
+}
+
+fn load(dir: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc, fs {
+    let path = join(&dir,&name)?;
+    match std::file_snapshot::read(&path,limit) { Ok(v) => Some(v), Err(_) => None, }
+}
+
+fn save(dir: &[u8], name: &[u8], raw: &[u8]) -> Option<()> uses alloc, fs {
+    let path = join(&dir,&name)?;
+    match std::fs::write_new(&path,&raw) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn pin(table: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&table,b"minimum") { return copy(b"d3e25b5147ece2e19837eca69f564578def10182804212bbcf9fb807981026e2"); }
+    if equal(&table,b"distance") { return copy(b"007263963cd60bdfcbd4a80ecbf5221a7c5d346c19342a3b8505348e9b3bd799"); }
+    if equal(&table,b"loop") { return copy(b"f9afafed20ffc711b77c74430b29068fe70a8d7797de1d1c44ca8c1dcf0fa3b0"); }
+    if equal(&table,b"rec") { return copy(b"9d1bd9c1adb468ef3e095dd90383de99641728439f47b66a12d2fbb389d0b868"); }
+    if equal(&table,b"copy") { return copy(b"e96d1c34817b79639b0a0d3d2fea99e6987ddcade1628bcb7e1807e63114b82c"); }
+    None
+}
+
+fn generated(name: &[u8]) -> bool {
+    if equal(&name,b"CoreVCNativeObserved") || equal(&name,b"CoreVCNativeKernel") ||
+        equal(&name,b"CoreVCNativeExample") { return true; }
+    let n = if starts_with(&name,b"CoreVCNativeGoal") { 16usize } else {
+        if !starts_with(&name,b"CoreVCNativeInputs") { return false; }
+        18usize
+    };
+    if n >= name.len() { return false; }
+    for i in n..name.len() {
+        if name[i] < 48 || name[i] > 57 { return false; }
+    }
+    true
+}
+
+fn roots(table: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&table,b"copy") { return copy(b"Field0 Field1"); }
+    let mut out = writer();
+    put(&mut out,b"CoreVCNativeExample CoreVCNativeOrdered");
+    if equal(&table,b"minimum") || equal(&table,b"distance") {
+        put(&mut out,b" CoreVCNativeInventoryExample");
+    }
+    if !equal(&table,b"minimum") { put(&mut out,b" CoreVCNativeShortControls"); }
+    if equal(&table,b"distance") { put(&mut out,b" CoreVCNativeDistance"); }
+    finish(out)
+}
+
+fn filenames(data: &[u8]) -> Option<Pool> uses alloc {
+    let mut files = pool();
+    let mut pos = 0usize;
+    while pos < data.len() decreases data.len()-pos {
+        let s = separated(&data,pos,0)?;
+        if s.end == s.next || s.end-s.start <= 5 { return None; }
+        let id = std::byte_fields::identifier(&data,s.start)?;
+        if id.start != s.start || id.end != s.end-5 || !equal(&data[s.end-5..s.end],b".lean") { return None; }
+        let n = size(&files);
+        let added = intern(&mut files,&data[s.start..s.end]);
+        if added? != n { return None; }
+        pos = s.next;
+    }
+    Some(files)
+}
+
+// The authenticated bytes are the ones supplied to the import resolver.
+// Never reopen a bundle file after checking its digest.
+fn accept(table: &[u8], dir: &[u8], here: &[u8], job: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let expected = pin(&table)?;
+    let list = load(&job,b"names",1048576)?;
+    let files = filenames(&list)?;
+    let order = std::byte_pool::ordered(&files)?;
+    let mut manifest = writer();
+    let mut basis = writer();
+    let mut keys = writer();
+    let mut seeds = writer();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let file = entry(&files,order[i])?;
+        if file.len() <= 5 { return None; }
+        let end = file.len()-5;
+        let raw = load(&dir,&file,2097152)?;
+        let digest = std::sha256::digest(&raw)?;
+        put(&mut manifest,&file);
+        put(&mut manifest,b"\x00");
+        put(&mut manifest,&digest);
+        put(&mut keys,&file[0..end]);
+        put(&mut keys,b"\n");
+        if equal(&table,b"copy") || generated(&file[0..end]) {
+            put(&mut basis,&file[0..end]);
+            put(&mut basis,b"\x00");
+            put(&mut basis,&raw);
+            put(&mut basis,b"\x00");
+            put(&mut seeds,&file[0..end]);
+            put(&mut seeds,b"\n");
+        } else {
+            let local = load(&here,&file,2097152)?;
+            if !equal(&raw,&local) { return None; }
+        }
+    }
+    let input = finish(manifest)?;
+    let actual = hex(&input);
+    if !equal(&actual,&expected) { return None; }
+    let archived = finish(keys)?;
+    let scoped = finish(seeds)?;
+    let known = finish(basis)?;
+    save(&job,b"archived",&archived)?;
+    save(&job,b"seeds",&scoped)?;
+    save(&job,b"known",&known)?;
+    roots(&table)
+}
+
+fn distance(template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut args: Vec<u8> = vec_new();
+    add(&mut args,b"Distance",&template,true)?;
+    let templates = object(&args)?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"mode",b"distance",true)?;
+    add(&mut data,b"templates",&templates,false)?;
+    object(&data)
+}
+
+struct Replay {
+    seen: Pool,
+    layers: Writer,
+    hashes: Vec<u8>,
+    logs: Vec<u8>,
+}
+
+fn insert(dir: &[u8], file: &[u8], source: &[u8]) -> Option<()> uses fs, alloc {
+    let at = std::source_text::find_last(&file,b"/");
+    if at < file.len() {
+        let parent = join(&dir,&file[0..at])?;
+        match std::fs::create_dir_all(&parent) { Ok(_) => {}, Err(_) => { return None; }, }
+    }
+    save(&dir,&file,&source)
+}
+
+fn record(r: &mut Replay, group: &[u8], name: &[u8], tree: &[u8], root: &[u8], check: bool)
+    -> Option<()> uses alloc, fs
+{
+    let file = module_path(&name)?;
+    let staged = load(&tree,&file,67108864)?;
+    let dir = join(&root,&group)?;
+    let key = join(&group,&name)?;
+    let n = size(&r.seen);
+    let value = intern(&mut r.seen,&key);
+    let duplicate = value? != n;
+    if duplicate || check {
+        let actual = load(&dir,&file,67108864)?;
+        if !equal(&actual,&staged) { return None; }
+        if duplicate { return Some(()); }
+    } else {
+        insert(&dir,&file,&staged)?;
+    }
+    let sha = hex(&staged);
+    add(&mut r.hashes,&key,&sha,true)?;
+    if check {
+        let log = concat(&name,b".log")?;
+        let text = load(&dir,&log,67108864)?;
+        let lines = std::json_lines::strings(&text)?;
+        add(&mut r.logs,&key,&lines,false)?;
+    } else {
+        put(&mut r.layers,&key);
+        put(&mut r.layers,b" ");
+    }
+    Some(())
+}
+
+fn reachable(archived: &[u8], layers: &[u8]) -> bool {
+    if archived.len() == 0 { return false; }
+    let mut pos = 0usize;
+    while pos < archived.len() decreases archived.len()-pos {
+        let s = match line(&archived,pos) { Some(v) => v, None => { return false; }, };
+        if !contains_word(&layers,&archived[s.start..s.end]) { return false; }
+        pos = s.next;
+    }
+    true
+}
+
+fn layer(r: &mut Replay, table: &[u8], tree: &[u8], root: &[u8], scoped: &[u8], layers: &[u8], check: bool)
+    -> Option<()> uses alloc, fs
+{
+    let mut i = 0usize;
+    while i < layers.len() decreases layers.len()-i {
+        let s = match word(&layers,i) { Some(v) => v, None => { break; }, };
+        if s.start >= s.end || s.end > layers.len() { return None; }
+        if contains_word(&scoped,&layers[s.start..s.end]) {
+            record(&mut r,&table,&layers[s.start..s.end],&tree,&root,check)?;
+        } else {
+            record(&mut r,b"shared",&layers[s.start..s.end],&tree,&root,check)?;
+        }
+        i = s.next;
+    }
+    put(&mut r.layers,b"\n");
+    Some(())
+}
+
+// Complete one dependency-ordered table before using its common modules
+// in another. The affected set includes every transitive importer.
+fn merge(r: &mut Replay, table: &[u8], job: &[u8], root: &[u8], check: bool) -> Option<()> uses fs, alloc {
+    let dir = join(&job,&table)?;
+    let tree = join(&dir,b"tree")?;
+    let scoped = load(&dir,b"scoped",1048576)?;
+    let layers = load(&dir,b"layers",1048576)?;
+    let archived = load(&dir,b"archived",1048576)?;
+    if !reachable(&archived,&layers) { return None; }
+    let mut pos = 0usize;
+    while pos < layers.len() decreases layers.len()-pos {
+        let row = line(&layers,pos)?;
+        layer(&mut r,&table,&tree,&root,&scoped,&layers[row.start..row.end],check)?;
+        if row.next <= pos { return None; }
+        pos = row.next;
+    }
+    Some(())
+}
+
+fn prepare(scope: &[u8], job: &[u8], root: &[u8], check: bool) -> Option<Vec<u8>> uses alloc, fs {
+    let mut r = Replay { seen:pool(), layers:writer(), hashes:vec_new(), logs:vec_new() };
+    if equal(&scope,b"copy") {
+        merge(&mut r,b"copy",&job,&root,check)?;
+    } else if equal(&scope,b"mixed") {
+        merge(&mut r,b"Count",&job,&root,check)?;
+        merge(&mut r,b"Guarded",&job,&root,check)?;
+        merge(&mut r,b"Nested",&job,&root,check)?;
+    } else if equal(&scope,b"structured") {
+        merge(&mut r,b"Branch",&job,&root,check)?;
+        merge(&mut r,b"Loop",&job,&root,check)?;
+    } else if equal(&scope,b"direct") {
+        merge(&mut r,b"minimum",&job,&root,check)?;
+        merge(&mut r,b"distance",&job,&root,check)?;
+        merge(&mut r,b"loop",&job,&root,check)?;
+        merge(&mut r,b"rec",&job,&root,check)?;
+    } else {
+        return None;
+    }
+    let sources = object(&r.hashes)?;
+    let output = if check {
+        let logs = object(&r.logs)?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"sources",&sources,false)?;
+        add(&mut fields,b"reports",&logs,false)?;
+        object(&fields)?
+    } else {
+        let schedule = std::byte_writer::take(&mut r.layers)?;
+        save(&job,b"layers",&schedule)?;
+        sources
+    };
+    let sorted = std::json_order::sorted_ascii(&output)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    concat(&pretty,b"\n")
+}
+
+fn last(index: usize) -> bool uses env {
+    let mut unused = [0u8;1];
+    let extra = os_arg(index,&mut unused);
+    extra == -2
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, fs, env {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"distance") && last(3) {
+        let template = read_argument(2,1048576)?;
+        return distance(&template);
+    }
+    if equal(&mode,b"publish") && last(4) {
+        let bytes = read_argument(2,67108864)?;
+        let dest = path_argument(3)?;
+        match std::fs::write_new(&dest,&bytes) { Ok(_) => { return Some(vec_new()); }, Err(_) => { return None; }, }
+    }
+    let scope = path_argument(2)?;
+    let job = path_argument(3)?;
+    let root = path_argument(4)?;
+    if equal(&mode,b"accept") && last(6) {
+        let dir = path_argument(5)?;
+        return accept(&scope,&dir,&root,&job);
+    }
+    if !last(5) { return None; }
+    if equal(&mode,b"open-core") { return joined::open_core(&scope,&job,&root); }
+    if equal(&mode,b"joined-inputs") { return joined::inputs(&scope,&job,&root); }
+    if equal(&mode,b"joined-audit") { return joined::audit(&scope,&job,&root); }
+    if equal(&mode,b"attest") { return joined::attest(&scope,&job,&root); }
+    if equal(&mode,b"append") || equal(&mode,b"validate") {
+        let bytes = read_argument(4,67108864)?;
+        return joined::result_bytes(&scope,&job,&bytes,equal(&mode,b"validate"));
+    }
+    if equal(&mode,b"prepare") { return prepare(&scope,&job,&root,false); }
+    if equal(&mode,b"report") { return prepare(&scope,&job,&root,true); }
+    None
+}
+
+fn main() -> u8 uses alloc, io, fs, env {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"Invalid CoreVC archive, source tree, replay log or output path\n"); 1 },
+    }
+}

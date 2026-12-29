@@ -1,13 +1,13 @@
 """Prove that the closed SHA and schema tests return with no effect on caller memory."""
 
+from collections import defaultdict
 import os
 from pathlib import Path
 import subprocess
 
-from macho import require
-from flow import linkage, words
+from macho import linkage, require, words
 from sha_bytes import Machine, Ptr, plus, scalar, pack
-from sha_final import symbolic
+from sha_final import GuardOverlap, symbolic
 
 HERE = Path(__file__).resolve().parent
 FORMAL = HERE.parent / "lean"
@@ -130,6 +130,95 @@ class Test(Machine):
         for i, (a, b) in enumerate(write):
             for c, d in read + write[i + 1 :]:
                 require(a == b or c == d or b <= c or d <= a, "overlapping SHA test loans")
+
+
+def fixture_store(w):
+    return (w >> 22 & 1) == 0 and (w & 0x3a000000 == 0x28000000 or
+                                  w & 0x3b000000 in (0x39000000, 0x38000000))
+
+
+class GuardedFixture(Test):
+    """Observe every private store and writable callee argument while the guard is live."""
+
+    def __init__(self, img, imports, targets, site, depth):
+        super().__init__(img, imports, targets)
+        self.site = site
+        self.depth = depth
+        self.slot = site["fp_offset"]-site["frameDepth"]
+        self.saved = False
+        self.checked = False
+        self.active = None
+        self.observed = defaultdict(set)
+        self.sites = defaultdict(set)
+        self.writes_this_step = []
+        self.calling = False
+        self.dynamic_stores = 0
+
+    def check_range(self, p, n, kind):
+        require(isinstance(p, Ptr) and p.region == "stack" and self.sp <= p.offset <= p.offset+n <= 0,
+                f"{kind}: invalid private range")
+        if n and p.offset < self.slot+8 and self.slot < p.offset+n:
+            raise GuardOverlap(f"{kind} at {self.current:#x} crosses guard [{self.slot},{self.slot+8}) "
+                               f"with write [{p.offset},{p.offset+n})")
+
+    def cut(self, addr, code, pc):
+        if self.active is not None:
+            site, base, index = self.active
+            require(self.writes_this_step, "memory store has no observed write")
+            self.observed[site].add((base, index, tuple(self.writes_this_step)))
+            self.dynamic_stores += 1
+        self.writes_this_step = []
+        self.active = None
+        self.current = addr+4*pc
+        w = code[pc]
+        if self.saved and not self.checked and fixture_store(w):
+            rn = w >> 5 & 31
+            base = Ptr("stack", self.sp) if rn == 31 else self.reg[rn]
+            require(isinstance(base, Ptr) and base.region == "stack", "store base not private")
+            index = scalar(self.reg[w >> 16 & 31]) if w & 0x3b200000 == 0x38200000 else 0
+            self.active = (self.current, base.offset, index)
+        return super().cut(addr, code, pc)
+
+    def io(self, p, n, value=None):
+        if value is not None and self.current == self.site["save"]+12:
+            require(p == Ptr("stack", self.slot) and value == Ptr("guard-value") and n == 8,
+                    "incorrect saved process guard")
+            self.saved = True
+        elif value is not None and self.saved and not self.checked and not self.calling:
+            require(self.active is not None, "unclassified caller write")
+            self.check_range(p, n, "caller store")
+            self.writes_this_step.append((p.offset, n))
+        elif value is None and self.current == self.site["checkAt"]+12*self.site["reversed_loads"]:
+            require(self.saved and p == Ptr("stack", self.slot) and n == 8, "incorrect guard reload")
+            self.checked = True
+        return super().io(p, n, value)
+
+    def call(self, target):
+        require(self.saved and not self.checked and self.sp == -self.depth, "unexpected SHA call frame")
+        mod, fn = self.targets[target].split("::")
+        wide = mod == "sha512"
+        writable = []
+
+        def loan(p, n, kind):
+            self.check_range(p, n, kind)
+            writable.append((kind, p.offset, n))
+
+        if fn == "compress":
+            loan(self.reg[0], 64 if wide else 32, "X0 mutable compressor state")
+        elif wide and fn in ("finalize", "digest"):
+            reg = 1 if fn == "finalize" else 2
+            desc = self.reg[reg]
+            loan(self.io(desc, 8), scalar(self.io(plus(desc, 8), 8)), f"X{reg} mutable output slice")
+        elif not wide and fn in ("digest", "finalize", "digest224"):
+            loan(self.reg[8], 28 if fn == "digest224" else 32, "X8 indirect result")
+        else:
+            require(mod == "sha256" and fn == "schema_hash", "unrecognized SHA fixture call")
+        self.sites[self.current, target].add(tuple(writable))
+        self.calling = True
+        try:
+            super().call(target)
+        finally:
+            self.calling = False
 
 
 def run(img, core, out, available):

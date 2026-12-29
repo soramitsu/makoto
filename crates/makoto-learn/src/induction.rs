@@ -1,23 +1,42 @@
 //! Counterexample-guided program induction on anonymous, whole scalar values.
-//! Inputs arrive as typed records flattened at field boundaries. No source,
-//! operator shortlist, per-bit labels or decomposition of a word is supplied.
+//! The expression search sees typed records and whole answers. Optional
+//! guided probes use a checked teacher's comparisons to select more inputs.
+mod bit;
+mod comparisons;
 mod costs;
+mod counterexamples;
+mod explore;
+mod feedback;
+mod opaque;
+mod probes;
 mod program;
+mod schedule;
 mod search;
 #[cfg(test)]
 mod tests;
 
 use crate::interventions::support;
+pub use bit::comparison_bit;
 pub use costs::Costs;
+pub use counterexamples::{
+    learn_checked, learn_checked_with_core, learn_checked_with_options, learn_opaque,
+    learn_with_bit, learn_with_feedback, Counterexamples, Coverage,
+};
 pub use program::{Op, Program, Round, Step};
 
 /// Work is shared across counterexample rounds and any size-order retry.
 pub const WORK_LIMIT: usize = 1 << 24;
+/// Default maximum number of additional teacher calls, including interventions.
+pub const QUERY_LIMIT: usize = 1 << 16;
+/// Opt-in ceiling for retaining wide probes and a complete byte-pair grid.
+pub const MAX_OPAQUE_QUERIES: usize = 1 << 17;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Ranking<'a> {
     Size,
     Learned(&'a Costs),
+    /// Compare progress on the same observations before assigning the remaining work.
+    Adaptive(&'a Costs),
 }
 
 /// Counters include unsuccessful searches. Peak classes counts retained
@@ -25,11 +44,16 @@ pub enum Ranking<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub work: usize,
+    /// Work spent in syntax-size order, including unsuccessful trials.
+    pub size_work: usize,
+    /// Order of the accepted expression, or None when fitting failed.
+    pub selected_size: Option<bool>,
     pub candidates: usize,
     pub peak_classes: usize,
     pub queries: usize,
     pub rounds: usize,
     pub fallbacks: usize,
+    pub coverage: Coverage,
 }
 
 struct Example {
@@ -69,7 +93,7 @@ pub fn learn_with(
     labels: &[u64],
     output: u32,
     mut teacher: impl FnMut(&[u64]) -> Result<u64, String>,
-    mut ranking: Ranking<'_>,
+    ranking: Ranking<'_>,
     budget: usize,
     stats: &mut Stats,
 ) -> Result<Program, String> {
@@ -94,7 +118,7 @@ pub fn learn_with(
     }
     let mut answers = Vec::new();
     let mut query = |row: &[u64]| {
-        if answers.len() >= 65536 {
+        if answers.len() >= QUERY_LIMIT {
             return Err("induction exceeded the additional teacher query budget".to_string());
         }
         stats.queries += 1;
@@ -134,56 +158,13 @@ pub fn learn_with(
         return Err("program intervention trace changed during replay".into());
     }
 
-    // Start with one witness. A representative must survive every training
-    // example and intervention. Rebuilding on a new witness recovers terms
-    // previously merged with a representative that made a different prediction.
-    let mut witnesses = vec![&data[0]];
-    let mut rounds = Vec::new();
-    let mut fuel = match ranking {
-        Ranking::Size => budget,
-        Ranking::Learned(_) => budget - budget.div_ceil(4),
-    };
-    let mut grammar = search::Grammar::new(&types, output, ranking);
-    loop {
-        let (code, round) =
-            match search::solve(&types, output, &witnesses, &mut fuel, &grammar, stats) {
-                Ok(result) => result,
-                Err(search::OUT_OF_WORK | search::OUT_OF_SPACE)
-                    if matches!(ranking, Ranking::Learned(_)) =>
-                {
-                    // Keep the same witnesses, observations and query tape.
-                    // The failed bank is gone, so representatives are chosen
-                    // anew in the original order using the remaining work.
-                    stats.fallbacks += 1;
-                    ranking = Ranking::Size;
-                    grammar = search::Grammar::new(&types, output, ranking);
-                    fuel = budget - stats.work;
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            };
-        rounds.push(round);
-        let mut model = Program {
-            code,
-            queries: answers.len(),
-            rounds,
-        };
-        let failure = data
-            .iter()
-            .find(|e| model.predict(&e.row) != Some(e.answer));
-        if let Some(failed) = failure {
-            if witnesses.iter().any(|e| e.row == failed.row) {
-                return Err("inconsistent whole-value observations".into());
-            }
-            witnesses.push(failed);
-            rounds = model.rounds;
-        } else {
-            for step in &mut model.code {
-                if let Op::Field(i) = &mut step.op {
-                    *i = columns[*i];
-                }
-            }
-            return Ok(model);
+    let mut model =
+        schedule::fit(&types, output, &data, ranking, budget, &[], stats).map_err(str::to_owned)?;
+    model.queries = answers.len();
+    for step in &mut model.code {
+        if let Op::Field(i) = &mut step.op {
+            *i = columns[*i];
         }
     }
+    Ok(model)
 }

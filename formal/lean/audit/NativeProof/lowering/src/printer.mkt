@@ -1,0 +1,169 @@
+// Translate just the write instructions understood by the outer goal
+// printer. Captures are values, never executable Lean text from the source.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::json_string::decode;
+use std::json_string::encode;
+use std::source_text::unique;
+
+fn literal(out: &mut Vec<u8>, raw: &[u8]) -> bool
+    uses alloc
+{
+    let data = match decode(&raw) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    let text = match encode(&data) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    append(&mut out, &text)
+}
+
+fn starts(text: &[u8], part: &[u8]) -> bool {
+    part.len() <= text.len() && equal(&text[0..part.len()], &part)
+}
+
+fn premise(out: &mut Vec<u8>, arg: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let open = b"&format!(";
+    if !starts(&arg, &open) || arg.len() <= open.len() || arg[arg.len() - 1] != 41 {
+        return None;
+    }
+    let limit = find(&arg, b",k+", open.len());
+    if limit <= open.len() || limit >= arg.len() || arg.len() - limit <= 4 {
+        return None;
+    }
+    let offset = parse_u64(&arg[limit + 3..arg.len() - 1])?;
+    let fmt = decode(&arg[open.len()..limit])?;
+    if !unique(&fmt, b"{") || !unique(&fmt, b"}") {
+        return None;
+    }
+    let k = find(&fmt, b"{}", 0);
+    if k >= fmt.len() || fmt.len() - k < 2 {
+        return None;
+    }
+    let first = encode(&fmt[0..k])?;
+    let last = encode(&fmt[k + 2..fmt.len()])?;
+    let a = append(&mut out, &first);
+    let b = append(&mut out, b" ++ toString (k + ");
+    let c = append_decimal(&mut out, offset);
+    let d = append(&mut out, b") ++ ");
+    let e = append(&mut out, &last);
+    if !a || !b || !c || !d || !e {
+        return None;
+    }
+    Some(true)
+}
+
+fn instruction(out: &mut Vec<u8>, s: &[u8], binder: bool, hyp: bool) -> Option<bool>
+    uses alloc
+{
+    if binder && equal(&s, b"names.push(n)") {
+        let ok = append(&mut out, b"let names := names ++ [n]\n");
+        if !ok {
+            return None;
+        }
+        return Some(true);
+    }
+    let prefix = append(&mut out, b"let out := out ++ ");
+    if !prefix {
+        return None;
+    }
+    let call = b"p.push_str(";
+    let ok = if starts(&s, &call) {
+        if s.len() <= call.len() + 1 || s[s.len() - 1] != 41 {
+            return None;
+        }
+        if s[call.len()] == 34 {
+            literal(&mut out, &s[call.len()..s.len() - 1])
+        } else if binder && equal(&s, b"p.push_str(&n)") {
+            append(&mut out, b"n")
+        } else if !binder && equal(&s, b"p.push_str(indent)") {
+            append(&mut out, b"indent")
+        } else if hyp {
+            let fmt = premise(&mut out, &s[call.len()..s.len() - 1]);
+            fmt?
+        } else {
+            return None;
+        }
+    } else if binder && equal(&s, b"p.carrier(c)") {
+        append(&mut out, b"(← printCarrier c)")
+    } else if hyp && equal(&s, b"p.term(h)?") {
+        append(&mut out, b"(← printTerm h)")
+    } else if !binder && !hyp && equal(&s, b"p.term(claim)?") {
+        append(&mut out, b"(← printTerm claim)")
+    } else {
+        return None;
+    };
+    if !ok {
+        return None;
+    }
+    let newline = append(&mut out, b"\n");
+    if !newline {
+        return None;
+    }
+    Some(true)
+}
+
+fn writes(s: &[u8], binder: bool, hyp: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut p = 0usize;
+    let mut out: Vec<u8> = vec_new();
+    let mut quoted = false;
+    let mut escape = false;
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if !quoted && c == 59 {
+            if p >= i {
+                return None;
+            }
+            let indent = if hyp { append(&mut out, b"    ") } else { append(&mut out, b"  ") };
+            if !indent {
+                return None;
+            }
+            let ok = instruction(&mut out, &s[p..i], binder, hyp);
+            ok?;
+            p = i + 1;
+        } else if escape {
+            escape = false;
+        } else if quoted && c == 92 {
+            escape = true;
+        } else if c == 34 {
+            quoted = !quoted;
+        }
+    }
+    if p != s.len() || quoted || escape {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn printer(kind: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 {
+        return None;
+    }
+    if equal(&kind, b"literal") {
+        let bytes = decode(&raw)?;
+        return encode(&bytes);
+    }
+    if equal(&kind, b"binder") {
+        return writes(&raw, true, false);
+    }
+    if equal(&kind, b"premises") {
+        return writes(&raw, false, true);
+    }
+    if equal(&kind, b"claim") {
+        return writes(&raw, false, false);
+    }
+    None
+}

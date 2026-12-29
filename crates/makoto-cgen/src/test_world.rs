@@ -16,7 +16,7 @@ pub struct TestWorld<'a> {
 
 pub(crate) fn supplied(op: HostOp) -> bool {
     use HostOp::*;
-    matches!(op, Arg | EnvGet | SteadyMs | UnixMs | UnixSeconds | Random | Sleep | SleepUntil)
+    matches!(op, Arg | EnvGet | SteadyMs | SteadyNs | UnixMs | UnixSeconds | Random | Sleep | SleepUntil)
 }
 
 impl TestWorld<'_> {

@@ -1,0 +1,2 @@
+def C@0@ : Prop := (Sha512FinalProgress.raw = #[@1@] ∧ ∀ (used : BitVec 64) (stable : Bool), ∃ r, Sha512FinalProgress.Runs Sha512FinalProgress.machine (Sha512FinalProgress.classify @2@ @3@ used stable) Sha512FinalProgress.initial r ∧ r.cost ≤ @4@) ∧ (@5@)
+theorem ok@0@ : C@0@ := ⟨by refine ⟨by decide +kernel,?_⟩; intro used stable; obtain ⟨r,path,t,_,_⟩ := Sha512FinalProgress.nativeFinishes @2@ @3@ used stable; exact ⟨r,path,t⟩,domains@0@_@6@⟩

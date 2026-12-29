@@ -9,9 +9,8 @@ import re
 from tempfile import TemporaryDirectory
 
 import dispatch_audit
-import execution_sites
-import feature_bank
-import inner_lengths_lean
+import operand_proofs as proof
+import terminal_boot
 import inner_lengths_paths as paths
 import scalar_guards
 from open_operands import abi,check,dims,read
@@ -23,12 +22,13 @@ PARENTS = ("ExecutionOperands","ExecutionWrites","ScalarValues","ScalarWords","S
 
 def helper(text,model,spans):
     name = "CurrentVL_read"
-    definition = feature_bank.flag.first(name,text)
+    definition = terminal_boot.sail_function(name,text)
     check(definition=="""function CurrentVL_read () = {
     let 'SVL = CurrentSVL_read();
     return(if HaveSME() & PSTATE.SM == 0b1 then SVL else CurrentNSVL_read())
 }""","different length chooser")
-    names,_,wrappers = feature_bank.source(text)
+    inventory = terminal_boot.flag("features",text.encode())
+    names,_,wrappers = json.loads(inventory)
     check(names[233]=="FEAT_SME" and wrappers["HaveSME"]==233,"SME binding")
     low = """function LowestSetBit x = {
     foreach (i from 0 to ('N - 1) by 1 in inc) {
@@ -41,8 +41,10 @@ def helper(text,model,spans):
 }"""
     check(text.count(low)==1,"source low scan")
     code = {k:model[spans[k]] for k in ("zCurrentVL_read","zHaveSME","zLowestSetBit")}
-    for k,template in zip(code,(feature_bank.LENGTH,feature_bank.wrapper("HaveSME","FEAT_SME"),
-                                scalar_guards.scan(False)),strict=True):
+    # The length definition immediately follows the ordered wrapper templates.
+    length,sme = [terminal_boot.flag("template",inventory,str(i).encode()).decode()
+                  for i in (len(wrappers),list(wrappers).index("HaveSME"))]
+    for k,template in zip(code,(length,sme,scalar_guards.scan(False)),strict=True):
         abi.census.correspond(template.encode(),code[k])
     return {k:sha256(v).hexdigest() for k,v in code.items()}
 
@@ -105,7 +107,7 @@ def controls(samples):
 
 
 def audit(packet,arm,root,operands):
-    parent,bound = dims.pinned(operands/"sites",execution_sites.REPORT)
+    parent,bound = dims.pinned(operands/"sites",proof.SITE_REPORT)
     check(parent["model"]==abi.dec.MODEL and parent["signatures"]==abi.REPORT,
           "wrong site parent")
     order,control = [json.loads(bound[key+".json"]) for key in ("labels","sites")]
@@ -164,12 +166,17 @@ def audit(packet,arm,root,operands):
           "multiple call inventory")
     check(len(assertions)==75 and len(unreachable)==58,"selector assertions")
     checks = controls(samples)
-    table = inner_lengths_lean.program(records,traces)
+    tagged = [[r["mode"],paths.shape(r["source"]),paths.shape(r["emitted"]),traces[k],
+               len(r["c_calls"]),r["offset"]] for k,r in sorted(records.items())]
+    ids,source = proof.write_checker("selectors",tagged).split(b"\n",1)
+    for i,(k,idx) in enumerate(zip(sorted(records),json.loads(ids),strict=True)):
+        records[k].update(program=idx,inventory_index=i)
+    table = source.decode()
     lean = {k:bound[k+".lean"].decode() for k in PARENTS}
     lean["InnerLengths"] = (HERE/"InnerLengths.lean").read_text()
     lean["InnerLengthRows"] = table
     stats = dict(model=abi.dec.MODEL,signatures=abi.REPORT,formals=abi.dec.REPORT,
-                 dimensions=dims.REPORT,sites=execution_sites.REPORT,decoders=len(records),
+                 dimensions=dims.REPORT,sites=proof.SITE_REPORT,decoders=len(records),
                  calls=len(positions),sizes=Counter(len(r["c_calls"]) for r in records.values()),
                  modes=Counter(r["mode"] for r in records.values()),helpers=helpers,controls=checks,
                  fallback=Counter(ty for r in records.values() for k,i,ty,*_ in r["fallbacks"]),

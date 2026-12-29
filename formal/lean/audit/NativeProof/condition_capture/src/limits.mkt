@@ -1,0 +1,536 @@
+// Keep the generated condition in the call. Only its scalar operands
+// are read again. Erase the probes and check every original byte.
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::byte_fields::Span;
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::byte_fields::separated;
+use std::decimal::canonical_u64;
+use std::source_text::replace_unique;
+use std::source_text::replace_span;
+use std::source_text::replace_all;
+use std::source_text::unique;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::bigint::parse;
+
+const HEAD: usize = 1;
+const STATEMENT: usize = 2;
+const CONDITION: usize = 3;
+const PROBE: usize = 4;
+
+fn hook(out: &mut Writer, i: usize) uses alloc {
+    if i == 0 { put(&mut out,b"local_limit(28, ((*v0)).len, ((*v0)).cap, !!(((*v0)).len >= ((*v0)).cap))"); }
+    if i == 1 { put(&mut out,b"local_limit(31, v1, ((*v0)).len, !!((v1) < ((*v0)).len))"); }
+    if i == 2 { put(&mut out,b"local_limit(32, at, ((*v0)).len, !!(at >= ((*v0)).len))"); }
+    if i == 3 { put(&mut out,b"local_limit(41, x->cap, 0, !!(x->cap))"); }
+}
+
+fn part(i: usize, k: usize) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    if k == HEAD {
+        if i == 0 { put(&mut w,b"static mk_e9 mk_fn28(mk_vec_mk_s6 *restrict v0, mk_s6 v1) {\n"); }
+        if i == 1 { put(&mut w,b"static mk_vec_uint8_t mk_fn31(mk_vec_mk_s6 *restrict v0, uint64_t v1, mk_vec_uint8_t v2) {\n"); }
+        if i == 2 { put(&mut w,b"static mk_s6 mk_fn32(mk_vec_mk_s6 *restrict v0, uint64_t v1) {\n"); }
+        if i == 3 { put(&mut w,b"static void mk_drop_mk_vec_uint8_t(mk_vec_uint8_t *x) {\n"); }
+    } else if k == STATEMENT {
+        if i == 0 { put(&mut w,b"if (((*v0)).len >= ((*v0)).cap) mk_intrinsic_fault();"); }
+        if i == 1 { put(&mut w,b"v5 = ((v1) < ((*v0)).len ? (v1) : (v1) % (((*v0)).len + (((*v0)).len == 0)));"); }
+        if i == 2 { put(&mut w,b"if (at >= ((*v0)).len) mk_intrinsic_fault();"); }
+        if i == 3 { put(&mut w,b"if (x->cap) mk_heap_free(x->ptr, x->cap * sizeof(uint8_t), _Alignof(uint8_t));"); }
+    } else if k == CONDITION {
+        if i == 0 { put(&mut w,b"((*v0)).len >= ((*v0)).cap"); }
+        if i == 1 { put(&mut w,b"(v1) < ((*v0)).len"); }
+        if i == 2 { put(&mut w,b"at >= ((*v0)).len"); }
+        if i == 3 { put(&mut w,b"x->cap"); }
+    } else { hook(&mut w,i); }
+    finish(w)
+}
+
+fn install(src: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let head = part(i,HEAD)?;
+    let statement = part(i,STATEMENT)?;
+    let condition = part(i,CONDITION)?;
+    let call = part(i,PROBE)?;
+    if !unique(&src,&head) { return None; }
+    let start = find(&src,&head,0);
+    let stop = find(&src,b"\n}",start);
+    if stop <= start || stop >= src.len() { return None; }
+    let mut marker = writer();
+    if i != 1 { put(&mut marker,b"if ("); }
+    put(&mut marker,&condition);
+    if i == 1 { put(&mut marker,b" ?"); } else { put(&mut marker,b")"); }
+    let pattern = finish(marker)?;
+    if !unique(&src[start..stop],&pattern) { return None; }
+    let edited = change(&src[start..stop],&statement,&condition,&call)?;
+    replace_span(&src,start,stop,&edited)
+}
+
+fn change(body: &[u8], statement: &[u8], condition: &[u8], call: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !unique(&body,&statement) { return None; }
+    let pos = find(&body,&statement,0);
+    if pos >= body.len() || statement.len() > body.len()-pos { return None; }
+    let limit = pos+statement.len();
+    let mut start = 0usize;
+    for j in 0usize..pos {
+        if j >= body.len() { return None; }
+        if body[j] == 10 { start = j+1; }
+    }
+    if start > pos { return None; }
+    for j in start..pos {
+        if j >= body.len() || (body[j] != 32 && body[j] != 9) { return None; }
+    }
+    if limit < body.len() {
+        let tail = line(&body,limit)?;
+        for j in limit..tail.end {
+            if j >= body.len() || (body[j] != 32 && body[j] != 9) { return None; }
+        }
+    }
+    let pos2 = find(&statement,&condition,0);
+    if pos2 >= statement.len() || condition.len() > statement.len()-pos2 { return None; }
+    let changed = replace_span(&statement,pos2,pos2+condition.len(),&call)?;
+    replace_unique(&body,&statement,&changed)
+}
+
+fn program(src: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if find(&src,b"local_limit",0) != src.len() { return None; }
+    let original = b"#include \"local_guard_observe.c\"\n";
+    let both = b"#include \"local_guard_observe.c\"\n#include \"local_limit_observe.c\"\n";
+    let mut edited = replace_unique(&src,&original,&both)?;
+    for i in 0usize..4usize { edited = install(&edited,i)?; }
+    let mut erased = replace_unique(&edited,&both,&original)?;
+    for i in 0usize..4usize {
+        let condition = part(i,CONDITION)?;
+        let call = part(i,PROBE)?;
+        erased = replace_unique(&erased,&call,&condition)?;
+    }
+    if !equal(&erased,&src) { return None; }
+    Some(edited)
+}
+
+fn source_edits(src: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let baseline = program(&src)?;
+    let mut count = 0u64;
+    for i in 0usize..4usize {
+        let s = part(i,STATEMENT)?;
+        for j in 0usize..2usize {
+            let mut w = writer();
+            put(&mut w,&s);
+            if j == 0 { put(&mut w,b" "); } else { put(&mut w,b"\n"); }
+            put(&mut w,&s);
+            let changed = finish(w)?;
+            let altered = replace_all(&src,&s,&changed)?;
+            match program(&altered) {
+                Some(_) => { return None; },
+                None => { if count >= 8 { return None; } count += 1; },
+            }
+        }
+    }
+    if count != 8 || baseline.len() <= src.len() { return None; }
+    let mut out = writer();
+    number(&mut out,count);
+    finish(out)
+}
+
+const FIELDS: u8 = 1;
+const MARKER: u8 = 2;
+const MISPLACED: u8 = 3;
+const DROP: u8 = 4;
+const RELEASE: u8 = 5;
+const D: u8 = 68;
+const G: u8 = 71;
+const L: u8 = 76;
+
+fn digit(d: &[u8], k: usize) -> Option<u64> {
+    let s = column(&d,k,32)?;
+    if s.start >= s.end || s.end > d.len() { return None; }
+    canonical_u64(&d[s.start..s.end])
+}
+
+fn match_prefix(d: &[u8], tag: u8, n: u64, tick: u64, site: u64) -> Option<bool> {
+    if d.len() < 2 || d[0] != tag || d[1] != 32 { return Some(false); }
+    let row = digit(&d,1)?;
+    let time = digit(&d,2)?;
+    let id = digit(&d,3)?;
+    Some(row == n && time == tick && id == site)
+}
+
+struct Test { row: u64, tick: u64, site: u64, left: u64, right: u64, bit: u64 }
+
+fn test(d: &[u8]) -> Option<Test> {
+    let last = column(&d,6,32)?;
+    if d.len() < 2 || d[0] != D || d[1] != 32 || last.end != d.len() { return None; }
+    let n = digit(&d,1)?;
+    let t = digit(&d,2)?;
+    let s = digit(&d,3)?;
+    let a = digit(&d,4)?;
+    let b = digit(&d,5)?;
+    let v = digit(&d,6)?;
+    Some(Test { row:n, tick:t, site:s, left:a, right:b, bit:v })
+}
+
+fn neighbors(before: &[u8], t: &Test, after: &[u8]) -> Option<u8> {
+    if t.row == 0 || t.row > 35 || t.bit > 1 || before.len() == 0 || after.len() == 0 {
+        return Some(MARKER);
+    }
+    if t.site == 41 {
+        let local = match_prefix(&before,L,t.row,t.tick,41)?;
+        if !local || t.right != 0 { return Some(DROP); }
+        if t.bit != 0 {
+            let release = match_prefix(&after,70,t.row,t.tick,1)?;
+            if !release { return Some(RELEASE); }
+        }
+        return Some(0);
+    }
+    if t.site != 28 && t.site != 31 && t.site != 32 { return Some(MISPLACED); }
+    let guard = if t.site == 28 { 4u64 } else { if t.site == 31 { 2u64 } else { 3u64 } };
+    let expected = if t.site == 28 { 0u64 } else { 1u64 };
+    let tag = if t.site == 31 { L } else { 84u8 };
+    let target = if t.site == 28 { 1u64 } else { if t.site == 31 { 9u64 } else { 3u64 } };
+    let prior = match_prefix(&before,G,t.row,t.tick,guard)?;
+    let next = match_prefix(&after,tag,t.row,t.tick,target)?;
+    if !prior || !next { return Some(MISPLACED); }
+    let last = column(&before,4,32)?;
+    let decision = digit(&before,4)?;
+    if last.end != before.len() || decision != expected { return Some(MISPLACED); }
+    Some(0)
+}
+
+fn rejection(before: &[u8], d: &[u8], after: &[u8]) -> Option<u8> {
+    match test(&d) {
+        None => Some(FIELDS),
+        Some(t) => neighbors(&before,&t,&after),
+    }
+}
+
+fn change_field(d: &[u8], k: usize, value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let s = column(&d,k,32)?;
+    replace_span(&d,s.start,s.end,&value)
+}
+
+fn malformed(before: &[u8], d: &[u8], after: &[u8]) -> Option<u64> uses alloc {
+    let mut count = 0u64;
+    for j in 0usize..6usize {
+        let changed = if j == 0 { change_field(&d,1,b"0") }
+            else if j == 1 { change_field(&d,2,b"01") }
+            else if j == 2 { change_field(&d,4,b"18446744073709551616") }
+            else if j == 3 { change_field(&d,5,b"-1") }
+            else if j == 4 { change_field(&d,6,b"2") }
+            else { change_field(&d,6,b"1 1") };
+        let bad = changed?;
+        let code = rejection(&before,&bad,&after)?;
+        let wanted = if j == 0 || j == 4 { MARKER } else { FIELDS };
+        if code != wanted || count >= 6 { return None; }
+        count += 1;
+    }
+    Some(count)
+}
+
+// Retain two preceding records so moving D before its immediate
+// predecessor exercises the same neighboring records as a moved line.
+fn placements(earlier: &[u8], before: &[u8], d: &[u8], after: &[u8], drop: bool)
+    -> Option<u64> uses alloc {
+    let expected = if drop { DROP } else { MISPLACED };
+    let next = if drop { RELEASE } else { MISPLACED };
+    for k in 1usize..3usize {
+        let n = digit(&d,k)?;
+        if n >= 18446744073709551615 { return None; }
+        let mut w = writer();
+        number(&mut w,n+1);
+        let value = finish(w)?;
+        let bad = change_field(&d,k,&value)?;
+        let code = rejection(&before,&bad,&after)?;
+        if code != expected { return None; }
+    }
+    let moved = rejection(&earlier,&d,&before)?;
+    let missing = rejection(&before,&d,&before)?;
+    if moved != expected || missing != next { return None; }
+    if drop {
+        let extra = malformed(&before,&d,&after)?;
+        if extra != 6 { return None; }
+        return Some(4+extra);
+    }
+    Some(4)
+}
+
+fn comma(w: &mut Writer, value: u64) uses alloc {
+    put(&mut w,b",");
+    number(&mut w,value);
+}
+
+fn emit(w: &mut Writer, site: u64, a: u64, b: u64, bit: u64) uses alloc {
+    put(&mut w,b"[");
+    number(&mut w,site);
+    comma(&mut w,a);
+    comma(&mut w,b);
+    comma(&mut w,bit);
+    put(&mut w,b"]");
+}
+
+struct Rows {
+    tests: Writer, order: Writer, body: Writer,
+    row: u64, count: usize, has_test: bool,
+    checked: [bool;4], edits: u64,
+}
+
+fn marker(out: &mut Rows, earlier: &[u8], before: &[u8], d: &[u8], after: &[u8], controls: bool)
+    -> Option<()> uses alloc {
+    if d.len() < 2 || d[1] != 32 { return None; }
+    let n = digit(&d,1)?;
+    let site = digit(&d,3)?;
+    if n == 0 || n > 35 || out.row > 35 || out.count >= 902 { return None; }
+    if n != out.row {
+        if n != out.row+1 { return None; }
+        if out.row > 0 { put(&mut out.order,b"],["); put(&mut out.tests,b"],["); }
+        out.row = n;
+        out.has_test = false;
+    } else { put(&mut out.order,b","); }
+    out.count += 1;
+    put(&mut out.order,b"[");
+    if d[0] == D {
+        let t = test(&d)?;
+        let err = neighbors(&before,&t,&after)?;
+        if err != 0 { return None; }
+        if out.has_test { put(&mut out.tests,b","); }
+        if site == 41 { emit(&mut out.tests,site,t.tick,t.left,t.bit); }
+        else { emit(&mut out.tests,site,t.left,t.right,t.bit); }
+        out.has_test = true;
+        number(&mut out.order,site);
+        comma(&mut out.order,t.bit);
+        if controls && (site != 41 || t.bit == 1) {
+            let i = if site == 28 { 0usize } else if site == 31 { 1usize } else if site == 32 { 2usize } else { 3usize };
+            if i >= 4 { return None; }
+            if !out.checked[i] {
+                let count = placements(&earlier,&before,&d,&after,site == 41)?;
+                if count > 10 || out.edits > 22 { return None; }
+                out.edits += count;
+                out.checked[i] = true;
+            }
+        }
+    } else if d[0] == G {
+        let bit = digit(&d,4)?;
+        number(&mut out.order,site);
+        comma(&mut out.order,bit);
+    } else {
+        number(&mut out.order,0);
+        comma(&mut out.order,site);
+    }
+    put(&mut out.order,b"]");
+    Some(())
+}
+
+fn split(raw: &[u8], controls: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = Rows { tests:writer(), order:writer(), body:writer(), row:0, count:0, has_test:false,
+                         checked:[false;4], edits:0 };
+    let mut p = 0usize;
+    let mut a = Span { start:0, end:0, next:0 };
+    let mut b = Span { start:0, end:0, next:0 };
+    while p < raw.len()
+        invariant p <= raw.len()
+        decreases raw.len()-p
+    {
+        let s = separated(&raw,p,10)?;
+        if s.end <= p || s.end >= raw.len() || s.next <= p || s.next > raw.len() { return None; }
+        if raw[p] == D || raw[p] == G || raw[p] == L {
+            if a.start > a.end || a.end > p || b.start > b.end || b.end > p { return None; }
+            let after = separated(&raw,s.next,10)?;
+            if after.end < s.next || after.end > raw.len() { return None; }
+            marker(&mut out,&raw[a.start..a.end],&raw[b.start..b.end],&raw[p..s.end],
+                   &raw[s.next..after.end],controls)?;
+        }
+        if raw[p] != D { put(&mut out.body,&raw[p..s.next]); }
+        p = s.next;
+        a = b;
+        b = s;
+    }
+    if out.row != 35 || out.count != 902 || (controls && out.edits != 22) { return None; }
+    let body = take(&mut out.body)?;
+    let text = encode(&body)?;
+    let tests = take(&mut out.tests)?;
+    let order = take(&mut out.order)?;
+    let mut w = writer();
+    put(&mut w,b"[");
+    put(&mut w,&text);
+    put(&mut w,b",[[");
+    put(&mut w,&tests);
+    put(&mut w,b"]],[[");
+    put(&mut w,&order);
+    put(&mut w,b"]]]");
+    finish(w)
+}
+
+// Derive each test from independently decoded guard, header and local
+// samples. A drop reads the third 64-bit word of its captured descriptor.
+fn value(d: &[u8], p: usize, i: usize) -> Option<u64> {
+    unsigned(&d,item(&d,p,i))
+}
+
+fn descriptor_capacity(d: &[u8], p: usize) -> Option<u64> {
+    let start = item(&d,item(&d,p,4),0);
+    let stop = end(&d,start);
+    if stop <= start || stop > d.len() || stop-start > 58 { return None; }
+    let word = parse(&d[start..stop])?;
+    let cap = word >> 128;
+    if cap > 18446744073709551615 { return None; }
+    Some(cap as u64)
+}
+
+struct Counts { counts: [usize;5], edits: usize }
+
+fn expected(d: &[u8], hit: usize, search: usize, header: usize, guards: usize, samples: usize,
+            counts: &mut Counts) -> Option<Vec<u8>> uses alloc {
+    let len = value(&d,search,2)?;
+    let mut cap = value(&d,search,3)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut prior = false;
+    let decisions = array_offsets(&d,guards)?;
+    if decisions.len() == 0 { return None; }
+    if !is_value(&d,hit,b"null") {
+        let selected = unsigned(&d,hit)?;
+        if selected >= len { return None; }
+        if is_value(&d,decisions[0],b"[1,1]") {
+            emit(&mut out,31,selected,len,1);
+            if counts.counts[1] >= 6 { return None; }
+            counts.counts[1] += 1;
+        } else {
+            emit(&mut out,32,selected,len,0);
+            if counts.counts[2] >= 10 { return None; }
+            counts.counts[2] += 1;
+        }
+        prior = true;
+    } else {
+        let mut append = false;
+        for i in 0usize..decisions.len() {
+            if is_value(&d,decisions[i],b"[4,0]") { append = true; }
+        }
+        if append {
+            // A grow may already have installed a new capacity, while
+            // the length still denotes the incoming vector.
+            let writes = array_offsets(&d,item(&d,header,3))?;
+            for j in 0usize..writes.len() {
+                if j >= writes.len() { return None; }
+                let site = value(&d,writes[j],0)?;
+                if site == 0 { cap = value(&d,writes[j],4)?; }
+            }
+            if len >= cap || counts.counts[0] >= 10 { return None; }
+            counts.counts[0] += 1;
+            emit(&mut out,28,len,cap,0);
+            prior = true;
+        }
+    }
+    let locals = array_offsets(&d,samples)?;
+    for j in 0usize..locals.len() {
+        if j >= locals.len() { return None; }
+        let slot = locals[j];
+        let site = value(&d,slot,0)?;
+        if site == 41 {
+            let t = value(&d,slot,1)?;
+            let size = descriptor_capacity(&d,slot)?;
+            let bit = if size == 0 { 0u64 } else { 1u64 };
+            let k = if size == 0 { 3usize } else { 4usize };
+            if k >= 5 || counts.counts[k] >= 66 { return None; }
+            counts.counts[k] += 1;
+            if prior { put(&mut out,b","); }
+            emit(&mut out,41,t,size,bit);
+            prior = true;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn matched(actual: &[u8], wanted: &[u8]) -> bool {
+    equal(&actual,&wanted)
+}
+
+// Remove each recorded test once, change one operand at a time and
+// flip the decision. Only the row under test changes in each comparison.
+fn edits(actual: &[u8], wanted: &[u8], totals: &mut Counts) -> Option<()> uses alloc {
+    let entries = array_offsets(&actual,0)?;
+    for j in 0usize..entries.len() {
+        if j >= entries.len() { return None; }
+        let p = entries[j];
+        let q = end(&actual,p);
+        if p == 0 || p >= q || q >= actual.len() { return None; }
+        let left = if j > 0 { p-1 } else { p };
+        let right = if j == 0 && actual[q] == 44 { q+1 } else { q };
+        let removed = replace_span(&actual,left,right,b"")?;
+        if matched(&removed,&wanted) || totals.edits >= 368 { return None; }
+        totals.edits += 1;
+        for k in 1usize..4usize {
+            let start = item(&actual,p,k);
+            let stop = end(&actual,start);
+            let v = unsigned(&actual,start)?;
+            if v == 18446744073709551615 || (k == 3 && v > 1) { return None; }
+            let mut w = writer();
+            if k == 3 { number(&mut w,1-v); } else { number(&mut w,v+1); }
+            let changed = finish(w)?;
+            let altered = replace_span(&actual,start,stop,&changed)?;
+            if matched(&altered,&wanted) || totals.edits >= 368 { return None; }
+            totals.edits += 1;
+        }
+    }
+    Some(())
+}
+
+fn check(d: &[u8], tests: &[u8], controls: bool) -> Option<Vec<u8>> uses io,alloc {
+    let hits = array_offsets(&d,item(&d,0,0))?;
+    let searches = array_offsets(&d,item(&d,0,1))?;
+    let headers = array_offsets(&d,item(&d,0,2))?;
+    let guards = array_offsets(&d,item(&d,0,3))?;
+    let locals = array_offsets(&d,item(&d,0,4))?;
+    let rows = array_offsets(&tests,0)?;
+    if hits.len() != 35 || searches.len() != 35 || headers.len() != 35 ||
+       guards.len() != 35 || locals.len() != 35 || rows.len() != 35 ||
+       end(&tests,0) != tests.len() { return None; }
+    let mut counts = Counts { counts:[0usize;5], edits:0 };
+    let mut out = writer();
+    for i in 0usize..35usize {
+        if i >= hits.len() || i >= searches.len() || i >= headers.len() ||
+           i >= guards.len() || i >= locals.len() || i >= rows.len() { return None; }
+        let wanted = expected(&d,hits[i],searches[i],headers[i],guards[i],locals[i],&mut counts)?;
+        let p = rows[i];
+        let q = end(&tests,p);
+        if p >= q || q > tests.len() { return None; }
+        if !matched(&tests[p..q],&wanted) {
+            put(&mut out,b"wrong generated conditions at call ");
+            number(&mut out,(i as u64)+1);
+            put(&mut out,b"\n");
+            let message = finish(out)?;
+            eprint_bytes(&message);
+            return None;
+        }
+        if controls { edits(&tests[p..q],&wanted,&mut counts)?; }
+    }
+    if counts.counts[0] != 10 || counts.counts[1] != 6 || counts.counts[2] != 10 ||
+       counts.counts[3] != 23 || counts.counts[4] != 43 { return None; }
+    if controls {
+        if counts.edits != 368 { return None; }
+        number(&mut out,(counts.edits as u64)+22);
+    }
+    finish(out)
+}
+
+pub fn limits(mode: u8, raw: &[u8], tests: &[u8], log: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || mode == 0 || mode > 5 { return None; }
+    if mode == 1 { return program(&raw); }
+    if mode == 2 { return source_edits(&raw); }
+    if mode == 3 { return split(&raw,false); }
+    if mode == 5 {
+        let projected = split(&log,true)?;
+        if !is_value(&projected,item(&projected,0,1),&tests) { return None; }
+    }
+    check(&raw,&tests,mode == 5)
+}

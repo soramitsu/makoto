@@ -1,0 +1,118 @@
+// Typed fields for stage-specific reports and Lean module maps.
+// Reading a file as JSON validates and orders it before inserting it.
+// Logs stay as a list of lines, source modules as exact text and hashes
+// always cover the original, unmodified bytes.
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::object;
+use std::sha256::hex;
+use storage::read;
+
+fn append(out: &mut Vec<u8>, mode: &[u8], key: &[u8], i: usize) -> Option<()> uses env,fs,alloc {
+    if equal(&mode,b"string") {
+        let arg = path_argument(i)?;
+        return add(&mut out,&key,&arg,true);
+    }
+    if equal(&mode,b"number") {
+        let n = std::decimal::argument(i,4294967295)?;
+        let value = std::decimal::digits(n)?;
+        return add(&mut out,&key,&value,false);
+    }
+    let raw = read_argument(i,67108864)?;
+    if equal(&mode,b"text") { return add(&mut out,&key,&raw,true); }
+    if equal(&mode,b"digest") {
+        let digest = hex(&raw);
+        return add(&mut out,&key,&digest,true);
+    }
+    if equal(&mode,b"lines") {
+        let rows = std::json_lines::strings(&raw)?;
+        return add(&mut out,&key,&rows,false);
+    }
+    let json = std::json_file::ordered(&raw,false)?;
+    if equal(&mode,b"json") { return add(&mut out,&key,&json,false); }
+    if equal(&mode,b"count") {
+        let amount = std::json::count(&json,0)?;
+        let n = std::decimal::digits(amount as u64)?;
+        return add(&mut out,&key,&n,false);
+    }
+    None
+}
+
+pub fn record(start: usize) -> Option<Vec<u8>> {
+    if start > 128 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    for offset in 0usize..65usize {
+        let i = start + offset * 3;
+        let mode = path_argument(i)?;
+        if equal(&mode,b"--") {
+            let record = object(&fields)?;
+            return std::json_file::ordered(&record,false);
+        }
+        let key = path_argument(i+1)?;
+        append(&mut fields,&mode,&key,i+2)?;
+    }
+    None
+}
+
+pub fn get(doc: &[u8], pointer: &[u8], mode: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let pos = if equal(&pointer,b".") { 0usize } else {
+        std::json_pointer::resolve(&doc,0,&pointer)?
+    };
+    if equal(&mode,b"value") { return encoded(&doc,pos); }
+    if equal(&mode,b"string") { return string(&doc,pos); }
+    if equal(&mode,b"size") {
+        let n = std::json::count(&doc,pos)?;
+        return std::decimal::digits(n as u64);
+    }
+    if equal(&mode,b"words") { return std::json_array::join_strings(&doc,pos,b" "); }
+    if equal(&mode,b"keys") {
+        let value = encoded(&doc,pos)?;
+        let names = std::json_members::sorted_keys(&value)?;
+        return std::json_array::join_strings(&names,0,b"\n");
+    }
+    None
+}
+
+pub fn surface(s1: &[u8], plan: &[u8], generated: &[u8]) -> Option<Vec<u8>> {
+    if s1.len() == 0 { return None; }
+    let names = array_offsets(&plan,field(&plan,0,b"modules"))?;
+    let mut replaced = 0usize;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&plan,names[i])?;
+        let file = std::lean_tokens::module_path(&name)?;
+        let pos = field(&generated,0,&name);
+        if pos < generated.len() {
+            if replaced == usize::MAX { return None; }
+            replaced += 1;
+            let body = string(&generated,pos)?;
+            add(&mut fields,&name,&body,true)?;
+        } else {
+            let body = read(&s1,&file)?;
+            add(&mut fields,&name,&body,true)?;
+        }
+    }
+    if replaced != std::json::count(&generated,0)? { return None; }
+    let out = object(&fields)?;
+    std::json_file::ordered(&out,false)
+}
+
+pub fn prior(reachable: &[u8], sources: &[u8], strict: bool) -> Option<Vec<u8>> {
+    if reachable.len() == 0 || sources.len() == 0 { return None; }
+    let keys = std::json_members::sorted_keys(&sources)?;
+    if strict {
+        let subset = std::json_members::select_fields(&reachable,0,&keys)?;
+        let data = std::json_file::ordered(&subset,false)?;
+        if !equal(&data,&sources) { return None; }
+    }
+    let remaining = std::json_members::omit_fields(&reachable,0,&keys)?;
+    std::json_file::ordered(&remaining,false)
+}

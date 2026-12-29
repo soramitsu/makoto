@@ -1,0 +1,225 @@
+#!/bin/sh
+# Pins are independent of the native checker. They cover the ordered jobs
+# and the Lean assumption audit from each original Windows host driver.
+set -eu
+here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+if [ "$#" = 0 ]; then
+    cp -R "$here/src" "$here/Kamotsu.toml" "$work/"
+    "${KAMOTSU:-kamotsu}" --package "$work" build >&2
+    bin=$work/target/debug/s1_calls
+else
+    bin=$(CDPATH='' cd -- "$(dirname "$1")" && pwd)/$(basename "$1")
+fi
+cd "$work"
+reject() {
+    rc=0
+    "$bin" "$@" >partial 2>error || rc=$?
+    test "$rc" = 1
+    test ! -s partial
+    test -s error
+}
+while read -r job plan audit; do
+    "$bin" plan "$job" >plan.json
+    "$bin" audit "$job" >audit.lean
+    printf '%s  plan.json\n%s  audit.lean\n' "$plan" "$audit" | shasum -a 256 -c - >/dev/null
+done <"$here/cases.tsv"
+printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\n' >rounds
+"$bin" probe echo-worker-clock HostCellContinuousRoundsProbe rounds >result
+test "$(cat result)" = ok
+reject probe echo-dispatch HostCellContinuousRoundsProbe rounds
+sed 's/106/105/' rounds >bad
+reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
+for entry in 0 1 2 3; do
+    echo "Echo entry $entry switched after 32 transitions at tick 28."
+done >joined
+printf '%s\n' 'Echo schedules: 2 allocation denials, both fork replies and 21 worker schedules.' \
+    'Echo schedules checked parser ticks 50, 63 and 64, two parser edits and 21 absent tasks.' >race
+"$bin" probe echo-worker-clock HostCellJoinedProbe joined >result
+test "$(cat result)" = ok
+"$bin" probe echo-worker-clock HostCellRaceProbe race >result
+test "$(cat result)" = ok
+sed '4s/tick 28/tick 29/' joined >bad
+reject probe echo-worker-clock HostCellJoinedProbe bad
+sed 's/21 absent/20 absent/' race >bad
+reject probe echo-worker-clock HostCellRaceProbe bad
+reject probe echo-dispatch HostCellJoinedProbe joined
+reject extend echo-composition "$here/echo-parents.txt" "$here/../../lean/audit/S1"
+# Keep the direct imports supplied by the base proof opaque. Check the
+# real Lean files beyond them in stack order, with the last four roots
+# of the records job included in the same audit.
+lean=$here/../../lean/audit/S1
+while read -r job plan audit order; do
+    "$bin" plan "$job" >plan.json
+    "$bin" extend "$job" "$here/echo-parents.txt" "$lean" >stage.json
+    jq -j '.audit' stage.json >audit.lean
+    jq -r '(.checked | keys_unsorted[]), "-", (.pending | keys_unsorted[])' stage.json >order.txt
+    printf '%s  plan.json\n%s  audit.lean\n%s  order.txt\n' "$plan" "$audit" "$order" | shasum -a 256 -c - >/dev/null
+done <"$here/echo.tsv"
+reject extend echo-service "$here/echo-parents.txt" "$work"
+printf 'Shared Shared\n' >repeated
+reject extend echo-boundaries repeated "$lean"
+reject extend files "$here/echo-parents.txt" "$lean"
+reject plan unknown
+reject audit unknown
+# A shared import must be visited once, and transitive dependencies
+# must appear before the next sibling in the original depth-first walk.
+{
+    printf 'EchoStatsRows\0import EchoStatsCalls Shared\nimport Std Lean.Parser\n\0'
+    printf 'EchoStatsCalls\0import EchoStatsRules Shared\n\0'
+    printf 'EchoStatsRules\0import Init.System\n\0'
+    printf 'HostReadyInputs\0import Shared\n\0Shared\0\0'
+} >graph
+printf '%s\n' EchoStatsRows EchoStatsCalls EchoStatsRules Shared HostReadyInputs >expected
+"$bin" parents echo-stats graph >actual
+cmp expected actual
+reject parents tls graph
+cp graph duplicate
+printf 'Shared\0\0' >>duplicate
+reject parents echo-stats duplicate
+printf 'EchoStatsRows\0import Missing\n\0HostReadyInputs\0\0' >bad
+reject parents echo-stats bad
+printf 'EchoStatsRows\0\0HostReadyInputs\0\0EchoStatsRules\0\0EchoStatsCalls\0\0' >detached
+reject parents echo-stats detached
+printf '%s\n' 'Echo Stats 23 questions, 20 false claims, 20 missing binders, 196 dropped premises, 19 edits' >rows
+"$bin" probe echo-stats EchoStatsProbe rows >result
+test "$(cat result)" = ok
+reject probe echo-stats Other rows
+reject probe files EchoStatsProbe rows
+printf '\n' >>rows
+reject probe echo-stats EchoStatsProbe rows
+"$bin" core files graph graph >result
+test "$(cat result)" = ok
+reject core files graph duplicate
+# Each parent is present exactly once. With no imports the pending
+# modules and the extra parent in finite mode are visible separately.
+while read -r job plan replay finite allocator; do
+    "$bin" plan "$job" >plan.json
+    jq -r '.modules[], .checked[]' plan.json >roots
+    case $job in
+        reserve-*) printf '%s\n' HostHeapContracts HostSourceReserve >>roots ;;
+    esac
+    while IFS= read -r name; do printf '%s\000\000' "$name"; done <roots >heap
+    "$bin" replay "$job" heap >replay.json
+    printf '%s  plan.json\n%s  replay.json\n' "$plan" "$replay" | shasum -a 256 -c - >/dev/null
+    reject replay "$job" graph
+    if [ "$finite" = - ]; then
+        reject finite "$job" heap
+        reject allocator "$job"
+    else
+        "$bin" finite "$job" heap >finite.json
+        "$bin" allocator "$job" >probe.lean
+        printf '%s  finite.json\n%s  probe.lean\n' "$finite" "$allocator" | shasum -a 256 -c - >/dev/null
+    fi
+done <"$here/heap.tsv"
+
+printf 'Root\0import Base Local\n\0Base\0import Init\n\0' >basis
+printf 'import Base\n' >Local.lean
+"$bin" sources Root basis "$work" >bundle.json
+test "$(jq -r 'keys_unsorted | join(" ")' bundle.json)" = 'Root Local Base'
+reject sources ../Other basis "$work"
+reject sources Missing basis "$work"
+reject sources Root duplicate "$work"
+printf 'import Missing\n' >Local.lean
+reject sources Root basis "$work"
+# Contract controls share the same audit when the four service branches
+# are rebuilt or taken from an earlier checked proof.
+for name in WindowsContracts HostTaskCompletion HostGateWhole HostFilesReserve HostCryptoReserve HostTlsReserve; do
+    printf '%s\000\000' "$name"
+done >contracts
+"$bin" plan contracts >plan.json
+"$bin" replay contracts contracts >replay.json
+"$bin" services contracts contracts >routes.json
+shasum -a 256 -c - >/dev/null <<'PINS'
+c4a83949d57f111493e1ba0318dc028db61b5e59a9f25d5cf70af1cebef345cf  plan.json
+1483187297f6e571ac28ebe208a8b75236ea76bda1b43d5ee2cb0bbe6cfd8457  replay.json
+478181ca58e207ac6fae74dfafbaf448f8e622af0d085e950b54257d18c4f017  routes.json
+PINS
+reject services contracts graph
+reject services files contracts
+printf 'Ledger, 52 body questions, 2 call laws, 110 controls\n' >ledger
+"$bin" probe contracts HostLedgerProbe ledger >result
+test "$(cat result)" = ok
+reject probe contracts HostLedgerDeclProbe ledger
+# The full Echo program checks every module reached in source order.
+# Cover a graph containing only the minimum fresh proof inventory here.
+while read -r job plan audit; do
+    "$bin" plan "$job" >plan.json
+    if [ "$job" = echo-program ]; then
+        jq -r '.checked[], .modules[]' plan.json | while read -r name; do
+            printf '%s\000\000' "$name"
+        done >base
+        "$bin" replay "$job" base >stage.json
+        jq -j '.audit' stage.json >audit.lean
+        jq -r '.checked[], .modules[1:][]' plan.json | while read -r name; do
+            printf '%s\000\000' "$name"
+        done >detached
+        reject replay "$job" detached
+        printf 'HostReadyInputs\000import HostEchoServeTerms\n\000' >borrowed
+        jq -r '.checked[1:][], .modules[]' plan.json | while read -r name; do
+            printf '%s\000\000' "$name"
+        done >>borrowed
+        reject replay "$job" borrowed
+    else
+        "$bin" audit "$job" >audit.lean
+    fi
+    printf '%s  plan.json\n%s  audit.lean\n' "$plan" "$audit" | shasum -a 256 -c - >/dev/null
+done <"$here/services.tsv"
+
+test "$("$bin" inputs host-static HostReadProbe)" = 'gate files echo tls crypto'
+test "$("$bin" inputs host-static HostScalarReadyProbe)" = 'files echo tls gate crypto'
+reject inputs host-static Unknown
+printf 'a\nb\nc\n' >summary
+"$bin" probe host-static HostConsoleGate 32 summary >result
+test "$(cat result)" = ok
+reject probe host-static HostConsoleProbe 32 summary
+for name in HostStaticFlowProbe HostStackProbe; do
+    if [ "$name" = HostStaticFlowProbe ]; then pass=11; direct=0; extra=6
+    else pass=29; direct=20; extra=5
+    fi
+    awk -v p="$pass" -v d="$direct" -v e="$extra" 'BEGIN {
+        for (i=0;i<32;i++) print (i<p?"pass ":"refuse ") i
+        for (i=0;i<d;i++) print "direct " i
+        for (i=0;i<e;i++) print "summary " i
+    }' >rows
+    "$bin" probe host-static "$name" 32 rows >result
+    test "$(cat result)" = ok
+    reject probe host-static "$name" 31 rows
+    reject probe host-static "$name" 18446744073709551615 rows
+    for change in '1d' '1s/pass/refuse/' 's/^refuse /missing /' 's/^summary /direct /'; do
+        sed "$change" rows >bad
+        reject probe host-static "$name" 32 bad
+    done
+done
+printf '6 starting pools, 78724 schedules, at most 20 steps\n2306 blocked prefixes, 5420 awakened prefixes\n' >wake
+"$bin" probe echo-wake EchoWakeProbe wake >result
+test "$(cat result)" = ok
+sed 's/5420/5419/' wake >bad
+reject probe echo-wake EchoWakeProbe bad
+echo 'Checked 38 S1 plans, Lean audits, dependency order, service coverage, allocator probes and changed evidence.'
+
+# Sibling imports are not cache roots. Visit new modules in the caller's
+# order, resolving only their external parents against the supplied cache.
+printf 'A\0import B X\n\0B\0import Y\n\0MakotoPkg.Defs\0import X\n\0' > fresh
+printf 'Unused\0import Missing\n\0X\0import Lean Z\n\0Z\0\0Y\0\0W\0\0' > prior
+printf W > extra
+"$bin" release-parents fresh prior extra > reused
+test "$(cat reused)" = '["X","Z","Y","W"]'
+printf 'MakotoPkg.Defs\0import B\n\0' > missing
+reject release-parents missing prior extra
+printf 'MakotoPkg.Defs\0import Makoto.V2\n\0' > rules
+printf 'Makoto.V2\0wrong\n\0' > wrong
+: > empty
+reject release-parents rules wrong empty
+reject release-parents prior fresh extra
+printf 'A B' > selected
+printf 'A' > roots
+printf 'My.first My.last' > targets
+"$bin" theorems roots selected targets > source
+grep -Fq "for mod in #[\`A, \`B] do" source
+grep -Fq '               `My.last] do' source
+reject theorems empty selected targets
+reject theorems roots empty targets
+echo 'Checked proof cache order, theorem inventory, missing parents and the v2 source pin.'

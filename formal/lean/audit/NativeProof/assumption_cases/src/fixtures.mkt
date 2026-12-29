@@ -1,0 +1,114 @@
+use std::byte_fields::identifier;
+use std::byte_fields::line;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::fs::read;
+use std::json::item;
+use std::json::end;
+use std::json::count;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::string;
+use std::path::join;
+use std::source_text::replace_span;
+use std::source_text::replace_unique;
+use std::template::render_one;
+
+pub fn read_file(folder: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+    if path.len() == 0 { return None; }
+    let file = match join(&folder,&path) { Ok(f) => f, Err(_) => { return None; }, };
+    match read(&file,16777216) { Ok(raw) => Some(raw), Err(_) => None, }
+}
+
+pub fn only(text: &[u8], n: usize) -> Option<Vec<u8>> {
+    if n > 25 { return None; }
+    let mut out = copy(&text)?;
+    let mut pos = 0usize;
+    let mut seen = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let word = match identifier(&text,pos) { Some(s) => s, None => { break; }, };
+        if equal(&text[word.start..word.end],b"assume") {
+            if seen >= 25 { return None; }
+            seen += 1;
+            if n != seen {
+                out = replace_span(&out,word.start,word.end,b"assert")?;
+            }
+        }
+        pos = word.next;
+    }
+    if n > seen || out.len() != text.len() { return None; }
+    Some(out)
+}
+
+fn basic(action: &[u8], text: &[u8]) -> Option<Case> uses alloc {
+    Some(Case { action:copy(&action)?, label:vec_new(), source:copy(&text)?, owner:vec_new(),
+        code:vec_new(), at:vec_new(), companion:vec_new() })
+}
+
+pub fn fixture(folder: &[u8], id: usize) -> Option<Case> {
+    if id >= 98 { return None; }
+    if id < 28 {
+        let text = read_file(&folder,b"program.mkt.in")?;
+        if id == 0 { return basic(b"all",&text); }
+        if id == 26 { let isolated = only(&text,0)?; return basic(b"uses",&isolated); }
+        let first = line(&text,0)?;
+        let proved = read_file(&folder,b"lemma.mkt.in")?;
+        let regular = replace_span(&text,0,first.end,&proved)?;
+        if id == 27 { let clean = only(&regular,0)?; return basic(b"positive",&clean); }
+        let single = only(&regular,id)?;
+        return basic(b"uses",&single);
+    }
+    if id < 30 {
+        let source = read_file(&folder,b"false.mkt.in")?;
+        if id == 28 { return basic(b"uses",&source); }
+        let changed = replace_unique(&source,b"    assume false;\n",b"")?;
+        return basic(b"open",&changed);
+    }
+    let raw = read_file(&folder,b"cases.json")?;
+    let data = compact(&raw)?;
+    if count(&data,0)? != 68 { return None; }
+    let row = item(&data,0,id-30);
+    if count(&data,row)? != 7 { return None; }
+    Some(Case {
+        action:string(&data,item(&data,row,0))?,
+        label:string(&data,item(&data,row,1))?,
+        source:string(&data,item(&data,row,2))?,
+        owner:string(&data,item(&data,row,3))?,
+        code:string(&data,item(&data,row,4))?,
+        at:string(&data,item(&data,row,5))?,
+        companion:string(&data,item(&data,row,6))?,
+    })
+}
+
+// Preserve the theorem order: combined, declaration alone, clean,
+// false, each isolated assumption, position cases, controls, accepted
+// regressions, statement-free variants, Unicode and the linked programs.
+fn source_case(id: usize) -> Option<usize> {
+    if id > 57 { return None; }
+    if id == 0 { return Some(0); }
+    if id <= 3 { return Some(25+id); }
+    if id <= 28 { return Some(id-3); }
+    if id <= 44 { return Some(17+id); }
+    if id <= 46 { return Some(31+id); }
+    if id <= 49 { return Some(48+id); }
+    Some(31+2*(id-50))
+}
+
+pub fn parsed(folder: &[u8], id: usize) -> Option<Vec<u8>> {
+    if id >= 61 { return None; }
+    if id >= 58 {
+        let raw = read_file(&folder,b"linked.json")?;
+        let data = compact(&raw)?;
+        if count(&data,0)? != 3 { return None; }
+        let p = item(&data,0,id-58);
+        let stop = end(&data,p);
+        if p >= stop || stop > data.len() { return None; }
+        return copy(&data[p..stop]);
+    }
+    let n = source_case(id)?;
+    let program = fixture(&folder,n)?;
+    let body = encode(&program.source)?;
+    render_one(b"[[\"src/main.mkt\",@0@]]",&body)
+}

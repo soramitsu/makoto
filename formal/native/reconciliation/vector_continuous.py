@@ -6,6 +6,8 @@ the other emulator's state proposals are verifier inputs. No responses
 are ever used as new machine inputs. Archive mode only checks records.
 """
 import argparse
+import os
+import sys
 import json
 from pathlib import Path
 import subprocess
@@ -21,6 +23,13 @@ sail, seg = split.sail, split.seg
 check, read, digest, write = split.check, split.read, split.digest, split.write
 HERE = Path(__file__).resolve().parent
 STEPS = 20_069_979
+ADAPTER = {
+    "vector_continuous.h": "69c30023f42df30ea2dc4464d68ebbaa06281aef2200915b40776f07cf031dae",
+    "vector_sail.c": "c50ff8af5cc1263b7157d8cb05e4157419c914093966e54917d9c92a59619ba8",
+    "vector_trace.h": "d62369f2f4740f281a79bece878ebcb6db4e9b9aa2b2ecc2bab92492f5d07ba3",
+}
+# Independent control profile used by the regenerated-model encoder
+# and the memory-alignment proof. The packet reader has its own table.
 FIELDS = ("A ALLINT BTYPE D DIT E EL EXLOCK F GE I IL IT J M PAN PM PPEND Q SM SP SS SSBS "
           "T TCO UAO ZA nRW SCR_EL3 HCR_EL2 CPTR_EL3 CPTR_EL2 CPACR_EL1 MAIR_EL1 "
           "TCR_EL1 SCTLR_EL1 ID_AA64MMFR0_EL1 FPCR FPSR TTBR0_EL1_len TTBR0_EL1_lo "
@@ -47,39 +56,73 @@ PRINTS = {
 }
 
 
+PACKETS = "reconciliation/sail_packets"
+
+
 def boot_image(live, columns):
-    """Produce the single command and independently expected boot observation."""
-    initial = seg.opening()
-    regs = initial.registers
-    spans = [(seg.STACK, initial.stack), (seg.ce.RESULT, initial.result), *live,
-             *zip(seg.ce.BASES, columns, strict=True)]
-    check(len(spans) == 13 and len(columns) == 8, "wrong boot image")
-    desc = b"".join(sail.pack(addr, len(data)) for addr, data in spans)
-    body = b"".join(data for _, data in spans)
-    bank = sail.pack(*(regs[k] for k in sail.SCALAR))+b"".join(
-        regs[k].to_bytes(16, "little") for k in sail.Q)
-    return (sail.pack(regs["pc"], seg.ce.RETURN, STEPS, 13, 0)+bank+desc+body,
-            sail.pack(0x5341494c, 0, regs["pc"])+bank+body)
+    """Append the shared caller payload to the two native boot records."""
+    shape = sail.pack(len(live), len(columns), *(n for addr, data in live for n in (addr, len(data))),
+                      *map(len, columns))
+    prefix = split.run_checker(PACKETS, ["boot"], [shape])
+    check(len(prefix) == 6016, "wrong boot image")
+    body = b"".join([prefix[1824:], *(data for _, data in live), *columns])
+    return prefix[:1024] + body, prefix[1024:1824] + body
 
 
 def check_controls(raw):
-    """Require the configured profile at boot and zero transitions away from it."""
-    check(len(FIELDS) == len(CONTROLS) == 44, "wrong control profile")
-    expected = sail.pack(STEPS+1, *(CONTROLS[k] for k in FIELDS), *([0]*len(FIELDS)))
-    check(len(raw) == len(expected), "wrong control file size")
-    for i, name in enumerate(["samples", *FIELDS, *("changed "+k for k in FIELDS)]):
-        check(raw[i*8:i*8+8] == expected[i*8:i*8+8], "wrong control observation "+name)
-    return dict(samples=STEPS+1, initial=CONTROLS, deviations=0, sha256=digest(raw))
+    return json.loads(split.run_checker(PACKETS, ["controls"], [raw]))
 
 
 def check_stops(plan, raw):
-    records = []
-    elapsed = 0
-    for i, s in enumerate(plan["segments"]):
-        elapsed += s["steps"]
-        records.append(f"{i} {elapsed} {s['stop']:#x}\n")
-    check(elapsed == STEPS and len(records) == split.N and raw == "".join(records).encode(),
-          "wrong cumulative checkpoint offsets")
+    projection = sail.pack(*(x for part in plan["segments"] for x in (part["steps"], part["stop"])))
+    split.run_checker(PACKETS, ["stops"], [projection, raw])
+
+
+def observe(kind, selected=None):
+    """Run only the selected local adapter. Recorded images are always data."""
+    from types import SimpleNamespace
+    cases = json.loads(split.run_checker(PACKETS, ["requests", kind], []))
+    rows = []
+
+    def attempt(fn, *args, **kwargs):
+        try:
+            fn(*args, **kwargs)
+        except ValueError as exc:
+            rows.append(str(exc))
+        else:
+            rows.append(None)
+
+    if kind == "transport":
+        adapter = selected.resolve(strict=True)
+        for packet in cases:
+            with TemporaryDirectory() as tmp:
+                run = subprocess.run([adapter], cwd=tmp, input=bytes.fromhex(packet),
+                                     capture_output=True, timeout=120)
+                rows.append([run.returncode, bool(run.stdout), any(Path(tmp).iterdir()),
+                             run.stderr.decode()])
+    elif kind == "archive":
+        trial = split.propose(HERE.parents[2] / "target/services-02")
+        report = verify(trial, selected)
+        rows.append([report["checkpoints"], report["pc_sha256"], report["controls"]["samples"]])
+        for name, offset in cases:
+            def change(path, *args):
+                data = read(path, *args)
+                if path != selected / name:
+                    return data
+                changed = bytearray(data)
+                changed[offset] ^= 1
+                return bytes(changed)
+
+            attempt(verify, trial, selected, read_record=change)
+    else:
+        for snapshot, runtime, archive in cases:
+            attempt(qualify, None, None, snapshot, runtime, None, archive, None, None)
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "opening.bin").write_bytes(b"")
+            trial = SimpleNamespace(live=[(1, b"x")]*3, columns=(b"x",)*8)
+            attempt(verify, trial, folder)
+    return json.loads(split.run_checker(PACKETS, ["check", kind], [split.encoded(rows)]))
 
 
 def prepare(work, snapshot, runtime):
@@ -96,12 +139,12 @@ def execute(prog, folder, request):
                        cwd=folder, check=True)
 
 
-def verify(trial, folder):
+def verify(trial, folder, *, read_record=read):
     request, opening = boot_image(trial.live, trial.columns)
-    check(read(folder/"opening.bin", len(opening), "missing boot image") == opening,
+    check(read_record(folder/"opening.bin", len(opening), "missing boot image") == opening,
           "initial register or memory mismatch")
-    controls = check_controls(read(folder/"control.bin", 712, "invalid control observations"))
-    stops = read(folder/"steps.log", 4096, "missing checkpoint offsets")
+    controls = check_controls(read_record(folder/"control.bin", 712, "invalid control observations"))
+    stops = read_record(folder/"steps.log", 4096, "missing checkpoint offsets")
     check_stops(trial.plan, stops)
     # The segment checker already verifies every PC, boundary byte, ledger,
     # access count, read/write mask and the full ordered stream. Its individual
@@ -174,6 +217,14 @@ def qualify(evidence, output, snapshot, runtime, gmp, archive, lean_bin, sail_so
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--controls"]:
+        result = {"basic": observe("basic")}
+        if adapter := os.getenv("MAKOTO_TEST_SAIL_ADAPTER"):
+            result["transport"] = observe("transport", Path(adapter))
+        if archive := os.getenv("MAKOTO_SAIL_RUN"):
+            result["archive"] = observe("archive", Path(archive))
+        print(json.dumps(result, indent=2))
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("evidence", "output", "snapshot", "runtime", "gmp", "archive", "lean-bin", "sail-source"):
         parser.add_argument("--"+key, type=Path, required=key not in ("runtime", "gmp", "archive"))

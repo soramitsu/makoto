@@ -1,0 +1,511 @@
+// Execute the closed demo Core with abstract store, key and hit values.
+// A byte sequence points to an array in this same linked document.
+// In particular a symbolic hit is never equal to a literal byte array.
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::only_member;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::decimal::canonical_u64;
+
+const EMPTY: usize = 0;
+const STORE: usize = 1;
+const KEY: usize = 2;
+const HIT: usize = 3;
+const TRUE: usize = 4;
+const FALSE: usize = 5;
+const INT: usize = 6;
+const BYTES: usize = 7;
+const ARRAY: usize = 8;
+const NEWLINE: usize = 9;
+const GET_HIT: usize = 10;
+const GET_MISS: usize = 11;
+const ERROR: usize = 12;
+const SOME_HIT: usize = 13;
+const ABSENT: usize = 14;
+const WRITTEN: usize = 15;
+const YES: usize = 16;
+const NO: usize = 17;
+const UNIT: usize = 18;
+
+// A slot contains a tag and either a numeric literal or an array offset.
+// Calls branch by copying the live slots and the print history.
+struct State {
+    slots: [[usize;2];24],
+    printed: [[usize;2];16],
+    count: usize,
+    display: bool,
+    stateful: bool,
+    answer: usize,
+    read: bool,
+    created: bool,
+    writes: usize,
+    reads: usize,
+}
+
+fn fork(s: &State) -> State {
+    State { slots: s.slots, printed: s.printed, count: s.count, display: s.display,
+            stateful: s.stateful, answer: s.answer, read: s.read,
+            created: s.created, writes: s.writes, reads: s.reads }
+}
+
+fn flag(w: &mut Writer, kind: usize, err: &mut Writer) -> Option<()> uses alloc {
+    if kind == TRUE { put(&mut w,b"true"); }
+    else if kind == FALSE { put(&mut w,b"false"); }
+    else { put(&mut err,b"expected Boolean reply"); return None; }
+    Some(())
+}
+
+fn decimal(d: &[u8], p: usize) -> Option<usize> uses alloc {
+    let text = string(&d,p)?;
+    let n = canonical_u64(&text)?;
+    if n > 4294967295 { return None; }
+    Some(n as usize)
+}
+
+fn seq(w: &mut Writer, d: &[u8], value: [usize;2]) -> Option<()> uses alloc {
+    if value[0] == HIT { put(&mut w,b"data.val"); return Some(()); }
+    if value[0] == NEWLINE { put(&mut w,b"[10]"); return Some(()); }
+    if value[0] != ARRAY && value[0] != BYTES { return None; }
+    let values = array_offsets(&d,value[1])?;
+    put(&mut w,b"[");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let p = values[i];
+        let n = if value[0] == ARRAY { decimal(&d,field(&d,field(&d,p,b"kind"),b"Int"))? }
+                else { unsigned(&d,p)? as usize };
+        if n > 255 { return None; }
+        if i > 0 { put(&mut w,b", "); }
+        number(&mut w,n as u64);
+    }
+    put(&mut w,b"]");
+    Some(())
+}
+
+fn literal(d: &[u8], p: usize) -> Option<[usize;2]> uses alloc {
+    only_member(&d,p)?;
+    let integer = field(&d,p,b"Int");
+    let b = field(&d,p,b"Bool");
+    let bytes = field(&d,p,b"Bytes");
+    if integer < d.len() {
+        let ty = field(&d,integer,b"ty");
+        if !is_value(&d,ty,b"\"U8\"") && !is_value(&d,ty,b"\"U32\"") { return None; }
+        let n = decimal(&d,field(&d,integer,b"value"))?;
+        if n > 255 && is_value(&d,ty,b"\"U8\"") { return None; }
+        return Some([INT,n]);
+    }
+    if b < d.len() {
+        let code = if boolean(&d,b)? { TRUE } else { FALSE };
+        return Some([code,0]);
+    }
+    if bytes < d.len() { return Some([BYTES,bytes]); }
+    None
+}
+
+fn operand(s: &mut State, d: &[u8], p: usize) -> Option<[usize;2]> uses alloc {
+    only_member(&d,p)?;
+    let value = field(&d,p,b"Const");
+    if value < d.len() { return literal(&d,value); }
+    let mv = field(&d,p,b"Move");
+    let source = if mv < d.len() { mv } else { field(&d,p,b"Copy") };
+    let i = unsigned(&d,source)? as usize;
+    if i >= 24 || s.slots[i][0] == EMPTY { return None; }
+    let v = s.slots[i];
+    if mv < d.len() { s.slots[i] = [EMPTY,0]; }
+    Some(v)
+}
+
+fn tag(kind: usize) -> Option<usize> {
+    if kind == ERROR || kind == SOME_HIT { return Some(1); }
+    if kind == GET_HIT || kind == GET_MISS || kind == ABSENT || kind == WRITTEN
+        || kind == YES || kind == NO { return Some(0); }
+    None
+}
+
+fn payload(kind: usize) -> Option<usize> {
+    if kind == GET_HIT { return Some(SOME_HIT); }
+    if kind == GET_MISS { return Some(ABSENT); }
+    if kind == SOME_HIT { return Some(HIT); }
+    if kind == YES { return Some(TRUE); }
+    if kind == NO { return Some(FALSE); }
+    if kind == WRITTEN || kind == ERROR { return Some(UNIT); }
+    None
+}
+
+fn load(s: &State, d: &[u8], p: usize, err: &mut Writer) -> Option<[usize;2]> uses alloc {
+    let base = unsigned(&d,field(&d,p,b"local"))? as usize;
+    if base >= 24 || s.slots[base][0] == EMPTY { return None; }
+    let path = array_offsets(&d,field(&d,p,b"proj"))?;
+    let mut value = s.slots[base];
+    let mut i = 0usize;
+    while i < path.len() decreases path.len()-i {
+        if i >= path.len() || path.len()-i < 2 || i+1 >= path.len() { return None; }
+        let variant = path[i];
+        if count(&d,variant)? != 1 || unsigned(&d,field(&d,variant,b"Variant"))? != tag(value[0])? as u64
+            || !is_value(&d,path[i+1],b"{\"Field\":0}") {
+            put(&mut err,b"invalid demo payload"); return None;
+        }
+        value = [payload(value[0])?,0];
+        i += 2;
+    }
+    Some(value)
+}
+
+fn argument(s: &mut State, d: &[u8], p: usize, err: &mut Writer) -> Option<[usize;2]> uses alloc {
+    only_member(&d,p)?;
+    let constant = field(&d,p,b"Const");
+    let value = field(&d,p,b"Value");
+    let shared = field(&d,p,b"Shared");
+    let mutable = field(&d,p,b"Mut");
+    if constant < d.len() {
+        let id = unsigned(&d,constant)? as usize;
+        let row = item(&d,item(&d,0,1),id);
+        let array = field(&d,field(&d,field(&d,row,b"value"),b"kind"),b"Array");
+        let ty = field(&d,field(&d,row,b"ty"),b"Array");
+        if count(&d,ty)? != 2 || !is_value(&d,item(&d,ty,0),b"{\"Int\":\"U8\"}")
+            || unsigned(&d,item(&d,ty,1))? != count(&d,array)? as u64 {
+            put(&mut err,b"expected byte array"); return None;
+        }
+        return Some([ARRAY,array]);
+    }
+    if value < d.len() { return operand(&mut s,&d,value); }
+    if shared < d.len() { return load(&s,&d,shared,&mut err); }
+    if mutable < d.len() { return load(&s,&d,mutable,&mut err); }
+    put(&mut err,b"unexpected argument");
+    None
+}
+
+fn expression(s: &mut State, d: &[u8], p: usize, err: &mut Writer) -> Option<[usize;2]> uses alloc {
+    only_member(&d,p)?;
+    let source = field(&d,p,b"Use");
+    let unary = field(&d,p,b"Unary");
+    let binary = field(&d,p,b"Binary");
+    let variant = field(&d,p,b"Tag");
+    let place = field(&d,p,b"Load");
+    if source < d.len() { return operand(&mut s,&d,source); }
+    if unary < d.len() && is_value(&d,field(&d,unary,b"op"),b"\"Not\"") {
+        let x = operand(&mut s,&d,field(&d,unary,b"arg"))?;
+        if x[0] == TRUE { return Some([FALSE,0]); }
+        if x[0] == FALSE { return Some([TRUE,0]); }
+        return None;
+    }
+    if binary < d.len() && is_value(&d,field(&d,binary,b"op"),b"\"Eq\"") {
+        let lhs = operand(&mut s,&d,field(&d,binary,b"lhs"))?;
+        let rhs = operand(&mut s,&d,field(&d,binary,b"rhs"))?;
+        if lhs[0] != TRUE && lhs[0] != FALSE && lhs[0] != INT { return None; }
+        let test = if lhs[0] == rhs[0] && lhs[1] == rhs[1] { TRUE } else { FALSE };
+        return Some([test,0]);
+    }
+    if variant < d.len() {
+        let x = load(&s,&d,variant,&mut err)?;
+        return Some([INT,tag(x[0])?]);
+    }
+    if place < d.len() { return load(&s,&d,place,&mut err); }
+    None
+}
+
+struct Call {
+    method: usize,
+    args: [[usize;2];3],
+    count: usize,
+}
+
+fn resolve(s: &mut State, d: &[u8], p: usize, err: &mut Writer) -> Option<Call> uses alloc {
+    let target = unsigned(&d,field(&d,field(&d,p,b"callee"),b"Fn"))?;
+    let inputs = array_offsets(&d,field(&d,p,b"args"))?;
+    if inputs.len() > 3 { return None; }
+    let mut args = [[0usize;2];3];
+    for i in 0usize..inputs.len() {
+        if i >= inputs.len() || i >= 3 { return None; }
+        let v = argument(&mut s,&d,inputs[i],&mut err)?;
+        args[i] = v;
+    }
+    if !is_value(&d,field(&d,p,b"ghost_args"),b"[]") {
+        put(&mut err,b"unexpected demo ghost arguments"); return None;
+    }
+    let ids = item(&d,0,0);
+    for i in 0usize..11 {
+        if unsigned(&d,item(&d,ids,i))? == target {
+            return Some(Call { method: i, args: args, count: inputs.len() });
+        }
+    }
+    None
+}
+
+// One, two or three replies to a call. The last column records whether
+// the resumed branch belongs inside a generated Lean constructor.
+fn display_call(w: &mut Writer, s: &mut State, d: &[u8], call: &Call, err: &mut Writer)
+    -> Option<[usize;4]> uses alloc
+{
+    if call.method == 4 {
+        if call.count != 2 || call.args[0][0] != STORE || call.args[1][0] != KEY || s.read {
+            put(&mut err,b"wrong lookup arguments or repeated read"); return None;
+        }
+        s.read = true;
+        return Some([s.answer,0,0,0]);
+    }
+    if call.method == 2 {
+        if call.count != 2 || call.args[0][0] != HIT { put(&mut err,b"unexpected comparison data"); return None; }
+        put(&mut w,b"(if sameBytes data.val ");
+        seq(&mut w,&d,call.args[1])?;
+        put(&mut w,b" = some true then ");
+        return Some([TRUE,FALSE,0,1]);
+    }
+    let n = s.count;
+    if n >= 16 { return None; }
+    if call.method == 8 && call.count == 0 { s.printed[n] = [NEWLINE,0]; }
+    else if (call.method == 9 || call.method == 10) && call.count == 1 {
+        s.printed[n] = call.args[0];
+    } else { return None; }
+    s.count = n+1;
+    Some([UNIT,0,0,0])
+}
+
+fn entry_call(w: &mut Writer, s: &mut State, d: &[u8], call: &Call, err: &mut Writer)
+    -> Option<[usize;4]> uses alloc
+{
+    if call.method == 3 && call.count == 0 && !s.created {
+        if s.stateful { put(&mut w,b"(start "); }
+        else { put(&mut w,b"(record .create [] "); }
+        s.created = true;
+        return Some([STORE,0,0,1]);
+    }
+    if !s.created || call.count == 0 || call.args[0][0] != STORE {
+        put(&mut err,b"incorrect demo store"); return None;
+    }
+    if s.stateful { put(&mut w,b"(step "); }
+    else { put(&mut w,b"(branch "); }
+    let mut replies = [YES,NO,ERROR,1];
+    if call.method == 5 && call.count == 3 {
+        if s.writes >= 2 { return None; }
+        put(&mut w,b"(.put ");
+        seq(&mut w,&d,call.args[1])?;
+        put(&mut w,b" ");
+        seq(&mut w,&d,call.args[2])?;
+        put(&mut w,b")");
+        if !s.stateful {
+            if s.writes == 0 { put(&mut w,b" (x.first, [])"); }
+            else { put(&mut w,b" (x.second, [])"); }
+        }
+        s.writes += 1;
+        replies = [WRITTEN,ERROR,0,1];
+    } else if call.method == 1 && call.count == 3 {
+        if s.reads >= 3 { return None; }
+        put(&mut w,b"(.read ");
+        seq(&mut w,&d,call.args[1])?;
+        if s.stateful { put(&mut w,b" "); }
+        else { put(&mut w,b") (display "); }
+        flag(&mut w,call.args[2][0],&mut err)?;
+        if !s.stateful {
+            if s.reads == 0 { put(&mut w,b" x.before"); }
+            else if s.reads == 1 { put(&mut w,b" x.during"); }
+            else { put(&mut w,b" x.after"); }
+        }
+        put(&mut w,b")");
+        s.reads += 1;
+        replies = [TRUE,FALSE,0,1];
+    } else if call.method == 6 && call.count == 2 {
+        put(&mut w,b"(.erase ");
+        seq(&mut w,&d,call.args[1])?;
+        put(&mut w,b")");
+        if !s.stateful { put(&mut w,b" (decide (x.deleted = some true), [])"); }
+    } else if call.method == 7 {
+        if call.count != 1 { put(&mut err,b"unexpected undo arguments"); return None; }
+        put(&mut w,b".undo");
+        if !s.stateful { put(&mut w,b" (decide (x.restored = some true), [])"); }
+    } else { return None; }
+    put(&mut w,b"\n    ");
+    Some(replies)
+}
+
+fn stop(w: &mut Writer, s: &State, d: &[u8], value: [usize;2], err: &mut Writer) -> Option<()> uses alloc {
+    if !s.display {
+        if value[0] != INT || value[1] > 255 { put(&mut err,b"expected a byte exit code"); return None; }
+        put(&mut w,b"(stop ");
+        number(&mut w,value[1] as u64);
+        put(&mut w,b")");
+        return Some(());
+    }
+    if !s.read { put(&mut err,b"show returned without a read"); return None; }
+    put(&mut w,b"(");
+    flag(&mut w,value[0],&mut err)?;
+    put(&mut w,b", ");
+    if s.count == 0 { put(&mut w,b"[]"); }
+    for i in 0usize..s.count {
+        if i >= 16 { return None; }
+        if i != 0 { put(&mut w,b" ++ "); }
+        seq(&mut w,&d,s.printed[i])?;
+    }
+    put(&mut w,b")");
+    Some(())
+}
+
+fn store(s: &mut State, d: &[u8], dst: usize, value: [usize;2]) -> Option<()> {
+    let index = unsigned(&d,dst)? as usize;
+    if index >= 24 { return None; }
+    s.slots[index] = value;
+    Some(())
+}
+
+fn basic(s: &mut State, d: &[u8], kind: usize, err: &mut Writer) -> Option<()> uses alloc {
+    let bind = field(&d,kind,b"Let");
+    let check = field(&d,kind,b"VariantCheck");
+    let release = field(&d,kind,b"Drop");
+    if bind < d.len() {
+        let v = expression(&mut s,&d,field(&d,bind,b"rv"),&mut err)?;
+        return store(&mut s,&d,field(&d,bind,b"dst"),v);
+    }
+    if check < d.len() {
+        let v = load(&s,&d,field(&d,check,b"place"),&mut err)?;
+        if tag(v[0])? as u64 != unsigned(&d,field(&d,check,b"variant"))? {
+            put(&mut err,b"variant fault in demo"); return None;
+        }
+        return Some(());
+    }
+    if release < d.len() {
+        let place = field(&d,release,b"place");
+        if !is_value(&d,field(&d,place,b"proj"),b"[]") { return None; }
+        let index = unsigned(&d,field(&d,place,b"local"))? as usize;
+        if index >= 24 || s.slots[index][0] == EMPTY { return None; }
+        s.slots[index] = [EMPTY,0];
+        return Some(());
+    }
+    None
+}
+
+fn branch(s: &mut State, d: &[u8], cond: usize, choice: usize, err: &mut Writer)
+    -> Option<Vec<usize>> uses alloc
+{
+    if cond < d.len() {
+        let test = operand(&mut s,&d,field(&d,cond,b"cond"))?;
+        if test[0] == TRUE { return array_offsets(&d,field(&d,cond,b"then_block")); }
+        if test[0] == FALSE { return array_offsets(&d,field(&d,cond,b"else_block")); }
+        return None;
+    }
+    let input = operand(&mut s,&d,field(&d,choice,b"scrutinee"))?;
+    let arms = field(&d,choice,b"arms");
+    let left = field(&d,item(&d,arms,0),b"pattern");
+    let right = field(&d,item(&d,arms,1),b"pattern");
+    if count(&d,arms)? != 2 || !is_value(&d,left,b"{\"Bind\":{\"binds\":[null],\"variant\":0}}")
+        || !is_value(&d,right,b"{\"Bind\":{\"binds\":[null],\"variant\":1}}") {
+        put(&mut err,b"unexpected put arms"); return None;
+    }
+    let target = item(&d,arms,tag(input[0])?);
+    array_offsets(&d,field(&d,target,b"body"))
+}
+
+fn visit(s: &mut State, d: &[u8], rows: &[usize], err: &mut Writer, fuel: usize)
+    -> Option<Vec<u8>> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let kind = field(&d,rows[i],b"kind");
+        only_member(&d,kind)?;
+        let ret = field(&d,kind,b"Return");
+        let cond = field(&d,kind,b"If");
+        let choice = field(&d,kind,b"Switch");
+        let invoke = field(&d,kind,b"Call");
+        if ret < d.len() {
+            let value = operand(&mut s,&d,field(&d,ret,b"value"))?;
+            stop(&mut out,&s,&d,value,&mut err)?;
+            return finish(out);
+        }
+        if cond < d.len() || choice < d.len() {
+            let mut next = branch(&mut s,&d,cond,choice,&mut err)?;
+            for j in i+1..rows.len() {
+                if j >= rows.len() { return None; }
+                let room = vec_try_reserve(&mut next,1);
+                if !room { return None; }
+                vec_push(&mut next,rows[j]);
+            }
+            let code = visit(&mut s,&d,&next,&mut err,fuel-1)?;
+            return Some(code);
+        }
+        if invoke >= d.len() {
+            basic(&mut s,&d,kind,&mut err)?;
+            continue;
+        }
+        let call = resolve(&mut s,&d,invoke,&mut err)?;
+        let mut replies = [0usize;4];
+        if s.display { replies = display_call(&mut out,&mut s,&d,&call,&mut err)?; }
+        else { replies = entry_call(&mut out,&mut s,&d,&call,&mut err)?; }
+        let dst = field(&d,invoke,b"dst");
+        let mut negative: Vec<u8> = vec_new();
+        for j in 0usize..3 {
+            let reply = replies[j];
+            if reply == EMPTY { continue; }
+            let mut next = fork(&s);
+            if !is_value(&d,dst,b"null") { store(&mut next,&d,dst,[reply,0])?; }
+            if i+1 > rows.len() { return None; }
+            let code = visit(&mut next,&d,&rows[i+1..rows.len()],&mut err,fuel-1)?;
+            if j == 2 {
+                if !equal(&code,&negative) { put(&mut err,b"error and false branches differ"); return None; }
+            } else {
+                if j == 1 {
+                    if s.display { put(&mut out,b" else "); } else { put(&mut out,b" "); }
+                }
+                put(&mut out,&code);
+                if j == 1 { negative = code; }
+            }
+        }
+        if replies[3] != 0 { put(&mut out,b")"); }
+        return finish(out);
+    }
+    put(&mut err,b"missing demo return");
+    None
+}
+
+fn initial(display: bool, stateful: bool) -> State {
+    State { slots: [[0usize;2];24], printed: [[0usize;2];16], count: 0,
+            display: display, stateful: stateful, read: false, answer: EMPTY,
+            created: false, writes: 0, reads: 0 }
+}
+
+fn project(d: &[u8], mode: usize, err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    if mode == 1 || mode == 2 {
+        let rows = array_offsets(&d,item(&d,0,3))?;
+        let mut s = initial(false,mode == 2);
+        let body = visit(&mut s,&d,&rows,&mut err,64)?;
+        return Some(body);
+    }
+    let rows = array_offsets(&d,item(&d,0,2))?;
+    let mut out = writer();
+    for i in 0usize..6 {
+        let mut s = initial(true,false);
+        s.slots[0] = [STORE,0];
+        s.slots[1] = [KEY,0];
+        if i > 0 { put(&mut out,b"\n"); }
+        if i < 3 { s.slots[2] = [FALSE,0]; put(&mut out,b"  | false, "); }
+        else { s.slots[2] = [TRUE,0]; put(&mut out,b"  | true, "); }
+        if i == 0 || i == 3 { s.answer = GET_HIT; put(&mut out,b".hit data => "); }
+        else if i == 1 || i == 4 { s.answer = GET_MISS; put(&mut out,b".miss => "); }
+        else { s.answer = ERROR; put(&mut out,b".error => "); }
+        let code = visit(&mut s,&d,&rows,&mut err,64)?;
+        put(&mut out,&code);
+    }
+    finish(out)
+}
+
+pub fn project_caller(d: &[u8], mode: usize) -> Result<Vec<u8>,Vec<u8>> {
+    let mut err = writer();
+    if d.len() > 0 && mode <= 2 {
+        let answer = project(&d,mode,&mut err);
+        match answer { Some(code) => { return Ok(code); }, None => {}, }
+    }
+    match finish(err) {
+        Some(msg) => Err(msg),
+        None => { let empty: Vec<u8> = vec_new(); Err(empty) },
+    }
+}

@@ -1,0 +1,177 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::byte_fields::identifier;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+pub fn encoded(name: &[u8]) -> Option<Vec<u8>> {
+    let part = identifier(&name,0)?;
+    if part.start != 0 || part.end != name.len() || (name[0] >= 48 && name[0] <= 57) { return None; }
+    let inner = std::source_text::replace_all(&name,b"z",b"zz")?;
+    let tag = std::bytes::concat(b"z",&inner)?;
+    if tag.len() <= name.len() { return None; }
+    Some(tag)
+}
+
+pub fn pieces(text: &[u8], width: u64) -> Option<Vec<[u64;2]>> {
+    let mut parts: Vec<[u64;2]> = vec_new();
+    let mut start = 0usize;
+    let mut end = text.len();
+    while start < end
+        invariant end <= text.len()
+        decreases end-start
+    {
+        let mut last = end;
+        if text[start] == 40 {
+            if text[end-1] != 41 { return None; }
+            start += 1;
+            end -= 1;
+            if start >= end { return None; }
+            last = find(&text[start..end],b" @ ",0) + start;
+            if last >= end || end-last <= 3 { return None; }
+        }
+        if last < start || last > end { return None; }
+        let token = copy(&text[start..last])?;
+        let idx = find(&token,b"..",0);
+        let high = std::decimal::parse_u64(&token[0..idx])?;
+        let mut low = high;
+        if idx < token.len() {
+            if token.len()-idx <= 2 { return None; }
+            low = std::decimal::parse_u64(&token[idx+2..token.len()])?;
+        }
+        if high >= width || low > high { return None; }
+        let ok = vec_try_reserve(&mut parts,1);
+        if !ok { return None; }
+        vec_push(&mut parts,[high,low]);
+        if last == end { break; }
+        if end-last <= 3 { return None; }
+        start = last+3;
+    }
+    if parts.len() == 0 || parts.len() > text.len() { return None; }
+    Some(parts)
+}
+
+fn declaration(out: &mut Vec<u8>, name: &[u8], width: u64, text: &[u8]) -> Option<()> uses alloc {
+    let sep = find(&text,b":",0);
+    if sep == text.len() { return None; }
+    let key = std::unicode::trim(&text[0..sep])?;
+    let exp = std::unicode::trim(&text[sep+1..text.len()])?;
+    let joint = std::template::render_two(b"@0@_@1@",&name,&key)?;
+    let id = encoded(&joint)?;
+    if id.len() < 2 { return None; }
+    let parts = pieces(&exp,width)?;
+    let mut row = writer();
+    put(&mut row,b"{\"struct\":\"");
+    put(&mut row,&name);
+    put(&mut row,b"\",\"member\":\"");
+    put(&mut row,&key);
+    put(&mut row,b"\",\"width\":");
+    number(&mut row,width);
+    put(&mut row,b",\"pieces\":[");
+    for i in 0usize..parts.len() {
+        if i > 0 { put(&mut row,b","); }
+        put(&mut row,b"[");
+        number(&mut row,parts[i][0]);
+        put(&mut row,b",");
+        number(&mut row,parts[i][1]);
+        put(&mut row,b"]");
+    }
+    put(&mut row,b"]}");
+    let doc = finish(row)?;
+    std::json_members::add(&mut out,&id[1..id.len()],&doc,false)
+}
+
+pub fn parse(text: &[u8], types: usize, fields: usize) -> Option<Vec<u8>> {
+    let mut seen = std::byte_pool::pool();
+    let mut out: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let at = find(&text,b"bitfield ",pos);
+        if at == text.len() { break; }
+        pos = at+1;
+        if at > 0 && text[at-1] != 10 { continue; }
+        let m = std::byte_pattern::search(&text,b"bitfield @w@ : bits(@d@) =@s@{",at)?;
+        if m.start != at || m.end < pos || m.captures.len() != 2 { return None; }
+        let width = std::decimal::parse_u64(&m.captures[1])?;
+        if width != 32 && width != 64 && width != 128 { return None; }
+        let prev = std::byte_pool::size(&seen);
+        let id = std::byte_pool::intern(&mut seen,&m.captures[0])?;
+        if prev != id || id >= types { return None; }
+        let close = find(&text,b"}",m.end);
+        if close >= text.len() || close <= m.end { return None; }
+        let body = copy(&text[m.end..close])?;
+        let parts = std::byte_fields::split_ranges(&body,b",")?;
+        for j in 0usize..parts.len() {
+            if j >= parts.len() || m.captures.len() != 2 { return None; }
+            let a = parts[j].start;
+            let b = parts[j].end;
+            if a >= b || b > body.len() || count >= fields { return None; }
+            declaration(&mut out,&m.captures[0],width,&body[a..b])?;
+            count += 1;
+        }
+        pos = close+1;
+    }
+    if count != fields || count == 0 || std::byte_pool::size(&seen) != types { return None; }
+    let doc = std::json_members::ordered_object(&out)?;
+    if doc.len() < 3 || !std::json_object::unique_names(&doc) { return None; }
+    Some(doc)
+}
+
+pub fn read(doc: &[u8], at: usize, name: &[u8]) -> Option<Field> {
+    let source = string(&doc,field(&doc,at,b"struct"))?;
+    let member = string(&doc,field(&doc,at,b"member"))?;
+    let width = unsigned(&doc,field(&doc,at,b"width"))?;
+    if width != 32 && width != 64 && width != 128 { return None; }
+    let tag = encoded(&source)?;
+    let joint = std::template::render_two(b"@0@_@1@",&source,&member)?;
+    let id = encoded(&joint)?;
+    let setter = starts_with(&name,b"z_update_");
+    let k = if setter { 9usize } else { 6usize };
+    if !setter && !starts_with(&name,b"z_get_") { return None; }
+    if k >= name.len() || id.len() <= 1 || !equal(&name[k..name.len()],&id[1..id.len()]) { return None; }
+    let items = array_offsets(&doc,field(&doc,at,b"pieces"))?;
+    let mut ranges: Vec<[u64;2]> = vec_new();
+    if items.len() == 0 || items.len() > 2 || (width == 128 && items.len() != 1) { return None; }
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let pair = array_offsets(&doc,items[i])?;
+        if pair.len() != 2 { return None; }
+        let high = unsigned(&doc,pair[0])?;
+        let low = unsigned(&doc,pair[1])?;
+        if low > high || high >= width { return None; }
+        let room = vec_try_reserve(&mut ranges,1);
+        if !room { return None; }
+        vec_push(&mut ranges,[high,low]);
+    }
+    let key = copy(&name)?;
+    if key.len() == 0 || tag.len() == 0 || ranges.len() == 0 || ranges.len() > 2 { return None; }
+    Some(Field { key:key, tag:tag, setter:setter, width:width, parts:ranges })
+}
+
+pub fn sorted(doc: &[u8]) -> Option<Vec<Field>> {
+    let index = std::json_object::index(&doc,0)?;
+    let mut out: Vec<Field> = vec_new();
+    for i in 0usize..index.keys.len() {
+        if i >= index.keys.len() { return None; }
+        let a = index.keys[i].start;
+        let b = index.keys[i].end;
+        if a >= b || b > index.names.len() { return None; }
+        let f = read(&doc,index.keys[i].value,&index.names[a..b])?;
+        let ok = vec_try_reserve(&mut out,1);
+        if !ok { return None; }
+        vec_push(&mut out,f);
+    }
+    if out.len() == 0 || out.len() > doc.len() { return None; }
+    Some(out)
+}

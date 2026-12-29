@@ -1,0 +1,149 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::copy;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::json_order::sorted_utf8;
+use std::json_edit::replace_value;
+use std::makoto_digest::load_v1;
+use std::makoto_digest::key;
+use released::literal;
+
+pub fn replacement(left: &[u8], right: &[u8], before: &[u8], after: &[u8]) -> bool {
+    if left.len() != right.len() || before.len() != after.len() { return false; }
+    if !starts_with(&left,&before) || !starts_with(&right,&after) { return false; }
+    if before.len() > left.len() || after.len() > right.len() { return false; }
+    equal(&left[before.len()..left.len()],&right[after.len()..right.len()])
+}
+
+fn value(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let end = std::json::end(&d,p);
+    if p >= end || end > d.len() { return None; }
+    copy(&d[p..end])
+}
+
+fn source(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let row = value(&d,p)?;
+    std::json_edit::remove_member(&row,0,b"evidence")
+}
+
+fn prefix(base: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let _ = key(&base)?;
+    std::template::render_one(b"{\"base\":\"@0@\",",&base)
+}
+
+fn module(a: &[u8], b: &[u8], before: &[u8], after: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let left = key(&a)?;
+    let right = key(&b)?;
+    let x = std::hex::decode(&left)?;
+    let y = std::hex::decode(&right)?;
+    let names = [copy(b"BEFORE")?,copy(b"AFTER")?,copy(b"LEFT")?,copy(b"RIGHT")?];
+    let values = [literal(&x,false)?,literal(&y,false)?,literal(&before,false)?,literal(&after,false)?];
+    std::template::render_named(&template,&names,&values)
+}
+
+fn same_graph(left: &[u8], right: &[u8]) -> Option<bool> uses alloc {
+    if equal(&left,&right) { return Some(true); }
+    let a = sorted_utf8(&left)?;
+    let b = sorted_utf8(&right)?;
+    Some(equal(&a,&b))
+}
+
+fn graph(stream: &released::Graphs, id: &[u8], address: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let entry = std::json_object::get(&stream.table,&id)?;
+    let observed = string(&stream.data,field(&stream.data,entry,b"evidence"))?;
+    if !equal(&observed,&address) { return None; }
+    value(&stream.data,field(&stream.data,entry,b"graph"))
+}
+
+fn canonical(base: &[u8], id: &[u8], goal: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let name = std::json_string::encode(&id)?;
+    std::template::render_three(
+        b"{\"base\":\"@0@\",\"goal\":\"@1@\",\"id\":@2@,\"profile\":\"makoto-linear/3\",\"translation\":\"direct\",\"weights\":[[1]]}",
+        &base,&goal,&name)
+}
+
+// Exercise the specific release pair. Reject one appended byte, reuse
+// of the old base, reversal of the claim sign and deletion of the
+// constant contradiction from the fallback matrix.
+fn mutations(left: &[u8], right: &[u8], a: &[u8], b: &[u8], x: &[u8], y: &[u8]) -> Option<()> uses alloc {
+    let extra = std::bytes::concat(&right,b" ")?;
+    if replacement(&left,&extra,&a,&b) || replacement(&left,&left,&a,&b) { return None; }
+    let roots = array_offsets(&y,field(&y,0,b"roots"))?;
+    if roots.len() == 0 { return None; }
+    let claim = roots[roots.len()-1];
+    let sign = item(&y,claim,1);
+    let changed = if std::json_value::boolean(&y,sign)? { replace_value(&y,sign,b"false")? }
+        else { replace_value(&y,sign,b"true")? };
+    if same_graph(&x,&changed)? { return None; }
+    let matrix = item(&y,field(&y,0,b"branches"),0);
+    let c = item(&y,item(&y,matrix,0),0);
+    let zero = replace_value(&y,c,b"\"0\"")?;
+    if same_graph(&x,&zero)? { return None; }
+    Some(())
+}
+
+fn identical(left: &[u8], right: &[u8], name: &[u8]) -> bool {
+    let p = field(&left,0,&name);
+    let q = field(&right,0,&name);
+    p < left.len() && q < right.len() && same_encoded(&left,p,&right,q)
+}
+
+pub fn compare(left: &[u8], right: &[u8], first: &released::Graphs, second: &released::Graphs,
+    from_dir: &[u8], to_dir: &[u8], template: &[u8]) -> Option<Transfer>
+{
+    let lhs = sorted_utf8(&left)?;
+    let rhs = sorted_utf8(&right)?;
+    let a = string(&lhs,field(&lhs,0,b"base"))?;
+    let b = string(&rhs,field(&rhs,0,b"base"))?;
+    let before = prefix(&a)?;
+    let after = prefix(&b)?;
+    if equal(&a,&b) || before.len() != after.len() { return None; }
+    if !identical(&lhs,&rhs,b"sources") || !identical(&lhs,&rhs,b"core") ||
+        !identical(&lhs,&rhs,b"definitions") || !identical(&lhs,&rhs,b"assumptions") { return None; }
+    let original = array_offsets(&lhs,field(&lhs,0,b"obligations"))?;
+    let updated = array_offsets(&rhs,field(&rhs,0,b"obligations"))?;
+    if original.len() != updated.len() { return None; }
+    let unique = std::json_array::index_by_string(&lhs,field(&lhs,0,b"obligations"),b"id")?;
+    if unique.keys.len() != original.len() { return None; }
+    let mut direct = 0usize;
+    let mut fallback = 0usize;
+    for i in 0usize..original.len() {
+        if i >= original.len() || i >= updated.len() { return None; }
+        let p = original[i];
+        let q = updated[i];
+        let u = source(&lhs,p)?;
+        let v = source(&rhs,q)?;
+        if !equal(&u,&v) { return None; }
+        let first_id = string(&lhs,field(&lhs,p,b"evidence"))?;
+        let second_id = string(&rhs,field(&rhs,q,b"evidence"))?;
+        let src = load_v1(b"evidence",&from_dir,&first_id,1073741824)?;
+        let dst = load_v1(b"evidence",&to_dir,&second_id,1073741824)?;
+        if !replacement(&src,&dst,&before,&after) { return None; }
+        let kind = string(&src,field(&src,0,b"translation"))?;
+        if equal(&kind,b"direct") {
+            let name = string(&lhs,field(&lhs,p,b"id"))?;
+            let x = graph(&first,&name,&first_id)?;
+            let y = graph(&second,&name,&second_id)?;
+            if !same_graph(&x,&y)? || direct == usize::MAX { return None; }
+            direct += 1;
+            let width = count(&x,field(&x,0,b"columns"))?;
+            if corpus::fallback(&x,field(&x,0,b"branches"),width)? {
+                let goal = string(&lhs,field(&lhs,p,b"goal"))?;
+                let prev = canonical(&a,&name,&goal)?;
+                let next = canonical(&b,&name,&goal)?;
+                if !equal(&src,&prev) || !equal(&dst,&next) { return None; }
+                if fallback == 0 { mutations(&src,&dst,&before,&after,&x,&y)?; }
+                if fallback == usize::MAX { return None; }
+                fallback += 1;
+            }
+        }
+    }
+    if direct == 0 || fallback == 0 || direct != first.table.keys.len() || direct != second.table.keys.len() { return None; }
+    let text = module(&a,&b,&before,&after,&template)?;
+    Some(Transfer { module:text, obligations:original.len(), direct:direct, fallback:fallback, width:before.len() })
+}

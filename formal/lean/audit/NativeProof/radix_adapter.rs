@@ -1,4 +1,4 @@
-// The Python driver supplies the production classifier and its exact cell
+// The native probe supplies the production classifier and its exact cell
 // interval methods, and links this adapter to Cargo's ordinary Ukehi library.
 use std::{env, fs, path::Path};
 

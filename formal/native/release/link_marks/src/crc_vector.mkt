@@ -1,0 +1,374 @@
+use marks::slot_kind;
+use aliases::immediate;
+use std::bit_fields::relative;
+use std::little_endian::load32;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::integer;
+use std::byte_writer::number;
+use std::decimal::digits;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::template::render;
+
+enum Kind { Idle, Forget, FromTemp, TmpSub, Consume, Advance, CmpLeft, CmpTemp, Store, Jump, Branch }
+
+struct Operation {
+    kind: Kind,
+    arity: usize,
+    args: [u64;4],
+}
+
+fn one(kind: Kind, k: u64) -> Operation {
+    Operation { kind:kind,arity:1,args:[k,0,0,0] }
+}
+
+fn empty(kind: Kind) -> Operation {
+    Operation { kind:kind,arity:0,args:[0;4] }
+}
+
+fn word(code: &[u8], i: usize) -> Option<u64> {
+    if i >= 16384 || 4*i+4 > code.len() { return None; }
+    Some(load32(&code,4*i) as u64)
+}
+
+// Branch targets here are instruction indices relative to the routine.
+// Only the three unsigned predicates used in the copy phase are supported.
+fn project(pc: usize, w: u64) -> Option<Operation> {
+    if w >> 26 == 5 {
+        return Some(one(Kind::Jump,relative(pc as u64,w&0x3ffffff,26,0)?));
+    }
+    if w&0xff000010 == 0x54000000 {
+        let cc = w&15;
+        if cc != 3 && cc != 8 && cc != 9 { return None; }
+        let dest = relative(pc as u64,(w>>5)&0x7ffff,19,0)?;
+        return Some(Operation { kind:Kind::Branch,arity:2,args:[cc,dest,0,0] });
+    }
+    if w&0x7c000000 == 0x14000000 || w&0x7e000000 == 0x34000000 || w&0x7e000000 == 0x36000000 {
+        return None;
+    }
+    let hi = w&0xffc00000;
+    let rd = w&31;
+    let rn = (w>>5)&31;
+    let k = (w>>10)&4095;
+    if hi == 0xf1000000 {
+        if rn == 13 && rd == 15 { return Some(one(Kind::TmpSub,k)); }
+        if rn == 13 && rd == 31 { return Some(one(Kind::CmpLeft,k)); }
+        if rn == 15 && rd == 31 { return Some(one(Kind::CmpTemp,k)); }
+        return None;
+    }
+    if hi == 0x91000000 && rd == 11 && rn == 11 { return Some(one(Kind::Advance,k)); }
+    if hi == 0xd1000000 && rd == 13 && rn == 13 { return Some(one(Kind::Consume,k)); }
+    if w == 0xaa0f03ed { return Some(empty(Kind::FromTemp)); }
+    if (w&0xff800000 == 0xd2800000 || w&0xff800000 == 0xf2800000) && rd == 15 {
+        return Some(empty(Kind::Forget));
+    }
+    if slot_kind(w) == 3 {
+        let access = immediate(w)?;
+        if access.base != 11 || access.offset < 0 || access.width <= 0 { return None; }
+        let post = if w&0xffffffe0 == 0x3c810560 { 16u64 } else { 0u64 };
+        if hi != 0xad000000 && hi != 0x3d800000 && post == 0 { return None; }
+        let args = [pc as u64,access.offset as u64,access.width as u64,post];
+        return Some(Operation { kind:Kind::Store,arity:4,args:args });
+    }
+    // Lean separately checks that every omitted word is idle.
+    Some(empty(Kind::Idle))
+}
+
+struct Block {
+    leader: bool,
+    end: usize,
+    visited: bool,
+    lo: u64,
+    hi: u64,
+    known: bool,
+    temp: i64,
+}
+
+struct Graph {
+    blocks: Vec<Block>,
+    queue: Vec<usize>,
+}
+
+fn enqueue(graph: &mut Graph, pc: usize, lo: u64, hi: u64, known: bool, temp: i64) -> Option<()> uses alloc {
+    if lo > hi { return Some(()); }
+    if pc >= graph.blocks.len() || !graph.blocks[pc].leader { return None; }
+    if !graph.blocks[pc].visited {
+        let end = graph.blocks[pc].end;
+        graph.blocks[pc] = Block { leader:true, end:end, visited:true, lo:lo, hi:hi, known:known, temp:temp };
+    } else {
+        // At joins retain the temporary's relation to the remaining
+        // count only if it holds with the same offset on both paths.
+        let lost = graph.blocks[pc].known && (!known || graph.blocks[pc].temp != temp);
+        if !lost && lo >= graph.blocks[pc].lo && hi <= graph.blocks[pc].hi { return Some(()); }
+        if lo < graph.blocks[pc].lo { graph.blocks[pc].lo = lo; }
+        if hi > graph.blocks[pc].hi { graph.blocks[pc].hi = hi; }
+        if lost { graph.blocks[pc].known = false; }
+    }
+    let room = vec_try_reserve(&mut graph.queue,1);
+    if !room || graph.queue.len() >= 65536 { return None; }
+    vec_push(&mut graph.queue,pc);
+    Some(())
+}
+
+fn partition(code: &[u8], first: usize, stop: usize) -> Option<Graph> uses alloc {
+    if first >= stop || stop > 16384 || stop > code.len()/4 { return None; }
+    let mut blocks: Vec<Block> = vec_new();
+    for pc in 0usize..stop+1 {
+        let room = vec_try_reserve(&mut blocks,1);
+        if !room { return None; }
+        vec_push(&mut blocks,Block { leader:pc==first || pc==stop,end:stop,visited:false,
+                                     lo:0,hi:0,known:false,temp:0 });
+    }
+    for pc in first..stop {
+        let op = project(pc,word(&code,pc)?)?;
+        let dst = match op.kind {
+            Kind::Jump => op.args[0],
+            Kind::Branch => op.args[1],
+            _ => { continue; },
+        };
+        if dst < first as u64 || dst > stop as u64 || pc >= 16384 { return None; }
+        let target = dst as usize;
+        if target >= blocks.len() { return None; }
+        blocks[target].leader = true;
+        if pc+1 >= blocks.len() { return None; }
+        blocks[pc+1].leader = true;
+    }
+    let mut previous = first;
+    for pc in first+1..stop+1 {
+        if pc >= blocks.len() || previous >= blocks.len() { return None; }
+        if blocks[pc].leader {
+            blocks[previous].end = pc;
+            previous = pc;
+        }
+    }
+    let mut g = Graph { blocks:blocks,queue:vec_new() };
+    enqueue(&mut g,first,0,u64::MAX,false,0)?;
+    Some(g)
+}
+
+fn successors(graph: &mut Graph, code: &[u8], start: usize) -> Option<()> uses alloc {
+    if start >= graph.blocks.len() { return None; }
+    let end = graph.blocks[start].end;
+    let mut lo = graph.blocks[start].lo;
+    let mut hi = graph.blocks[start].hi;
+    let mut temp = graph.blocks[start].temp;
+    let mut known = graph.blocks[start].known;
+    let mut compared = false;
+    let mut diff = 0i64;
+    let mut advanced = 0u64;
+    let mut consumed = 0u64;
+    let mut dest = end;
+    let mut cc = 0u64;
+    if start >= end { return None; }
+    for i in start..end {
+        let op = project(i,word(&code,i)?)?;
+        let k = op.args[0];
+        if k > 65536 || advanced > 2147483647 || consumed > 2147483647
+            || temp < -2147483647 || temp > 2147483647 || diff < -2147483647 || diff > 2147483647 {
+            return None;
+        }
+        let mut change = 0u64;
+        match op.kind {
+            Kind::TmpSub => {
+                temp = -(k as i64);
+                known = true;
+                diff = temp;
+                compared = true;
+            },
+            Kind::CmpLeft => {
+                diff = -(k as i64);
+                compared = true;
+            },
+            Kind::CmpTemp => {
+                if !known { return None; }
+                diff = temp-(k as i64);
+                compared = true;
+            },
+            Kind::Forget => { known = false; },
+            Kind::Store => {
+                if op.args[3] > 16 { return None; }
+                advanced += op.args[3];
+            },
+            Kind::Advance => { advanced += k; },
+            Kind::Consume => { change = k; },
+            Kind::FromTemp => {
+                if !known || temp > 0 { return None; }
+                change = (-temp) as u64;
+            },
+            Kind::Jump => { dest = k as usize; },
+            Kind::Branch => {
+                cc = k;
+                dest = op.args[1] as usize;
+            },
+            Kind::Idle => {},
+        }
+        if change != 0 {
+            if change > 2147483647 || lo < change || hi < change { return None; }
+            consumed += change;
+            hi -= change;
+            lo -= change;
+            let delta = change as i64;
+            if delta < 0 || temp > i64::MAX-delta || diff > i64::MAX-delta { return None; }
+            if known { temp += delta; }
+            if compared { diff += delta; }
+        }
+    }
+    if consumed != advanced { return None; }
+    if cc == 0 { return enqueue(&mut graph,dest,lo,hi,known,temp); }
+    if !compared || diff < -4294967294 || diff > 4294967294 { return None; }
+    let below = if cc == 8 { end } else { dest };
+    let above = if cc == 8 { dest } else { end };
+    let cut = -diff - (if cc == 3 { 1i64 } else { 0i64 });
+    if cut < 0 { return enqueue(&mut graph,above,lo,hi,known,temp); }
+    let threshold = cut as u64;
+    if threshold == u64::MAX { return None; }
+    let lower_hi = if hi < threshold { hi } else { threshold };
+    let upper_lo = if lo > threshold { lo } else { threshold+1 };
+    enqueue(&mut graph,below,lo,lower_hi,known,temp)?;
+    enqueue(&mut graph,above,upper_lo,hi,known,temp)
+}
+
+fn number_at(out: &mut Writer, label: &[u8], i: usize) uses alloc {
+    put(&mut out,&label);
+    number(&mut out,i as u64);
+}
+
+fn operation_name(out: &mut Writer, json: &mut Writer, name: &[u8]) uses alloc {
+    put(&mut out,b".");
+    put(&mut out,&name);
+    put(&mut json,b"[\"");
+    put(&mut json,&name);
+    put(&mut json,b"\"");
+}
+
+fn operation(out: &mut Writer, json: &mut Writer, op: Operation, first: bool) -> Option<bool> uses alloc {
+    match op.kind {
+        Kind::Idle => { return Some(first); },
+        _ => {},
+    }
+    if !first {
+        put(&mut out,b",");
+        put(&mut json,b",");
+    }
+    match op.kind {
+        Kind::Idle => { return Some(first); },
+        Kind::Forget => operation_name(&mut out,&mut json,b"forget"),
+        Kind::FromTemp => operation_name(&mut out,&mut json,b"fromTemp"),
+        Kind::TmpSub => operation_name(&mut out,&mut json,b"tmpSub"),
+        Kind::Consume => operation_name(&mut out,&mut json,b"consume"),
+        Kind::Advance => operation_name(&mut out,&mut json,b"advance"),
+        Kind::CmpLeft => operation_name(&mut out,&mut json,b"cmpLeft"),
+        Kind::CmpTemp => operation_name(&mut out,&mut json,b"cmpTemp"),
+        Kind::Store => operation_name(&mut out,&mut json,b"store"),
+        Kind::Jump => operation_name(&mut out,&mut json,b"jump"),
+        Kind::Branch => operation_name(&mut out,&mut json,b"branch"),
+    }
+    for i in 0usize..op.arity {
+        if i >= 4 { return None; }
+        put(&mut out,b" ");
+        number(&mut out,op.args[i]);
+        put(&mut json,b",");
+        number(&mut json,op.args[i]);
+    }
+    put(&mut json,b"]");
+    Some(false)
+}
+
+fn invariant_at(out: &mut Writer, at: usize, state: &Block) uses alloc {
+    number_at(&mut out,b"  | ",at);
+    put(&mut out,b" => ");
+    number(&mut out,state.lo);
+    put(&mut out,b" ≤ s.left ∧ s.left ≤ ");
+    number(&mut out,state.hi);
+    if state.known {
+        put(&mut out,b" ∧ s.temp = s.left+(");
+        integer(&mut out,state.temp);
+        put(&mut out,b")");
+    }
+    put(&mut out,b"\n");
+}
+
+fn definitions(blocks: &[Block], code: &[u8], model: &[u8], block: &[u8],
+               first: usize, stop: usize) -> Option<Vec<u8>> uses alloc {
+    if stop >= blocks.len() || first >= stop || blocks[stop].hi >= 16 { return None; }
+    let mut facts = writer();
+    let mut body = writer();
+    let mut proofs = writer();
+    let mut alternatives = writer();
+    let mut cases = writer();
+    let mut laws = writer();
+    let mut groups = writer();
+    let mut stores = writer();
+    let mut seen_store = false;
+    for at in first..blocks.len() {
+        if at >= blocks.len() { return None; }
+        if !blocks[at].leader { continue; }
+        if !blocks[at].visited { return None; }
+        invariant_at(&mut facts,at,&blocks[at]);
+        if at == stop { break; }
+        if at != first {
+            put(&mut alternatives,b" ∨ ");
+            put(&mut cases,b" | ");
+            put(&mut groups,b",");
+        }
+        let end = blocks[at].end;
+        number_at(&mut body,b"  | ",at);
+        number_at(&mut body,b" => some (",end);
+        put(&mut body,b",[");
+        number_at(&mut groups,b"[",at);
+        number_at(&mut groups,b",",end);
+        put(&mut groups,b",[");
+        let mut nums = writer();
+        let mut initial = true;
+        if at >= end { return None; }
+        for i in at..end {
+            let w = word(&code,i)?;
+            if i != at { put(&mut nums,b","); }
+            number(&mut nums,w);
+            if slot_kind(w) == 3 {
+                if seen_store { put(&mut stores,b","); }
+                number(&mut stores,i as u64);
+                seen_store = true;
+            }
+            initial = operation(&mut body,&mut groups,project(i,w)?,initial)?;
+        }
+        put(&mut body,b"])\n");
+        put(&mut groups,b"]]");
+        let args = [digits(at as u64)?,digits(end as u64)?,finish(nums)?];
+        let fact = render(&block,&args)?;
+        put(&mut proofs,&fact);
+        number_at(&mut alternatives,b"p = ",at);
+        put(&mut cases,b"rfl");
+        number_at(&mut laws,b"  · simp only [body,Option.some.injEq,Prod.mk.injEq] at hit; rcases hit with ⟨rfl,rfl⟩; exact local",at);
+        put(&mut laws,b"\n");
+    }
+    let fields = [finish(facts)?,finish(body)?,finish(proofs)?,finish(alternatives)?,
+                  finish(cases)?,finish(laws)?,digits(first as u64)?,digits(stop as u64)?];
+    let source = render(&model,&fields)?;
+    let packet = [encode(&source)?,finish(stores)?,finish(groups)?];
+    render(b"[@0@,[@1@],[@2@]]",&packet)
+}
+
+pub fn vector(code: &[u8], meta: &[u8], model: &[u8], block: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len() > 65536 || code.len()%4 != 0 { return None; }
+    let lo = unsigned(&meta,field(&meta,0,b"first"))?;
+    let hi = unsigned(&meta,field(&meta,0,b"stop"))?;
+    if lo >= hi || hi > 16384 { return None; }
+    let first = lo as usize;
+    let stop = hi as usize;
+    let mut graph = partition(&code,first,stop)?;
+    // Revisit a block only when its input interval grows or its temporary
+    // loses precision. The finite queue cap also bounds malformed loops.
+    for i in 0usize..65536usize {
+        if i >= graph.queue.len() { break; }
+        let pc = graph.queue[i];
+        if pc != stop { successors(&mut graph,&code,pc)?; }
+    }
+    let packet = definitions(&graph.blocks,&code,&model,&block,first,stop)?;
+    if packet.len() == 0 { return None; }
+    Some(packet)
+}

@@ -1,0 +1,182 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::copy;
+
+pub fn qualified(name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    let mut start = true;
+    for i in 0usize..name.len() {
+        if i >= name.len() { return false; }
+        let c = name[i];
+        if c == 46 {
+            if start { return false; }
+            start = true;
+        } else if (65 <= c && c <= 90) || (97 <= c && c <= 122) || c == 95 ||
+                (!start && ((48 <= c && c <= 57) || c == 39)) { start = false; }
+        else { return false; }
+    }
+    !start
+}
+
+fn parse_names(data: &[u8]) -> Option<Pool> uses alloc {
+    let mut seen = pool();
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len()-pos
+    {
+        let row = line(&data,pos)?;
+        if row.start >= row.end || row.end > data.len() || row.next <= pos { return None; }
+        let name = copy(&data[row.start..row.end])?;
+        if !qualified(&name) { return None; }
+        let index = size(&seen);
+        let added = intern(&mut seen,&name)?;
+        if index != added { return None; }
+        pos = row.next;
+    }
+    Some(seen)
+}
+
+pub fn audit(imports: &[u8], names: &[u8]) -> Option<Vec<u8>> {
+    let modules = parse_names(&imports)?;
+    let symbols = parse_names(&names)?;
+    if size(&modules) == 0 || size(&symbols) == 0 { return None; }
+    let mut w = writer();
+    for i in 0usize..size(&modules) {
+        let module = entry(&modules,i)?;
+        put(&mut w,b"import ");
+        put(&mut w,&module);
+        put(&mut w,b"\n");
+    }
+    for i in 0usize..size(&symbols) {
+        let symbol = entry(&symbols,i)?;
+        put(&mut w,b"run_cmd checkNativeProofAxioms ``Makoto.S1.");
+        put(&mut w,&symbol);
+        put(&mut w,b"\n");
+    }
+    let data = finish(w)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn imports(names: &Pool, user: usize, data: &[u8], edges: &mut Vec<[usize;2]>) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len()-pos
+    {
+        let row = line(&data,pos)?;
+        if row.start > row.end || row.end > data.len() || row.next <= pos { return None; }
+        pos = row.next;
+        if !std::bytes::starts_with(&data[row.start..row.end],b"import ") { continue; }
+        if row.end-row.start <= 7 { continue; }
+        let name = word(&data,row.start+7)?;
+        if name.start != row.start+7 || name.end > row.end { continue; }
+        match locate(&names,&data[name.start..name.end]) {
+            Some(dep) => {
+                let ok = vec_try_reserve(&mut edges,1);
+                if !ok { return None; }
+                vec_push(&mut edges,[dep,user]);
+            },
+            None => {},
+        }
+    }
+    Some(())
+}
+
+fn row(w: &mut Writer, level: usize, names: &Pool, index: usize, support: &Pool) -> Option<()> uses alloc {
+    let name = entry(&names,index)?;
+    number(&mut w,level as u64);
+    match locate(&support,&name) {
+        Some(_) => { put(&mut w,b" 1 "); },
+        None => { put(&mut w,b" 0 "); },
+    }
+    put(&mut w,&name);
+    put(&mut w,b"\n");
+    Some(())
+}
+
+pub fn schedule(folder: &[u8], modules: &[u8], support: &[u8], parallel: bool)
+    -> Option<Vec<u8>>
+{
+    let all = parse_names(&modules)?;
+    let base = parse_names(&support)?;
+    let mut edges: Vec<[usize;2]> = vec_new();
+    let mut w = writer();
+    for i in 0usize..size(&all) {
+        if parallel {
+            let name = entry(&all,i)?;
+            let path = std::source_text::replace_all(&name,b".",b"/")?;
+            let file = concat(&path,b".lean")?;
+            let source = files::load(&folder,&file)?;
+            imports(&all,i,&source,&mut edges)?;
+        } else { row(&mut w,i,&all,i,&base)?; }
+    }
+    if parallel {
+        let order = std::graph::batches(size(&all),&edges)?;
+        for j in 0usize..order.len() {
+            if j >= order.len() { return None; }
+            row(&mut w,order[j][0],&all,order[j][1],&base)?;
+        }
+    }
+    let plan = finish(w)?;
+    if plan.len() == 0 { return None; }
+    Some(plan)
+}
+
+fn golden(root: &[u8], folder: &[u8], name: &[u8], expected: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let file = concat(&name,b".core.json")?;
+    let bytes = files::load(&root,&file)?;
+    let mut end = bytes.len();
+    while end > 0
+        invariant end <= bytes.len()
+        decreases end
+    {
+        if bytes[end-1] != 10 && bytes[end-1] != 13 { break; }
+        end -= 1;
+    }
+    let canonical = std::json_order::sorted_utf8(&bytes[0..end])?;
+    if !equal(&canonical,&bytes[0..end]) { return None; }
+    let digest = std::makoto_digest::v1(b"core",&canonical)?;
+    if !equal(&digest,&expected) { return None; }
+    files::save(&folder,&file,&canonical)?;
+    Some(file)
+}
+
+pub fn corpus(root: &[u8], folder: &[u8]) -> Option<Vec<u8>> {
+    if root.len() == 0 { return None; }
+    let pins = files::load(&root,b"digests.txt")?;
+    let labels = b"codec divrem fill ledger mask norito search transfer";
+    let mut pos = 0usize;
+    let mut w = writer();
+    for i in 0usize..8 {
+        let row = line(&pins,pos)?;
+        if row.start > row.end || row.end > pins.len() { return None; }
+        let data = copy(&pins[row.start..row.end])?;
+        let name = word(&data,0)?;
+        let pin = word(&data,name.next)?;
+        let want = std::byte_fields::column(&labels,i,32)?;
+        if name.start >= name.end || name.end > data.len() || pin.start >= pin.end ||
+           pin.end != data.len() || want.start >= want.end || want.end > labels.len() ||
+           !equal(&data[name.start..name.end],&labels[want.start..want.end]) { return None; }
+        let file = golden(&root,&folder,&data[name.start..name.end],&data[pin.start..pin.end])?;
+        put(&mut w,&file);
+        put(&mut w,b"\n");
+        pos = row.next;
+    }
+    if pos != pins.len() { return None; }
+    let paths = finish(w)?;
+    if paths.len() == 0 { return None; }
+    Some(paths)
+}

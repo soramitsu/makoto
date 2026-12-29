@@ -1,0 +1,92 @@
+// These are the reviewed differential examples, independent of Lean and
+// Cargo. Each refusal starts with a fresh copy of its positive transcript.
+use audit::compare;
+use audit::release;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_object::unique_names;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::at_path;
+use std::json_value::string;
+use std::source_text::replace_span;
+
+fn token(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    copy(&doc[pos..stop])
+}
+
+fn patch(doc: &[u8], input: &[u8], changes: usize) -> Option<Vec<u8>> uses alloc {
+    let edits = array_offsets(&doc,changes)?;
+    if edits.len() == 0 { return None; }
+    let mut value = copy(&input)?;
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let edit = edits[i];
+        if count(&doc,edit)? != 2 { return None; }
+        let at = at_path(&value,0,&doc,item(&doc,edit,0))?;
+        let after = token(&doc,item(&doc,edit,1))?;
+        let next = replace_span(&value,at,end(&value,at),&after)?;
+        if equal(&next,&value) { return None; }
+        value = next;
+    }
+    Some(value)
+}
+
+fn check(doc: &[u8], row: usize, input: &[u8], positive: bool) -> Option<()> uses io, alloc {
+    let name = string(&doc,field(&doc,row,b"name"))?;
+    let mode = string(&doc,field(&doc,row,b"mode"))?;
+    let verdict = field(&doc,row,b"result");
+    let expected = token(&input,field(&input,0,b"expected"))?;
+    let actual = token(&input,field(&input,0,b"actual"))?;
+    if equal(&mode,b"release") {
+        if !is_value(&doc,verdict,b"true") || release(&name,&expected,&actual) != positive {
+            return None;
+        }
+        return Some(());
+    }
+    let side = equal(&mode,b"declarations");
+    if !side && !equal(&mode,b"compare") { return None; }
+    let raw = string(&input,field(&input,0,b"raw"))?;
+    match compare(&name,&raw,&expected,&actual,side,false) {
+        Some(report) => {
+            if !positive || !is_value(&doc,verdict,&report) { return None; }
+        },
+        None => { if positive { return None; } },
+    }
+    Some(())
+}
+
+fn run(data: &[u8]) -> Option<()> uses io, alloc {
+    let doc = compact(&data)?;
+    if !unique_names(&doc) { return None; }
+    let cases = array_offsets(&doc,0)?;
+    if cases.len() != 6 { return None; }
+    let mut total = 0usize;
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let row = cases[i];
+        let input = token(&doc,field(&doc,row,b"input"))?;
+        check(&doc,row,&input,true)?;
+        let mutations = array_offsets(&doc,field(&doc,row,b"refusals"))?;
+        for j in 0usize..mutations.len() {
+            if j >= mutations.len() || total >= 38 { return None; }
+            let changed = patch(&doc,&input,mutations[j])?;
+            check(&doc,row,&changed,false)?;
+            total += 1;
+        }
+    }
+    if total != 38 { return None; }
+    Some(())
+}
+
+pub fn controls(data: &[u8]) -> bool {
+    if data.len() == 0 { return false; }
+    match run(&data) { Some(_) => true, None => false, }
+}

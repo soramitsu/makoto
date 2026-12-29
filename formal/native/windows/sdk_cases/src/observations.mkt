@@ -1,0 +1,180 @@
+use std::byte_fields::column;
+use std::byte_fields::digit_run;
+use std::byte_fields::line;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::source_text::compact;
+use std::source_text::strip_c_comments;
+use std::template::render_one;
+use std::template::render_two;
+
+fn push(out: &mut Vec<Vec<u8>>, item: Vec<u8>) -> Option<()> uses alloc {
+    if out.len() >= 304 || item.len() == 0 { return None; }
+    let ok = vec_try_reserve(&mut out,1);
+    if !ok { return None; }
+    vec_push(&mut out,item);
+    Some(())
+}
+
+fn field(row: &[u8], n: usize) -> Option<Vec<u8>> uses alloc {
+    let s = column(&row,n,9)?;
+    if s.start == s.end { return None; }
+    copy(&row[s.start..s.end])
+}
+
+fn layout(out: &mut Vec<Vec<u8>>, row: &[u8], kind: &[u8], sdk: bool) -> Option<()> uses alloc {
+    let record = equal(&kind,b"field");
+    let mut n = 1usize;
+    if sdk {
+        n = 2;
+        if record { n = 3; }
+    }
+    let name = field(&row,n)?;
+    let mut last = 2usize;
+    if record { last = 4; }
+    let tail = column(&row,last,9)?;
+    if tail.end != row.len() { return None; }
+    if equal(&kind,b"value") { return push(&mut out,name); }
+    if record {
+        if n > 3 { return None; }
+        let member = field(&row,n+1)?;
+        let offset = render_two(b"__builtin_offsetof(@0@, @1@)",&name,&member)?;
+        let size = render_two(b"sizeof(((@0@ *)0)->@1@)",&name,&member)?;
+        let ok = push(&mut out,offset);
+        ok?;
+        return push(&mut out,size);
+    }
+    let size = render_one(b"sizeof(@0@)",&name)?;
+    let align = render_one(b"_Alignof(@0@)",&name)?;
+    let ok = push(&mut out,size);
+    ok?;
+    push(&mut out,align)
+}
+
+pub fn literal(text: &[u8], start: usize) -> Option<usize> {
+    if start >= text.len() { return None; }
+    if text.len()-start >= 2 && starts_with(&text[start..text.len()],b"0x") {
+        let hex = digit_run(&text,start+2,16)?;
+        let mut end = hex.end;
+        while end < text.len()
+            invariant start < end && end <= text.len()
+            decreases text.len()-end
+        {
+            let c = text[end];
+            if c != 85 && c != 117 && c != 76 && c != 108 { break; }
+            end += 1;
+        }
+        return Some(end);
+    }
+    let d = digit_run(&text,start,10)?;
+    Some(d.end)
+}
+
+// First check the complete context. Only a complete match may contribute
+// observations, even if earlier placeholders already matched.
+fn endpoint(text: &[u8], pattern: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    for i in 0usize..pattern.len() {
+        if i >= pattern.len() || pos >= text.len() { return None; }
+        if pattern[i] == 37 { pos = literal(&text,pos)?; }
+        else {
+            if pattern[i] != text[pos] { return None; }
+            pos += 1;
+        }
+    }
+    Some(pos)
+}
+
+fn capture(out: &mut Vec<Vec<u8>>, row: &[u8], pattern: &[u8], matched: &[u8], sdk: bool)
+    -> Option<()> uses alloc
+{
+    let mut pos = 0usize;
+    let mut n = 3usize;
+    for i in 0usize..pattern.len() {
+        if i >= pattern.len() || pos >= matched.len() { return None; }
+        if pattern[i] == 37 {
+            let end = literal(&matched,pos)?;
+            let label = column(&row,n,9)?;
+            if label.start == label.end || n == usize::MAX { return None; }
+            let mut value = copy(&matched[pos..end])?;
+            if sdk { value = copy(&row[label.start..label.end])?; }
+            let ok = push(&mut out,value);
+            ok?;
+            n += 1;
+            pos = end;
+        } else { pos += 1; }
+    }
+    if n <= 3 || pos != matched.len() { return None; }
+    let last = column(&row,n-1,9)?;
+    if last.end != row.len() { return None; }
+    Some(())
+}
+
+fn literals(out: &mut Vec<Vec<u8>>, row: &[u8], text: &[u8], sdk: bool) -> Option<()> uses alloc {
+    let count = field(&row,1)?;
+    let mut remaining = canonical_u64(&count)?;
+    let context = field(&row,2)?;
+    let pattern = compact(&context)?;
+    let prefix = find(&pattern,b"%",0);
+    if prefix == 0 || prefix >= pattern.len() || remaining == 0 { return None; }
+    let mut i = 0usize;
+    while i < text.len() invariant prefix < pattern.len() decreases text.len()-i {
+        let start = find(&text,&pattern[0..prefix],i);
+        if start < i { return None; }
+        if start >= text.len() { break; }
+        match endpoint(&text,&pattern,start) {
+            Some(end) => {
+                if end <= start || end > text.len() || remaining == 0 { return None; }
+                let ok = capture(&mut out,&row,&pattern,&text[start..end],sdk);
+                ok?;
+                remaining -= 1;
+                i = end;
+            },
+            None => { i = start+1; },
+        }
+    }
+    if remaining != 0 { return None; }
+    Some(())
+}
+
+fn projection(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let clean = strip_c_comments(&source)?;
+    compact(&clean)
+}
+
+pub fn expressions(table: &[u8], sources: &[Vec<u8>], sdk: bool) -> Option<Vec<Vec<u8>>> {
+    if sources.len() != 4 { return None; }
+    let c = projection(&sources[0])?;
+    let fs = projection(&sources[1])?;
+    let net = projection(&sources[2])?;
+    let scheduler = projection(&sources[3])?;
+    let mut out: Vec<Vec<u8>> = vec_new();
+    let mut pos = 0usize;
+    while pos < table.len() decreases table.len()-pos {
+        let span = line(&table,pos)?;
+        let row = copy(&table[span.start..span.end])?;
+        let kind = field(&row,0)?;
+        if equal(&kind,b"type") || equal(&kind,b"field") || equal(&kind,b"value") {
+            let ok = layout(&mut out,&row,&kind,sdk);
+            ok?;
+        } else if equal(&kind,b"services.c") {
+            let ok = literals(&mut out,&row,&c,sdk);
+            ok?;
+        } else if equal(&kind,b"fs.h") {
+            let ok = literals(&mut out,&row,&fs,sdk);
+            ok?;
+        } else if equal(&kind,b"net.h") {
+            let ok = literals(&mut out,&row,&net,sdk);
+            ok?;
+        } else if equal(&kind,b"scheduler.h") {
+            let ok = literals(&mut out,&row,&scheduler,sdk);
+            ok?;
+        } else { return None; }
+        pos = span.next;
+    }
+    if out.len() != 304 { return None; }
+    Some(out)
+}

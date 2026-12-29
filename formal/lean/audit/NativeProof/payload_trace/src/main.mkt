@@ -1,0 +1,513 @@
+// Predict allocation identities and release order from Core's 35 operations.
+// This model never reads the C event stream while computing expected owners.
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::end;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::utf8::valid;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+fn document(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let raw = read_argument(i, 64 * 1024 * 1024)?;
+    compact(&raw)
+}
+
+fn same(a: &[u8], p: usize, b: &[u8], q: usize) -> bool {
+    let l = end(&a, p);
+    if l <= p || l > a.len() { return false; }
+    is_value(&b, q, &a[p..l])
+}
+
+fn comma(out: &mut Writer, i: usize) uses alloc {
+    if i != 0 { put(&mut out, b","); }
+}
+
+fn push(out: &mut Writer, serial: u64, any: bool) -> bool uses alloc {
+    if serial == 0 { return any; }
+    if any { put(&mut out, b","); }
+    number(&mut out, serial);
+    true
+}
+
+fn pair(out: &mut Writer, a: u64, b: u64) uses alloc {
+    put(&mut out, b"[");
+    let any = push(&mut out, a, false);
+    let done = push(&mut out, b, any);
+    put(&mut out, b"]");
+}
+
+struct Table {
+    serial: u64,
+    lengths: [usize;4],
+    caps: [usize;4],
+    storage: [u64;4],
+    // One 35-entry slice per bucket bounds even the all-colliding case.
+    keys: [usize;140],
+    values: [usize;140],
+    key_ids: [u64;140],
+    value_ids: [u64;140],
+}
+
+fn empty() -> Table {
+    Table { serial: 0, lengths: [0usize;4], caps: [0usize;4], storage: [0u64;4],
+            keys: [0usize;140], values: [0usize;140], key_ids: [0u64;140], value_ids: [0u64;140] }
+}
+
+fn issue(t: &mut Table, size: usize) -> Option<u64> {
+    if size == 0 { return Some(0); }
+    if t.serial >= 105 { return None; }
+    t.serial = t.serial + 1;
+    Some(t.serial)
+}
+
+struct Input {
+    key: usize,
+    value: usize,
+    slot: usize,
+    insert: bool,
+    fail: bool,
+}
+
+fn bytes(d: &[u8], p: usize, key: bool) -> Option<usize> {
+    if p >= d.len() || d[p] != 91 { return None; }
+    let n = count(&d, p)?;
+    if n > 8 { return None; }
+    let mut data = [0u8;8];
+    let mut slot = 0usize;
+    for i in 0usize..n {
+        let x = unsigned(&d, item(&d, p, i))?;
+        if x > 255 || slot >= 4 { return None; }
+        data[i] = x as u8;
+        slot = (3 * slot + x as usize) % 4;
+    }
+    if key && !valid(&data[0..n]) { return None; }
+    Some(slot)
+}
+
+fn input(d: &[u8], p: usize) -> Option<Input> {
+    if count(&d, p)? != 9 { return None; }
+    let key = field(&d, p, b"key");
+    let value = field(&d, p, b"value");
+    let op = field(&d, p, b"op");
+    let fail = unsigned(&d, field(&d, p, b"fail_at"))?;
+    if fail > 2 { return None; }
+    let slot = bytes(&d, key, true)?;
+    let insert = is_value(&d, op, b"\"insert\"");
+    if insert { let v = bytes(&d, value, false)?; }
+    else if !is_value(&d, op, b"\"remove\"") || !is_value(&d, value, b"null") { return None; }
+    Some(Input { key: key, value: value, slot: slot, insert: insert, fail: fail == 1 })
+}
+
+struct Call {
+    key: u64,
+    value: u64,
+    insert: bool,
+    request: u64,
+    grant: u64,
+    error: bool,
+    prior: u64,
+    found: bool,
+    inside: u64,
+    after: u64,
+    retired: u64,
+}
+
+fn erase(t: &mut Table, at: usize, stop: usize) -> Option<()> {
+    if at >= stop || stop > 140 { return None; }
+    for j in at+1..stop {
+        if j == 0 || j >= 140 { return None; }
+        t.keys[j-1] = t.keys[j];
+        t.values[j-1] = t.values[j];
+        t.key_ids[j-1] = t.key_ids[j];
+        t.value_ids[j-1] = t.value_ids[j];
+    }
+    Some(())
+}
+
+fn step(t: &mut Table, d: &[u8], p: usize) -> Option<Call> {
+    let x = input(&d, p)?;
+    let s = x.slot;
+    if s >= 4 { return None; }
+    let n = t.lengths[s];
+    if n > 35 || t.caps[s] < n || t.caps[s] > 64 { return None; }
+    let start = 35 * s;
+    let stop = start + n;
+    let mut at = stop;
+    for i in start..stop {
+        if i >= 140 { return None; }
+        if same(&d, t.keys[i], &d, x.key) { at = i; break; }
+    }
+    let k = issue(&mut t, count(&d, x.key)?)?;
+    let v = if x.insert { issue(&mut t, count(&d, x.value)?)? } else { 0u64 };
+    let mut c = Call { key: k, value: v, insert: x.insert, request: 0, grant: 0, error: false,
+                       prior: 0, found: at != stop, inside: 0, after: 0, retired: 0 };
+    let previous = field(&d, p, b"previous");
+    if at < stop {
+        if at >= 140 { return None; }
+        if !same(&d, t.values[at], &d, previous) { return None; }
+        c.prior = t.value_ids[at];
+        if x.insert {
+            // Replacement keeps the stored key and consumes the incoming one.
+            c.inside = k;
+            t.values[at] = x.value;
+            t.value_ids[at] = v;
+        } else {
+            c.inside = t.key_ids[at];
+            let ok = erase(&mut t, at, stop)?;
+            if n == 0 { return None; }
+            t.lengths[s] = n-1;
+        }
+    } else {
+        if !is_value(&d, previous, b"null") { return None; }
+        if x.insert {
+            if n == t.caps[s] {
+                let cap = if n == 0 { 1usize } else { 2*n };
+                c.request = (cap * 48) as u64;
+                c.error = x.fail;
+                if x.fail {
+                    c.inside = k;
+                    c.after = v;
+                } else {
+                    let g = issue(&mut t, cap * 48)?;
+                    c.grant = g;
+                    c.retired = t.storage[s];
+                    t.storage[s] = g;
+                    t.caps[s] = cap;
+                }
+            }
+            if !c.error {
+                if n >= 35 || stop >= 140 { return None; }
+                t.keys[stop] = x.key;
+                t.values[stop] = x.value;
+                t.key_ids[stop] = k;
+                t.value_ids[stop] = v;
+                t.lengths[s] = n + 1;
+            }
+        }
+    }
+    let expected = if c.request == 0 { 0u64 } else { 1u64 };
+    if unsigned(&d, field(&d, p, b"attempts"))? != expected { return None; }
+    let reply = field(&d, p, b"reply");
+    if c.error {
+        if !is_value(&d, reply, b"\"error\"") { return None; }
+    } else if !is_value(&d, reply, b"\"ok\"") { return None; }
+    Some(c)
+}
+
+fn owners(out: &mut Writer, t: &Table, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let buckets = field(&d, p, b"buckets");
+    let capacity = field(&d, p, b"capacity");
+    if count(&d, buckets)? != 4 || count(&d, capacity)? != 4 { return None; }
+    put(&mut out, b",\"buckets\":[");
+    for i in 0usize..4usize {
+        if unsigned(&d, item(&d, capacity, i))? != t.caps[i] as u64 { return None; }
+        let chain = item(&d, buckets, i);
+        let n = t.lengths[i];
+        if n > 35 || count(&d, chain)? != n { return None; }
+        comma(&mut out, i);
+        put(&mut out, b"[");
+        for j in 0usize..n {
+            let q = item(&d, chain, j);
+            let k = i*35 + j;
+            if k >= 140 || count(&d, q)? != 2 { return None; }
+            if !same(&d, t.keys[k], &d, item(&d, q, 0))
+                || !same(&d, t.values[k], &d, item(&d, q, 1)) { return None; }
+            comma(&mut out, j);
+            put(&mut out, b"[");
+            number(&mut out, t.key_ids[k]);
+            put(&mut out, b",");
+            number(&mut out, t.value_ids[k]);
+            put(&mut out, b"]");
+        }
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"],\"storage\":[");
+    for i in 0usize..4usize {
+        comma(&mut out, i);
+        number(&mut out, t.storage[i]);
+    }
+    put(&mut out, b"]}");
+    Some(())
+}
+
+fn emit(out: &mut Writer, c: &Call, variant: usize) uses alloc {
+    put(&mut out, b"{\"key\":");
+    number(&mut out, c.key);
+    put(&mut out, b",\"value\":");
+    if c.insert { number(&mut out, c.value); } else { put(&mut out, b"null"); }
+    put(&mut out, b",\"request\":");
+    number(&mut out, c.request);
+    put(&mut out, b",\"grant\":");
+    number(&mut out, c.grant);
+    put(&mut out, b",\"error\":");
+    if c.error { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+    put(&mut out, b",\"previous\":");
+    if c.found { number(&mut out, c.prior); } else { put(&mut out, b"null"); }
+    put(&mut out, b",\"inside\":");
+    if variant == 7 { pair(&mut out, c.after, c.inside); } else { pair(&mut out, c.inside, c.after); }
+    put(&mut out, b",\"caller\":");
+    let borrowed = if c.insert { 0u64 } else { c.key };
+    pair(&mut out, borrowed, c.prior);
+    put(&mut out, b",\"retired\":");
+    pair(&mut out, c.retired, 0);
+}
+
+fn cleanup(out: &mut Writer, t: &Table, variant: usize, storage: bool) -> Option<()> uses alloc {
+    put(&mut out, b",[");
+    let mut any = false;
+    for a in 0usize..4usize {
+        let s = if variant == 35 { 3usize - a } else { a };
+        if s >= 4 { return None; }
+        let n = t.lengths[s];
+        if n > 35 { return None; }
+        for b in 0usize..n {
+            let j = if variant == 15 { n - b - 1 } else { b };
+            if j >= 35 { return None; }
+            let k = 35*s + j;
+            if k >= 140 { return None; }
+            if variant == 7 {
+                any = push(&mut out, t.value_ids[k], any);
+                any = push(&mut out, t.key_ids[k], any);
+            } else {
+                any = push(&mut out, t.key_ids[k], any);
+                any = push(&mut out, t.value_ids[k], any);
+            }
+        }
+        if storage { any = push(&mut out, t.storage[s], any); }
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn model(d: &[u8], variant: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d, 0)?;
+    if rows.len() != 35 { return None; }
+    let mut table = empty();
+    let mut out = writer();
+    let mut all = writer();
+    let mut payloads = writer();
+    put(&mut out, b"{\"calls\":[");
+    put(&mut all, b"],\"cleanup\":[[]");
+    put(&mut payloads, b"],\"payload_cleanup\":[[]");
+    for i in 0usize..35usize {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        let c = step(&mut table, &d, p)?;
+        let edit = if i + 1 == variant { variant } else { 0usize };
+        comma(&mut out, i);
+        emit(&mut out, &c, edit);
+        let ok = owners(&mut out, &table, &d, p)?;
+        let a = cleanup(&mut all, &table, edit, true)?;
+        let b = cleanup(&mut payloads, &table, edit, false)?;
+    }
+    let a = finish(all)?;
+    let b = finish(payloads)?;
+    put(&mut out, &a);
+    put(&mut out, &b);
+    put(&mut out, b"]}");
+    finish(out)
+}
+
+// Compare compact tokens by field name so JSON true never equals 1 and a
+// missing owner remains distinct from an allocated zero-length payload.
+fn field_matches(a: &[u8], p: usize, b: &[u8], q: usize, key: &[u8]) -> bool {
+    same(&a, field(&a, p, &key), &b, field(&b, q, &key))
+}
+
+fn call_matches(a: &[u8], p: usize, b: &[u8], q: usize) -> bool {
+    if count(&b, q) != Some(11) { return false; }
+    field_matches(&a,p,&b,q,b"key") && field_matches(&a,p,&b,q,b"value")
+        && field_matches(&a,p,&b,q,b"request") && field_matches(&a,p,&b,q,b"grant")
+        && field_matches(&a,p,&b,q,b"error") && field_matches(&a,p,&b,q,b"previous")
+        && field_matches(&a,p,&b,q,b"inside") && field_matches(&a,p,&b,q,b"caller")
+        && field_matches(&a,p,&b,q,b"retired") && field_matches(&a,p,&b,q,b"buckets")
+        && field_matches(&a,p,&b,q,b"storage")
+}
+
+fn matches(a: &[u8], b: &[u8]) -> bool {
+    if count(&b, 0) != Some(3) || !field_matches(&a,0,&b,0,b"cleanup")
+        || !field_matches(&a,0,&b,0,b"payload_cleanup") { return false; }
+    let expected = field(&a, 0, b"calls");
+    let actual = field(&b, 0, b"calls");
+    if count(&b, actual) != Some(35) { return false; }
+    for i in 0usize..35usize {
+        if !call_matches(&a, item(&a, expected, i), &b, item(&b, actual, i)) { return false; }
+    }
+    true
+}
+
+fn refuse(report: &[u8], p: usize, value: &[u8]) -> Option<()> uses alloc {
+    let stop = end(&report, p);
+    if p >= stop || stop > report.len() || is_value(&report, p, &value) { return None; }
+    let mut out = writer();
+    put(&mut out, &report[0..p]);
+    put(&mut out, &value);
+    put(&mut out, &report[stop..report.len()]);
+    let changed = finish(out)?;
+    if matches(&report, &changed) { return None; }
+    Some(())
+}
+
+fn controls(d: &[u8]) -> Option<()> uses alloc {
+    let calls = field(&d, 0, b"calls");
+    let cleanup = field(&d, 0, b"cleanup");
+    let payloads = field(&d, 0, b"payload_cleanup");
+    refuse(&d, field(&d, item(&d, calls, 0), b"key"), b"true")?;
+    refuse(&d, field(&d, item(&d, calls, 3), b"previous"), b"null")?;
+    let first = field(&d, item(&d, calls, 4), b"buckets");
+    refuse(&d, item(&d, item(&d, first, 2), 0), b"[4,4]")?;
+    refuse(&d, field(&d, item(&d, calls, 6), b"inside"), b"[10,9]")?;
+    refuse(&d, field(&d, item(&d, calls, 9), b"retired"), b"[]")?;
+    let second = field(&d, item(&d, calls, 15), b"buckets");
+    refuse(&d, item(&d, item(&d, item(&d, second, 1), 0), 0), b"29")?;
+    refuse(&d, field(&d, item(&d, calls, 21), b"inside"), b"[38]")?;
+    refuse(&d, field(&d, item(&d, calls, 22), b"caller"), b"[36,39]")?;
+    refuse(&d, field(&d, item(&d, calls, 24), b"grant"), b"28")?;
+    refuse(&d, item(&d, cleanup, 35), b"[]")?;
+    refuse(&d, item(&d, payloads, 5), b"[3,4,5,5]")?;
+    refuse(&d, item(&d, payloads, 35), b"[4]")?;
+    Some(())
+}
+
+fn at(d: &[u8], key: &[u8], n: usize) -> usize {
+    item(&d, field(&d, 0, &key), n)
+}
+
+fn prefix(want: &[u8], traces: &[u8], p: usize, n: usize) -> Option<()> uses alloc {
+    if n > 35 { return None; }
+    let calls = array_offsets(&traces, p)?;
+    if calls.len() != n + 1 { return None; }
+    let expected = field(&want, 0, b"calls");
+    for i in 0usize..n {
+        if i >= calls.len() || !call_matches(&want, item(&want, expected, i), &traces, calls[i]) {
+            return None;
+        }
+    }
+    if n >= calls.len() { return None; }
+    let end_row = calls[n];
+    if count(&traces, end_row)? != 2 { return None; }
+    if !same(&want, at(&want, b"cleanup", n), &traces, field(&traces, end_row, b"cleanup"))
+        || !same(&want, at(&want, b"payload_cleanup", n), &traces, field(&traces, end_row, b"payload_cleanup")) {
+        return None;
+    }
+    Some(())
+}
+
+fn capture(d: &[u8], want: &[u8], traces: &[u8]) -> Option<()> uses alloc {
+    let runs = array_offsets(&traces, 0)?;
+    if runs.len() != 39 { return None; }
+    for n in 0usize..36usize {
+        if n >= runs.len() { return None; }
+        prefix(&want, &traces, runs[n], n)?;
+    }
+    controls(&want)?;
+    for i in 0usize..3usize {
+        let n = if i == 0 { 7usize } else if i == 1 { 15usize } else { 35usize };
+        let changed = model(&d, n)?;
+        if same(&changed, at(&changed, b"cleanup", n), &want, at(&want, b"cleanup", n)) {
+            return None;
+        }
+        if i + 36 >= runs.len() { return None; }
+        prefix(&changed, &traces, runs[i+36], n)?;
+    }
+    Some(())
+}
+
+// Export the actual final call records and each observed cleanup. Verification
+// above must have compared every earlier call in each prefix as well.
+fn copy_token(out: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let q = end(&d, p);
+    if p >= q || q > d.len() { return None; }
+    put(&mut out, &d[p..q]);
+    Some(())
+}
+
+fn recorded(traces: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let runs = array_offsets(&traces, 0)?;
+    if runs.len() != 39 { return None; }
+    let mut out = writer();
+    let mut all = writer();
+    let mut payloads = writer();
+    put(&mut out, b"{\"calls\":[");
+    put(&mut all, b"],\"cleanup\":[");
+    put(&mut payloads, b"],\"payload_cleanup\":[");
+    for i in 0usize..36usize {
+        if i >= runs.len() { return None; }
+        let cleanup = item(&traces, runs[i], i);
+        comma(&mut all, i);
+        comma(&mut payloads, i);
+        let a = copy_token(&mut all, &traces, field(&traces, cleanup, b"cleanup"))?;
+        let b = copy_token(&mut payloads, &traces, field(&traces, cleanup, b"payload_cleanup"))?;
+        if i < 35 {
+            if runs.len() <= 35 { return None; }
+            comma(&mut out, i);
+            let c = copy_token(&mut out, &traces, item(&traces, runs[35], i))?;
+        }
+    }
+    let a = finish(all)?;
+    let b = finish(payloads)?;
+    put(&mut out, &a);
+    put(&mut out, &b);
+    put(&mut out, b"]}\n");
+    finish(out)
+}
+
+fn source(mode: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let digest = hex(&raw);
+    if !equal(&digest, b"0b1d661903f9b920cd7ada510ecce5d59b502ffa397a91c71dd834b232a49dbc") { return None; }
+    if equal(&mode, b"keys") {
+        return replace_unique(&raw, b"    mk_drop_mk_s5(&(x->f0));\n    mk_drop_mk_vec_uint8_t(&(x->f1));",
+                             b"    mk_drop_mk_vec_uint8_t(&(x->f1));\n    mk_drop_mk_s5(&(x->f0));");
+    }
+    if equal(&mode, b"entries") {
+        return replace_unique(&raw, b"mk_drop_mk_s6(&(x->ptr[i]));", b"mk_drop_mk_s6(&(x->ptr[x->len - 1 - i]));");
+    }
+    if equal(&mode, b"buckets") {
+        return replace_unique(&raw, b"mk_drop_mk_vec_mk_s6(&(x->data[i]));",
+                             b"mk_drop_mk_vec_mk_s6(&(x->data[3 - i]));");
+    }
+    None
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    if equal(&mode, b"keys") || equal(&mode, b"entries") || equal(&mode, b"buckets") {
+        let raw = read_argument(2, 64 * 1024 * 1024)?;
+        return source(&mode, &raw);
+    }
+    let d = document(2)?;
+    let want = model(&d, 0)?;
+    if equal(&mode, b"capture") {
+        let traces = document(3)?;
+        capture(&d, &want, &traces)?;
+        return recorded(&traces);
+    } else if equal(&mode, b"check") {
+        let actual = document(3)?;
+        if !matches(&want, &actual) { return None; }
+    } else if !equal(&mode, b"predict") { return None; }
+    let mut out = writer();
+    put(&mut out, &want);
+    put(&mut out, b"\n");
+    finish(out)
+}
+
+fn main() -> u8 uses alloc, fs, env, io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid payload input or ownership trace\n"); 1 },
+    }
+}

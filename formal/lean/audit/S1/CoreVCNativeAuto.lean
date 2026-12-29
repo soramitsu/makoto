@@ -52,7 +52,7 @@ def estimate (g : Goal) (weights : List Weights) : Plan :=
     | _ => none
   let rows := (weights.map List.length).sum
   let active := weights.foldl (fun m ws => max m (ws.countP (fun w => w.toNat != 0))) 0
-  let cost := (g.binders.length + 1) * (37 * active + 27) + 23
+  let cost := (g.binders.length + 1) * (43 * active + 27) + 27
   ⟨List.range g.binders.length,32,stop,if rows > 128 then 1024 else 256,
     if cost ≤ 4096 then 4096 else 8192⟩
 

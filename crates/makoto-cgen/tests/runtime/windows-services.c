@@ -163,6 +163,7 @@ static int file_test(void) {
 static int runtime_test(void) {
     uint8_t bytes[80] = {0};
     CHECK(mk_os_harden_process() == -95 && mk_os_signal_wait(0) == -95);
+    CHECK(mk_os_steady_ns() >= 0);
     CHECK(mk_os_arg(1, bytes, 80) == 8 && !memcmp(bytes, "two args", 8));
     CHECK(mk_os_arg(2, bytes, 80) < 0);
     CHECK(mk_os_env_get((const uint8_t *)"TRIAL", 5, bytes, 2) == 5 && !memcmp(bytes, "va", 2));

@@ -1,0 +1,24 @@
+
+theorem result {q : Mutable.Table} (read : CoreBytes.Projected bytes Mutable.decode q)
+    (x y : Int) (wx : wf x) (wy : wf y) (bound : x ≥ y) :
+    let p := Mutable.program q
+    let s := initial [x,y]
+    let frame := fun t : State => t 0 = some y ∧ t 1 = some y
+    Terminates p (p.lookup 6).body s ∧
+    (∃ t g, Run p (p.lookup 6).body s t (.ret x) g ∧ g ∧ frame t) ∧
+    ∀ t v g, Run p (p.lookup 6).body s t (.ret v) g → g ∧ v = x ∧ frame t := by
+  cases projected.unique read
+  have ready : ((Mutable.program ds).lookup 6).pre (initial [x,y]) := by
+    change ∃ xs, initial [x,y] = initial xs ∧ xs.length = 2 ∧
+      (∀ x ∈ xs, wf x) ∧ clauses (initial [x,y]) none [.binary .ge (.reg 0) (.reg 1)]
+    exact ⟨[x,y],rfl,rfl,by simp [wx,wy],
+      by simp [clauses,holds,defined,eval,compute,initial,wx,wy,bound]⟩
+  refine answer 6 (accepted ds projected) ready (by core_refl) ?_
+  intro t v h
+  have live : ∀ i, i < 2 → (t i).isSome = true := h.1.live
+  have frozen : t 1 = some y := h.1.frozen 1 (by decide +kernel) (by decide +kernel)
+  have spec : clauses (pair (initial [x,y]) t) (some v)
+      [.binary .eq (.reg 0) (.reg 2),.binary .eq .result (.reg 1)] := h.2.2
+  obtain ⟨a,ha⟩ := Option.isSome_iff_exists.mp (live 0 (by decide))
+  simp [clauses,holds,eval,compute,pair,initial,ha,frozen] at spec
+  exact ⟨spec.2.2,ha.trans (congrArg some spec.1.2),frozen⟩

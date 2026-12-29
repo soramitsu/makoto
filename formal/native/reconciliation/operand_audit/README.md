@@ -1,0 +1,50 @@
+# Operand proof audit
+
+The [Makoto checker](src/main.mkt) reads a source and its Lean dependency
+log together. For each requested declaration it checks the namespace,
+declaration order and allowed assumptions. The operand generators use one
+ASCII namespace per file and simple identifiers in `#print axioms`.
+The negative control generator writes one claim per line. Each claim
+must produce its own Lean error at that line and a corresponding
+`is false` diagnostic. A successful command, a crash, duplicate errors
+or errors on unrelated lines cannot satisfy the check.
+
+The [host](../operand_proofs.py) reads pinned archives, invokes Lean and
+leanchecker, and compares the final report bytes. Use a matching
+`kamotsu` and `makotoc` on PATH. The [stage definitions](stages.json)
+supply the local module names, input and report pins, imports and
+negative controls. Stages may only share an inherited module if their
+source hashes agree. The execution stage requires disjoint parents.
+Locally added sources cannot replace inherited modules.
+
+| Driver option | Inputs and output |
+| --- | --- |
+| `--interaction` | Replay the two [interaction modules](interaction.json) without a packet |
+| `--run-plain` | Scan writes, locals and scalar guards for [4,817 programs](../site_tables/README.md) |
+| `--run-guarded` | Match 71 guarded sites to early paths |
+| `--run-builtin` | Resolve the helper rules at 330 further sites |
+| `--run-invocation` | Select [11,235 ordered witnesses](../site_tables/README.md) |
+| `--run-selected` | Check four feature slots in the generated Arm feature order |
+| `--run-realized` | Combine the four [early helper proofs](../inner-paths.md) |
+| `--run-completion` | Join argument supply to the [ordered return paths](../exit_index/README.md) |
+| `--run-execution` | Connect return paths to [execution values](../execution-programs.md) |
+| `--run-lookup` | Generate the ordered decoder table from execution targets and join headers |
+| `--run-extension` | Select twenty complete [extension programs](../effect-extension.md) |
+| `--run-selectors` | Check 25 [DUPQ and XAR positions](../effect-selectors.md) across 11,235 bindings |
+| `--run-arguments` | Generate integer witnesses for [721 positions](../binding_tables/README.md) |
+| `--run-policy` | Resolve and compare [decoder and execution replies](../binding_tables/README.md) |
+
+With jq, shasum and Lean 4.30.0, run the fixtures and a fresh interaction
+build from the repository root. The test reopens the resulting archive and
+requires a changed source to fail.
+
+```sh
+leanbin=$(cd formal/lean && dirname "$(elan which lean)")
+PATH="$leanbin:$PATH" sh formal/native/reconciliation/operand_audit/test.sh "$leanbin"
+```
+
+Without the final argument the test checks the parser, negative replay
+diagnostics, module collisions, a full-size synthetic lookup table and
+15 malformed extension, selector and feature inputs.
+The table digest comes from the independent generator with 2,509 reversed
+target names and 3,909 decoder headers. No archived proof runs in this mode.

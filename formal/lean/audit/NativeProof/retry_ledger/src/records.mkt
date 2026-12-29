@@ -1,0 +1,454 @@
+// A request at index k can only fail after requests 1..k-1 succeeded.
+// Keep the complete raw prefix until its successful retry is observed.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::utf8::valid;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::same_encoded;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+fn error(err: &mut Vec<u8>, reason: &[u8], index: usize) uses alloc {
+    let ok = append(&mut err,&reason);
+    if ok {
+        let done = append_decimal(&mut err,index as u64);
+    }
+}
+
+fn bytes(w: &mut Writer, d: &[u8], p: usize, key: bool) -> Option<()> uses alloc {
+    let values = array_offsets(&d,p)?;
+    if values.len() > 32 { return None; }
+    let mut buffer = [0u8;32];
+    put(&mut w,b" ");
+    number(&mut w,values.len() as u64);
+    for i in 0usize..values.len() {
+        if i >= values.len() || i >= 32 { return None; }
+        let byte = unsigned(&d,values[i])?;
+        if byte > 255 { return None; }
+        buffer[i] = byte as u8;
+        put(&mut w,b" ");
+        number(&mut w,byte);
+    }
+    let size = values.len();
+    if size > buffer.len() { return None; }
+    if key && !valid(&buffer[0..size]) { return None; }
+    Some(())
+}
+
+pub fn commands(d: &[u8], clean: bool, err: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let rows = array_offsets(&d,0)?;
+    let n = if clean { 23usize } else { 83usize };
+    if rows.len() != n {
+        error(&mut err,b"expected ",n);
+        let ok = append(&mut err,b" interpreter calls");
+        return None;
+    }
+    let mut out = writer();
+    number(&mut out,n as u64);
+    put(&mut out,b"\n");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let at = field(&d,row,b"fail_at");
+        let key = field(&d,row,b"key");
+        let value = field(&d,row,b"value");
+        let reply = field(&d,row,b"reply");
+        let op = field(&d,row,b"op");
+        if count(&d,row)? != 9 || at >= d.len() || key >= d.len() || value >= d.len() || reply >= d.len()
+            || op >= d.len() || field(&d,row,b"buckets") >= d.len() || field(&d,row,b"capacity") >= d.len()
+            || field(&d,row,b"attempts") >= d.len() || field(&d,row,b"history") >= d.len() {
+            error(&mut err,b"unexpected interpreter fields at ",i);
+            return None;
+        }
+        let fail = match unsigned(&d,at) { Some(v) => v, None => 9u64 };
+        if fail > 8 { error(&mut err,b"bad denial index at ",i); return None; }
+        if clean && fail != 0 { error(&mut err,b"unexpected clean refusal at ",i); return None; }
+        let code = if is_value(&d,op,b"\"put\"") { 0u64 }
+                   else if is_value(&d,op,b"\"delete\"") { 1u64 }
+                   else if is_value(&d,op,b"\"undo\"") { 2u64 }
+                   else { error(&mut err,b"unknown operation at ",i); return None; };
+        let legal = if fail != 0 { is_value(&d,reply,b"\"error\"") }
+                    else if code == 0 { is_value(&d,reply,b"\"put\"") }
+                    else { is_value(&d,reply,b"\"yes\"") || is_value(&d,reply,b"\"no\"") };
+        if !legal { error(&mut err,b"wrong reply at ",i); return None; }
+        number(&mut out,code);
+        put(&mut out,b" ");
+        number(&mut out,fail);
+        let encoded_key = bytes(&mut out,&d,key,true);
+        match encoded_key {
+            Some(_) => {}, None => { error(&mut err,b"bad key at ",i); return None; },
+        }
+        let encoded_value = bytes(&mut out,&d,value,false);
+        match encoded_value {
+            Some(_) => {}, None => { error(&mut err,b"bad value at ",i); return None; },
+        }
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn same(d: &[u8], a: usize, b: usize, key: &[u8]) -> bool {
+    same_encoded(&d,field(&d,a,&key),&d,field(&d,b,&key))
+}
+
+fn refuse(err: &mut Vec<u8>, msg: &[u8]) -> Option<()> uses alloc {
+    let ok = append(&mut err,&msg);
+    None
+}
+
+// The interpreter trace must already have a complete refusal sequence
+// before comparison with any observations of the generated C program.
+pub fn validate(d: &[u8], err: &mut Vec<u8>) -> Option<()> {
+    if d.len() == 0 { return None; }
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 83 { return refuse(&mut err,b"changed number of attempts"); }
+    let mut failures = 0usize;
+    let mut completed = 0usize;
+    let mut prior = 0usize;
+    for i in 0usize..83
+        invariant failures <= i && completed <= i
+    {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let op = field(&d,row,b"op");
+        let key = field(&d,row,b"key");
+        let value = field(&d,row,b"value");
+        let reply = field(&d,row,b"reply");
+        let attempts = field(&d,row,b"attempts");
+        let denial = field(&d,row,b"fail_at");
+        if count(&d,row)? != 9 || op >= d.len() || key >= d.len() || value >= d.len() || reply >= d.len()
+            || attempts >= d.len() || denial >= d.len() || field(&d,row,b"buckets") >= d.len()
+            || field(&d,row,b"capacity") >= d.len() || field(&d,row,b"history") >= d.len() {
+            return refuse(&mut err,b"unexpected snapshot fields");
+        }
+        let put_op = is_value(&d,op,b"\"put\"");
+        if !put_op {
+            if !is_value(&d,value,b"[]") { return refuse(&mut err,b"unexpected value"); }
+            if !is_value(&d,op,b"\"delete\"")
+                && (!is_value(&d,op,b"\"undo\"") || !is_value(&d,key,b"[]")) {
+                return refuse(&mut err,b"unexpected command");
+            }
+        }
+        if failures > 0 && (!same(&d,row,prior,b"op") || !same(&d,row,prior,b"key") || !same(&d,row,prior,b"value")) {
+            return refuse(&mut err,b"different operation on retry");
+        }
+        let n = match unsigned(&d,attempts) { Some(v) => v, None => { return refuse(&mut err,b"invalid unsigned literal"); } };
+        let at = match unsigned(&d,denial) { Some(v) => v, None => { return refuse(&mut err,b"invalid unsigned literal"); } };
+        if at != 0 {
+            failures += 1;
+            if at != n || at != failures as u64 || !is_value(&d,reply,b"\"error\"") {
+                return refuse(&mut err,b"wrong failed request");
+            }
+        } else {
+            if n != failures as u64 { return refuse(&mut err,b"missing refusal"); }
+            let ok = if put_op { is_value(&d,reply,b"\"put\"") }
+                     else { is_value(&d,reply,b"\"yes\"") || is_value(&d,reply,b"\"no\"") };
+            if !ok { return refuse(&mut err,b"wrong reply"); }
+            failures = 0;
+            completed += 1;
+        }
+        prior = row;
+    }
+    if completed != 23 || failures != 0 { return refuse(&mut err,b"incomplete retry sequence"); }
+    Some(())
+}
+
+fn unchanged(d: &[u8], row: usize, prior: usize) -> bool {
+    if prior == 0 {
+        return is_value(&d,field(&d,row,b"buckets"),b"[[],[],[],[]]")
+            && is_value(&d,field(&d,row,b"capacity"),b"[0,0,0,0]")
+            && is_value(&d,field(&d,row,b"history"),b"[]");
+    }
+    same(&d,row,prior,b"buckets") && same(&d,row,prior,b"capacity") && same(&d,row,prior,b"history")
+}
+
+fn prefix(d: &[u8], row: usize, prior: usize, e: &[u8], before: usize, requests: usize, n: usize) -> bool {
+    if !same(&d,row,prior,b"op") || !same(&d,row,prior,b"key") || !same(&d,row,prior,b"value") { return false; }
+    let denied = field(&e,before,b"requests");
+    for j in 0usize..n {
+        if !same_encoded(&e,item(&e,denied,j),&e,item(&e,requests,j)) { return false; }
+    }
+    true
+}
+
+fn one(d: &[u8], p: usize, id: u64) -> bool {
+    if id == 0 { return is_value(&d,p,b"[]"); }
+    match unsigned(&d,item(&d,p,0)) {
+        Some(n) => n == id && item(&d,p,1) == d.len(),
+        None => false,
+    }
+}
+
+fn live(e: &[u8], p: usize, nodes: &[u64;83], depth: usize) -> Option<bool> uses alloc {
+    let observed = array_offsets(&e,p)?;
+    if observed.len() != depth || depth > 83 { return Some(false); }
+    for j in 0usize..depth {
+        if j >= observed.len() || j >= depth { return None; }
+        let id = match unsigned(&e,observed[j]) { Some(v) => v, None => { return Some(false); } };
+        if id != nodes[depth-j-1] { return Some(false); }
+    }
+    Some(true)
+}
+
+fn ledger(d: &[u8], e: &[u8], clean: bool, err: &mut Vec<u8>) -> Option<()> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let events = array_offsets(&e,0)?;
+    if rows.len() != events.len() || rows.len() > 83 {
+        let ok = append(&mut err,b"incomplete allocation ledger");
+        return None;
+    }
+    let mut nodes = [0u64;83];
+    let mut depth = 0usize;
+    let mut serial = 0u64;
+    let mut refusals = 0usize;
+    let mut pending = 0usize;
+    let mut prior = 0usize;
+    for i in 0usize..rows.len()
+        invariant depth <= i && pending <= i && refusals <= i && serial <= i as u64
+    {
+        if i >= rows.len() || i >= events.len() || i >= 83 { return None; }
+        let row = rows[i];
+        let event = events[i];
+        let requests = field(&e,event,b"requests");
+        let created = field(&e,event,b"new_nodes");
+        let released = field(&e,event,b"freed_nodes");
+        let active = field(&e,event,b"live_nodes");
+        if count(&e,event)? != 4 || requests >= e.len() || created >= e.len() || released >= e.len() || active >= e.len() {
+            error(&mut err,b"bad ledger fields at ",i);
+            return None;
+        }
+        let fail = unsigned(&d,field(&d,row,b"fail_at"))? as usize;
+        let sizes = match array_offsets(&e,requests) {
+            Some(v) => v, None => { error(&mut err,b"invalid request sizes at ",i); return None; },
+        };
+        let mut boxes = 0usize;
+        for j in 0usize..sizes.len()
+            invariant boxes <= j
+        {
+            if j >= sizes.len() { return None; }
+            let size = match unsigned(&e,sizes[j]) { Some(v) => v, None => 0u64 };
+            if size == 0 { error(&mut err,b"invalid request sizes at ",i); return None; }
+            if size == 72 && (fail == 0 || j+1 < sizes.len()) { boxes += 1; }
+        }
+        if !one_attempt_count(&d,field(&d,row,b"attempts"),sizes.len()) {
+            error(&mut err,b"wrong attempt count at ",i);
+            return None;
+        }
+        if fail > 0 {
+            if fail != pending+1 || fail != sizes.len() {
+                error(&mut err,b"skipped or repeated refusal at ",i);
+                return None;
+            }
+            if !unchanged(&d,row,prior) {
+                error(&mut err,b"failed operation changed the store at ",i);
+                return None;
+            }
+            pending += 1;
+            refusals += 1;
+        } else if !clean {
+            if pending != sizes.len() {
+                error(&mut err,b"refused calls differ from the successful retry at ",i);
+                return None;
+            }
+            for j in 0usize..pending {
+                let k = i-pending+j;
+                if k >= rows.len() || k >= events.len() { return None; }
+                if !prefix(&d,row,rows[k],&e,events[k],requests,j+1) {
+                    error(&mut err,b"refused calls differ from the successful retry at ",i);
+                    return None;
+                }
+            }
+            pending = 0;
+        }
+        prior = row;
+
+        // Only a granted 72-byte allocation creates a node identity.
+        let undo = is_value(&d,field(&d,row,b"op"),b"\"undo\"");
+        if boxes > 1 || (boxes == 1 && undo) {
+            error(&mut err,b"unexpected node requests at ",i);
+            return None;
+        }
+        let mut born = 0u64;
+        let mut freed = 0u64;
+        if boxes == 1 { serial += 1; born = serial; }
+        if fail > 0 { freed = born; }
+        else if undo {
+            if depth > 0 {
+                depth -= 1;
+                if depth >= 83 { return None; }
+                freed = nodes[depth];
+            }
+        } else {
+            if born == 0 { error(&mut err,b"missing history node at ",i); return None; }
+            if depth >= 83 { return None; }
+            nodes[depth] = born;
+            depth += 1;
+        }
+        if !one(&e,created,born) || !one(&e,released,freed) || !live(&e,active,&nodes,depth)?
+            || count(&d,field(&d,row,b"history"))? != depth {
+            error(&mut err,b"incorrect node lifetimes at ",i);
+            return None;
+        }
+    }
+    if pending != 0 || depth != 0 || refusals != (if clean { 0usize } else { 60usize }) {
+        let ok = append(&mut err,b"incomplete retry sequence");
+        return None;
+    }
+    if serial != (if clean { 11u64 } else { 17u64 }) {
+        let ok = append(&mut err,b"wrong number of issued identities");
+        return None;
+    }
+    Some(())
+}
+
+fn one_attempt_count(d: &[u8], p: usize, n: usize) -> bool {
+    match unsigned(&d,p) { Some(v) => v == n as u64, None => false }
+}
+
+fn mapped(out: &mut Writer, e: &[u8], p: usize, ids: &[u64;84]) -> Option<()> uses alloc {
+    let nodes = array_offsets(&e,p)?;
+    put(&mut out,b"[");
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        let n = unsigned(&e,nodes[i])? as usize;
+        if n >= 84 || ids[n] == 0 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,ids[n]);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn event(out: &mut Writer, e: &[u8], p: usize, remap: bool, ids: &[u64;84]) -> Option<()> uses alloc {
+    put(&mut out,b"{\"requests\":");
+    put_json(&mut out,&e,field(&e,p,b"requests"))?;
+    for i in 0usize..3 {
+        let mut at = field(&e,p,b"live_nodes");
+        if i == 0 { put(&mut out,b",\"live_nodes\":"); }
+        else if i == 1 {
+            put(&mut out,b",\"new_nodes\":");
+            at = field(&e,p,b"new_nodes");
+        } else {
+            put(&mut out,b",\"freed_nodes\":");
+            at = field(&e,p,b"freed_nodes");
+        }
+        if remap { mapped(&mut out,&e,at,&ids)?; }
+        else { put_json(&mut out,&e,at)?; }
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn retained(d: &[u8], e: &[u8], err: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if d.len() == 0 || e.len() == 0 { return None; }
+    commands(&d,false,&mut err)?;
+    ledger(&d,&e,false,&mut err)?;
+    let rows = array_offsets(&d,0)?;
+    let events = array_offsets(&e,0)?;
+    let mut ids = [0u64;84];
+    let mut serial = 0u64;
+    let mut successes = 0usize;
+    let mut snapshots = writer();
+    let mut mapped_events = writer();
+    put(&mut snapshots,b"[[");
+    put(&mut mapped_events,b"],[");
+    for i in 0usize..rows.len()
+        invariant successes <= i && serial <= i as u64
+    {
+        if i >= rows.len() || i >= events.len() || i >= 83 { return None; }
+        let row = rows[i];
+        if !is_value(&d,field(&d,row,b"fail_at"),b"0") { continue; }
+        let record = events[i];
+        let born = field(&e,record,b"new_nodes");
+        if !is_value(&e,born,b"[]") {
+            let id = unsigned(&e,item(&e,born,0))? as usize;
+            if id == 0 || id >= 84 || ids[id] != 0 { return None; }
+            serial += 1;
+            ids[id] = serial;
+        }
+        if successes > 0 {
+            put(&mut snapshots,b",");
+            put(&mut mapped_events,b",");
+        }
+        put_json(&mut snapshots,&d,row)?;
+        event(&mut mapped_events,&e,record,true,&ids)?;
+        successes += 1;
+    }
+    if successes != 23 || serial != 11 {
+        let ok = append(&mut err,b"missing successful retry operations");
+        return None;
+    }
+    let tail = finish(mapped_events)?;
+    put(&mut snapshots,&tail);
+    put(&mut snapshots,b"]]");
+    finish(snapshots)
+}
+
+fn check_field(d: &[u8], row: usize, c: &[u8], observed: usize, key: &[u8], i: usize, err: &mut Vec<u8>)
+    -> Option<()> uses alloc
+{
+    if !same_encoded(&d,field(&d,row,&key),&c,field(&c,observed,&key)) {
+        error(&mut err,b"C and Core differ at ",i);
+        let gap = append(&mut err,b" in ");
+        let done = append(&mut err,&key);
+        return None;
+    }
+    Some(())
+}
+
+pub fn compare(d: &[u8], c: &[u8], expected: &[u8], err: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if d.len() == 0 || c.len() == 0 { return None; }
+    let rows = array_offsets(&d,0)?;
+    let records = array_offsets(&c,0)?;
+    let clean = expected.len() > 0;
+    if rows.len() != records.len() { return None; }
+    let mut out = writer();
+    let unused = [0u64;84];
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= records.len() { return None; }
+        let row = rows[i];
+        let record = records[i];
+        if count(&c,record)? != 9 || field(&c,record,b"buckets") >= c.len() || field(&c,record,b"capacity") >= c.len()
+            || field(&c,record,b"history") >= c.len() || field(&c,record,b"attempts") >= c.len()
+            || field(&c,record,b"reply") >= c.len() || field(&c,record,b"requests") >= c.len()
+            || field(&c,record,b"new_nodes") >= c.len() || field(&c,record,b"live_nodes") >= c.len()
+            || field(&c,record,b"freed_nodes") >= c.len() {
+            error(&mut err,b"bad C output at ",i);
+            return None;
+        }
+        check_field(&d,row,&c,record,b"buckets",i,&mut err)?;
+        check_field(&d,row,&c,record,b"capacity",i,&mut err)?;
+        check_field(&d,row,&c,record,b"history",i,&mut err)?;
+        check_field(&d,row,&c,record,b"attempts",i,&mut err)?;
+        check_field(&d,row,&c,record,b"reply",i,&mut err)?;
+        if i > 0 { put(&mut out,b","); }
+        event(&mut out,&c,record,false,&unused)?;
+    }
+    put(&mut out,b"]");
+    let events = finish(out)?;
+    ledger(&d,&events,clean,&mut err)?;
+    if clean {
+        let wanted = array_offsets(&expected,0)?;
+        let actual = array_offsets(&events,0)?;
+        if wanted.len() != actual.len() { return None; }
+        for i in 0usize..actual.len() {
+            if i >= wanted.len() || i >= actual.len() { return None; }
+            if !same_encoded(&events,actual[i],&expected,wanted[i]) {
+                error(&mut err,b"clean allocation trace differs from retry at ",i);
+                return None;
+            }
+        }
+    }
+    Some(events)
+}

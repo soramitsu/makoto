@@ -1,0 +1,124 @@
+use std::bit_fields::sign_extend;
+use std::little_endian::load32;
+use std::bytes::equal;
+use std::bytes::find;
+use std::sha256::hex;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+
+fn signed_target(base: usize, field: u64, bits: u32, scale: i64) -> Option<i64> {
+    let step = sign_extend(field,bits)?;
+    if step < -33554432 || step > 33554431 || base > 0xffffffff { return None; }
+    if scale == 4 { return Some((base as i64)+step*4); }
+    if scale == 4096 { return Some((base as i64)+step*4096); }
+    None
+}
+
+fn target(out: &mut Writer, pc: usize, word: u32) -> Option<i64> uses alloc
+    requires pc <= 0xffffffff
+{
+    if (word&0x7c000000) == 0x14000000 {
+        if word>>31 == 1 { put(&mut out,b"call"); }
+        else { put(&mut out,b"branch"); }
+        return signed_target(pc,(word&0x3ffffff) as u64,26,4);
+    }
+    if (word&0xff000010) == 0x54000000 || (word&0x7e000000) == 0x34000000 {
+        put(&mut out,b"conditional");
+        return signed_target(pc,((word>>5)&0x7ffff) as u64,19,4);
+    }
+    if (word&0x7f000000) == 0x37000000 {
+        put(&mut out,b"conditional");
+        return signed_target(pc,((word>>5)&0x3fff) as u64,14,4);
+    }
+    if (word&0x9f000000) == 0x90000000 {
+        let pages = (((word>>5)&0x7ffff)<<2)|((word>>29)&3);
+        put(&mut out,b"page");
+        return signed_target(pc-pc%4096,pages as u64,21,4096);
+    }
+    if word == 0xd65f03c0 { put(&mut out,b"ret"); }
+    else if word == 0xd63f0120 { put(&mut out,b"indirect"); }
+    else { put(&mut out,b"next"); }
+    Some((pc as i64)+4)
+}
+
+fn emit(out: &mut Writer, pc: usize, word: u32) -> Option<()> uses alloc {
+    if pc > 0xffffffff { return None; }
+    let left = [226u8,159,168];
+    let right = [226u8,159,169];
+    put(&mut out,&left);
+    put(&mut out,b"0x");
+    hexadecimal(&mut out,pc as u64,1);
+    put(&mut out,b", 0x");
+    hexadecimal(&mut out,word as u64,1);
+    put(&mut out,b", .");
+    let next = target(&mut out,pc,word)?;
+    if next == i64::MIN { return None; }
+    if next < 0 {
+        put(&mut out,b", -0x");
+        hexadecimal(&mut out,(-next) as u64,1);
+    } else {
+        put(&mut out,b", 0x");
+        hexadecimal(&mut out,next as u64,1);
+    }
+    put(&mut out,&right);
+    Some(())
+}
+
+pub fn row(data: &[u8], address: usize) -> Option<Vec<u8>> {
+    if address > data.len() || data.len()-address < 4 { return None; }
+    let mut out = writer();
+    emit(&mut out,address,load32(&data,address))?;
+    finish(out)
+}
+
+pub fn rows(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 0x460a4 { return None; }
+    let first = [0x3080usize,0x3628,0x1098c,0x21494,0x214c8,0x21908,
+                 0x408a8,0x40ddc,0x4457c,0x449d0,0x45b78,0x45fd0,0x46070];
+    let counts = [281usize,10,77,13,9,11,20,8,5,989,9,23,13];
+    let mut out = writer();
+    let mut last = 0usize;
+    let mut total = 0usize;
+    for i in 0usize..13usize {
+        let start = first[i];
+        let n = counts[i];
+        if start > 0x460a0 || n > 989 { return None; }
+        for j in 0usize..n {
+            let pc = start+4*j;
+            if pc <= last || pc+4 > data.len() || total >= 1468 { return None; }
+            if total != 0 { put(&mut out,b",\n  "); }
+            emit(&mut out,pc,load32(&data,pc))?;
+            last = pc;
+            total += 1;
+        }
+    }
+    if total != 1468 { return None; }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn same_rows(data: &[u8], source: &[u8]) -> Option<bool> uses alloc {
+    let marker = b"def sites : List Site := [\n  ";
+    let pos = find(&source,&marker,0);
+    if pos >= source.len() || marker.len() > source.len()-pos { return None; }
+    let start = pos+marker.len();
+    let body = rows(&data)?;
+    if body.len() > source.len()-start { return None; }
+    Some(equal(&source[start..start+body.len()],&body))
+}
+
+pub fn check(data: &[u8], source: &[u8]) -> bool {
+    if source.len() == 0 || same_rows(&data,&source) != Some(true) {
+        eprint_bytes(b"handler table rows\n");
+        return false;
+    }
+    let hash = hex(&source);
+    if !equal(&hash,b"2516135fba4563766fd2a75ef036eb3fe313236561c55861cf2365c7ace9832a") {
+        eprint_bytes(b"handler table module\n");
+        return false;
+    }
+    true
+}

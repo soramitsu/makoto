@@ -1,12 +1,13 @@
 # Consuming a checked constructor result
 
-Run from `formal/lean/audit/S1` with the pinned Lean tools on the path.
-Use a fresh output directory. Supply the proof tree from `data_package.py`.
-The optional third argument names the complete `stats_constructor.py` run
-over Windows releases and the pinned archive.
+Run from `formal/lean/audit/S1` with the pinned Lean tools and the
+[service planner prerequisites](real_goals.md#shared-service-replay-driver).
+Use a fresh output directory. Supply the proof tree from `data_package.sh`.
+The optional `--constructor-run` names the complete
+`service.sh stats_constructor` run over Windows releases and the pinned archive.
 
 ```sh
-python3 -B stats_consumer.py --work "$work/consumer" \
+sh service.sh stats_consumer --work "$work/consumer" \
   --checked "$work/package" --constructor-run "$work/constructors"
 ```
 

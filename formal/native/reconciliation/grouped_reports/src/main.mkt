@@ -1,0 +1,552 @@
+mod study;
+use std::json_edit::replace_value;
+use std::json_edit::remove_member;
+use std::json_edit::remove_item;
+use std::json_value::at_path;
+use std::bytes::copy;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+use std::json::field;
+use std::json::is_value;
+use std::json_object::checked;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::same;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+// Emit all original bytes, including register and immediate fields. The
+// Lean decoder independently checks the EXT shape and the linked operands.
+fn site(out: &mut Writer, code: &[u8], index: usize, more: bool) -> Option<()> uses alloc {
+    if index >= 1527 || index*4+4 > code.len() { return None; }
+    if more { put(&mut out,b",\n   "); }
+    put(&mut out,b"(");
+    number(&mut out,index as u64);
+    for j in 0usize..4usize {
+        let pos = index*4+j;
+        if pos >= code.len() { return None; }
+        put(&mut out,b", ");
+        number(&mut out,code[pos] as u64);
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn helper(batch: &[u8], scalar: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if batch.len() != 1688 || scalar.len() != 6108 { return fail(b"wrong helper region size"); }
+    let mut out = writer();
+    put(&mut out,b"import Std\nnamespace NiuePay.BlockedWords\n");
+    put(&mut out,b"abbrev Site := Nat × BitVec 8 × BitVec 8 × BitVec 8 × BitVec 8\n");
+    put(&mut out,b"def batch : List Site :=\n  [");
+    let sites = [258usize,260,271,273,278];
+    for i in 0usize..5usize {
+        let ok = site(&mut out,&batch,sites[i],i > 0);
+        if ok == None { return None; }
+    }
+    put(&mut out,b"]\ndef scalar : List Site :=\n  [");
+    let mut count = 0usize;
+    for i in 0usize..1527usize
+        invariant count <= i
+    {
+        if load32(&scalar,4*i) & 0xbfe08400 == 0x2e000000 {
+            let ok = site(&mut out,&scalar,i,count > 0);
+            if ok == None { return None; }
+            count += 1;
+        }
+    }
+    if count != 16 { return fail(b"incomplete EXT inventory"); }
+    put(&mut out,b"]\nend NiuePay.BlockedWords\n");
+    finish(out)
+}
+
+fn num(d: &[u8], row: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,row,&key))
+}
+
+fn add(a: u64, b: u64) -> Option<u64> {
+    if b > u64::MAX-a { return None; }
+    Some(a+b)
+}
+
+fn length(d: &[u8], at: usize) -> Option<usize> uses alloc {
+    if at >= d.len() { return None; }
+    if d[at] == 91 {
+        let items = array_offsets(&d,at)?;
+        return Some(items.len());
+    }
+    let members = member_offsets(&d,at)?;
+    Some(members.len())
+}
+
+fn total(d: &[u8], row: usize, key: &[u8]) -> Option<u64> uses alloc {
+    let values = member_offsets(&d,field(&d,row,&key))?;
+    let mut n = 0u64;
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        n = add(n,unsigned(&d,values[i].value)?)?;
+    }
+    Some(n)
+}
+
+fn identical(d: &[u8], a: usize, b: usize, key: &[u8]) -> bool {
+    same(&d,field(&d,a,&key),field(&d,b,&key))
+}
+
+fn driver(d: &[u8], at: usize, chain: bool) -> bool {
+    let pos = field(&d,at,b"kind");
+    if chain { is_value(&d,pos,b"\"chain\"") } else { is_value(&d,pos,b"\"slices\"") }
+}
+
+fn identity(d: &[u8], at: usize, chain: bool, rebuild: bool) -> bool {
+    if !driver(&d,at,chain) || num(&d,at,b"frame") != Some(1088) { return false; }
+    let hash = field(&d,at,b"image_sha256");
+    let batch = field(&d,field(&d,at,b"hashes"),b"batch");
+    let after = field(&d,field(&d,at,b"rust"),b"after");
+    let rust = field(&d,after,b"rust_sha256");
+    if !identical(&d,after,at,b"image_sha256") { return false; }
+    if chain {
+        if !is_value(&d,batch,b"\"f64bd79044fdaa23181b7fc7f4b5566fda343d8e1c47e4facb594387354c872d\"") ||
+           !is_value(&d,rust,b"\"8f3aec809a6cbe9f0454a175dae93fc1f0e8af638d24f00248f7881762a1aba8\"") { return false; }
+        if rebuild { return is_value(&d,hash,b"\"217c1092f895f54c8d8ff79fd05fb857100483fa3fef1d2b1d623051bcd3a0e7\""); }
+        return is_value(&d,hash,b"\"a53af1f7dcca9294ccf170d4cde4f04846d297b90104b02cc95ebbcde16d3a4f\"");
+    }
+    if !is_value(&d,batch,b"\"22376febd1da629fd9247640c5f3591c03f9e3c8e35d24a6d197c6f4cef23814\"") ||
+       !is_value(&d,rust,b"\"33e8f46e22dae499a1fcae832635998f09d51731ded88809836bae92f71cf550\"") { return false; }
+    if rebuild { return is_value(&d,hash,b"\"20d2a17753f4820c326f1b18a1c51026e9a7964ad5d0af2e489030e31fba0864\""); }
+    is_value(&d,hash,b"\"9b808576fdf646407b44747875b3a770f9e833104028affa96c188eeabb7e909\"")
+}
+
+fn comparison(d: &[u8], first: usize, second: usize) -> Option<()> uses alloc {
+    let row = field(&d,second,b"comparison");
+    let hashes = field(&d,first,b"hashes");
+    if !identical(&d,row,first,b"image_sha256") ||
+       !same(&d,field(&d,row,b"rebuild_sha256"),field(&d,second,b"image_sha256")) ||
+       !same(&d,field(&d,row,b"function_sha256"),field(&d,hashes,b"batch")) ||
+       num(&d,row,b"sections") != Some(16) { return None; }
+    let mut out = writer();
+    put(&mut out,b"0x");
+    let entry = num(&d,first,b"entry")?;
+    hexadecimal(&mut out,entry,0);
+    let expected = finish(out)?;
+    let actual = string(&d,field(&d,row,b"entry"))?;
+    if !equal(&actual,&expected) { return None; }
+    Some(())
+}
+
+fn group(d: &[u8], paths: usize) -> Option<()> uses alloc {
+    let entry = field(&d,paths,b"entry");
+    let step = field(&d,paths,b"step");
+    let commit = field(&d,paths,b"commit");
+    if num(&d,entry,b"words") != Some(82) || num(&d,step,b"words") != Some(208) ||
+       num(&d,commit,b"words") != Some(132) ||
+       !is_value(&d,field(&d,entry,b"ranges"),b"[[0,71],[412,421]]") ||
+       !is_value(&d,field(&d,entry,b"handoffs"),b"{\"381\":[0,255],\"72\":[256,65535]}") ||
+       !is_value(&d,field(&d,step,b"source_sha256"),b"\"4e714664b367140fc5dfa92df2ad18bfb73405fcb6c6ddda42a8c436dc8aefad\"") {
+        return None;
+    }
+    let rows = num(&d,step,b"step_rows")?;
+    let iterations = num(&d,step,b"iterations")?;
+    if iterations == 0 || 256%iterations != 0 || rows != 256/iterations ||
+       num(&d,step,b"group_rows") != Some(256) || num(&d,step,b"step_bytes") != Some(400) ||
+       num(&d,step,b"accumulators") != Some(11) || length(&d,field(&d,commit,b"guards"))? != 7 {
+        return None;
+    }
+    let merge = array_offsets(&d,field(&d,field(&d,commit,b"checks"),b"merge"))?;
+    for i in 0usize..merge.len() {
+        if i >= merge.len() { return None; }
+        if is_value(&d,merge[i],b"\"loop layout\"") { return Some(()); }
+    }
+    None
+}
+
+fn scalar(d: &[u8], first: usize, paths: usize) -> Option<()> uses alloc {
+    let entry = field(&d,paths,b"entry");
+    let suffix = field(&d,paths,b"scalar");
+    let results = field(&d,paths,b"result");
+    let address = add(num(&d,first,b"entry")?,1648)?;
+    if num(&d,suffix,b"checked") != Some(1055) || num(&d,suffix,b"unreachable") != Some(472) ||
+       num(&d,suffix,b"words") != Some(1527) || length(&d,field(&d,suffix,b"guards"))? != 12 ||
+       num(&d,suffix,b"joint_frame") != Some(1088) || num(&d,entry,b"frame_including_scalar") != Some(1088) ||
+       num(&d,suffix,b"return_address") != Some(address) { return None; }
+    if !identical(&d,suffix,results,b"checked") || !identical(&d,suffix,results,b"unreachable") ||
+       !identical(&d,suffix,results,b"guards") || !identical(&d,suffix,results,b"paths") ||
+       total(&d,suffix,b"paths")? != 55 || num(&d,results,b"result_refutations") != Some(64) ||
+       num(&d,results,b"carry_identities") != Some(2) { return None; }
+    Some(())
+}
+
+fn selector(d: &[u8], row: usize) -> bool {
+    num(&d,row,b"sample_words") == Some(577) && num(&d,row,b"sample_bytes") == Some(257) &&
+    num(&d,row,b"comparisons") == Some(256) && num(&d,row,b"sample_at") == Some(1024) &&
+    num(&d,row,b"mixed_at") == Some(96) && num(&d,row,b"entry_paths") == Some(21)
+}
+
+fn path_name(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"entry"); }
+    if i == 1 { return copy(b"step"); }
+    if i == 2 { return copy(b"commit"); }
+    if i == 3 { return copy(b"scalar"); }
+    if i == 4 { return copy(b"result"); }
+    if i == 5 { return copy(b"selector"); }
+    if i == 6 { return copy(b"caller"); }
+    None
+}
+
+// The final call is short. Rebuild the entire partition to exclude
+// duplicated full batches and gaps that preserve the number of calls.
+fn calls(d: &[u8], at: usize) -> Option<()> uses alloc {
+    let labels = array_offsets(&d,at)?;
+    if labels.len() != 16 { return None; }
+    for i in 0usize..16usize {
+        if i >= labels.len() { return None; }
+        let pair = array_offsets(&d,labels[i])?;
+        if pair.len() != 2 { return None; }
+        let lo = (i as u64)*65535;
+        let hi = if i == 15 { 1000000u64 } else { lo+65535 };
+        if unsigned(&d,pair[0])? != lo || unsigned(&d,pair[1])? != hi { return None; }
+    }
+    Some(())
+}
+
+fn caller_shape(d: &[u8], caller: usize, model: usize) -> bool uses alloc {
+    let layout = field(&d,caller,b"layout");
+    let driver = field(&d,caller,b"driver");
+    let sleigh = field(&d,model,b"sleigh");
+    identical(&d,caller,model,b"changed") && length(&d,field(&d,model,b"changed")) == Some(12) &&
+    num(&d,caller,b"words") == Some(479) && num(&d,model,b"words") == Some(479) &&
+    num(&d,layout,b"separated_pairs") == Some(33) && num(&d,layout,b"stack_bytes") == Some(1456) &&
+    num(&d,layout,b"panic_bytes") == Some(816) && num(&d,driver,b"failure_edges") == Some(32) &&
+    length(&d,field(&d,sleigh,b"certificates")) == Some(17)
+}
+
+fn retail_shape(d: &[u8], caller: usize, retail: usize) -> bool uses alloc {
+    let runs = field(&d,retail,b"runs");
+    let result_row = field(&d,runs,b"return");
+    let driver = field(&d,caller,b"driver");
+    identical(&d,result_row,driver,b"calls") && calls(&d,field(&d,driver,b"calls")) != None &&
+    is_value(&d,field(&d,retail,b"totals"),b"[199782,83800600,79651843,4148757,800218,1599865,10690050]") &&
+    length(&d,field(&d,retail,b"prefixes")) == Some(17) &&
+    num(&d,field(&d,runs,b"resolver"),b"final") == Some(1) &&
+    num(&d,field(&d,runs,b"diagnostic"),b"final") == Some(0)
+}
+
+fn carry(d: &[u8], hashes: usize, fixture: usize) -> Option<()> uses alloc {
+    if !same(&d,field(&d,fixture,b"batch_sha256"),field(&d,hashes,b"batch")) ||
+       !same(&d,field(&d,fixture,b"scalar_sha256"),field(&d,hashes,b"scalar")) ||
+       length(&d,field(&d,fixture,b"rejected")) != Some(8) { return None; }
+    let at = field(&d,fixture,b"cases");
+    let entries = member_offsets(&d,at)?;
+    if entries.len() != 4 { return None; }
+    let rows = [field(&d,at,b"success"),field(&d,at,b"first"),
+                field(&d,at,b"after_full"),field(&d,at,b"last")];
+    let counts = [1000000u64,0,65535,999999];
+    let codes = [0u64,1,2,6];
+    let mut n = 0u64;
+    for i in 0usize..4usize {
+        let row = rows[i];
+        if num(&d,row,b"accepted")? != counts[i] || num(&d,row,b"code")? != codes[i] { return None; }
+        n = add(n,length(&d,field(&d,row,b"observations"))? as u64)?;
+    }
+    if n != 35 { return None; }
+    Some(())
+}
+
+fn full_batches(d: &[u8], at: usize) -> Option<()> uses alloc {
+    if num(&d,at,b"cases")? != 246 || total(&d,at,b"statuses")? != 246 { return None; }
+    let summary = field(&d,at,b"statuses");
+    let entries = member_offsets(&d,summary)?;
+    if entries.len() != 8 { return None; }
+    let names = b"01234567";
+    for i in 0usize..8usize {
+        if field(&d,summary,&names[i..i+1]) == d.len() { return None; }
+    }
+    Some(())
+}
+
+fn coverage(d: &[u8], sail: usize, sleigh: usize) -> bool uses alloc {
+    let vector = field(&d,sail,b"v_set");
+    is_value(&d,field(&d,sail,b"base_sha256"),b"\"fd821c10dc096e4c4e5191f57aae5c73c6c90a686d7173509657b7f7dd379ee7\"") &&
+    total(&d,sail,b"masks") == Some(1949) &&
+    same(&d,vector,field(&d,sleigh,b"explicit_v_set")) &&
+    is_value(&d,vector,b"{\"258\":[\"bsl\",25,64],\"260\":[\"bsl\",19,64],\"278\":[\"uaddlv\",5,16]}")
+}
+
+fn operands(d: &[u8], first: usize, fields: usize, sail: usize, chain: bool) -> bool uses alloc {
+    let hashes = field(&d,first,b"hashes");
+    let row = field(&d,fields,b"coverage");
+    identical(&d,first,fields,b"image_sha256") && driver(&d,fields,chain) &&
+    same(&d,field(&d,fields,b"batch_sha256"),field(&d,hashes,b"batch")) &&
+    same(&d,field(&d,fields,b"scalar_sha256"),field(&d,hashes,b"scalar")) &&
+    same(&d,field(&d,fields,b"sail_sha256"),field(&d,sail,b"sha256")) &&
+    identical(&d,fields,sail,b"masks") && num(&d,fields,b"words") == Some(1949) &&
+    num(&d,row,b"operands") == Some(4810) && num(&d,row,b"fields") == Some(11393) &&
+    length(&d,field(&d,fields,b"rejected")) == Some(20)
+}
+
+// Preserve the independent decoders' identities. Do not allow a region
+// from the caller to replace a batch or suffix with the same name.
+fn model(d: &[u8], row: usize) -> bool {
+    let sail = field(&d,row,b"sail");
+    let sleigh = field(&d,row,b"sleigh");
+    is_value(&d,field(&d,sail,b"sha256"),b"\"f46630385fb146b2f74254566a16528ae2c26d41246fca84beeb49a8d35c7fc8\"") &&
+    is_value(&d,field(&d,sleigh,b"sla"),b"\"4413de530fd253a480416a1e10a7b503dcc868fbfdff6a7a6f42035d306486df\"") &&
+    is_value(&d,field(&d,sleigh,b"pspec"),b"\"45784c3d7374bc84aacba3707c5e21fc9b5ac36cce485167a22d72d96dde82c9\"")
+}
+
+fn measures(d: &[u8], isa: usize, extra: usize, chain: bool) -> Option<[u64;5]> uses alloc {
+    let bodies = field(&d,isa,b"sleigh");
+    let modules = [bodies,field(&d,extra,b"sleigh")];
+    let n = if chain { 2usize } else { 1usize };
+    let mut receipts = 0u64;
+    let mut words = 0u64;
+    let mut paths = 0u64;
+    let mut pcode = 0u64;
+    let mut helpers = 0u64;
+    for i in 0usize..n {
+        if i >= 2 { return None; }
+        let unit = modules[i];
+        let regions = member_offsets(&d,field(&d,unit,b"regions"))?;
+        receipts = add(receipts,length(&d,field(&d,unit,b"certificates"))? as u64)?;
+        for j in 0usize..regions.len() {
+            if j >= regions.len() { return None; }
+            if i > 0 {
+                let name = string(&d,regions[j].key)?;
+                if field(&d,field(&d,bodies,b"regions"),&name) < d.len() { return None; }
+            }
+            let row = regions[j].value;
+            words = add(words,num(&d,row,b"words")?)?;
+            paths = add(paths,num(&d,row,b"local_paths")?)?;
+            pcode = add(pcode,num(&d,row,b"pcode")?)?;
+            helpers = add(helpers,num(&d,row,b"helpers")?)?;
+        }
+    }
+    Some([receipts,words,paths,pcode,helpers])
+}
+
+fn summary(d: &[u8], chain: bool) -> Option<Vec<u8>> uses alloc,io {
+    let links = array_offsets(&d,field(&d,0,b"links"))?;
+    if links.len() != 2 { return fail(b"missing rebuild"); }
+    let first = links[0];
+    let second = links[1];
+    if !identity(&d,first,chain,false) || !identity(&d,second,chain,true) {
+        return fail(b"unbound measured link");
+    }
+    if !identical(&d,first,second,b"entry") || !identical(&d,first,second,b"scalar_entry") ||
+       !identical(&d,first,second,b"hashes") { return fail(b"different functions on rebuild"); }
+    if comparison(&d,first,second) == None { return fail(b"different linked sections"); }
+    let paths = field(&d,0,b"paths");
+    let parts = member_offsets(&d,paths)?;
+    let n = if chain { 7usize } else { 6usize };
+    if parts.len() != n { return fail(b"incomplete path inventory"); }
+    let hashes = field(&d,first,b"hashes");
+    let counts = [20usize,13,19,18,10,3,16];
+    for i in 0usize..n {
+        let key = path_name(i)?;
+        let row = field(&d,paths,&key);
+        if row == d.len() { return fail(b"incomplete path inventory"); }
+        if !driver(&d,row,chain) || !identical(&d,row,first,b"image_sha256") ||
+           !same(&d,field(&d,row,b"batch_sha256"),field(&d,hashes,b"batch")) {
+            return fail(b"different path image");
+        }
+        if i != 6 && !identical(&d,row,first,b"entry") { return fail(b"wrong batch address"); }
+        if i >= 2 && i <= 5 && (!identical(&d,row,first,b"scalar_entry") ||
+           !same(&d,field(&d,row,b"scalar_sha256"),field(&d,hashes,b"scalar"))) {
+            return fail(b"wrong scalar function");
+        }
+        let edits = field(&d,row,b"mutations");
+        let observations = if edits == d.len() { field(&d,row,b"rejected") } else { edits };
+        if i >= 7 { return None; }
+        if length(&d,observations) != Some(counts[i]) {
+            eprint_bytes(b"missing path controls ");
+            return fail(&key);
+        }
+    }
+    if group(&d,paths) == None { return fail(b"unbound grouped batch"); }
+    if scalar(&d,first,paths) == None { return fail(b"incomplete scalar refinement"); }
+    if !selector(&d,field(&d,paths,b"selector")) { return fail(b"different selector"); }
+    let isa = field(&d,0,b"isa");
+    let execution = field(&d,0,b"execution");
+    let proof_rows = [isa,execution];
+    for i in 0usize..2usize {
+        let row = proof_rows[i];
+        if !driver(&d,row,chain) || !identical(&d,first,row,b"image_sha256") ||
+           !identical(&d,first,row,b"hashes") { return fail(b"unbound instruction checks"); }
+    }
+    if full_batches(&d,execution) == None { return fail(b"missing whole-batch cases"); }
+    let emulator = field(&d,isa,b"emulation");
+    let batch = field(&d,emulator,b"batch");
+    let suffix = field(&d,emulator,b"scalar");
+    if num(&d,batch,b"words") != Some(422) || num(&d,batch,b"steps") != Some(6752) ||
+       num(&d,suffix,b"words") != Some(1527) || num(&d,suffix,b"steps") != Some(24432) {
+        return fail(b"incomplete emulation");
+    }
+    let sail = field(&d,isa,b"sail");
+    if !coverage(&d,sail,field(&d,isa,b"sleigh")) { return fail(b"wrong instruction coverage"); }
+    let fields = field(&d,0,b"fields");
+    if !operands(&d,first,fields,sail,chain) { return fail(b"different operand evidence"); }
+    let caller = field(&d,paths,b"caller");
+    let extra = field(&d,0,b"caller_isa");
+    if chain {
+        let retail = field(&d,0,b"retail");
+        let fixture = field(&d,0,b"fixture");
+        let records = [caller,extra,retail,fixture];
+        for i in 0usize..4usize {
+            if !driver(&d,records[i],true) || !identical(&d,first,records[i],b"image_sha256") {
+                return fail(b"different chain");
+            }
+        }
+        if !caller_shape(&d,caller,extra) { return fail(b"incomplete caller checks"); }
+        if !retail_shape(&d,caller,retail) { return fail(b"incomplete retail execution"); }
+        if carry(&d,hashes,fixture) == None { return fail(b"incomplete carry execution"); }
+    }
+    if !model(&d,isa) || (chain && !model(&d,extra)) { return fail(b"different instruction model"); }
+    let m = match measures(&d,isa,extra,chain) {
+        Some(data) => data, None => { return fail(b"different instruction model"); },
+    };
+    if (chain && (m[0] != 79 || m[1] != 2428)) || (!chain && (m[0] != 62 || m[1] != 1949)) {
+        return fail(b"incomplete independent comparison");
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"arithmetic_refutations\":64,\"batch\":422,\"batches\":246,");
+    if chain { put(&mut out,b"\"caller_words\":479,\"calls\":16,"); }
+    put(&mut out,b"\"certificates\":");
+    number(&mut out,m[0]);
+    put(&mut out,b",\"controls\":");
+    number(&mut out,if chain { 127u64 } else { 103u64 });
+    put(&mut out,b",\"emulated_steps\":31184,\"frame\":1088,\"hashes\":");
+    let ok = put_json(&mut out,&d,hashes);
+    if ok == None { return None; }
+    put(&mut out,b",\"helpers\":");
+    number(&mut out,m[4]);
+    put(&mut out,b",\"images\":[");
+    let primary_hash = field(&d,first,b"image_sha256");
+    let rebuilt_hash = field(&d,second,b"image_sha256");
+    let ok = put_json(&mut out,&d,primary_hash);
+    if ok == None { return None; }
+    put(&mut out,b",");
+    let ok = put_json(&mut out,&d,rebuilt_hash);
+    if ok == None { return None; }
+    put(&mut out,b"],\"local_paths\":");
+    number(&mut out,m[2]);
+    if chain { put(&mut out,b",\"mismatch_edges\":32,\"observed_ledgers\":35"); }
+    put(&mut out,b",\"operand_checks\":");
+    let checks = field(&d,fields,b"coverage");
+    let ok = put_json(&mut out,&d,checks);
+    if ok == None { return None; }
+    if chain {
+        put(&mut out,b",\"outbound\":");
+        let outbound = field(&d,caller,b"boundaries");
+        let ok = put_json(&mut out,&d,outbound);
+        if ok == None { return None; }
+        put(&mut out,b",\"panic_bytes\":816");
+    }
+    put(&mut out,b",\"pcode\":");
+    number(&mut out,m[3]);
+    if chain { put(&mut out,b",\"rows\":1000000"); }
+    put(&mut out,b",\"scalar\":1527,\"scalar_paths\":55");
+    if chain { put(&mut out,b",\"separated_pairs\":33,\"stack_bytes\":1456"); }
+    put(&mut out,b",\"unreachable\":472,\"v_set\":3,\"words\":");
+    number(&mut out,m[1]);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn adjust(d: &[u8], pos: usize, increment: u64, subtract: bool) -> Option<Vec<u8>> uses alloc {
+    let n = unsigned(&d,pos)?;
+    if subtract && increment > n { return None; }
+    let target = if subtract { n-increment } else { add(n,increment)? };
+    let mut out = writer();
+    number(&mut out,target);
+    let token = finish(out)?;
+    replace_value(&d,pos,&token)
+}
+
+fn mutation(d: &[u8], action: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&action,b"target") {
+        let pos = at_path(&d,0,b"[\"paths\",\"commit\",\"scalar_entry\"]",0)?;
+        return adjust(&d,pos,4,false);
+    }
+    if equal(&action,b"layout") {
+        let pos = at_path(&d,0,b"[\"paths\",\"commit\",\"checks\",\"merge\"]",0)?;
+        let items = array_offsets(&d,pos)?;
+        for i in 0usize..items.len() {
+            if i >= items.len() { return None; }
+            if is_value(&d,items[i],b"\"loop layout\"") { return remove_item(&d,pos,i); }
+        }
+    }
+    if equal(&action,b"sections") {
+        let pos = at_path(&d,0,b"[\"links\",1,\"comparison\",\"sections\"]",0)?;
+        return adjust(&d,pos,1,true);
+    }
+    if equal(&action,b"guards") {
+        let pos = at_path(&d,0,b"[\"paths\",\"scalar\",\"guards\"]",0)?;
+        return remove_item(&d,pos,11);
+    }
+    if equal(&action,b"selector") {
+        let pos = at_path(&d,0,b"[\"isa\",\"sleigh\",\"explicit_v_set\"]",0)?;
+        return remove_member(&d,pos,b"278");
+    }
+    if equal(&action,b"retail") {
+        let pos = at_path(&d,0,b"[\"retail\",\"totals\",6]",0)?;
+        return adjust(&d,pos,1,false);
+    }
+    if equal(&action,b"region") {
+        let pos = at_path(&d,0,b"[\"caller_isa\",\"sleigh\",\"regions\"]",0)?;
+        return remove_member(&d,pos,b"counter");
+    }
+    if equal(&action,b"masks") {
+        let pos = at_path(&d,0,b"[\"fields\",\"masks\"]",0)?;
+        let entries = member_offsets(&d,pos)?;
+        if entries.len() == 0 { return None; }
+        let last = entries.len()-1;
+        let name = string(&d,entries[last].key)?;
+        return remove_member(&d,pos,&name);
+    }
+    None
+}
+
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    let raw = read_argument(2,67108864)?;
+    if equal(&mode,b"requests") { return study::requests(&raw); }
+    if equal(&mode,b"check") {
+        let expected = b"[[0,36],\"different measured images\",\"different measured images\",\"inconsistent comparison count\",{\"1/first/retail\":[\"balanced\"]},true,\"different comparison protocol\",36,0,[{\"1/first/retail\":[\"wall.rust_first\",\"cpu.makoto_first\"]},false],false,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false]";
+        if !equal(&raw,&expected) { return fail(b"unexpected timing observation"); }
+        return copy(&expected);
+    }
+    if equal(&mode,b"change") {
+        let action = path_argument(3)?;
+        let doc = checked(&raw)?;
+        return mutation(&doc,&action);
+    }
+    if equal(&mode,b"helper") {
+        let scalar_code = read_argument(3,65536)?;
+        return helper(&raw,&scalar_code);
+    }
+    let chain = equal(&mode,b"chain");
+    if !chain && !equal(&mode,b"slices") { return None; }
+    let doc = checked(&raw)?;
+    summary(&doc,chain)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

@@ -1,0 +1,221 @@
+// The first register component distinguishes concrete integers, Booleans,
+// and opaque length bytes. Label zero represents a literal zero byte.
+use std::json::field;
+use std::json::is_value;
+use std::json::only_member;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::bytes::equal;
+
+struct State {
+    regs: [[u64;2];256],
+    locals: Vec<usize>,
+    size: usize,
+    memory: [u8;128],
+    returned: bool,
+}
+
+pub fn shape(d: &[u8]) -> Option<Shape> {
+    if !is_value(&d,field(&d,0,b"ret"),b"\"Unit\"") || !is_value(&d,field(&d,0,b"effects"),b"[]") { return None; }
+    let params = array_offsets(&d,field(&d,0,b"params"))?;
+    let slots = array_offsets(&d,field(&d,0,b"locals"))?;
+    if params.len() < 2 || params.len() > 3 || slots.len() < params.len() || slots.len() > 256 { return None; }
+    let mut width = 0usize;
+    for j in 0usize..params.len() {
+        if j >= params.len() || j >= slots.len() { return None; }
+        let local = unsigned(&d,field(&d,params[j],b"local"))?;
+        let mode = field(&d,params[j],b"mode");
+        let ty = field(&d,slots[j],b"ty");
+        if local != j as u64 { return None; }
+        if j == 0 {
+            if !is_value(&d,mode,b"\"RefMut\"") { return None; }
+            if is_value(&d,ty,b"{\"Array\":[{\"Int\":\"U8\"},64]}") { width = 64; }
+            else if is_value(&d,ty,b"{\"Array\":[{\"Int\":\"U8\"},128]}") { width = 128; }
+            else { return None; }
+        } else {
+            if !is_value(&d,mode,b"\"Value\"") ||
+                !(is_value(&d,ty,b"{\"Int\":\"U64\"}") || is_value(&d,ty,b"{\"Int\":\"Usize\"}")) { return None; }
+        }
+    }
+    if width != 64 && width != 128 { return None; }
+    let words = if params.len() == 3 { 2usize } else { 1usize };
+    Some(Shape { width: width, words: words })
+}
+
+fn local(d: &[u8], p: usize) -> Option<usize> {
+    let r = unsigned(&d,p)?;
+    if r >= 256 { return None; }
+    Some(r as usize)
+}
+
+fn lookup(s: &State, r: usize) -> Option<[u64;2]> {
+    if r >= 256 || r >= s.locals.len() || s.regs[r][0] == 0 { return None; }
+    Some(s.regs[r])
+}
+
+fn operand(s: &State, d: &[u8], p: usize) -> Option<[u64;2]> uses alloc {
+    let v = only_member(&d,p)?;
+    if field(&d,p,b"Copy") == v.value {
+        let r = local(&d,v.value)?;
+        return lookup(&s,r);
+    }
+    if field(&d,p,b"Const") != v.value { return None; }
+    let ty = field(&d,v.value,b"Int");
+    let text = string(&d,field(&d,ty,b"value"))?;
+    let num = std::decimal::parse_u64(&text)?;
+    Some([1,num])
+}
+
+fn assign(s: &mut State, d: &[u8], r: usize, v: [u64;2]) -> Option<()> {
+    if r == 0 || r >= s.locals.len() || r >= 256 { return None; }
+    let ty = field(&d,s.locals[r],b"ty");
+    let bits = field(&d,ty,b"Int");
+    if is_value(&d,ty,b"\"Bool\"") {
+        if v[0] != 2 || v[1] > 1 { return None; }
+    } else if is_value(&d,bits,b"\"U8\"") {
+        if (v[0] != 1 && v[0] != 4) || v[1] > 255 { return None; }
+    } else if is_value(&d,bits,b"\"U32\"") {
+        if v[0] != 1 || v[1] > 4294967295 { return None; }
+    } else if is_value(&d,bits,b"\"Usize\"") || is_value(&d,bits,b"\"U64\"") {
+        if v[0] != 1 && v[0] != 3 { return None; }
+    } else { return None; }
+    if r >= 256 { return None; }
+    s.regs[r] = v;
+    Some(())
+}
+
+fn calculate(op: &[u8], a: [u64;2], b: [u64;2]) -> Option<[u64;2]> {
+    let x = a[1];
+    let y = b[1];
+    if b[0] != 1 { return None; }
+    if equal(&op,b"Shr") {
+        if a[0] != 3 || y >= 64 || y%8 != 0 { return None; }
+        return Some([3,x >> (y as u32)]);
+    }
+    if a[0] != 1 { return None; }
+    if equal(&op,b"Lt") { return Some([2,if x < y { 1 } else { 0 }]); }
+    if equal(&op,b"Sub") && y <= x { return Some([1,x-y]); }
+    if equal(&op,b"Add") && y <= u64::MAX-x { return Some([1,x+y]); }
+    if equal(&op,b"Mul") && (x as u128)*(y as u128) <= u64::MAX as u128 { return Some([1,x*y]); }
+    None
+}
+
+fn rhs(s: &State, d: &[u8], p: usize) -> Option<[u64;2]> uses alloc {
+    let v = only_member(&d,p)?;
+    let a = v.value;
+    if field(&d,p,b"Use") == a { return operand(&s,&d,a); }
+    if field(&d,p,b"Load") == a {
+        if !is_value(&d,field(&d,a,b"proj"),b"[]") { return None; }
+        let r = local(&d,field(&d,a,b"local"))?;
+        return lookup(&s,r);
+    }
+    if field(&d,p,b"Cast") == a {
+        let arg = operand(&s,&d,field(&d,a,b"arg"))?;
+        if arg[0] == 1 { return Some(arg); }
+        if arg[0] != 3 || !is_value(&d,field(&d,a,b"to"),b"\"U8\"") ||
+            !is_value(&d,field(&d,a,b"wrapping"),b"true") { return None; }
+        return Some([4,arg[1]&255]);
+    }
+    if field(&d,p,b"Binary") != a { return None; }
+    let left = operand(&s,&d,field(&d,a,b"lhs"))?;
+    let right = operand(&s,&d,field(&d,a,b"rhs"))?;
+    let op = string(&d,field(&d,a,b"op"))?;
+    calculate(&op,left,right)
+}
+
+fn store(s: &mut State, d: &[u8], at: usize) -> Option<()> uses alloc {
+    let value = operand(&s,&d,field(&d,at,b"src"))?;
+    let p = field(&d,at,b"place");
+    let r = local(&d,field(&d,p,b"local"))?;
+    let steps = array_offsets(&d,field(&d,p,b"proj"))?;
+    if steps.len() == 0 { return assign(&mut s,&d,r,value); }
+    if r != 0 || steps.len() != 1 { return None; }
+    let ix = local(&d,field(&d,steps[0],b"Index"))?;
+    let offset = lookup(&s,ix)?;
+    if offset[0] != 1 || offset[1] >= s.size as u64 { return None; }
+    if value[0] != 4 && !(value[0] == 1 && value[1] == 0) { return None; }
+    let dest = offset[1] as usize;
+    if dest >= 128 || value[1] > 255 { return None; }
+    s.memory[dest] = value[1] as u8;
+    Some(())
+}
+
+fn step(s: &mut State, d: &[u8], p: usize, a: usize) -> Option<()> uses alloc {
+    if field(&d,p,b"Let") == a {
+        let r = local(&d,field(&d,a,b"dst"))?;
+        let value = rhs(&s,&d,field(&d,a,b"rv"))?;
+        return assign(&mut s,&d,r,value);
+    }
+    if field(&d,p,b"BoundsCheck") == a {
+        if !is_value(&d,field(&d,a,b"place"),b"{\"local\":0,\"proj\":[]}") { return None; }
+        let k = operand(&s,&d,field(&d,a,b"index"))?;
+        if k[0] != 1 || k[1] >= s.size as u64 { return None; }
+        let r = local(&d,field(&d,a,b"dst"))?;
+        return assign(&mut s,&d,r,k);
+    }
+    if field(&d,p,b"Assign") == a { return store(&mut s,&d,a); }
+    if field(&d,p,b"Return") != a || !is_value(&d,field(&d,a,b"value"),b"null") { return None; }
+    s.returned = true;
+    Some(())
+}
+
+fn block(s: &mut State, d: &[u8], statements: &[usize], depth: usize) -> Option<()>
+    uses alloc
+    decreases depth
+{
+    for j in 0usize..statements.len() {
+        if s.returned || j >= statements.len() { return None; }
+        let p = field(&d,statements[j],b"kind");
+        let v = only_member(&d,p)?;
+        let a = v.value;
+        if field(&d,p,b"While") != a {
+            step(&mut s,&d,p,a)?;
+            continue;
+        }
+        if depth == 0 || s.size > 128 { return None; }
+        let head = array_offsets(&d,field(&d,a,b"head"))?;
+        let body = array_offsets(&d,field(&d,a,b"body"))?;
+        let cond = field(&d,a,b"cond");
+        let limit = s.size+1;
+        let mut finished = false;
+        for pass in 0usize..limit {
+            if depth == 0 { return None; }
+            block(&mut s,&d,&head,depth-1)?;
+            let test = operand(&s,&d,cond)?;
+            if s.returned || test[0] != 2 { return None; }
+            if test[1] == 0 { finished = true; break; }
+            block(&mut s,&d,&body,depth-1)?;
+            if s.returned { return None; }
+        }
+        if !finished { return None; }
+    }
+    Some(())
+}
+
+pub fn execute(d: &[u8], size: usize, clear: bool, start: usize, labels: &[u8]) -> Option<[u8;128]> {
+    let sizes = shape(&d)?;
+    if size != sizes.width || start > size || (size != 64 && size != 128) || labels.len() != size+16 { return None; }
+    let slots = array_offsets(&d,field(&d,0,b"locals"))?;
+    let mut s = State { regs: [[0u64;2];256], locals: slots, size: size, memory: [0u8;128], returned: false };
+    for k in 0usize..size {
+        if k >= labels.len() || k >= 128 { return None; }
+        s.memory[k] = labels[k];
+    }
+    if clear {
+        if sizes.words != 1 { return None; }
+        s.regs[1] = [1,start as u64];
+    } else {
+        if size > 128 || labels.len() < size+16 { return None; }
+        let first = std::little_endian::load64(&labels,size);
+        s.regs[1] = [3,first];
+        if sizes.words == 2 {
+            let second = std::little_endian::load64(&labels,size+8);
+            s.regs[2] = [3,second];
+        }
+    }
+    let statements = array_offsets(&d,field(&d,0,b"body"))?;
+    block(&mut s,&d,&statements,1)?;
+    if !s.returned { return None; }
+    Some(s.memory)
+}

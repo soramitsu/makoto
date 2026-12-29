@@ -1,0 +1,106 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same_encoded;
+use std::json_object::index;
+use std::json_edit::set_member;
+
+pub fn native_profile(name: &[u8]) -> bool {
+    name.len() == 15 && (equal(&name,b"makoto-linear/1") || equal(&name,b"makoto-linear/2") ||
+        equal(&name,b"makoto-linear/3"))
+}
+
+pub fn read(d: &[u8], p: usize, directory: &[u8]) -> Option<Vec<u8>> {
+    if p >= d.len() { return None; }
+    let address = string(&d,field(&d,p,b"evidence"))?;
+    let raw = std::makoto_digest::load_v1(b"evidence",&directory,&address,1073741824)?;
+    let doc = std::json_text::compact(&raw)?;
+    if doc.len() == 0 { return None; }
+    Some(doc)
+}
+
+fn array_size(doc: &[u8], p: usize) -> Option<usize> {
+    if p >= doc.len() || doc[p] != 91 { return None; }
+    count(&doc,p)
+}
+
+fn term(d: &[u8], p: usize, cert: &[u8]) -> Option<()> uses alloc {
+    // Exact nine-member term schema. Each required field is read either
+    // here or in classify before this branch is entered.
+    let obj = index(&cert,0)?;
+    if obj.keys.len() != 9 || !is_value(&cert,field(&cert,0,b"evidence"),b"1") { return None; }
+    let goal = field(&cert,0,b"goal");
+    let identity = index(&cert,goal)?;
+    if identity.keys.len() != 2 ||
+        !same_encoded(&cert,field(&cert,goal,b"id"),&d,field(&d,p,b"id")) ||
+        !same_encoded(&cert,field(&cert,goal,b"digest"),&d,field(&d,p,b"goal")) { return None; }
+    array_size(&cert,field(&cert,0,b"names"))?;
+    array_size(&cert,field(&cert,0,b"levels"))?;
+    array_size(&cert,field(&cert,0,b"decls"))?;
+    let length = array_size(&cert,field(&cert,0,b"exprs"))?;
+    let position = unsigned(&cert,field(&cert,0,b"proof"))?;
+    if position >= length as u64 { return None; }
+    Some(())
+}
+
+pub fn classify(d: &[u8], p: usize, cert: &[u8]) -> Option<Proof> {
+    if p >= d.len() || cert.len() == 0 ||
+        !same_encoded(&cert,field(&cert,0,b"base"),&d,field(&d,0,b"base")) { return None; }
+    let profile = string(&cert,field(&cert,0,b"profile"))?;
+    if equal(&profile,b"saniwa/0.1") {
+        term(&d,p,&cert)?;
+        return Some(Proof { profile:profile, selector:vec_new(), native:false });
+    }
+    if !native_profile(&profile) ||
+        !same_encoded(&cert,field(&cert,0,b"id"),&d,field(&d,p,b"id")) ||
+        !same_encoded(&cert,field(&cert,0,b"goal"),&d,field(&d,p,b"goal")) ||
+        field(&cert,0,b"proof") != cert.len() { return None; }
+    let selector = string(&cert,field(&cert,0,b"translation"))?;
+    if selector.len() == 0 { return None; }
+    array_size(&cert,field(&cert,0,b"weights"))?;
+    Some(Proof { profile:profile, selector:selector, native:true })
+}
+
+fn refuse(d: &[u8], p: usize, cert: &[u8]) -> Option<()> uses alloc {
+    match classify(&d,p,&cert) { Some(_) => None, None => Some(()), }
+}
+
+fn changed_term(r: &[u8], row: usize, cert: &[u8]) -> Option<()> uses alloc {
+    let length = array_size(&cert,field(&cert,0,b"exprs"))?;
+    let invalid = std::decimal::digits(length as u64)?;
+    let outside = set_member(&cert,0,b"proof",&invalid)?;
+    refuse(&r,row,&outside)?;
+    let missing = std::json_edit::remove_member(&cert,0,b"proof")?;
+    refuse(&r,row,&missing)
+}
+
+pub fn controls(n: &[u8], r: &[u8], rows: &ordered::Rows, first: &[u8], second: &[u8]) -> Option<()> {
+    if rows.native.len() == 0 || rows.reference.len() == 0 { return None; }
+    let row = rows.reference[0];
+    if rows.reference.len() > 1 {
+        let swapped = read(&r,rows.reference[1],&second)?;
+        refuse(&r,row,&swapped)?;
+    }
+    // Rebinding a native proof to the reference base changes no proof type.
+    let original = read(&n,rows.native[0],&first)?;
+    let base = string(&r,field(&r,0,b"base"))?;
+    let quoted = std::json_string::encode(&base)?;
+    let rebound = set_member(&original,0,b"base",&quoted)?;
+    let mode = classify(&r,row,&rebound)?;
+    if !mode.native { return None; }
+    let relabelled = set_member(&rebound,0,b"profile",b"\"saniwa/0.1\"")?;
+    refuse(&r,row,&relabelled)?;
+    for i in 0usize..rows.reference.len() {
+        if i >= rows.reference.len() { return None; }
+        let source = rows.reference[i];
+        let witness = read(&r,source,&second)?;
+        if is_value(&witness,field(&witness,0,b"profile"),b"\"saniwa/0.1\"") {
+            changed_term(&r,source,&witness)?;
+            break;
+        }
+    }
+    Some(())
+}

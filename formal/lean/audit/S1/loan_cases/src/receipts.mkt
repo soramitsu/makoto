@@ -1,0 +1,620 @@
+use std::sha256::hex;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u128;
+use std::fs::read;
+use std::path::join;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+
+fn digits(n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out,n as u64);
+    finish(out)
+}
+
+fn intro(out: &mut Writer, doc: &[u8], goal: usize) -> Option<()> uses alloc {
+    let names = array_offsets(&doc,field(&doc,goal,b"binders"))?;
+    let size = count(&doc,field(&doc,goal,b"hyps"))?;
+    if names.len() == 0 { return None; }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&doc,names[i])?;
+        if i != 0 { put(&mut out,b" "); }
+        put(&mut out,&name);
+    }
+    for i in 0usize..size {
+        put(&mut out,b" h");
+        number(&mut out,(i+1) as u64);
+    }
+    Some(())
+}
+
+pub fn direct(raw: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0 || template.len() == 0 { return None; }
+    let doc = compact(&raw)?;
+    let goals = array_offsets(&doc,field(&doc,0,b"goals"))?;
+    if goals.len() != 27 { return None; }
+    let mut out = writer();
+    for index in 16usize..27 {
+        if index >= goals.len() { return None; }
+        let goal = goals[index];
+        let statement = string(&doc,field(&doc,goal,b"statement"))?;
+        let j = (index+1) as u64;
+        put(&mut out,b"\ndef goal");
+        number(&mut out,j);
+        put(&mut out,b" : Prop := ");
+        put(&mut out,&statement);
+        put(&mut out,b"\ntheorem proves");
+        number(&mut out,j);
+        put(&mut out,b" : goal");
+        number(&mut out,j);
+        put(&mut out,b" := by\n  unfold goal");
+        number(&mut out,j);
+        put(&mut out,b"\n  intro ");
+        let args = intro(&mut out,&doc,goal)?;
+        if j >= 18 && j <= 25 {
+            put(&mut out,b"\n  rw [h14] at h15\n  simp at h15");
+        }
+        put(&mut out,b"\n  omega\n");
+    }
+    let proofs = finish(out)?;
+    replace_unique(&template,b"@proofs@",&proofs)
+}
+
+fn same(a: &[u8], i: usize, b: &[u8], j: usize) -> bool {
+    let stop = end(&a,i);
+    if stop <= i || stop > a.len() { return false; }
+    is_value(&b,j,&a[i..stop])
+}
+
+fn append_value(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let stop = end(&doc,pos);
+    if stop <= pos || stop > doc.len() { return None; }
+    put(&mut out,&doc[pos..stop]);
+    Some(())
+}
+
+fn evidence_key(key: &[u8]) -> bool {
+    for i in 0usize..key.len() {
+        let c = key[i];
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false; }
+    }
+    true
+}
+
+// The historical observer printed /3 in its display record. Compare the
+// published canonical /4 certificate independently, including exact bytes.
+fn evidence(doc: &[u8], entry: usize, inventory: &[u8], goal: usize, traces: &[u8], t: usize,
+            folder: &[u8], authenticate: bool) -> Option<usize> uses alloc, fs
+{
+    let key = string(&doc,field(&doc,entry,b"evidence"))?;
+    if key.len() != 71 || find(&key,b"sha256:",0) != 0 { return None; }
+    if !evidence_key(&key[7..key.len()]) { return None; }
+    let path = match join(&folder,&key[7..key.len()]) {
+        Ok(path) => path, Err(_) => { return None; },
+    };
+    let raw = match read(&path,16*1024*1024) {
+        Ok(data) => data, Err(_) => { return None; },
+    };
+    let expected = field(&traces,t,b"expected");
+    let base = field(&doc,0,b"base");
+    let id = field(&inventory,goal,b"id");
+    let digest = field(&inventory,goal,b"digest");
+    if count(&traces,expected)? != 4
+        || !same(&doc,base,&traces,field(&traces,expected,b"base"))
+        || !same(&inventory,id,&traces,field(&traces,expected,b"id"))
+        || !same(&inventory,digest,&traces,field(&traces,expected,b"goal"))
+        || !is_value(&traces,field(&traces,expected,b"profile"),b"\"makoto-linear/3\"")
+        || !same(&inventory,id,&traces,field(&traces,t,b"id"))
+        || !same(&inventory,digest,&traces,field(&traces,t,b"digest"))
+        || !is_value(&traces,field(&traces,t,b"selector"),b"\"direct\"") { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"base\":");
+    let a = append_value(&mut out,&doc,base)?;
+    put(&mut out,b",\"goal\":");
+    let b = append_value(&mut out,&inventory,digest)?;
+    put(&mut out,b",\"id\":");
+    let c = append_value(&mut out,&inventory,id)?;
+    put(&mut out,b",\"profile\":\"makoto-linear/4\",\"translation\":\"direct\",\"weights\":");
+    let d = append_value(&mut out,&traces,field(&traces,t,b"weights"))?;
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    if !equal(&raw,&data) { return None; }
+    if authenticate {
+        let mut message = writer();
+        put(&mut message,b"makoto.evidence.v1\x00");
+        put(&mut message,&raw);
+        let framed = finish(message)?;
+        let digest = hex(&framed);
+        if !equal(&digest,&key[7..key.len()]) { return None; }
+    }
+    Some(data.len())
+}
+
+// Compare the mixed scalar and aggregate binder list against the emitted
+// Lean carriers. The direct observer drops quantified premises, plus the
+// three conditional equations at the two longer sites.
+fn observation(doc: &[u8], goal: usize, traces: &[u8], t: usize, j: usize, definitions: &[u8], grouped: bool)
+    -> Option<usize> uses alloc
+{
+    let dags = field(&traces,t,b"dags");
+    if count(&traces,dags)? != 1 { return None; }
+    let dag = item(&traces,dags,0);
+    let actual = field(&traces,t,b"goal");
+    let published = field(&doc,goal,b"statement");
+    let statement = string(&doc,published)?;
+    let claim = string(&traces,field(&traces,actual,b"claim"))?;
+    let defs = string(&traces,field(&traces,t,b"definitions"))?;
+    if !equal(&definitions,&defs)
+        || !same(&doc,published,&traces,field(&traces,t,b"statement"))
+        || !same(&doc,published,&traces,field(&traces,actual,b"statement"))
+        || !same(&traces,actual,&traces,field(&traces,dag,b"goal"))
+        || !same(&traces,field(&traces,t,b"branches"),&traces,field(&traces,dag,b"branches"))
+        || claim.len() > statement.len()
+        || !equal(&statement[statement.len()-claim.len()..statement.len()],&claim) { return None; }
+    let names = array_offsets(&doc,field(&doc,goal,b"binders"))?;
+    let types = array_offsets(&doc,field(&doc,goal,b"carriers"))?;
+    let binders = array_offsets(&traces,field(&traces,actual,b"binders"))?;
+    let columns = array_offsets(&traces,field(&traces,dag,b"columns"))?;
+    let n = names.len();
+    if n != types.len() || n != binders.len() || n != columns.len() { return None; }
+    for i in 0usize..n {
+        if i >= names.len() || i >= types.len() || i >= binders.len() || i >= columns.len() { return None; }
+        let pair = binders[i];
+        if count(&traces,pair)? != 2 || !same(&doc,names[i],&traces,item(&traces,pair,0))
+            || unsigned(&traces,columns[i])? != i as u64 { return None; }
+        let carrier = types[i];
+        if carrier >= doc.len() { return None; }
+        let seen = item(&traces,pair,1);
+        if doc[carrier] == 34 {
+            if !same(&doc,carrier,&traces,seen) { return None; }
+        } else if !is_value(&traces,seen,b"\"List MakotoPkg.m_main.T_Pair\"") { return None; }
+    }
+    let hyps = array_offsets(&traces,field(&traces,actual,b"hyps"))?;
+    let flags = array_offsets(&traces,field(&traces,dag,b"included"))?;
+    if hyps.len() != count(&doc,field(&doc,goal,b"hyps"))? || flags.len() != hyps.len() { return None; }
+    for i in 0usize..hyps.len() {
+        if i >= hyps.len() || i >= flags.len() { return None; }
+        let hypothesis = string(&traces,hyps[i])?;
+        if find(&statement,&hypothesis,0) == statement.len() { return None; }
+        let conditional = if grouped { i >= 42 && i <= 44 } else { i >= 37 && i <= 39 };
+        let omitted = (j == 18 || j == 19) && conditional;
+        let included = !omitted && find(&hypothesis,b"\xe2\x88\x80",0) == hypothesis.len();
+        if boolean(&traces,flags[i])? != included { return None; }
+    }
+    Some(n)
+}
+
+// Check the signed decimal spelling before splitting into sign and two
+// limbs. A row with zero weight still has to fit in signed 128 bits.
+fn coefficient(rows: &mut Writer, cells: &mut Writer, text: &[u8], selected: bool)
+    -> Option<()> uses alloc
+{
+    if text.len() == 0 { return None; }
+    let negative = text[0] == 45;
+    if text.len() > 1 && (text[0] == 48 || negative && text[1] == 48) { return None; }
+    let start = if negative { 1usize } else { 0usize };
+    if start >= text.len() { return None; }
+    let value = parse_u128(&text[start..text.len()])?;
+    let limit = 170141183460469231731687303715884105728u128;
+    if value > limit || !negative && value == limit { return None; }
+    put(&mut rows,&text);
+    if selected {
+        if negative { put(&mut cells,b"1,"); } else { put(&mut cells,b"0,"); }
+        number(&mut cells,value as% u64);
+        put(&mut cells,b",");
+        number(&mut cells,(value >> 64) as% u64);
+    }
+    Some(())
+}
+
+fn cell(rows: &mut Writer, cells: &mut Writer, doc: &[u8], p: usize, selected: bool)
+    -> Option<()> uses alloc
+{
+    if p >= doc.len() { return None; }
+    if doc[p] == 34 {
+        let value = string(&doc,p)?;
+        return coefficient(&mut rows,&mut cells,&value,selected);
+    }
+    let stop = end(&doc,p);
+    if stop <= p || stop > doc.len() { return None; }
+    coefficient(&mut rows,&mut cells,&doc[p..stop],selected)
+}
+
+fn matrix(rows: &mut Writer, calls: &mut Writer, doc: &[u8], branch: usize, weights: usize,
+          call: usize, columns: usize) -> Option<usize> uses alloc
+{
+    let entries = array_offsets(&doc,branch)?;
+    let ws = array_offsets(&doc,weights)?;
+    let n = entries.len();
+    if n == 0 || n != ws.len() || columns == 0 || columns > 65536 || n > 65536 / columns { return None; }
+    let mut cells = writer();
+    let mut selected = writer();
+    let mut first = true;
+    put(&mut cells,b"[");
+    put(&mut selected,b"[");
+    put(&mut rows,b"[");
+    for i in 0usize..n {
+        if i >= entries.len() || i >= ws.len() { return None; }
+        let values = array_offsets(&doc,entries[i])?;
+        let weight = unsigned(&doc,ws[i])?;
+        if values.len() != columns || weight > 9223372036854775807 { return None; }
+        if weight != 0 {
+            if !first {
+                put(&mut selected,b",");
+                put(&mut cells,b",");
+            }
+            number(&mut selected,weight);
+            first = false;
+        }
+        if i != 0 { put(&mut rows,b", "); }
+        put(&mut rows,b"[");
+        for k in 0usize..columns {
+            if k >= values.len() { return None; }
+            if k != 0 {
+                put(&mut rows,b", ");
+                if weight != 0 { put(&mut cells,b","); }
+            }
+            let ok = cell(&mut rows,&mut cells,&doc,values[k],weight != 0)?;
+        }
+        put(&mut rows,b"]");
+    }
+    put(&mut cells,b"]");
+    put(&mut selected,b"]");
+    put(&mut rows,b"]");
+    let data = finish(cells)?;
+    let active = finish(selected)?;
+    if count(&doc,call)? != 4
+        || !is_value(&doc,field(&doc,call,b"op"),b"\"contradiction\"")
+        || unsigned(&doc,field(&doc,call,b"columns"))? != columns as u64
+        || !is_value(&doc,field(&doc,call,b"weights"),&active)
+        || !is_value(&doc,field(&doc,call,b"cells"),&data) { return None; }
+    let printed_cells = replace_all(&data,b",",b", ")?;
+    let printed_weights = replace_all(&active,b",",b", ")?;
+    put(&mut calls,b".invoke ");
+    put(&mut calls,&printed_cells);
+    put(&mut calls,b" ");
+    put(&mut calls,&printed_weights);
+    put(&mut calls,b" ");
+    number(&mut calls,columns as u64);
+    Some(n)
+}
+
+fn replay(out: &mut Writer, report: &mut Writer, doc: &[u8], t: usize, j: usize,
+          width: usize, row: &[u8], grouped: bool) -> Option<()> uses alloc
+{
+    let branches = array_offsets(&doc,field(&doc,t,b"branches"))?;
+    let ws = array_offsets(&doc,field(&doc,t,b"weights"))?;
+    let sent = array_offsets(&doc,field(&doc,t,b"calls"))?;
+    if width >= 65536 || branches.len() != ws.len() || ws.len() != sent.len() { return None; }
+    put(&mut report,b"{\"columns\":");
+    number(&mut report,width as u64);
+    put(&mut report,b",\"id\":");
+    let id = append_value(&mut report,&doc,field(&doc,t,b"id"))?;
+    put(&mut report,b",\"rows\":[");
+    let mut rows = writer();
+    let mut calls = writer();
+    put(&mut rows,b"[");
+    for i in 0usize..branches.len() {
+        if i >= branches.len() || i >= ws.len() || i >= sent.len() { return None; }
+        if i != 0 {
+            put(&mut report,b",");
+            put(&mut rows,b", ");
+            put(&mut calls,b", ");
+        }
+        let n = matrix(&mut rows,&mut calls,&doc,branches[i],ws[i],sent[i],width+1)?;
+        number(&mut report,n as u64);
+    }
+    put(&mut rows,b"]");
+    put(&mut report,b"]}");
+    let signed = finish(rows)?;
+    let host = finish(calls)?;
+    let columns = digits(width)?;
+    let index = digits(j)?;
+    let a = replace_unique(&row,b"@columns@",&columns)?;
+    let b = replace_unique(&a,b"@rows@",&signed)?;
+    let c = replace_unique(&b,b"@calls@",&host)?;
+    let text = replace_all(&c,b"@i@",&index)?;
+    if grouped {
+        let quoted = encode(&text)?;
+        if j != 17 { put(&mut out,b","); }
+        put(&mut out,&quoted);
+    } else { put(&mut out,&text); }
+    Some(())
+}
+
+pub fn issued(manifest: &[u8], inventory: &[u8], definitions: &[u8], traces: &[u8],
+              folder: &[u8], template: &[u8], row: &[u8], grouped: bool) -> Option<Vec<u8>>
+{
+    if traces.len() == 0 || folder.len() == 0 { return None; }
+    let doc = compact(&manifest)?;
+    let info = compact(&inventory)?;
+    let data = compact(&traces)?;
+    let obligations = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let goals = array_offsets(&info,field(&info,0,b"goals"))?;
+    let records = array_offsets(&data,0)?;
+    let total = if grouped { 29usize } else { 27usize };
+    if goals.len() != total || obligations.len() != total || records.len() != total || records.len() == 0 {
+        return None;
+    }
+    let kernel = field(&data,records[0],b"kernel");
+    let mut code = writer();
+    let mut report = writer();
+    for i in 0usize..total {
+        if i >= records.len() || i >= goals.len() || i >= obligations.len() { return None; }
+        let t = records[i];
+        if !same(&data,kernel,&data,field(&data,t,b"kernel")) { return None; }
+        if i >= 16 {
+            if grouped && (!same(&info,field(&info,goals[i],b"id"),&doc,field(&doc,obligations[i],b"id"))
+                || !same(&info,field(&info,goals[i],b"digest"),&doc,field(&doc,obligations[i],b"goal"))) {
+                return None;
+            }
+            let checked = evidence(&doc,obligations[i],&info,goals[i],&data,t,&folder,false)?;
+            let width = observation(&info,goals[i],&data,t,i+1,&definitions,grouped)?;
+            if i != 16 { put(&mut report,b","); }
+            let added = replay(&mut code,&mut report,&data,t,i+1,width,&row,grouped)?;
+        }
+    }
+    let proofs = finish(code)?;
+    let entries = finish(report)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    if grouped {
+        put(&mut out,b"[");
+        put(&mut out,&proofs);
+        put(&mut out,b"]");
+    } else {
+        let source = replace_unique(&template,b"@proofs@",&proofs)?;
+        let quoted = encode(&source)?;
+        put(&mut out,&quoted);
+    }
+    put(&mut out,b",[");
+    put(&mut out,&entries);
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+// Grouping the instructions introduces two contradictory control arms.
+// Preserve both literal claims, even though the live proof must not
+// depend on them. The dependency walk checks that distinction.
+fn grouped_proof(out: &mut Writer, doc: &[u8], goal: usize, j: u64) -> Option<()> uses alloc {
+    let statement = string(&doc,field(&doc,goal,b"statement"))?;
+    put(&mut out,b"\ndef claim");
+    number(&mut out,j);
+    put(&mut out,b" : Prop := ");
+    put(&mut out,&statement);
+    put(&mut out,b"\n\ntheorem proof");
+    number(&mut out,j);
+    put(&mut out,b" : claim");
+    number(&mut out,j);
+    put(&mut out,b" := by\n  unfold claim");
+    number(&mut out,j);
+    put(&mut out,b"\n  intro ");
+    let args = intro(&mut out,&doc,goal)?;
+    if j == 23 || j == 24 {
+        put(&mut out,b"\n  exact (unreachable_arm h31 h32 h37 h38).elim\n");
+    } else if j == 18 {
+        put(&mut out,b"\n  exact h34 h32\n");
+    } else if j == 29 {
+        put(&mut out,b"\n  exact h7\n");
+    } else {
+        if j == 20 || j == 21 || j == 27 {
+            put(&mut out,b"\n  rw [h14] at h15\n  simp at h15");
+        }
+        put(&mut out,b"\n  omega\n");
+    }
+    Some(())
+}
+
+pub fn grouped(inventory: &[u8], previous: &[u8], definitions: &[u8], prior: &[u8],
+               template: &[u8]) -> Option<Vec<u8>>
+{
+    if inventory.len() == 0 || previous.len() == 0 || !equal(&definitions,&prior) { return None; }
+    let doc = compact(&inventory)?;
+    let before = compact(&previous)?;
+    let goals = array_offsets(&doc,field(&doc,0,b"goals"))?;
+    let known = array_offsets(&before,field(&before,0,b"goals"))?;
+    if goals.len() != 29 || known.len() < 16 { return None; }
+    let mut prefix = writer();
+    let mut suffix = writer();
+    for i in 0usize..29 {
+        if i >= goals.len() { return None; }
+        if i < 16 {
+            if i >= known.len() || !same(&doc,goals[i],&before,known[i]) { return None; }
+            let statement = string(&doc,field(&doc,goals[i],b"statement"))?;
+            if i != 0 { put(&mut prefix,b" \xe2\x88\xa7\n  "); }
+            put(&mut prefix,b"(");
+            put(&mut prefix,&statement);
+            put(&mut prefix,b")");
+        } else {
+            let added = grouped_proof(&mut suffix,&doc,goals[i],(i+1) as u64)?;
+        }
+    }
+    let borrower = finish(prefix)?;
+    let proofs = finish(suffix)?;
+    let a = replace_unique(&template,b"@borrower@",&borrower)?;
+    replace_unique(&a,b"@proofs@",&proofs)
+}
+
+// A non-scalar column may be discarded only when the *whole* row
+// lies in the omitted subspace and carries zero weight. A zero row
+// still belongs to the scalar projection and keeps its original place.
+fn projection(out: &mut Writer, trace: &[u8], branch: usize, weights: usize, keep: &[bool],
+              columns: usize, previous: &[u8], reference: usize) -> Option<()> uses alloc
+{
+    let rows = array_offsets(&trace,branch)?;
+    let ws = array_offsets(&trace,weights)?;
+    let scalar = array_offsets(&previous,reference)?;
+    let mut dropped = 0usize;
+    let mut selected = 0usize;
+    let mut k = 0usize;
+    put(&mut out,b"{\"dropped\":[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= ws.len() { return None; }
+        let w = unsigned(&trace,ws[i])?;
+        let cells = array_offsets(&trace,rows[i])?;
+        if cells.len() != keep.len() { return None; }
+        let mut omitted = false;
+        let mut live = false;
+        for j in 0usize..cells.len() {
+            if j >= cells.len() || j >= keep.len() { return None; }
+            if !is_value(&trace,cells[j],b"\"0\"") && !is_value(&trace,cells[j],b"0") {
+                if keep[j] { live = true; } else { omitted = true; }
+            }
+        }
+        if omitted {
+            if w != 0 || live || dropped >= rows.len() { return None; }
+            if dropped != 0 { put(&mut out,b","); }
+            number(&mut out,i as u64);
+            dropped += 1;
+        } else {
+            if k >= scalar.len() { return None; }
+            let values = array_offsets(&previous,scalar[k])?;
+            if values.len() != columns { return None; }
+            let mut q = 0usize;
+            for j in 0usize..cells.len() {
+                if j >= cells.len() || j >= keep.len() { return None; }
+                if keep[j] {
+                    if q >= values.len() || !same(&trace,cells[j],&previous,values[q]) { return None; }
+                    q += 1;
+                }
+            }
+            if q != columns { return None; }
+            k += 1;
+            if w != 0 {
+                if selected >= rows.len() { return None; }
+                selected += 1;
+            }
+        }
+    }
+    if k != scalar.len() { return None; }
+    put(&mut out,b"],\"selected\":");
+    number(&mut out,selected as u64);
+    put(&mut out,b",\"columns\":");
+    number(&mut out,keep.len() as u64);
+    put(&mut out,b",\"projected_columns\":");
+    number(&mut out,columns as u64);
+    put(&mut out,b",\"rows\":");
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b",\"projected\":");
+    number(&mut out,k as u64);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn weight_goal(out: &mut Writer, info: &[u8], goal: usize, trace: &[u8], t: usize, i: usize,
+               previous: &[u8], original: usize, template: &[u8]) -> Option<()> uses alloc
+{
+    if i >= 8 || !same(&trace,field(&trace,t,b"kernel"),&previous,field(&previous,original,b"kernel")) {
+        return None;
+    }
+    let carriers = array_offsets(&info,field(&info,goal,b"carriers"))?;
+    if carriers.len() >= 65536 { return None; }
+    let mut columns = 1usize;
+    let mut keep: Vec<bool> = vec_new();
+    let ready = vec_try_reserve(&mut keep,1);
+    if !ready { return None; }
+    vec_push(&mut keep,true);
+    for j in 0usize..carriers.len() {
+        if j >= carriers.len() || carriers[j] >= info.len() { return None; }
+        let scalar = info[carriers[j]] == 34;
+        let ok = vec_try_reserve(&mut keep,1);
+        if !ok { return None; }
+        vec_push(&mut keep,scalar);
+        if scalar {
+            if columns >= 65536 { return None; }
+            columns += 1;
+        }
+    }
+    let branches = array_offsets(&trace,field(&trace,t,b"branches"))?;
+    let ws = array_offsets(&trace,field(&trace,t,b"weights"))?;
+    let sent = array_offsets(&trace,field(&trace,t,b"calls"))?;
+    let refs = array_offsets(&previous,field(&previous,original,b"branches"))?;
+    if branches.len() == 0 || branches.len() != ws.len() || ws.len() != sent.len() || refs.len() != sent.len() {
+        return None;
+    }
+    let mut rows = writer();
+    let mut calls = writer();
+    put(&mut rows,b"[");
+    for b in 0usize..branches.len() {
+        if b >= branches.len() || b >= ws.len() || b >= sent.len() || b >= refs.len() { return None; }
+        if b != 0 {
+            put(&mut out,b",");
+            put(&mut rows,b", ");
+            put(&mut calls,b", ");
+        }
+        let n = matrix(&mut rows,&mut calls,&trace,branches[b],ws[b],sent[b],keep.len())?;
+        let ok = projection(&mut out,&trace,branches[b],ws[b],&keep,columns,&previous,refs[b])?;
+    }
+    put(&mut rows,b"]");
+    put(&mut out,b"]},");
+    let signed = finish(rows)?;
+    let dispatch = finish(calls)?;
+    let index = digits(i)?;
+    let suffix = digits(i+17)?;
+    let a = replace_unique(&template,b"@rows@",&signed)?;
+    let b = replace_unique(&a,b"@calls@",&dispatch)?;
+    let c = replace_all(&b,b"@i@",&index)?;
+    let text = replace_all(&c,b"@j@",&suffix)?;
+    let quoted = encode(&text)?;
+    put(&mut out,&quoted);
+    Some(())
+}
+
+pub fn weights(manifest: &[u8], inventory: &[u8], definitions: &[u8], traces: &[u8],
+               folder: &[u8], template: &[u8], previous: &[u8]) -> Option<Vec<u8>>
+{
+    if traces.len() == 0 || previous.len() == 0 { return None; }
+    let doc = compact(&manifest)?;
+    let info = compact(&inventory)?;
+    let data = compact(&traces)?;
+    let earlier = compact(&previous)?;
+    let entries = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let goals = array_offsets(&info,field(&info,0,b"goals"))?;
+    let records = array_offsets(&data,0)?;
+    let refs = array_offsets(&earlier,0)?;
+    if entries.len() != 24 || goals.len() != 24 || records.len() != 8 || refs.len() != 8 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..8 {
+        let p = i+16;
+        if i >= refs.len() || i >= records.len() || p >= entries.len() || p >= goals.len() { return None; }
+        let t = records[i];
+        let entry = entries[p];
+        let goal = goals[p];
+        let n = evidence(&doc,entry,&info,goal,&data,t,&folder,true)?;
+        let width = observation(&info,goal,&data,t,0,&definitions,false)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[{\"bytes\":");
+        number(&mut out,n as u64);
+        put(&mut out,b",\"id\":");
+        let id = append_value(&mut out,&info,field(&info,goal,b"id"))?;
+        put(&mut out,b",\"goal\":");
+        let tag = append_value(&mut out,&info,field(&info,goal,b"digest"))?;
+        put(&mut out,b",\"evidence\":");
+        let key = append_value(&mut out,&doc,field(&doc,entry,b"evidence"))?;
+        put(&mut out,b",\"observer_profile\":\"makoto-linear/3\",\"file_profile\":\"makoto-linear/4\",");
+        put(&mut out,b"\"selector\":\"direct\",\"branches\":[");
+        let rows = weight_goal(&mut out,&info,goal,&data,t,i,&earlier,refs[i],&template)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

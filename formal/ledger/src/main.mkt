@@ -1,0 +1,719 @@
+// Check that every obligation is documented, the dependency graph is
+// acyclic and citations exist. The declarations themselves are not proved here.
+mod declarations;
+use tomlv1_tree::Node;
+use tomlv1_read::ABSENT;
+use tomlv1_read::first;
+use tomlv1_read::next;
+use tomlv1_read::string_is;
+use tomlv1_scan::RULES_08;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::bytes::find;
+use std::fs::read;
+use std::path::join;
+
+struct Document {
+    bytes: Vec<u8>,
+    nodes: Vec<Node>,
+}
+
+struct Entry {
+    table: usize,
+    id: usize,
+    area: usize,
+    status: usize,
+}
+
+struct Edge {
+    dependent: usize,
+    prerequisite: usize,
+}
+
+fn load(root: &[u8], path: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc, io
+{
+    let file = match join(&root, &path) {
+        Ok(x) => x,
+        Err(_) => {
+            return None;
+        },
+    };
+    match read(&file, 67108864) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => {
+            eprint_bytes(b"missing or unreadable file ");
+            eprint_bytes(&path);
+            eprint_bytes(b"\n");
+            None
+        },
+    }
+}
+
+fn field(doc: &Document, table: usize, name: &[u8]) -> usize {
+    tomlv1_read::get(&doc.bytes, &doc.nodes, table, &name)
+}
+
+fn text(doc: &Document, n: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    let ok = tomlv1_read::string_vec(&doc.bytes, &doc.nodes, n, RULES_08, &mut out);
+    if !ok {
+        return None;
+    }
+    Some(out)
+}
+
+fn whitespace(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn present(doc: &Document, table: usize, name: &[u8]) -> bool
+    uses alloc
+{
+    let index = field(&doc, table, &name);
+    if index == ABSENT {
+        return false;
+    }
+    if tomlv1_read::is_array(&doc.nodes, index) {
+        return first(&doc.nodes, index) != ABSENT;
+    }
+    let value = match text(&doc, index) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    for i in 0usize..value.len() {
+        if i >= value.len() {
+            return false;
+        }
+        if !whitespace(value[i]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn status(doc: &Document, row: usize) -> usize {
+    let s = field(&doc, row, b"status");
+    if string_is(&doc.bytes, &doc.nodes, s, b"proved") {
+        return 0;
+    }
+    if string_is(&doc.bytes, &doc.nodes, s, b"conditional") {
+        return 1;
+    }
+    if string_is(&doc.bytes, &doc.nodes, s, b"refuted") {
+        return 2;
+    }
+    if string_is(&doc.bytes, &doc.nodes, s, b"tested") {
+        return 3;
+    }
+    if string_is(&doc.bytes, &doc.nodes, s, b"trusted") {
+        return 4;
+    }
+    if string_is(&doc.bytes, &doc.nodes, s, b"open") {
+        return 5;
+    }
+    if string_is(&doc.bytes, &doc.nodes, s, b"external") {
+        return 6;
+    }
+    7
+}
+
+fn fields(doc: &Document, table: usize) -> bool
+    uses alloc
+{
+    let mut ix = first(&doc.nodes, table);
+    for i in 0usize..doc.nodes.len() {
+        if ix == ABSENT {
+            break;
+        }
+        let mut key: Vec<u8> = vec_new();
+        let ok = tomlv1_read::key_vec(&doc.bytes, &doc.nodes, ix, &mut key);
+        if !ok {
+            return false;
+        }
+        if equal(&key, b"proof")
+            || equal(&key, b"source")
+            || equal(&key, b"depends")
+            || equal(&key, b"guide") {
+            if !tomlv1_read::is_string_array(&doc.nodes, ix) {
+                return false;
+            }
+        } else {
+            if !tomlv1_read::is_string(&doc.nodes, ix) {
+                return false;
+            }
+            if !equal(&key, b"id")
+                && !equal(&key, b"area")
+                && !equal(&key, b"title")
+                && !equal(&key, b"status")
+                && !equal(&key, b"assumes")
+                && !equal(&key, b"remaining")
+                && !equal(&key, b"evidence")
+                && !equal(&key, b"run")
+                && !equal(&key, b"controls") {
+                return false;
+            }
+        }
+        ix = next(&doc.nodes, ix);
+    }
+    ix == ABSENT
+        && present(&doc, table, b"id")
+        && present(&doc, table, b"area")
+        && present(&doc, table, b"title")
+}
+
+fn fail(id: &[u8], reason: &[u8])
+    uses io
+{
+    eprint_bytes(&id);
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+}
+
+fn entry(doc: &Document, table: usize) -> Option<Entry>
+    uses alloc, io
+{
+    let s = status(&doc, table);
+    if s >= 7 || !fields(&doc, table) {
+        eprint_bytes(b"invalid ledger entry or status\n");
+        return None;
+    }
+    let index = field(&doc, table, b"id");
+    let id = text(&doc, index)?;
+    if s <= 2 && !present(&doc, table, b"proof") {
+        fail(&id, b" cites no proof");
+        return None;
+    }
+    if s == 1 && !present(&doc, table, b"assumes") {
+        fail(&id, b" names no premise");
+        return None;
+    }
+    if (s == 1 || s == 3 || s >= 5) && !present(&doc, table, b"remaining") {
+        fail(&id, b" names no remaining work");
+        return None;
+    }
+    if s <= 3
+        && ((!present(&doc, table, b"run") && !present(&doc, table, b"guide"))
+            || !present(&doc, table, b"controls")) {
+        fail(&id, b" lacks a command or a negative control");
+        return None;
+    }
+    Some(Entry { table: table, id: index, area: field(&doc, table, b"area"), status: s })
+}
+
+fn index_of(doc: &Document, rows: &[Entry], id: &[u8]) -> usize {
+    for i in 0usize..rows.len() {
+        if string_is(&doc.bytes, &doc.nodes, rows[i].id, &id) {
+            return i;
+        }
+    }
+    rows.len()
+}
+
+fn entries(doc: &Document) -> Option<Vec<Entry>>
+    uses alloc, io
+{
+    let array = field(&doc, 0, b"entry");
+    if !present(&doc, 0, b"about") || !tomlv1_read::is_array(&doc.nodes, array) {
+        eprint_bytes(b"missing ledger introduction or entries\n");
+        return None;
+    }
+    let mut rows: Vec<Entry> = vec_new();
+    let mut table = first(&doc.nodes, array);
+    for i in 0usize..doc.nodes.len() {
+        if table == ABSENT {
+            break;
+        }
+        let row = entry(&doc, table)?;
+        let id = text(&doc, row.id)?;
+        if index_of(&doc, &rows, &id) < rows.len() {
+            fail(&id, b" repeated ledger id");
+            return None;
+        }
+        let room = vec_try_reserve(&mut rows, 1);
+        if !room {
+            return None;
+        }
+        vec_push(&mut rows, row);
+        table = next(&doc.nodes, table);
+    }
+    if table != ABSENT || rows.len() == 0 {
+        return None;
+    }
+    Some(rows)
+}
+
+// Resolve names once. Repeatedly remove entries whose dependencies are
+// all complete. No progress with entries left means a cycle.
+fn dependencies(doc: &Document, rows: &[Entry]) -> Option<()>
+    uses io, alloc
+{
+    let mut edges: Vec<Edge> = vec_new();
+    let mut done: Vec<bool> = vec_new();
+    for i in 0usize..rows.len() {
+        let slot = vec_try_reserve(&mut done, 1);
+        if !slot {
+            return None;
+        }
+        vec_push(&mut done, false);
+        let mut dep = first(&doc.nodes, field(&doc, rows[i].table, b"depends"));
+        for j in 0usize..doc.nodes.len() {
+            if dep == ABSENT {
+                break;
+            }
+            let name = text(&doc, dep)?;
+            let k = index_of(&doc, &rows, &name);
+            if k >= rows.len() || k == i {
+                let id = text(&doc, rows[i].id)?;
+                eprint_bytes(b"unknown dependency ");
+                eprint_bytes(&name);
+                eprint_bytes(b" of ");
+                fail(&id, b"");
+                return None;
+            }
+            let room = vec_try_reserve(&mut edges, 1);
+            if !room {
+                return None;
+            }
+            vec_push(&mut edges, Edge { dependent: i, prerequisite: k });
+            dep = next(&doc.nodes, dep);
+        }
+        if dep != ABSENT {
+            return None;
+        }
+    }
+    let mut left = rows.len();
+    for pass in 0usize..rows.len() {
+        let before = left;
+        for i in 0usize..rows.len() {
+            if i >= done.len() {
+                return None;
+            }
+            if done[i] {
+                continue;
+            }
+            let mut ready = true;
+            for e in 0usize..edges.len() {
+                if e >= edges.len() {
+                    return None;
+                }
+                if edges[e].dependent != i {
+                    continue;
+                }
+                let k = edges[e].prerequisite;
+                if k >= done.len() {
+                    return None;
+                }
+                if !done[k] {
+                    ready = false;
+                    break;
+                }
+            }
+            if ready {
+                if i >= done.len() || left == 0 {
+                    return None;
+                }
+                done[i] = true;
+                left -= 1;
+            }
+        }
+        if left == 0 {
+            return Some(());
+        }
+        if left == before {
+            break;
+        }
+    }
+    eprint_bytes(b"circular dependency in ledger\n");
+    None
+}
+
+fn put(out: &mut Vec<u8>, value: &[u8]) -> Option<()>
+    uses alloc
+{
+    let ok = append(&mut out, &value);
+    if ok { Some(()) } else { None }
+}
+
+fn number(out: &mut Vec<u8>, value: usize) -> Option<()>
+    uses alloc
+{
+    let ok = append_decimal(&mut out, value as u64);
+    if ok { Some(()) } else { None }
+}
+
+fn trimmed(out: &mut Vec<u8>, s: &[u8]) -> Option<()>
+    uses alloc
+{
+    let mut a = 0usize;
+    let mut b = s.len();
+    while a < b
+        decreases b - a
+    {
+        if a >= s.len() {
+            return None;
+        }
+        if !whitespace(s[a]) {
+            break;
+        }
+        a += 1;
+    }
+    while b > a
+        decreases b - a
+    {
+        if b > s.len() {
+            return None;
+        }
+        if !whitespace(s[b - 1]) {
+            break;
+        }
+        b -= 1;
+    }
+    if a > b || b > s.len() {
+        return None;
+    }
+    put(&mut out, &s[a..b])
+}
+
+fn status_name(out: &mut Vec<u8>, s: usize) -> Option<()>
+    uses alloc
+{
+    if s == 0 {
+        return put(&mut out, b"proved");
+    }
+    if s == 1 {
+        return put(&mut out, b"conditional");
+    }
+    if s == 2 {
+        return put(&mut out, b"refuted");
+    }
+    if s == 3 {
+        return put(&mut out, b"tested");
+    }
+    if s == 4 {
+        return put(&mut out, b"trusted");
+    }
+    if s == 5 {
+        return put(&mut out, b"open");
+    }
+    if s == 6 {
+        return put(&mut out, b"external");
+    }
+    None
+}
+
+fn meaning(out: &mut Vec<u8>, s: usize) -> Option<()>
+    uses alloc
+{
+    if s == 0 {
+        return put(&mut out, b"Proved for all inputs in the stated model");
+    }
+    if s == 1 {
+        return put(&mut out, b"Proved under premises that are still open");
+    }
+    if s == 2 {
+        return put(&mut out, b"Shown false or unsatisfiable, with a replacement named");
+    }
+    if s == 3 {
+        return put(&mut out, b"Checked on finitely many executions");
+    }
+    if s == 4 {
+        return put(&mut out, b"Assumed");
+    }
+    if s == 5 {
+        return put(&mut out, b"No proof or complete check yet");
+    }
+    if s == 6 {
+        return put(&mut out, b"Needs hardware, objects, software or people outside this checkout");
+    }
+    None
+}
+
+fn count(rows: &[Entry], s: usize) -> usize {
+    let mut n = 0usize;
+    for i in 0usize..rows.len()
+        invariant n <= i
+    {
+        if rows[i].status == s {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn summary(rows: &[Entry]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    put(&mut out, b"Checked ")?;
+    number(&mut out, rows.len())?;
+    put(&mut out, b" ledger entries. {")?;
+    let mut seen = [false; 7];
+    for i in 0usize..rows.len() {
+        let s = rows[i].status;
+        if s >= 7 {
+            return None;
+        }
+        if seen[s] {
+            continue;
+        }
+        seen[s] = true;
+        if i != 0 {
+            put(&mut out, b", ")?;
+        }
+        put(&mut out, b"'")?;
+        status_name(&mut out, s)?;
+        put(&mut out, b"': ")?;
+        number(&mut out, count(&rows, s))?;
+    }
+    put(&mut out, b"}\n")?;
+    Some(out)
+}
+
+// Validate each file before constructing the corresponding Markdown link.
+fn citation(out: &mut Vec<u8>, root: &[u8], cite: &[u8]) -> Option<()>
+    uses fs, io, alloc
+{
+    let end = find(&cite, b"::", 0);
+    if end == 0 || end > cite.len() || cite[0] == 47 {
+        return None;
+    }
+    let source = load(&root, &cite[0..end])?;
+    put(&mut out, b"[")?;
+    if end == cite.len() {
+        let mut start = 0usize;
+        for i in 0usize..end {
+            if cite[i] == 47 {
+                start = i + 1;
+            }
+        }
+        if start >= end || end > cite.len() {
+            return None;
+        }
+        put(&mut out, &cite[start..end])?;
+    } else {
+        if end > usize::MAX - 2 || end + 2 >= cite.len() {
+            eprint_bytes(b"empty declaration name\n");
+            return None;
+        }
+        if !declarations::contains(&source, &cite[end + 2..cite.len()]) {
+            eprint_bytes(b"missing declaration ");
+            fail(&cite, b"");
+            return None;
+        }
+        put(&mut out, &cite[end + 2..cite.len()])?;
+    }
+    put(&mut out, b"](../")?;
+    put(&mut out, &cite[0..end])?;
+    put(&mut out, b")")
+}
+
+fn listing(
+    out: &mut Vec<u8>,
+    root: &[u8],
+    doc: &Document,
+    table: usize,
+    key: &[u8],
+    label: &[u8],
+) -> Option<()>
+    uses fs, io, alloc
+{
+    let mut at = first(&doc.nodes, field(&doc, table, &key));
+    if at == ABSENT {
+        return Some(());
+    }
+    put(&mut out, &label)?;
+    for i in 0usize..doc.nodes.len() {
+        if at == ABSENT {
+            break;
+        }
+        if i != 0 {
+            put(&mut out, b", ")?;
+        }
+        let item = text(&doc, at)?;
+        if equal(&key, b"depends") {
+            put(&mut out, &item)?;
+        } else {
+            citation(&mut out, &root, &item)?;
+        }
+        at = next(&doc.nodes, at);
+    }
+    if at != ABSENT {
+        return None;
+    }
+    Some(())
+}
+
+fn paragraph(
+    out: &mut Vec<u8>,
+    doc: &Document,
+    table: usize,
+    key: &[u8],
+    label: &[u8],
+) -> Option<()>
+    uses alloc
+{
+    let ix = field(&doc, table, &key);
+    if ix == ABSENT {
+        return Some(());
+    }
+    let value = text(&doc, ix)?;
+    if value.len() == 0 {
+        return Some(());
+    }
+    put(&mut out, &label)?;
+    trimmed(&mut out, &value)?;
+    if equal(&key, b"run") {
+        put(&mut out, b"\n```")?;
+    }
+    Some(())
+}
+
+fn render_entry(out: &mut Vec<u8>, root: &[u8], doc: &Document, row: &Entry) -> Option<()>
+    uses fs, io, alloc
+{
+    let t = row.table;
+    let id = text(&doc, row.id)?;
+    let title = text(&doc, field(&doc, t, b"title"))?;
+    put(&mut out, b"\n\n### ")?;
+    put(&mut out, &id)?;
+    put(&mut out, b" ")?;
+    put(&mut out, &title)?;
+    put(&mut out, b"\n\n**Status:** ")?;
+    status_name(&mut out, row.status)?;
+    listing(&mut out, &root, &doc, t, b"proof", b"\n\n**Proof:** ")?;
+    listing(&mut out, &root, &doc, t, b"source", b"\n\n**Source:** ")?;
+    listing(&mut out, &root, &doc, t, b"depends", b"\n\n**Depends on:** ")?;
+    paragraph(&mut out, &doc, t, b"assumes", b"\n\n**Assumes:** ")?;
+    paragraph(&mut out, &doc, t, b"remaining", b"\n\n**Remaining:** ")?;
+    paragraph(&mut out, &doc, t, b"evidence", b"\n\n**Evidence:** ")?;
+    paragraph(&mut out, &doc, t, b"controls", b"\n\n**Negative controls:** ")?;
+    listing(&mut out, &root, &doc, t, b"guide", b"\n\n**Reproduce:** ")?;
+    paragraph(&mut out, &doc, t, b"run", b"\n\n```sh\n")
+}
+
+fn render(root: &[u8], doc: &Document, rows: &[Entry]) -> Option<Vec<u8>>
+    uses io, fs, alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    put(
+        &mut out,
+        b"# Proof-obligation ledger\n\n<!-- Generated from formal/ledger/ledger.toml by formal/ledger/ledger.sh. -->\n\n",
+    )?;
+    let intro = text(&doc, field(&doc, 0, b"about"))?;
+    trimmed(&mut out, &intro)?;
+    put(&mut out, b"\n\n| Status | Meaning | Entries |\n| --- | --- | ---: |")?;
+    for s in 0usize..7 {
+        put(&mut out, b"\n| ")?;
+        status_name(&mut out, s)?;
+        put(&mut out, b" | ")?;
+        meaning(&mut out, s)?;
+        put(&mut out, b" | ")?;
+        number(&mut out, count(&rows, s))?;
+        put(&mut out, b" |")?;
+    }
+    // Preserve first occurrence of each area, then source order within it.
+    for i in 0usize..rows.len() {
+        let area = text(&doc, rows[i].area)?;
+        let mut seen = false;
+        for j in 0usize..i {
+            if string_is(&doc.bytes, &doc.nodes, rows[j].area, &area) {
+                seen = true;
+                break;
+            }
+        }
+        if seen {
+            continue;
+        }
+        put(&mut out, b"\n\n## ")?;
+        put(&mut out, &area)?;
+        for j in i..rows.len() {
+            if string_is(&doc.bytes, &doc.nodes, rows[j].area, &area) {
+                render_entry(&mut out, &root, &doc, &rows[j])?;
+            }
+        }
+    }
+    put(&mut out, b"\n")?;
+    Some(out)
+}
+
+fn same_lines(target: &[u8], expected: &[u8]) -> bool {
+    let mut pos = 0usize;
+    for i in 0usize..expected.len() {
+        if pos >= target.len() {
+            return false;
+        }
+        let b = target[pos];
+        pos += 1;
+        if b == 13 {
+            if expected[i] != 10 {
+                return false;
+            }
+            if pos < target.len() && target[pos] == 10 {
+                pos += 1;
+            }
+        } else if b != expected[i] {
+            return false;
+        }
+    }
+    pos == target.len()
+}
+
+fn run(root: &[u8], emit: bool) -> Option<()>
+    uses io, fs, alloc
+{
+    let bytes = load(&root, b"formal/ledger/ledger.toml")?;
+    let mut nodes: Vec<Node> = vec_new();
+    let report = tomlv1_doc::parse_vec(&bytes, RULES_08, &mut nodes);
+    if report.status != tomlv1_scan::STATUS_OK || report.used == 0 || report.used > nodes.len() {
+        eprint_bytes(b"invalid TOML ledger\n");
+        return None;
+    }
+    let doc = Document { bytes: bytes, nodes: nodes };
+    let rows = entries(&doc)?;
+    dependencies(&doc, &rows)?;
+    let rendered = render(&root, &doc, &rows)?;
+    if emit {
+        print_bytes(&rendered);
+        return Some(());
+    }
+    let target = load(&root, b"docs/assurance-ledger.md")?;
+    if !same_lines(&target, &rendered) {
+        eprint_bytes(b"docs/assurance-ledger.md is out of date\n");
+        return None;
+    }
+    let checked = summary(&rows)?;
+    print_bytes(&checked);
+    Some(())
+}
+fn main() -> u8
+    uses io, fs, alloc, env
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(1, &mut path);
+    if n <= 0 {
+        return 2;
+    }
+    let mut flag = [0u8; 16];
+    let m = os_arg(2, &mut flag);
+    let emit = m > 0 && equal(&flag[0..m as usize], b"--render");
+    if m != -2 && !emit {
+        return 2;
+    }
+    let extra = os_arg(3, &mut flag);
+    if extra != -2 {
+        return 2;
+    }
+    match run(&path[0..n as usize], emit) {
+        Some(_) => 0,
+        None => {
+            eprint_bytes(b"ledger validation failed\n");
+            1
+        },
+    }
+}

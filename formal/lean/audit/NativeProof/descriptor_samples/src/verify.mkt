@@ -1,0 +1,230 @@
+use std::json::count;
+use std::json::is_value;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::same;
+use std::little_endian::store64;
+use std::signed_decimal::from_le_bytes;
+
+struct Arena { live: [bool;81], base: [u64;81], size: [u64;81] }
+struct Coverage { sites: [bool;42], samples: usize, descriptors: usize }
+struct Seen { base: [u64;42], width: [u64;42], words: [usize;42] }
+
+fn value(d: &[u8], row: usize, col: usize) -> Option<u64> {
+    unsigned(&d,item(&d,row,col))
+}
+
+fn advance(a: &mut Arena, d: &[u8], events: &[usize], tick: usize, stop: usize) -> Option<()> {
+    if tick > stop || stop > events.len() { return None; }
+    for i in tick..stop {
+        if i >= events.len() { return None; }
+        let event = events[i];
+        if count(&d,event)? != 4 { return None; }
+        let kind = item(&d,event,0);
+        let serial = value(&d,event,1)? as usize;
+        if serial == 0 || serial > 80 { return None; }
+        if is_value(&d,kind,b"\"A\"") {
+            if a.live[serial] { return None; }
+            a.base[serial] = value(&d,event,2)?;
+            a.size[serial] = value(&d,event,3)?;
+            a.live[serial] = true;
+        } else {
+            if !is_value(&d,kind,b"\"F\"") || !a.live[serial] { return None; }
+            a.live[serial] = false;
+        }
+    }
+    Some(())
+}
+
+// Compare all 192 bits, including the independent size and capacity
+// words from the separately captured hash query.
+fn packed(d: &[u8], pos: usize, addr: u64, size: u64, cap: u64) -> Option<()> uses alloc {
+    let mut bytes = [0u8;24];
+    let first = store64(&mut bytes,0,addr);
+    let second = store64(&mut bytes,8,size);
+    let third = store64(&mut bytes,16,cap);
+    if !first || !second || !third { return None; }
+    let decimal = from_le_bytes(&bytes)?;
+    if !is_value(&d,pos,&decimal) { return None; }
+    Some(())
+}
+
+fn separate(x: u64, size: u64, y: u64, other: u64) -> bool {
+    x as u128 + size as u128 <= y as u128 || y as u128 + other as u128 <= x as u128
+}
+
+fn sample(a: &Arena, seen: &mut Seen, totals: &mut Coverage, table: u64,
+          d: &[u8], read: usize, plans: &[u8], step: usize) -> Option<()> uses alloc {
+    if count(&d,read)? != 5 || count(&plans,step)? != 6 { return None; }
+    let site = value(&plans,step,0)? as usize;
+    if site == 0 || site > 41 { return None; }
+    for j in 0usize..3usize {
+        if value(&d,read,j)? != value(&plans,step,j)? { return None; }
+    }
+    let addr = value(&d,read,3)?;
+    let words = item(&d,read,4);
+    let owners = array_offsets(&plans,item(&plans,step,3))?;
+    if owners.len() == 0 || owners.len() > 2 || count(&d,words)? != owners.len() { return None; }
+    for j in 0usize..owners.len() {
+        if j >= owners.len() { return None; }
+        let pos = owners[j];
+        let id = if is_value(&plans,pos,b"null") { 0usize } else { unsigned(&plans,pos)? as usize };
+        let word = item(&d,words,j);
+        if id == 0 {
+            if !is_value(&d,word,b"0") { return None; }
+        } else {
+            if id > 80 || !a.live[id] { return None; }
+            packed(&d,word,a.base[id],a.size[id],a.size[id])?;
+        }
+    }
+    let size = if owners.len() == 1 { 24u64 } else { 48u64 };
+    if addr == 0 || addr%8 != 0 || addr as u128 + size as u128 > 18446744073709551616u128 ||
+       !separate(addr,size,table,96) { return None; }
+    for id in 1usize..81usize {
+        if a.live[id] && !separate(addr,size,a.base[id],a.size[id]) { return None; }
+    }
+    let prior = value(&plans,step,4)? as usize;
+    if prior > 41 { return None; }
+    if prior != 0 {
+        let delta = value(&plans,step,5)?;
+        if seen.width[prior] == 0 || seen.base[prior] as u128 + delta as u128 != addr as u128 { return None; }
+    }
+    seen.base[site] = addr;
+    seen.width[site] = size;
+    seen.words[site] = words;
+    if totals.samples >= 548 || totals.descriptors >= 693 { return None; }
+    totals.sites[site] = true;
+    totals.samples += 1;
+    if size == 24 { totals.descriptors += 1; }
+    else { totals.descriptors += 2; }
+    Some(())
+}
+
+// Slots may be reused once the containing block or function has
+// returned. Compare only simultaneously live objects.
+fn scope(seen: &Seen, ids: &[u8]) -> Option<()> {
+    for i in 0usize..ids.len() {
+        if i >= ids.len() { return None; }
+        let s = ids[i] as usize;
+        if s > 41 { return None; }
+        if seen.width[s] == 0 { continue; }
+        for j in 0usize..i {
+            if j >= ids.len() { return None; }
+            let t = ids[j] as usize;
+            if t > 41 { return None; }
+            if seen.width[t] > 0 && !separate(seen.base[s],seen.width[s],seen.base[t],seen.width[t]) {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+fn scopes(seen: &Seen) -> Option<()> {
+    let s1 = [1u8,2,23,24];
+    scope(&seen,&s1)?;
+    if seen.width[4] != 0 {
+        if seen.width[5] != 0 {
+            let s2 = [1u8,2,3,4,5,6,7];
+            scope(&seen,&s2)?;
+        } else {
+            let s3 = [1u8,2,3,4,9,10,11,13];
+            scope(&seen,&s3)?;
+            let s4 = [1u8,2,3,4,9,10,13,14];
+            scope(&seen,&s4)?;
+            let s5 = [1u8,2,3,4,9,15,16];
+            scope(&seen,&s5)?;
+            let s6 = [1u8,2,3,4,17,18,19,20,21];
+            scope(&seen,&s6)?;
+        }
+    } else if seen.width[25] != 0 {
+        let s7 = [1u8,2,25,27];
+        scope(&seen,&s7)?;
+        let s8 = [1u8,2,27,28];
+        scope(&seen,&s8)?;
+        let s9 = [1u8,2,29,30,31,32,33,35];
+        scope(&seen,&s9)?;
+        let s10 = [1u8,2,29,30,31,32,35,36,37,38];
+        scope(&seen,&s10)?;
+    }
+    Some(())
+}
+
+fn links(seen: &Seen, d: &[u8], query: usize, transfers: usize) -> Option<()> uses alloc {
+    if count(&d,query)? != 4 || seen.base[3] != value(&d,query,0)? || seen.width[3] != 24 { return None; }
+    packed(&d,item(&d,seen.words[3],0),value(&d,query,1)?,value(&d,query,2)?,value(&d,query,3)?)?;
+    let items = array_offsets(&d,transfers)?;
+    for j in 0usize..items.len() {
+        if j >= items.len() { return None; }
+        let op = items[j];
+        if count(&d,op)? != 7 { return None; }
+        let kind = value(&d,op,0)?;
+        // Append and replacement read a local. Removal and save write one.
+        if kind == 1 || kind == 2 {
+            let site = if kind == 1 { 8usize } else { 12usize };
+            if seen.base[site] != value(&d,op,2)? || !same(&d,seen.words[site],item(&d,op,5)) {
+                return None;
+            }
+        }
+        if kind == 3 || kind == 5 {
+            let site = if kind == 3 { 25usize } else { 11usize };
+            if seen.base[site] != value(&d,op,3)? || !same(&d,seen.words[site],item(&d,op,6)) {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+fn observe(a: &mut Arena, totals: &mut Coverage, d: &[u8], calls: usize, table: usize, query: usize,
+           transfers: usize, group: usize, plans: &[u8], path: usize) -> Option<()> uses alloc {
+    let events = array_offsets(&d,calls)?;
+    let base = unsigned(&d,table)?;
+    let samples = array_offsets(&d,group)?;
+    let route = array_offsets(&plans,path)?;
+    if samples.len() != route.len() { return None; }
+    let mut tick = 0usize;
+    let mut seen = Seen { base:[0u64;42], width:[0u64;42], words:[0usize;42] };
+    for i in 0usize..samples.len() {
+        if i >= route.len() || i >= samples.len() { return None; }
+        let next = value(&plans,route[i],1)? as usize;
+        advance(&mut a,&d,&events,tick,next)?;
+        tick = next;
+        sample(&a,&mut seen,&mut totals,base,&d,samples[i],&plans,route[i])?;
+    }
+    links(&seen,&d,query,transfers)?;
+    scopes(&seen)?;
+    advance(&mut a,&d,&events,tick,events.len())?;
+    Some(())
+}
+
+pub fn verify(record: &[u8], plans: &[u8]) -> Option<usize> {
+    if record.len() == 0 { return None; }
+    let calls = array_offsets(&record,field(&record,0,b"calls"))?;
+    let tables = array_offsets(&record,field(&record,0,b"tables"))?;
+    let queries = array_offsets(&record,field(&record,0,b"queries"))?;
+    let transfers = array_offsets(&record,field(&record,0,b"transfers"))?;
+    let groups = array_offsets(&record,field(&record,0,b"locals"))?;
+    let paths = array_offsets(&plans,0)?;
+    if calls.len() != 35 || tables.len() != 35 || queries.len() != 35 || transfers.len() != 35 ||
+       groups.len() != 35 || paths.len() != 35 { return None; }
+    let mut a = Arena { live:[false;81], base:[0u64;81], size:[0u64;81] };
+    let mut totals = Coverage { sites:[false;42], samples:0, descriptors:0 };
+    for i in 0usize..35usize {
+        if i >= calls.len() || i >= tables.len() || i >= queries.len() || i >= transfers.len() ||
+           i >= groups.len() || i >= paths.len() { return None; }
+        let accepted = observe(&mut a,&mut totals,&record,calls[i],tables[i],queries[i],transfers[i],
+                               groups[i],&plans,paths[i]);
+        match accepted {
+            Some(_) => {},
+            None => { return Some(i+1); },
+        }
+    }
+    if totals.samples != 548 || totals.descriptors != 693 { return Some(36); }
+    for i in 1usize..42usize {
+        if !totals.sites[i] { return Some(36); }
+    }
+    Some(0)
+}

@@ -1,0 +1,395 @@
+// The independent table supplies names, typed carriers and the accepted
+// clause vocabulary. Read every effect, status and window from the actual
+// contracts and compare the arguments with the Rust observer in order.
+use std::bytes::equal;
+use std::bytes::append;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_text::compact;
+use std::source_text::replace_unique;
+
+const HOSTS: usize = 52;
+const TABLE: usize = 0;
+const OBSERVED: usize = 1;
+const SHAPES: usize = 2;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut p = [0u8; 4096];
+    let n = os_arg(i, &mut p);
+    if n <= 0 { return None; }
+    match read(&p[0..n as usize], 16777216) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn number(s: &[u8], p: usize) -> Option<usize> {
+    let stop = end(&s, p);
+    if p >= stop || stop > s.len() { return None; }
+    let n = parse_u64(&s[p..stop])?;
+    if n > 65536 { return None; }
+    Some(n as usize)
+}
+
+fn string(s: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&s, p);
+    if p >= stop || stop > s.len() || stop-p < 2 || s[p] != 34 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let ok = append(&mut out, &s[p+1..stop-1]);
+    if !ok { return None; }
+    Some(out)
+}
+
+fn same(s: &[u8], p: usize, t: &[u8], q: usize) -> bool {
+    let stop = end(&s, p);
+    p < stop && stop <= s.len() && is_value(&t, q, &s[p..stop])
+}
+
+fn signature(src: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut key: Vec<u8> = vec_new();
+    let a = append(&mut key, b"pubfn");
+    let b = append(&mut key, &name);
+    let c = append(&mut key, b"(");
+    if !a || !b || !c { return None; }
+    let pos = find(&src, &key, 0);
+    if pos >= src.len() || key.len() > src.len()-pos { return None; }
+    let start = pos+key.len();
+    let stop = find(&src, b";", start);
+    if start >= stop || stop >= src.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let ok = append(&mut out, &src[start..stop]);
+    if !ok { return None; }
+    Some(out)
+}
+
+fn parameters(r: &[u8], types: usize, positions: usize, raw: &[u8], params: usize, body: &[u8])
+    -> Option<bool>
+{
+    if params >= raw.len() || raw[params] != 91 { return None; }
+    let ordered = !is_value(&r, positions, b"null");
+    let mut at = 0usize;
+    let mut buffer = false;
+    for i in 0usize..65 {
+        let param = item(&raw, params, i);
+        let expected = item(&r, positions, i);
+        if at == body.len() {
+            if param < raw.len() || expected < r.len() { return None; }
+            return Some(buffer);
+        }
+        let colon = find(&body, b":", at);
+        let stop = find(&body, b",", at);
+        if at >= colon || colon >= stop || stop > body.len() { return None; }
+        let ty = field(&r, types, &body[colon+1..stop]);
+        if !same(&r, ty, &raw, param) { return None; }
+        if equal(&body[colon+1..stop], b"&mut[u8]") {
+            if buffer || !equal(&body[at..colon], b"out") { return None; }
+            buffer = true;
+        }
+        if ordered {
+            let next = end(&r, expected);
+            if expected >= next || next > r.len() || next-expected < 3
+                || !equal(&r[expected+1..next-1], &body[at..colon]) { return None; }
+        }
+        let mut prev = 0usize;
+        while prev < at
+            decreases at-prev
+        {
+            let split = find(&body, b":", prev);
+            if split <= prev || split >= at || equal(&body[prev..split], &body[at..colon]) { return None; }
+            let next = find(&body, b",", split);
+            if next <= prev || next >= at { return None; }
+            prev = next+1;
+        }
+        if stop == body.len() { at = stop; }
+        else {
+            if stop+1 == body.len() { return None; }
+            at = stop+1;
+        }
+    }
+    None
+}
+
+struct Shape {
+    effect: Vec<u8>,
+    status: Vec<u8>,
+    window: Vec<u8>,
+    pure: bool,
+}
+
+fn decode(r: &[u8], rule: usize, raw: &[u8], row: usize, body: &[u8]) -> Option<Shape> uses alloc {
+    let params = field(&raw, row, b"params");
+    let effect = field(&raw, row, b"effect");
+    let close = find(&body, b")->i64", 0);
+    if close >= body.len() || body.len()-close < 6 { return None; }
+    let buffer = parameters(&r, field(&r, 0, b"types"), item(&r, rule, 3),
+                            &raw, params, &body[0..close])?;
+    let clause = find(&body, b"ensures", close+6);
+    if clause < close+6 || clause >= body.len() || body.len()-clause < 7 { return None; }
+    let mut effect_name: Vec<u8> = vec_new();
+    if clause == close+6 {
+        if !is_value(&raw, effect, b"null") { return None; }
+    } else {
+        effect_name = string(&raw, effect)?;
+        if !(equal(&effect_name, b"env") || equal(&effect_name, b"fs") || equal(&effect_name, b"net")
+              || equal(&effect_name, b"time") || equal(&effect_name, b"rand")) { return None; }
+        if clause-close < 10 || !equal(&body[close+6..close+10], b"uses")
+            || !equal(&body[close+10..clause], &effect_name) { return None; }
+    }
+    let begin = clause+7;
+    let writes = find(&body, b"writesout[", begin);
+    if writes < begin || writes > body.len() || buffer != (writes < body.len()) { return None; }
+    let mut bound = begin;
+    if !equal(&body[begin..writes], b"true") {
+        let error = b"(-4095<=result&&result<=-1)||";
+        if error.len() > writes-begin || !equal(&body[begin..begin+error.len()], &error) { return None; }
+        bound = begin+error.len();
+    }
+    if bound > writes { return None; }
+    let status = string(&r, field(&r, field(&r, 0, b"ranges"), &body[bound..writes]))?;
+    let mut start = writes;
+    let mut stop = writes;
+    if buffer {
+        if body.len()-writes < 10 { return None; }
+        start = writes+10;
+        stop = find(&body, b"]", start);
+        if stop <= start || stop >= body.len() { return None; }
+        let tail = string(&r, item(&r, rule, 4))?;
+        if !equal(&body[stop+1..body.len()], &tail) { return None; }
+    }
+    if start > stop || stop > body.len() { return None; }
+    let window = string(&r, field(&r, field(&r, 0, b"windows"), &body[start..stop]))?;
+    Some(Shape {effect: effect_name, status: status, window: window, pure: clause == close+6})
+}
+
+fn valid(r: &[u8], rule: usize, raw: &[u8], row: usize) -> bool {
+    same(&r, item(&r, rule, 0), &raw, field(&raw, row, b"variant"))
+        && same(&r, item(&r, rule, 1), &raw, field(&raw, row, b"name"))
+        && is_value(&raw, field(&raw, row, b"result"), b"{\"Int\":\"I64\"}")
+}
+
+fn print_shape(shape: &Shape) uses io {
+    if shape.pure { print_str("none"); }
+    else { print_str("some ."); print_bytes(&shape.effect); }
+    print_str(", "); print_bytes(&shape.status);
+    print_str(", "); print_bytes(&shape.window); print_str("⟩");
+}
+
+// Render the actual Rust carriers after comparing them with the declaration.
+// HostObserved then checks dispatch and signatures independently in Lean.
+fn print_type(raw: &[u8], ty: usize) -> Option<bool> uses alloc, io {
+    if is_value(&raw, ty, b"{\"Slice\":{\"Int\":\"U8\"}}") {
+        print_str(".Slice (.Int .U8)");
+    } else {
+        let name = string(&raw, field(&raw, ty, b"Int"))?;
+        print_str(".Int ."); print_bytes(&name);
+    }
+    Some(true)
+}
+
+fn observed(raw: &[u8], row: usize, tag: &[u8], model: &[u8]) -> Option<bool> uses alloc, io {
+    let name = string(&raw, field(&raw, row, b"name"))?;
+    print_str("  | ."); print_bytes(&tag); print_str(" => (."); print_bytes(&model);
+    print_str(", \""); print_bytes(&name); print_str("\", [");
+    let params = field(&raw, row, b"params");
+    for i in 0usize..65 {
+        let param = item(&raw, params, i);
+        if param == raw.len() { break; }
+        let mode = string(&raw, item(&raw, param, 0))?;
+        if i > 0 { print_str(", "); }
+        print_str("(."); print_bytes(&mode); print_str(", ");
+        print_type(&raw, item(&raw, param, 1))?;
+        print_str(")");
+    }
+    print_str("], ");
+    print_type(&raw, field(&raw, row, b"result"))?;
+    print_str(", [");
+    let effect = field(&raw, row, b"effect");
+    if !is_value(&raw, effect, b"null") {
+        let text = string(&raw, effect)?;
+        if text.len() == 0 || text[0] < 97 || text[0] > 122 { return None; }
+        let initial = [text[0]-32];
+        print_str("."); print_bytes(&initial); print_bytes(&text[1..text.len()]);
+    }
+    print_str("])\n");
+    Some(true)
+}
+
+// The Windows call-site comparison uses the same decoded bounds as HostTable.
+fn bounds(tag: &[u8], status: &[u8], window: &[u8]) uses io {
+    print_bytes(&tag); print_str("\t"); print_bytes(&status); print_str("\t"); print_bytes(&window);
+    print_str("\n");
+}
+
+fn baseline(r: &[u8], raw: &[u8], src: &[u8], mode: usize) -> Option<bool> uses alloc, io {
+    let records = field(&r, 0, b"records");
+    let mut pos = 0usize;
+    // Wipe is built into the compiler and has no standard declaration.
+    for i in 1usize..HOSTS {
+        let found = find(&src, b"pubfnos_", pos);
+        if found >= src.len() { return None; }
+        pos = found+1;
+    }
+    if find(&src, b"pubfnos_", pos) < src.len() || item(&raw, 0, HOSTS) < raw.len()
+        || item(&r, records, HOSTS) < r.len() { return None; }
+    if mode == TABLE {
+        print_str("import Host\nnamespace Makoto.S1.Host\n\ndef declared : Record → Shape\n");
+    } else if mode == OBSERVED {
+        print_str("import HostDispatch\nimport HostTable\nnamespace Makoto.S1.HostObserved\n");
+        print_str("set_option autoImplicit false\n\n");
+        print_str("def observed : Schema.HostOp → Host.Record × String × List (Schema.ParamMode × Schema.Ty)\n");
+        print_str("    × Schema.Ty × List Schema.Effect\n");
+    }
+    for i in 0usize..HOSTS {
+        let rule = item(&r, records, i);
+        let row = item(&raw, 0, i);
+        if !valid(&r, rule, &raw, row) { return None; }
+        let tag = string(&raw, field(&raw, row, b"variant"))?;
+        let name = string(&r, item(&r, rule, 1))?;
+        let model = string(&r, item(&r, rule, 2))?;
+        if mode == TABLE { print_str("  | ."); print_bytes(&model); print_str(" => ⟨"); }
+        if equal(&name, b"os_wipe") {
+            if !is_value(&raw, field(&raw, row, b"params"), b"[[\"RefMut\",{\"Slice\":{\"Int\":\"U8\"}}]]")
+                || !is_value(&raw, field(&raw, row, b"effect"), b"null") { return None; }
+            if mode == TABLE { print_str("none, .zero, .wipe⟩\n"); }
+            if mode == SHAPES { bounds(&tag, b".zero", b".wipe"); }
+        } else {
+            let body = signature(&src, &name)?;
+            let shape = decode(&r, rule, &raw, row, &body)?;
+            if mode == TABLE { print_shape(&shape); print_str("\n"); }
+            if mode == SHAPES { bounds(&tag, &shape.status, &shape.window); }
+        }
+        if mode == OBSERVED { observed(&raw, row, &tag, &model)?; }
+    }
+    if mode == TABLE {
+        print_str("\ntheorem agreement (op : Record) : shape op = declared op := by\n  cases op <;> rfl\n\n");
+    } else if mode == OBSERVED {
+        print_str("\ntheorem agrees (op : Schema.HostOp) :\n");
+        print_str("    (HostDispatch.record op, HostSignatures.name op, HostSignatures.params op,\n");
+        print_str("      HostSignatures.result op, HostSignatures.effects op) = observed op := by\n");
+        print_str("  cases op <;> rfl\n\ntheorem route (op : Schema.HostOp) :\n");
+        print_str("    HostDispatch.shape op = Host.declared (observed op).1 := by\n");
+        print_str("  cases op <;> rfl\nend Makoto.S1.HostObserved\n");
+    }
+    Some(true)
+}
+
+fn declarations(r: &[u8], raw: &[u8], src: &[u8]) -> Option<bool> uses alloc, io {
+    let records = field(&r, 0, b"records");
+    let edits = field(&r, 0, b"edits");
+    let mut tests = 0usize;
+    for i in 0usize..13 {
+        let edit = item(&r, edits, i);
+        let n = number(&r, item(&r, edit, 0))?;
+        let rule = item(&r, records, n);
+        let row = item(&raw, 0, n);
+        let name = string(&r, item(&r, rule, 1))?;
+        let body = signature(&src, &name)?;
+        let needle = string(&r, item(&r, edit, 1))?;
+        let replacement = string(&r, item(&r, edit, 2))?;
+        let changed = replace_unique(&body, &needle, &replacement)?;
+        let base = decode(&r, rule, &raw, row, &body)?;
+        match decode(&r, rule, &raw, row, &changed) {
+            None => {},
+            Some(after) => {
+                if equal(&base.effect, &after.effect) && equal(&base.status, &after.status)
+                    && equal(&base.window, &after.window) { return None; }
+                if tests >= 13 { return None; }
+                if tests > 0 { print_str("\n"); }
+                let model = string(&r, item(&r, rule, 2))?;
+                print_str("example : shape ."); print_bytes(&model); print_str(" ≠ ⟨");
+                print_shape(&after); print_str(" := by decide +kernel");
+                tests += 1;
+            },
+        }
+    }
+    if tests != 4 { return None; }
+    Some(true)
+}
+
+fn rewrite(raw: &[u8], r: &[u8], change: usize) -> Option<Vec<u8>> uses alloc {
+    let n = number(&r, item(&r, change, 0))?;
+    let key = string(&r, item(&r, change, 1))?;
+    let start = field(&raw, item(&raw, 0, n), &key);
+    let stop = end(&raw, start);
+    if start >= stop || stop > raw.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let a = append(&mut out, &raw[0..start]);
+    let value = item(&r, change, 2);
+    if is_value(&r, value, b"\"TlsServer\"") {
+        let p = field(&raw, item(&raw, 0, 43), b"params");
+        let q = end(&raw, p);
+        if p >= q || q > raw.len() { return None; }
+        let b = append(&mut out, &raw[p..q]);
+        if !b { return None; }
+    } else {
+        let q = end(&r, value);
+        if value >= q || q > r.len() { return None; }
+        let b = append(&mut out, &r[value..q]);
+        if !b { return None; }
+    }
+    let c = append(&mut out, &raw[stop..raw.len()]);
+    if !a || !c { return None; }
+    Some(out)
+}
+
+fn mutations(r: &[u8], raw: &[u8], src: &[u8]) -> Option<bool> uses alloc {
+    let records = field(&r, 0, b"records");
+    let changes = field(&r, 0, b"mutations");
+    for i in 0usize..7 {
+        let group = item(&r, changes, i);
+        let first = item(&r, group, 0);
+        let mut altered = rewrite(&raw, &r, first)?;
+        let second = item(&r, group, 1);
+        if second < r.len() { altered = rewrite(&altered, &r, second)?; }
+        let n = number(&r, item(&r, first, 0))?;
+        let rule = item(&r, records, n);
+        let row = item(&altered, 0, n);
+        let name = string(&r, item(&r, rule, 1))?;
+        let body = signature(&src, &name)?;
+        if valid(&r, rule, &altered, row) {
+            match decode(&r, rule, &altered, row, &body) {
+                Some(_) => { return None; },
+                None => {},
+            }
+        }
+    }
+    Some(true)
+}
+
+fn run() -> Option<bool> uses env, fs, alloc, io {
+    let rules = input(1)?;
+    let observations = input(2)?;
+    let contracts = input(3)?;
+    let r = compact(&rules)?;
+    let raw = compact(&observations)?;
+    let src = std::source_text::compact(&contracts)?;
+    let mut flag = [0u8; 32];
+    let size = os_arg(4, &mut flag);
+    if size > 0 {
+        let n = size as usize;
+        if equal(&flag[0..n], b"--observed") { return baseline(&r, &raw, &src, OBSERVED); }
+        if equal(&flag[0..n], b"--shapes") { return baseline(&r, &raw, &src, SHAPES); }
+        if !equal(&flag[0..n], b"--controls") { return None; }
+    }
+    baseline(&r, &raw, &src, TABLE)?;
+    if size > 0 {
+        declarations(&r, &raw, &src)?;
+        mutations(&r, &raw, &src)?;
+    }
+    print_str("\n\nend Makoto.S1.Host\n");
+    Some(true)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(true) => 0,
+        _ => { eprint_bytes(b"S1 host table changed or unexpected control result\n"); 1 },
+    }
+}

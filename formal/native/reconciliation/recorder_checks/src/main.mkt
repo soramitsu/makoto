@@ -1,0 +1,283 @@
+// Bind each C declaration and the unique output routine to the token
+// lists read by BranchRecorder. Only pinned imports enter the Lean closure.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::copy;
+use std::c_tokens::next;
+use std::file_snapshot::read;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_text::compact;
+use std::json_string::encode_ascii;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::path::join;
+use std::sha256::hex;
+
+fn argument(i: usize) -> Option<Vec<u8>> uses env, alloc {
+    let mut buf = [0u8;4096];
+    let n = os_arg(i,&mut buf);
+    if n <= 0 { return None; }
+    copy(&buf[0..n as usize])
+}
+
+fn load(file: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc, fs {
+    match read(&file,limit) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn input(i: usize, limit: usize) -> Option<Vec<u8>> uses env, alloc, fs {
+    let path = argument(i)?;
+    load(&path,limit)
+}
+
+fn quote(out: &mut Writer, data: &[u8]) -> Option<()> uses alloc {
+    let encoded = encode_ascii(&data)?;
+    put(&mut out,&encoded);
+    Some(())
+}
+
+fn tokens(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut pos = 0usize;
+    let mut first = true;
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let item = next(&raw,pos)?;
+        if item.start == item.end { break; }
+        if item.next <= pos { return None; }
+        for i in item.start..item.end {
+            if raw[i] > 127 { return None; }
+        }
+        if !first { put(&mut out,b","); }
+        quote(&mut out,&raw[item.start..item.end])?;
+        first = false;
+        pos = item.next;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Match one declaration at the start of a line. Definitions in a
+// preprocessor directive or embedded in an identifier are not candidates.
+fn declaration(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut pos = 0usize;
+    let mut found = text.len();
+    let mut limit = text.len();
+    while pos < text.len()
+        invariant found <= text.len() && limit <= text.len()
+        decreases text.len()-pos
+    {
+        let p = find(&text,b"enum zBranchType { ",pos);
+        if p >= text.len() { break; }
+        pos = p + 1;
+        if p > 0 && text[p-1] != 10 { continue; }
+        let start = p + 19;
+        let mut q = start;
+        while q < text.len() && text[q] != 10 && text[q] != 123 && text[q] != 125
+            invariant start <= q && q <= text.len()
+            decreases text.len()-q
+        {
+            q += 1;
+        }
+        if q >= text.len() || q+1 >= text.len() || q <= start || q-start <= 1 { continue; }
+        if text[q] != 125 || text[q-1] != 32 || text[q+1] != 59 { continue; }
+        if found != text.len() { return None; }
+        found = p;
+        limit = q+2;
+    }
+    if found >= limit || limit > text.len() { return None; }
+    tokens(&text[found..limit])
+}
+
+fn name_byte(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95 || (c >= 97 && c <= 122)
+}
+
+fn two_mentions(text: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < text.len()
+        invariant count <= 2
+        decreases text.len()-pos
+    {
+        let p = find(&text,b"observe_cut",pos);
+        if p >= text.len() { break; }
+        pos = p+11;
+        if p > 0 && name_byte(text[p-1]) { continue; }
+        while pos < text.len()
+            invariant p < pos && pos <= text.len()
+            decreases text.len()-pos
+        {
+            let c = text[pos];
+            if c != 32 && (c < 9 || c > 13) { break; }
+            pos += 1;
+        }
+        if pos < text.len() && text[pos] == 40 {
+            if count == 2 { return false; }
+            count += 1;
+        }
+    }
+    count == 2
+}
+
+fn body(header: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !two_mentions(&header) || occurrences(&header,b"fputc(") != 1 { return None; }
+    let p = find(&header,b"static void observe_cut(void) {\n",0);
+    if p >= header.len() || (p > 0 && header[p-1] != 10) { return None; }
+    let end = find(&header,b"\n}",p);
+    if end >= header.len() || end+1 >= header.len() { return None; }
+    tokens(&header[p..end+2])
+}
+
+fn record(header: &[u8], extract: bool) -> Option<Vec<u8>> uses env, fs, alloc {
+    let code = body(&header)?;
+    let hash = hex(&header);
+    let mut out = writer();
+    put(&mut out,b"{\"header\":");
+    quote(&mut out,&hash)?;
+    put(&mut out,b",\"body\":");
+    put(&mut out,&code);
+    if extract {
+        for i in 3usize..5 {
+            let model = input(i,536870912)?;
+            let row = declaration(&model)?;
+            if i == 3 { put(&mut out,b",\"old\":"); }
+            else { put(&mut out,b",\"current\":"); }
+            put(&mut out,&row);
+        }
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn literal(doc: &[u8], at: usize) -> Option<Vec<u8>> uses alloc {
+    let offsets = array_offsets(&doc,at)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let token = string(&doc,offsets[i])?;
+        for j in 0usize..token.len() {
+            if j >= token.len() { return None; }
+            if token[j] < 32 || token[j] > 126 { return None; }
+        }
+        if i > 0 { put(&mut out,b", "); }
+        quote(&mut out,&token)?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Consume template markers only from the template. Quoted tokens can
+// themselves contain the names of later markers.
+fn insert(out: &mut Writer, text: &[u8], start: usize, marker: &[u8], value: &[u8])
+    -> Option<usize> uses alloc {
+    let at = find(&text,&marker,start);
+    if start > at || at >= text.len() || marker.len() > text.len()-at { return None; }
+    put(&mut out,&text[start..at]);
+    put(&mut out,&value);
+    Some(at+marker.len())
+}
+
+fn witness(header: &[u8], data: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = compact(&data)?;
+    let root = index(&doc,0)?;
+    if root.keys.len() != 4 { return None; }
+    let hash = hex(&header);
+    let saved = string(&doc,get(&root,b"header")?)?;
+    if !equal(&hash,&saved) { return None; }
+    let program = literal(&doc,get(&root,b"body")?)?;
+    let written = compact(&program)?;
+    let expected = body(&header)?;
+    if !equal(&written,&expected) { return None; }
+    let earlier = literal(&doc,get(&root,b"old")?)?;
+    let new = literal(&doc,get(&root,b"current")?)?;
+    let mut out = writer();
+    let a = insert(&mut out,&template,0,b"@old@",&earlier)?;
+    let b = insert(&mut out,&template,a,b"@current@",&new)?;
+    let c = insert(&mut out,&template,b,b"@body@",&program)?;
+    if c > template.len() { return None; }
+    put(&mut out,&template[c..template.len()]);
+    finish(out)
+}
+
+fn pinned(raw: &[u8], boot: bool) -> bool {
+    let hash = hex(&raw);
+    if boot { return equal(&hash,b"eccb3b107dc04e7357993094ee9f686ec5dce5227395c65d8f838e024990aebf"); }
+    equal(&hash,b"9cd411411343024440ed90e7a68ca8340e38518b82bdff254d0ce19a6347f335")
+}
+
+fn module(folder: &[u8], name: &[u8], boot: bool) -> Option<Vec<u8>> uses fs, alloc {
+    let file = match join(&folder,&name) {
+        Ok(full) => full,
+        Err(_) => { return None; },
+    };
+    let raw = load(&file,131072)?;
+    if !pinned(&raw,boot) { return None; }
+    Some(raw)
+}
+
+fn protocol(boot: &[u8], dispatch: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"RetailBoot\":");
+    quote(&mut out,&boot)?;
+    put(&mut out,b",\"HiddenDispatchData\":");
+    quote(&mut out,&dispatch)?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn checked(header: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let hash = hex(&header);
+    if !equal(&hash,b"14cddd2dffc7799508741f706a002439cb05c19c00bf735ec5f916b1b4a44b32") { return None; }
+    let doc = compact(&data)?;
+    let root = index(&doc,0)?;
+    if root.keys.len() != 2 { return None; }
+    let boot = string(&doc,get(&root,b"RetailBoot")?)?;
+    let dispatch = string(&doc,get(&root,b"HiddenDispatchData")?)?;
+    if !pinned(&boot,true) || !pinned(&dispatch,false) { return None; }
+    protocol(&boot,&dispatch)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    if equal(&mode,b"inputs") {
+        let dir = argument(2)?;
+        let boot = module(&dir,b"RetailBoot.lean",true)?;
+        let dispatch = module(&dir,b"HiddenDispatchData.lean",false)?;
+        return protocol(&boot,&dispatch);
+    }
+    let header = input(2,65536)?;
+    if equal(&mode,b"checked") {
+        let data = input(3,2097152)?;
+        return checked(&header,&data);
+    }
+    if equal(&mode,b"witness") {
+        let data = input(3,2097152)?;
+        let template = input(4,65536)?;
+        return witness(&header,&data,&template);
+    }
+    let extract = equal(&mode,b"extract");
+    if !extract && !equal(&mode,b"record") { return None; }
+    record(&header,extract)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mode = match argument(1) {
+        Some(arg) => arg,
+        None => { return 2; },
+    };
+    match run(&mode) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid branch recorder or protocol inputs\n"); 1 },
+    }
+}

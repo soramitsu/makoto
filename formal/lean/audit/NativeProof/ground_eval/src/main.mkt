@@ -1,0 +1,102 @@
+mod arithmetic;
+mod changes;
+use changes::stage;
+use changes::assess;
+use changes::proofs;
+use changes::selection;
+use std::json_text::compact;
+mod observations;
+use observations::dispatch;
+use observations::named;
+use observations::summary;
+use std::file_args::read_argument;
+use arithmetic::scalar;
+use arithmetic::large;
+use arithmetic::generate;
+mod guards;
+use guards::shared;
+use guards::bounded;
+use guards::raw;
+use guards::selectors;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::fs::read;
+use std::path::join;
+
+fn arg(index: usize) -> Option<Vec<u8>> uses alloc,env {
+    let mut value = [0u8;4096];
+    let n = os_arg(index,&mut value);
+    if n <= 0 { return None; }
+    copy(&value[0..n as usize])
+}
+
+fn file(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match join(&dir,&name) { Ok(path) => path, Err(_) => { return None; }, };
+    match read(&path,16777216) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = arg(1)?;
+    if equal(&mode,b"assess") || equal(&mode,b"raw-assess") {
+        let work = arg(2)?;
+        return assess(&work,equal(&mode,b"raw-assess"));
+    }
+    if equal(&mode,b"cases") || equal(&mode,b"summary") || equal(&mode,b"raw-summary") {
+        let data = read_argument(2,16777216)?;
+        if equal(&mode,b"cases") { return named(&data); }
+        return summary(&data,equal(&mode,b"raw-summary"));
+    }
+    let root = arg(2)?;
+    let inputs = arg(3)?;
+    let ground = file(&root,b"crates/ukehi/src/ground.rs")?;
+    if equal(&mode,b"stage") || equal(&mode,b"raw-stage") {
+        let work = arg(4)?;
+        let edits = file(&inputs,b"changes.json")?;
+        let doc = compact(&edits)?;
+        if equal(&mode,b"raw-stage") {
+            let library = file(&root,b"crates/ukehi/src/lib.rs")?;
+            let access = file(&inputs,b"access.rs.in")?;
+            return stage(&work,&ground,&library,&access,&doc,true);
+        }
+        let big = file(&root,b"crates/ukehi/src/ground/big_examples.rs")?;
+        let variant = file(&inputs,b"variant.rs.in")?;
+        return stage(&work,&ground,&big,&variant,&doc,false);
+    }
+    let guards = file(&inputs,b"guards.rs.in")?;
+    shared(&guards,&ground)?;
+    let word = file(&inputs,b"word.rs.in")?;
+    let binary = file(&inputs,b"binary.rs.in")?;
+    let trunc = file(&inputs,b"trunc.rs.in")?;
+    let values = scalar(&ground,&word,&binary,&trunc)?;
+    if equal(&mode,b"raw") {
+        raw(&guards,&ground)?;
+        let syntax = file(&root,b"crates/ukehi/src/term.rs")?;
+        return dispatch(&ground,&syntax);
+    }
+    let native = file(&root,b"crates/kamotsu/src/native_proof/mod.rs")?;
+    let access = file(&root,b"crates/ukehi/src/unfold.rs")?;
+    let options = file(&root,b"crates/ukehi/src/ground/context/options.rs")?;
+    selectors(&guards,&native,&access,&options)?;
+    let footprint = file(&root,b"crates/ukehi/src/footprint.rs")?;
+    bounded(&guards,&ground,&footprint)?;
+    let big = file(&root,b"crates/ukehi/src/ground/big_examples.rs")?;
+    let template = file(&inputs,b"big.rs.in")?;
+    let lean = file(&inputs,b"ground.lean.in")?;
+    if equal(&mode,b"selection") || equal(&mode,b"proofs") {
+        let edits = file(&inputs,b"changes.json")?;
+        let doc = compact(&edits)?;
+        if equal(&mode,b"selection") { return selection(&big,&template,&doc); }
+        let dir = arg(4)?;
+        return proofs(&dir,&big,&template,&doc,&lean,&values);
+    }
+    if !equal(&mode,b"source") { return None; }
+    let exact = large(&big,&template)?;
+    generate(&lean,&values,&exact)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"unrecognized ground evaluator source or observations\n"); 1 },
+    }
+}

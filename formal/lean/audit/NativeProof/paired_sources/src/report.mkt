@@ -1,0 +1,138 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json::end;
+use std::json_string::encode;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_groups::group;
+
+pub fn executable(path: &[u8]) -> Option<Vec<u8>> {
+    if path.len() == 0 { return None; }
+    let data = match std::file_snapshot::read(&path,1073741824) { Ok(v) => v, Err(_) => { return None; }, };
+    let digest = std::sha256::hex(&data);
+    let address = concat(b"sha256:",&digest)?;
+    if address.len() != 71 { return None; }
+    Some(address)
+}
+
+fn add_field(out: &mut Vec<u8>, name: &[u8], source: &[u8], p: usize) -> Option<()> uses alloc {
+    let stop = end(&source,p);
+    if p >= stop || stop > source.len() { return None; }
+    add(&mut out,&name,&source[p..stop],false)
+}
+
+pub fn identity(d: &[u8], address: &[u8], path: &[u8], expected: &[u8]) -> Option<Vec<u8>> {
+    if address.len() != 71 || expected.len() != 71 { return None; }
+    let after = executable(&path)?;
+    if !equal(&after,&expected) { return None; }
+    let tool = field(&d,0,b"toolchain");
+    let mut members: Vec<u8> = vec_new();
+    add(&mut members,b"ofuda",&address,true)?;
+    add_field(&mut members,b"toolchain_build",&d,field(&d,tool,b"build"))?;
+    add_field(&mut members,b"kernel",&d,field(&d,tool,b"kernel"))?;
+    add_field(&mut members,b"profile",&d,field(&d,tool,b"saniwa_profile"))?;
+    add(&mut members,b"verifier",&path,true)?;
+    add(&mut members,b"verifier_sha256",&after,true)?;
+    object(&members)
+}
+
+fn selected(out: &mut Writer, n: &[u8], row: usize, selector: &[u8], replay: bool) -> Option<()> uses alloc {
+    let key = encode(&selector)?;
+    put(&mut out,b"[");
+    put(&mut out,&key);
+    put(&mut out,b",");
+    put_json(&mut out,&n,field(&n,row,b"status"))?;
+    put(&mut out,b",");
+    put_json(&mut out,&n,field(&n,row,b"class"))?;
+    if replay { put(&mut out,b",\"native_replay\","); }
+    else { put(&mut out,b",\"saniwa_proof_term\","); }
+    put_json(&mut out,&n,field(&n,row,b"id"))?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn fallback(out: &mut Writer, n: &[u8], row: usize, alternative: &evidence::Proof) -> Option<()> uses alloc {
+    let profile = encode(&alternative.profile)?;
+    let selector = encode(&alternative.selector)?;
+    put(&mut out,b"[");
+    put(&mut out,&profile);
+    put(&mut out,b",");
+    put(&mut out,&selector);
+    put(&mut out,b",");
+    put_json(&mut out,&n,field(&n,row,b"id"))?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn totals(length: usize, replays: usize) -> Option<Vec<u8>> uses alloc {
+    if replays > length { return None; }
+    let mut members: Vec<u8> = vec_new();
+    let lean = digits((length-replays) as u64)?;
+    let native = digits(replays as u64)?;
+    add(&mut members,b"native_replay",&native,false)?;
+    add(&mut members,b"saniwa_proof_term",&lean,false)?;
+    object(&members)
+}
+
+pub fn selectors(n: &[u8], r: &[u8], rows: &ordered::Rows, first: &[u8], second: &[u8],
+    native: &[u8], reference: &[u8]) -> Option<Vec<u8>>
+{
+    let profile = string(&native,field(&native,0,b"profile"))?;
+    let target = string(&reference,field(&reference,0,b"profile"))?;
+    if !evidence::native_profile(&profile) || !equal(&target,b"saniwa/0.1") ||
+        rows.native.len() != rows.reference.len() { return None; }
+    let mut groups = writer();
+    let mut others = writer();
+    let mut replays = 0usize;
+    put(&mut groups,b"[");
+    put(&mut others,b"[");
+    for i in 0usize..rows.native.len() {
+        if i >= rows.native.len() || i >= rows.reference.len() { return None; }
+        let a = rows.native[i];
+        let b = rows.reference[i];
+        let witness = evidence::read(&n,a,&first)?;
+        let kind = evidence::classify(&n,a,&witness)?;
+        if !kind.native || !equal(&kind.profile,&profile) { return None; }
+        let cert = evidence::read(&r,b,&second)?;
+        let mode = evidence::classify(&r,b,&cert)?;
+        if i > 0 { put(&mut groups,b","); }
+        selected(&mut groups,&n,a,&kind.selector,mode.native)?;
+        if mode.native {
+            if replays > 0 { put(&mut others,b","); }
+            fallback(&mut others,&n,a,&mode)?;
+            if replays == usize::MAX { return None; }
+            replays += 1;
+        }
+    }
+    put(&mut groups,b"]");
+    put(&mut others,b"]");
+    let grouped = finish(groups)?;
+    let replayed = finish(others)?;
+    let by_selector = group(&grouped,4)?;
+    let by_profile = group(&replayed,2)?;
+    let counts = totals(rows.native.len(),replays)?;
+    let length = digits(rows.native.len() as u64)?;
+    let mut members: Vec<u8> = vec_new();
+    add(&mut members,b"format",b"makoto.cross-profile-selectors/1",true)?;
+    add_field(&mut members,b"package",&n,field(&n,0,b"package"))?;
+    add_field(&mut members,b"source_tree",&n,field(&n,field(&n,0,b"sources"),b"tree"))?;
+    add(&mut members,b"native",&native,false)?;
+    add(&mut members,b"reference",&reference,false)?;
+    add(&mut members,b"obligations",&length,false)?;
+    add(&mut members,b"reference_mode_counts",&counts,false)?;
+    add(&mut members,b"by_native_selector_status_class",&by_selector,false)?;
+    add(&mut members,b"reference_native_selectors",&by_profile,false)?;
+    let doc = object(&members)?;
+    let sorted = std::json_order::sorted_utf8(&doc)?;
+    let text = concat(&sorted,b"\n")?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}

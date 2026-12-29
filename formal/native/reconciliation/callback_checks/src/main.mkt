@@ -1,0 +1,419 @@
+// Drive the unchanged recorder with synthetic register banks. Derive the
+// sparse packet stream separately from the serialized callback arguments.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::path_argument;
+use std::json_members::add;
+use std::json_members::object;
+use std::sha256::hex;
+
+fn join(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn input(dir: &[u8], name: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let path = join(&dir,&name)?;
+    match std::file_snapshot::read(&path,limit) { Ok(v) => Some(v), Err(_) => None, }
+}
+
+fn save(dir: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let path = join(&dir,&name)?;
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn word(out: &mut Writer, x: u64) uses alloc {
+    let row = [x];
+    std::byte_writer::words64_le(&mut out,&row);
+}
+
+fn triple(out: &mut Writer, a: u64, b: u64, c: u64) uses alloc {
+    let row = [a,b,c];
+    std::byte_writer::words64_le(&mut out,&row);
+}
+
+fn byte(out: &mut Writer, value: u8) uses alloc {
+    let row = [value];
+    put(&mut out,&row);
+}
+
+fn sample(out: &mut Writer, pc: u64, kind: u64, flags: u64, bank: &[u64;97]) uses alloc {
+    triple(&mut out,pc,kind,flags);
+    std::byte_writer::words64_le(&mut out,&bank);
+}
+
+fn descriptor(offset: u64) -> u64 {
+    let index = offset/8;
+    let mask = if index == 4 { 128u64 } else { 1u64 <<% 54 };
+    let bits = (index <<% 30) | 0x741 | (1u64 <<% 53) | mask;
+    (bits >> ((8*(offset%8)) as u32)) & 255
+}
+
+struct Trial {
+    raw: Vec<u8>,
+    bank: Vec<u8>,
+    packets: Vec<u8>,
+    branches: Vec<u8>,
+    events: u64,
+}
+
+fn positive() -> Option<Trial> uses alloc {
+    let start = 0x100000000u64;
+    let mut bank = [0u64;97];
+    let mut request = writer();
+    let mut boot = writer();
+    let mut packets = writer();
+    let mut branches = writer();
+    sample(&mut request,start,0,0,&bank);
+    word(&mut request,130u64);
+    word(&mut boot,start);
+    std::byte_writer::words64_le(&mut boot,&bank);
+    put(&mut branches,b"\0");
+    let mut total = 0u64;
+    let mut forms = [false;40];
+    let mut lengths = [false;130];
+    let mut deltas = [false;98];
+    let mut orders = [false;24];
+    for step in 1u64..131u64 {
+        if step < 1 || step > 130 { return None; }
+        let pc = start+4*(step-1);
+        let count = (step-1)/2;
+        let direction = (step-1)%2;
+        let changed = step%98;
+        let order = step%24;
+        let lanes = std::permutation::lexicographic(4,order)?;
+        if lanes.len() != 4 { return None; }
+        let mut fetch = [0u8;4];
+        for i in 0usize..4usize {
+            fetch[i] = ((step+11*(i as u64))%256) as u8;
+        }
+        let mut tags = writer();
+        let mut payload = writer();
+        let mut updates = writer();
+        let n = if step == 1 { 255u64 } else { 100+count };
+        word(&mut request,n);
+        for j in 0u64..96u64 {
+            let offset = 32+(j+step)%96;
+            let value = descriptor(offset);
+            triple(&mut request,0x40000000+offset,value,0u64);
+            byte(&mut tags,offset as u8);
+            if j < count {
+                let addr = 0x300000001+j/2;
+                let byte = (j/2+step)%256;
+                triple(&mut request,addr,byte,direction);
+                byte(&mut tags,(128+j) as u8);
+                word(&mut payload,addr);
+                byte(&mut payload,byte as u8);
+            }
+            if j == 0 || j == 11 || j == 51 || j == 95 {
+                let rank = if j == 0 { 0usize } else if j == 11 { 1usize } else if j == 51 { 2usize } else { 3usize };
+                if rank >= lanes.len() { return None; }
+                let lane = lanes[rank];
+                if lane >= 4 { return None; }
+                triple(&mut request,pc+lane as u64,fetch[lane] as u64,0u64);
+                byte(&mut tags,lane as u8);
+            }
+        }
+        if step == 1 {
+            let value = descriptor(32);
+            for j in 0usize..155usize {
+                triple(&mut request,0x40000020u64,value,0u64);
+                byte(&mut tags,32);
+            }
+        }
+        for i in 0usize..97usize {
+            if i as u64 >= changed { break; }
+            let flip = if i == 32 { 0xf0000000u64 } else { 0xfedcba9876543211u64 +% step +% (i as u64) };
+            if flip == 0 { return None; }
+            bank[i] = bank[i] ^ flip;
+            byte(&mut updates,i as u8);
+            word(&mut updates,bank[i]);
+        }
+        let kind = step%5;
+        let flags = step/5%8;
+        sample(&mut request,pc+4,kind,flags,&bank);
+        let order_bytes = finish(tags)?;
+        let transfers = finish(payload)?;
+        let writes = finish(updates)?;
+        if order_bytes.len() as u64 != n || n > 255 || total > u64::MAX-n { return None; }
+        total += n;
+        word(&mut packets,pc+4);
+        put(&mut packets,&fetch);
+        let writing = if count == 0 { 0u64 } else { direction };
+        let counts = [n as u8,count as u8,writing as u8,changed as u8];
+        put(&mut packets,&counts);
+        put(&mut packets,&order_bytes);
+        put(&mut packets,&transfers);
+        put(&mut packets,&writes);
+        byte(&mut branches,(kind+8*flags) as u8);
+        let form = kind+5*flags;
+        let shape = 2*count+direction;
+        if form >= 40 || shape >= 130 || changed >= 98 || order >= 24 { return None; }
+        forms[form as usize] = true;
+        lengths[shape as usize] = true;
+        deltas[changed as usize] = true;
+        orders[order as usize] = true;
+    }
+    for i in 0usize..40 { if !forms[i] { return None; } }
+    for i in 0usize..130 { if !lengths[i] { return None; } }
+    for i in 0usize..98 { if !deltas[i] { return None; } }
+    for i in 0usize..24 { if !orders[i] { return None; } }
+    let raw = finish(request)?;
+    let initial = finish(boot)?;
+    let instructions = finish(packets)?;
+    let codes = finish(branches)?;
+    Some(Trial { raw:raw, bank:initial, packets:instructions, branches:codes, events:total })
+}
+
+fn names() -> [u8;143] {
+    b"[\"missing\",\"twice\",\"write\",\"stale\",\"outside\",\"overwrite\",\"direction\",\"count\",\"events\",\"large\",\"kind5\",\"kind6\",\"kind7\",\"kind8\",\"kind9\",\"kind10\"]"
+}
+
+fn error_message(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"missing instruction fetch\n"); }
+    if i <= 2 { return copy(b"repeated instruction byte\n"); }
+    if i <= 5 { return copy(b"wrong descriptor byte\n"); }
+    if i <= 7 { return copy(b"unexpected mixed or long data transfer\n"); }
+    if i <= 9 { return copy(b"step event bounds\n"); }
+    copy(b"unexpected branch kind\n")
+}
+
+fn refusal(i: usize) -> Option<Vec<u8>> uses alloc {
+    let start = 0x100000000u64;
+    let bank = [0u64;97];
+    let mut out = writer();
+    if i >= 16 { return None; }
+    if i >= 10 {
+        sample(&mut out,start,(i-5) as u64,0,&bank);
+        word(&mut out,0);
+        return finish(out);
+    }
+    sample(&mut out,start,0,0,&bank);
+    word(&mut out,1);
+    if i == 0 || i == 1 || i == 6 {
+        word(&mut out,if i == 0 { 3u64 } else if i == 1 { 5u64 } else { 6u64 });
+        for lane in 0u64..4 {
+            if i == 0 && lane == 0 { continue; }
+            triple(&mut out,start+lane,lane,0);
+        }
+        if i == 1 { triple(&mut out,start,0,0); }
+        if i == 6 {
+            triple(&mut out,5,7,1);
+            triple(&mut out,5,7,0);
+        }
+    } else if i == 7 {
+        word(&mut out,65);
+        for j in 0usize..65 { triple(&mut out,5,7,1); }
+    } else if i == 8 {
+        word(&mut out,256);
+        let value = descriptor(32);
+        for j in 0usize..256 { triple(&mut out,0x40000020,value,0); }
+    } else {
+        word(&mut out,1);
+        if i == 2 { triple(&mut out,start,1,1); }
+        if i == 3 { triple(&mut out,0x40000020,0xc0,0); }
+        if i == 4 { triple(&mut out,0x40000080,0,0); }
+        if i == 5 { triple(&mut out,0x40000020,0xc1,1); }
+        if i == 9 { triple(&mut out,0x10,256,0); }
+    }
+    sample(&mut out,start+4,0,0,&bank);
+    finish(out)
+}
+
+fn commands(dir: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let trial = positive()?;
+    save(&dir,b"positive.input",&trial.raw)?;
+    let list = names();
+    let mut out = writer();
+    put(&mut out,b"positive\n");
+    for i in 0usize..16 {
+        let key = std::json_value::string(&list,std::json::item(&list,0,i))?;
+        let path = concat(&key,b".input")?;
+        let raw = refusal(i)?;
+        save(&dir,&path,&raw)?;
+        put(&mut out,&key);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn model_id(model: &[u8]) -> Option<[u8;64]> uses alloc,io {
+    let hash = hex(&model);
+    if !equal(&hash,b"d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa") &&
+       !equal(&hash,b"ab457ba8338739e152a52cc057c2b1f256776736fba93196a8bc6d40ac839748") {
+        eprint_bytes(b"unrecognized model\n");
+        return None;
+    }
+    Some(hash)
+}
+
+// Both pinned emissions have this same interface. The source line must
+// come from the supplied model. Do not compile any other part of it.
+fn branch_type(model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let marker = b"\nenum zBranchType { ";
+    let p = find(&model,&marker,0);
+    if p >= model.len() { return None; }
+    let end = find(&model,b"\n",p+1);
+    if end <= p || end >= model.len() || find(&model,&marker,end) != model.len() { return None; }
+    let line = copy(&model[p+1..end+1])?;
+    let hash = hex(&line);
+    if !equal(&hash,b"0b8e648f32dc61769c44562696289a116b240f2bc3bdf192cb5592e3ae7723f9") { return None; }
+    Some(line)
+}
+
+// The continuous and segmented observers both sample live GMP limbs.
+fn step_header(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let checked = std::source_text::replace_unique(&text,
+        b"size_t i = sail_heap_index(z_Z.data, z_Z.len, sizeof(*z_Z.data), r);",
+        b"require_ok(z_Z.data && r < 32 && z_Z.data[r].bits, \"vector storage\");\n    size_t i = r;")?;
+    std::source_text::replace_unique(&checked,b"mpz_ptr z = sail_heap_bits(z_Z.data[i].bits, 0);",
+        b"mpz_ptr z = *z_Z.data[i].bits;")
+}
+
+fn prepare(source: &[u8], dir: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc,io,fs {
+    let hash = model_id(&model)?;
+    let kind = branch_type(&model)?;
+    let observer = input(&source,b"step_stream.h",1048576)?;
+    let step = step_header(&observer)?;
+    let recorder = input(&source,b"regenerated_run.h",1048576)?;
+    let fixture = input(&source,b"callback_fixture.c",1048576)?;
+    save(&dir,b"kind.h",&kind)?;
+    save(&dir,b"step_stream.h",&step)?;
+    save(&dir,b"regenerated_run.h",&recorder)?;
+    save(&dir,b"callback_fixture.c",&fixture)?;
+    save(&dir,b"model.id",&hash)?;
+    commands(&dir)
+}
+
+fn compare(dir: &[u8], name: &[u8], expected: &[u8]) -> Option<()> uses alloc,io,fs {
+    let actual = input(&dir,&name,1048576)?;
+    if !equal(&actual,&expected) {
+        eprint_bytes(b"different callback result in ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    Some(())
+}
+
+fn stream(out: &mut Vec<u8>, dir: &[u8], name: &[u8], expected: &[u8]) -> Option<()> uses alloc,fs,io {
+    let file = concat(&name,b".bin")?;
+    compare(&dir,&file,&expected)?;
+    let hash = hex(&expected);
+    let size = std::decimal::digits(expected.len() as u64)?;
+    let row = std::template::render_two(b"[@0@,\"@1@\"]",&size,&hash)?;
+    add(&mut out,&name,&row,false)
+}
+
+fn accepted(dir: &[u8]) -> Option<Vec<u8>> uses alloc,io,fs {
+    let expected = positive()?;
+    compare(&dir,b"positive.input",&expected.raw)?;
+    let work = join(&dir,b"positive")?;
+    compare(&work,b"status",b"0\n")?;
+    compare(&work,b"stderr",b"")?;
+    let mut out: Vec<u8> = vec_new();
+    stream(&mut out,&work,b"bank",&expected.bank)?;
+    stream(&mut out,&work,b"instructions",&expected.packets)?;
+    stream(&mut out,&work,b"branches",&expected.branches)?;
+    let streams = std::json_members::ordered_object(&out)?;
+    let events = std::decimal::digits(expected.events)?;
+    std::template::render_two(b"{\"steps\":130,\"events\":@0@,\"branch_forms\":40,\"lengths_by_direction\":130,\"fetch_orders\":24,\"delta_sizes\":98,\"streams\":@1@}",&events,&streams)
+}
+
+fn check_refusals(dir: &[u8]) -> Option<()> uses alloc,fs,io {
+    let list = names();
+    for i in 0usize..16 {
+        let key = std::json_value::string(&list,std::json::item(&list,0,i))?;
+        let work = join(&dir,&key)?;
+        let file = concat(&key,b".input")?;
+        let raw = refusal(i)?;
+        compare(&dir,&file,&raw)?;
+        let error = error_message(i)?;
+        compare(&work,b"status",b"41\n")?;
+        compare(&work,b"stderr",&error)?;
+    }
+    Some(())
+}
+
+fn stamp(out: &mut Vec<u8>, dir: &[u8], key: &[u8]) -> Option<()> uses fs,alloc {
+    let bytes = input(&dir,&key,1048576)?;
+    let hash = hex(&bytes);
+    add(&mut out,&key,&hash,true)
+}
+
+fn report(dir: &[u8], dest: &[u8]) -> Option<Vec<u8>> uses fs,alloc,io {
+    let model = input(&dir,b"model.id",64)?;
+    if model.len() != 64 { return None; }
+    let good = accepted(&dir)?;
+    check_refusals(&dir)?;
+    let mut inputs: Vec<u8> = vec_new();
+    stamp(&mut inputs,&dir,b"step_stream.h")?;
+    stamp(&mut inputs,&dir,b"regenerated_run.h")?;
+    stamp(&mut inputs,&dir,b"kind.h")?;
+    stamp(&mut inputs,&dir,b"callback_fixture.c")?;
+    let files = object(&inputs)?;
+    let mut m: Vec<u8> = vec_new();
+    let bad = names();
+    add(&mut m,b"model",&model,true)?;
+    add(&mut m,b"inputs",&files,false)?;
+    add(&mut m,b"accepted",&good,false)?;
+    add(&mut m,b"refused",&bad,false)?;
+    let doc = object(&m)?;
+    let pretty = std::json_text::indented(&doc,2)?;
+    let text = concat(&pretty,b"\n")?;
+    // The legacy console line contains only constant keys, numbers and hex.
+    let line = std::json_text::spaced(&good)?;
+    let shown = std::source_text::replace_all(&line,b"\"",b"'")?;
+    let summary = concat(&shown,b" 16 refusals\n")?;
+    match std::fs::write_new(&dest,&text) {
+        Ok(_) => Some(summary),
+        Err(_) => None,
+    }
+}
+
+fn last(i: usize) -> bool uses env {
+    let mut extra = [0u8;1];
+    let n = os_arg(i,&mut extra);
+    n == -2
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let op = path_argument(1)?;
+    let dir = path_argument(2)?;
+    if equal(&op,b"commands") && last(3) { return commands(&dir); }
+    if equal(&op,b"step-header") && last(3) {
+        let raw = input(&dir,b"step_stream.h",1048576)?;
+        return step_header(&raw);
+    }
+    if equal(&op,b"check") && last(3) {
+        let good = accepted(&dir)?;
+        check_refusals(&dir)?;
+        return Some(good);
+    }
+    if equal(&op,b"prepare") && last(5) {
+        let source = path_argument(3)?;
+        let file = path_argument(4)?;
+        let model = match std::file_snapshot::read(&file,536870912) {
+            Ok(data) => data,
+            Err(_) => { return None; },
+        };
+        return prepare(&source,&dir,&model);
+    }
+    if equal(&op,b"report") && last(4) {
+        let dest = path_argument(3)?;
+        return report(&dir,&dest);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid callback experiment\n"); 1 },
+    }
+}

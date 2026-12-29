@@ -1,0 +1,171 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::concat;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::little_endian::load32;
+
+// A zero original denotes a mask applied to the word at the live link.
+// The last word in a scalar projection is the caller's BL.
+struct Edit {
+    root: u64,
+    pc: usize,
+    original: u32,
+    change: u32,
+    key: Vec<u8>,
+    reason: Vec<u8>,
+}
+
+fn site(key: &[u8], root: u64, pc: usize, original: u32,
+        change: u32, reason: &[u8]) -> Option<Edit> uses alloc {
+    let name = copy(&key)?;
+    let message = copy(&reason)?;
+    Some(Edit { root: root, pc: pc, original: original, change: change, key: name, reason: message })
+}
+
+fn edit(suite: &[u8], i: usize) -> Option<Edit> uses alloc {
+    if equal(&suite,b"entry") {
+        if i == 0 { return site(b"0",0,0,0xd10703ff,0xd106c3ff,b"wrong frame"); }
+        if i == 1 { return site(b"13",0,13,0xf9400420,0xf9400020,b"descriptor address"); }
+        if i == 2 { return site(b"14",0,14,0xd350fc08,0xd351fc08,b"wrong edge at word 15"); }
+        if i == 3 { return site(b"18",0,18,0x540003e1,0x540003e0,b"wrong edge at word 18"); }
+        if i == 4 { return site(b"34",0,34,0xf9400bb0,0xf9400fb0,b"descriptor address"); }
+        if i == 5 { return site(b"37",0,37,0x54000181,0x540001a1,b"wrong edge at word 37"); }
+        if i == 6 { return site(b"38",0,38,0xad410660,0xad400660,b"ledger address"); }
+        if i == 7 { return site(b"45",0,45,0xf104001f,0xf104041f,b"wrong edge at word 46"); }
+        if i == 8 { return site(b"47",0,47,0xd2800016,0xd2800036,b"wrong initial batch state"); }
+        if i == 9 { return site(b"48",0,48,0x1400014d,0x1400014e,b"wrong edge at word 48"); }
+        if i == 10 { return site(b"50",0,50,0x528000e1,0x528000c1,b"wrong result"); }
+        if i == 11 { return site(b"51",0,51,0xa95b7bfd,0xa95a7bfd,b"wrong edge at word 62"); }
+        if i == 12 { return site(b"60",0,60,0x6d523bef,0x6d533bef,b"restore q14"); }
+        if i == 13 { return site(b"63",0,63,0xf90023f0,0xf90023e1,b"vector handoff"); }
+        if i == 14 { return site(b"67",0,67,0xa94ca3e9,0xa94d23e9,b"vector handoff"); }
+        if i == 15 { return site(b"412",0,412,0x8b160000,0x8b130000,b"wrong result"); }
+        if i == 16 { return site(b"414",0,414,0xd2800001,0xd2800021,b"wrong result"); }
+        if i == 17 { return site(b"416",0,416,0xad010660,0xad010260,b"wrong published ledger"); }
+        if i == 18 { return site(b"420",0,420,0xad000660,0xad010660,b"ledger address"); }
+        if i == 19 { return site(b"421",0,421,0x17fffe8e,0x17fffe8f,b"wrong edge at word 421"); }
+    }
+    if equal(&suite,b"step") {
+        if i == 0 { return site(b"flag-mask-constant",0,76,0x00000000,0x00000020,b"initial group v"); }
+        if i == 1 { return site(b"ledger-spill",0,74,0x00000000,0x00008000,b"stack access at 74"); }
+        if i == 2 { return site(b"skip-group",0,96,0x00000000,0x00000001,b"branch at 96"); }
+        if i == 3 { return site(b"descriptor",0,101,0x00000000,0x00000020,b"address of c descriptor"); }
+        if i == 4 { return site(b"load-displacement",0,118,0x00000000,0x00008000,b"row address at 118.0"); }
+        if i == 5 { return site(b"widen-half",0,141,0x00000000,0x40000000,b"accumulator v24"); }
+        if i == 6 { return site(b"carry-direction",0,145,0x00000000,0x20000000,b"accumulator v18"); }
+        if i == 7 { return site(b"payment-width",0,253,0x00000000,0x40000000,b"unsupported lane operation"); }
+        if i == 8 { return site(b"row-increment",0,254,0x00000000,0x00000400,b"next step x"); }
+        if i == 9 { return site(b"loop-target",0,269,0x00000000,0x00000020,b"branch at 269"); }
+        if i == 10 { return site(b"bad-upper-half",0,273,0x00000000,0x40000000,b"group rejection"); }
+        if i == 11 { return site(b"reject-condition",0,277,0x00000000,0x00000001,b"branch at 277"); }
+        if i == 12 { return site(b"payment-reduction",0,278,0x00000000,0x00000020,b"accepted group x"); }
+    }
+    if equal(&suite,b"scalar") {
+        if i == 0 { return site(b"batch.411",0,411,0x00000000,0x00000001,b"scalar call or return address"); }
+        if i == 1 { return site(b"0",0,0,0x6db63bef,0x6db73bef,b"wrong scalar frame"); }
+        if i == 2 { return site(b"13",0,13,0xf9415ff6,0xf94157f6,b"suffix shape check"); }
+        if i == 3 { return site(b"28",0,28,0x54000521,0x54000520,b"suffix shape check"); }
+        if i == 4 { return site(b"73",0,73,0x54000ba8,0x54000ba2,b"reachable modulo path"); }
+        if i == 5 { return site(b"818",0,818,0x3ccf1125,0x3ccf2125,b"wrong selector load"); }
+        if i == 6 { return site(b"88",91,88,0x91000400,0x91000800,b"scalar loop bounds or progress"); }
+        if i == 7 { return site(b"92",91,92,0x38606908,0x38606928,b"wrong indexed load"); }
+        if i == 8 { return site(b"93",91,93,0xf860792c,0xf860692c,b"wrong indexed load"); }
+        if i == 9 { return site(b"95",91,95,0xf860794e,0xf876794e,b"wrong indexed load"); }
+        if i == 10 { return site(b"1005",957,1005,0x91000400,0x91000000,b"scalar loop bounds or progress"); }
+        if i == 11 { return site(b"1011",1012,1011,0x54001d00,0x54001d01,b"scalar loop bounds or progress"); }
+        if i == 12 { return site(b"1280",91,1280,0x528000a1,0x52800001,b"scalar publication or return range"); }
+        if i == 13 { return site(b"1282",957,1282,0xaa1803f9,0xaa1203f9,b"private state in scalar"); }
+        if i == 14 { return site(b"1504",91,1504,0xa9002b69,0xa9012b69,b"nonsequential scalar publication"); }
+        if i == 15 { return site(b"1507",957,1507,0xa902fb64,0xa902fb72,b"private state in scalar"); }
+        if i == 16 { return site(b"1512",957,1512,0xa9497bfd,0xa9487bfd,b"callee save x29"); }
+        if i == 17 { return site(b"1521",957,1521,0x6cca3bef,0x6cc93bef,b"wrong scalar frame"); }
+    }
+    None
+}
+
+fn count(suite: &[u8]) -> Option<usize> {
+    if equal(&suite,b"entry") { return Some(20); }
+    if equal(&suite,b"step") { return Some(13); }
+    if equal(&suite,b"scalar") { return Some(18); }
+    None
+}
+
+pub fn plan(suite: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    let n = count(&suite)?;
+    let step = equal(&suite,b"step");
+    let scalar = equal(&suite,b"scalar");
+    let size = if step { 208usize } else if scalar { 1528usize } else { 422usize };
+    if code.len() < 832 { return None; }
+    if code.len() != 4*size { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..n {
+        let row = edit(&suite,i)?;
+        let pc = row.pc;
+        if step && pc < 72 { return None; }
+        let pos = if step { pc-72 } else if scalar && i == 0 { 1527usize } else { pc };
+        if pos >= size || pos > 1527 || 4*pos+4 > code.len() { return None; }
+        let original = load32(&code,4*pos);
+        if row.original != 0 && row.original != original {
+            if scalar { eprint_bytes(b"stale scalar control\n"); }
+            else {
+                let mut error = writer();
+                put(&mut error,b"stale mutation at ");
+                number(&mut error,pc as u64);
+                put(&mut error,b"\n");
+                let message = finish(error)?;
+                eprint_bytes(&message);
+            }
+            return None;
+        }
+        let changed = if row.original == 0 { original ^ row.change } else { row.change };
+        if changed == original { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"");
+        put(&mut out,&row.key);
+        put(&mut out,b"\",");
+        number(&mut out,row.root);
+        put(&mut out,b",");
+        number(&mut out,pc as u64);
+        put(&mut out,b",");
+        number(&mut out,changed as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// An accepted mutation, an unreachable edit and a solver timeout are
+// distinct control failures. Preserve the observation order and key.
+pub fn check(suite: &[u8], observations: &[u8]) -> Option<Vec<u8>> {
+    if observations.len() < 2 { return None; }
+    let doc = compact(&observations)?;
+    let rows = array_offsets(&doc,0)?;
+    let n = count(&suite)?;
+    if rows.len() != n { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let fields = array_offsets(&doc,rows[i])?;
+        if fields.len() != 3 { return None; }
+        let actual = string(&doc,fields[0])?;
+        let row = edit(&suite,i)?;
+        if !equal(&actual,&row.key) || !boolean(&doc,fields[1])? { return None; }
+        let diagnostic = string(&doc,fields[2])?;
+        if equal(&suite,b"step") {
+            let with_sat = concat(&row.reason,b": counterexample check sat")?;
+            if !equal(&diagnostic,&row.reason) && !equal(&diagnostic,&with_sat) { return None; }
+        } else if equal(&suite,b"scalar") && i == 0 {
+            if !equal(&diagnostic,&row.reason) { return None; }
+        } else if find(&diagnostic,b"unknown",0) < diagnostic.len() ||
+                  find(&diagnostic,&row.reason,0) == diagnostic.len() { return None; }
+    }
+    Some(doc)
+}

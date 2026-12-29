@@ -1,0 +1,104 @@
+use std::byte_fields::line;
+use std::byte_fields::split_ranges;
+use std::byte_fields::Span;
+use std::bytes::copy;
+use std::decimal::parse_u64;
+use std::decimal::parse_i64;
+use std::hex::decode;
+
+fn part(text: &[u8], span: &Span) -> Option<Vec<u8>> uses alloc {
+    if span.start > span.end || span.end > text.len() { return None; }
+    copy(&text[span.start..span.end])
+}
+
+fn peer(text: &[u8]) -> Option<Peer> uses alloc {
+    let fields = split_ranges(&text,b" ")?;
+    if fields.len() != 3 || fields[0].end != 1 { return None; }
+    let first = part(&text,&fields[1])?;
+    let second = part(&text,&fields[2])?;
+    Some(Peer { input:decode(&first)?, output:decode(&second)? })
+}
+
+fn event(text: &[u8], kind: u8) -> Option<Call> uses alloc {
+    let fields = split_ranges(&text,b" ")?;
+    if fields.len() != 6 || fields[0].end != 1 { return None; }
+    let h = part(&text,&fields[1])?;
+    let start = part(&text,&fields[2])?;
+    let n = part(&text,&fields[3])?;
+    let rc = part(&text,&fields[4])?;
+    let data = part(&text,&fields[5])?;
+    Some(Call { handle:parse_i64(&h)?, sending:kind == 83, start:parse_u64(&start)?,
+        requested:parse_u64(&n)?, returned:parse_i64(&rc)?, buffer:decode(&data)? })
+}
+
+fn retain(calls: &mut Vec<Call>, call: Call) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut calls,1);
+    if !room { return None; }
+    vec_push(&mut calls,call);
+    Some(())
+}
+
+fn complete(calls: &[Call]) -> bool {
+    if calls.len() < 2 { return false; }
+    let last = calls.len()-1;
+    !calls[last].sending && calls[last].returned == 0
+}
+
+pub fn read(data: &[u8], pair: bool) -> Option<Observations> {
+    let mut listener = 0i64;
+    let mut one = 0i64;
+    let mut two = 0i64;
+    let mut done = false;
+    let mut closed_one = false;
+    let mut closed_two = false;
+    let mut first: Vec<Call> = vec_new();
+    let mut second: Vec<Call> = vec_new();
+    let mut peers: Vec<Peer> = vec_new();
+    let mut p = 0usize;
+    while p < data.len()
+        invariant p <= data.len()
+        decreases data.len()-p
+    {
+        let row = line(&data,p)?;
+        if row.end <= p || row.end > data.len() { return None; }
+        let kind = data[p];
+        if kind == 80 {
+            let client = peer(&data[p..row.end])?;
+            let ok = vec_try_reserve(&mut peers,1);
+            if !ok { return None; }
+            vec_push(&mut peers,client);
+        } else {
+            if peers.len() > 0 { return None; }
+            let call = event(&data[p..row.end],kind)?;
+            let h = call.handle;
+            let rc = call.returned;
+            if h <= 0 || (h == listener && done) || (h == one && closed_one) || (h == two && closed_two) {
+                return None;
+            }
+            if kind == 65 {
+                if listener == 0 { listener = h; }
+                if h != listener || rc <= 0 || rc == h || rc == one || rc == two { return None; }
+                if one == 0 { one = rc; }
+                else if pair && two == 0 { two = rc; }
+                else { return None; }
+            } else if kind == 67 {
+                if rc != 0 { return None; }
+                if h == listener { done = true; }
+                else if h == one { closed_one = true; }
+                else if h == two { closed_two = true; }
+                else { return None; }
+            } else if kind == 82 || kind == 83 {
+                if h == one { retain(&mut first,call)?; }
+                else if h == two { retain(&mut second,call)?; }
+                else { return None; }
+            } else { return None; }
+        }
+        p = row.next;
+    }
+    if !done || !closed_one || !complete(&first) { return None; }
+    if pair {
+        if !closed_two || !complete(&second) || peers.len() != 2 { return None; }
+    } else if peers.len() != 1 { return None; }
+    if data.len() == 0 || peers.len() == 0 { return None; }
+    Some(Observations { first:first, second:second, peers:peers })
+}

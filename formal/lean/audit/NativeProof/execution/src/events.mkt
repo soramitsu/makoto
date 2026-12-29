@@ -1,0 +1,74 @@
+use std::bytes::equal;
+use std::json::count;
+use std::json::item;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+fn verdict(d: &[u8], row: usize, id: &[u8], n: usize, held: u64, failed: bool) -> Option<()> uses alloc {
+    if n > 2 || count(&d,row)? != n+3 || unsigned(&d,item(&d,row,n))? != held { return None; }
+    let failures = unsigned(&d,item(&d,row,n+1))?;
+    let records = array_offsets(&d,item(&d,row,n+2))?;
+    if failed {
+        if failures != 1 || records.len() != 1 { return None; }
+        let actual = string(&d,records[0])?;
+        if !equal(&actual,&id) { return None; }
+    } else if failures != 0 || records.len() != 0 { return None; }
+    Some(())
+}
+
+fn countdown(name: &[u8], id: &[u8], d: &[u8], rows: &[usize]) -> Option<()> uses alloc {
+    let inputs = [0u64,1u64,2u64,17u64,128u64];
+    if rows.len() != inputs.len() { return None; }
+    let guard = if equal(&name,b"Guard") { 1u64 } else { 0u64 };
+    let expected = if equal(&name,b"Assertion") { 1u64 } else { 0u64 };
+    for i in 0usize..inputs.len() {
+        if i >= rows.len() || i >= inputs.len() { return None; }
+        let n = unsigned(&d,item(&d,rows[i],0))?;
+        if n != inputs[i] || n > 128 { return None; }
+        let steps = if n > guard { n-guard } else { 0u64 };
+        if steps > n { return None; }
+        let failed = n-steps != expected;
+        // One entry and one exit, plus preservation and decrease per back-edge.
+        let held = if failed { 1+2*steps } else { 2+2*steps };
+        verdict(&d,rows[i],&id,1,held,failed)?;
+    }
+    Some(())
+}
+
+fn branch(name: &[u8], id: &[u8], d: &[u8], rows: &[usize]) -> Option<()> uses alloc {
+    let min = -2147483648i64;
+    let max = 2147483647i64;
+    let xs = [-1i64,7i64,9i64,min,max,min,max];
+    let ys = [7i64,7i64,2i64,max,min,min,max];
+    if rows.len() != xs.len() { return None; }
+    let swapped = equal(&name,b"BranchOperands");
+    let opposite = equal(&name,b"BranchArm");
+    let offset = if equal(&name,b"BranchConstant") { -1i64 } else { 1i64 };
+    for i in 0usize..xs.len() {
+        if i >= rows.len() || i >= xs.len() || i >= ys.len() { return None; }
+        let x = signed(&d,item(&d,rows[i],0))?;
+        let y = signed(&d,item(&d,rows[i],1))?;
+        if x != xs[i] || y != ys[i] || x < min || x > max || y < min || y > max { return None; }
+        let chosen = if swapped { y >= x } else { x >= y };
+        let reached = chosen != opposite;
+        let truth = 2*x - 2*y + offset >= 0;
+        let held = if reached && truth { 1u64 } else { 0u64 };
+        verdict(&d,rows[i],&id,2,held,reached && !truth)?;
+    }
+    Some(())
+}
+
+pub fn check(name: &[u8], id: &[u8], lines: &[u8]) -> Option<()> {
+    if id.len() == 0 { return None; }
+    let d = std::json_text::from_lines(&lines)?;
+    let rows = array_offsets(&d,0)?;
+    if equal(&name,b"Executed") || equal(&name,b"Guard") || equal(&name,b"Assertion") {
+        return countdown(&name,&id,&d,&rows);
+    }
+    if equal(&name,b"Branch") || equal(&name,b"BranchOperands") || equal(&name,b"BranchArm") || equal(&name,b"BranchConstant") {
+        return branch(&name,&id,&d,&rows);
+    }
+    None
+}

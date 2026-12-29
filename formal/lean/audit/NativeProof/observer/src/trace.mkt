@@ -1,0 +1,287 @@
+// Translate a single live JSON graph or scoped state trace into a Lean
+// observation. Preserve node and slot order, including unused entries.
+use std::bytes::find;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::json::end;
+use std::json::is_value;
+use std::json::item;
+use std::source_text::replace_all;
+
+fn print_value(s: &[u8], p: usize) -> Option<bool>
+    uses io, alloc
+{
+    let stop = end(&s, p);
+    if stop <= p || stop > s.len() {
+        return None;
+    }
+    let spaced = replace_all(&s[p..stop], b",", b", ")?;
+    print_bytes(&spaced);
+    Some(true)
+}
+
+fn tagged(s: &[u8], p: usize, node: bool) -> Option<bool>
+    uses io, alloc
+{
+    let kind = item(&s, p, 0);
+    let two = if node {
+        is_value(&s, kind, b"\"conj\"")
+            || is_value(&s, kind, b"\"disj\"")
+            || is_value(&s, kind, b"\"equiv\"")
+    } else {
+        is_value(&s, kind, b"\"list\"")
+    };
+    let one = if node {
+        is_value(&s, kind, b"\"atom\"")
+            || is_value(&s, kind, b"\"neg\"")
+            || is_value(&s, kind, b"\"literal\"")
+    } else {
+        is_value(&s, kind, b"\"int\"")
+            || is_value(&s, kind, b"\"prop\"")
+            || is_value(&s, kind, b"\"bool\"")
+    };
+    let stop = end(&s, kind);
+    if (!one && !two) || stop > s.len() || stop < 2 || kind >= stop - 2 {
+        return None;
+    }
+    if !node {
+        print_str("(");
+    }
+    if node && two {
+        print_str(".binary ");
+    }
+    print_str(".");
+    print_bytes(&s[kind + 1..stop - 1]);
+    print_str(" ");
+    print_value(&s, item(&s, p, 1))?;
+    if two {
+        print_str(" ");
+        print_value(&s, item(&s, p, 2))?;
+    }
+    if !node {
+        print_str(")");
+    }
+    Some(true)
+}
+
+fn entries(s: &[u8], p: usize, nodes: bool) -> Option<bool>
+    uses io, alloc
+{
+    if p >= s.len() || s[p] != 91 {
+        return None;
+    }
+    print_str("[");
+    for i in 0usize..257 {
+        let v = item(&s, p, i);
+        if v >= s.len() {
+            print_str("]");
+            return Some(true);
+        }
+        if i > 0 {
+            print_str(", ");
+        }
+        if nodes {
+            tagged(&s, v, true)?;
+        } else if is_value(&s, v, b"null") {
+            print_str("none");
+        } else {
+            print_str("some ");
+            tagged(&s, v, false)?;
+        }
+    }
+    None
+}
+
+fn index(s: &[u8], p: usize) -> Option<usize> {
+    let stop = end(&s, p);
+    if stop <= p || stop > s.len() {
+        return None;
+    }
+    let n = parse_u64(&s[p..stop])?;
+    if n >= 256 {
+        return None;
+    }
+    Some(n as usize)
+}
+
+// Independently evaluate the sibling comparison on equal integers and on
+// both unequal orders. Dense coordinates are allocated in first-use order.
+fn sibling(s: &[u8], snap: usize, claim: usize) -> Option<bool> {
+    if !is_value(&s, item(&s, snap, 1), b"[5,0]")
+        || !is_value(&s, item(&s, claim, 0), b"\"prop\"") {
+        return None;
+    }
+    let root = index(&s, item(&s, claim, 1))?;
+    let graph = item(&s, snap, 5);
+    let xs = [8i64, 13, -4];
+    let ys = [8i64, -4, 13];
+    for trial in 0usize..3 {
+        let mut values = [false; 256];
+        let mut reached = false;
+        for i in 0usize..256 {
+            let node = item(&s, graph, i);
+            if node >= s.len() {
+                break;
+            }
+            let kind = item(&s, node, 0);
+            let first = item(&s, node, 1);
+            if is_value(&s, kind, b"\"atom\"") {
+                let mut sum = 0i64;
+                if item(&s, first, 7) < s.len() {
+                    return None;
+                }
+                for j in 0usize..7 {
+                    let c = item(&s, first, j);
+                    let factor = if is_value(&s, c, b"-1") {
+                        -1i64
+                    } else if is_value(&s, c, b"1") {
+                        1i64
+                    } else if is_value(&s, c, b"0") {
+                        0i64
+                    } else {
+                        return None;
+                    };
+                    let val = if j == 0 {
+                        1i64
+                    } else if j == 1 {
+                        ys[trial]
+                    } else if j == 2 {
+                        xs[trial]
+                    } else {
+                        0i64
+                    };
+                    if sum < -100
+                        || sum > 100
+                        || val < -20
+                        || val > 20
+                        || factor < -1
+                        || factor > 1 {
+                        return None;
+                    }
+                    sum += factor * val;
+                }
+                values[i] = sum >= 0;
+            } else if is_value(&s, kind, b"\"conj\"") {
+                let a = index(&s, first)?;
+                let b = index(&s, item(&s, node, 2))?;
+                if a >= i || b >= i {
+                    return None;
+                }
+                values[i] = values[a] && values[b];
+            } else {
+                return None;
+            }
+            if i == root {
+                reached = true;
+            }
+        }
+        if !reached || root >= 256 || values[root] != (xs[trial] == ys[trial]) {
+            return None;
+        }
+    }
+    Some(true)
+}
+
+fn snapshot(s: &[u8], p: usize, check: bool) -> Option<bool>
+    uses io, alloc
+{
+    let verdict = item(&s, p, 0);
+    let status = item(&s, verdict, 0);
+    print_str("⟨");
+    if is_value(&s, status, b"\"ok\"") {
+        let v = item(&s, verdict, 1);
+        if check {
+            sibling(&s, p, v)?;
+        }
+        print_str("(.ok ");
+        tagged(&s, v, false)?;
+        print_str(")");
+    } else if check {
+        return None;
+    } else if is_value(&s, status, b"\"invalid\"") {
+        print_str(".invalid");
+    } else if is_value(&s, status, b"\"unsupported\"") {
+        print_str(".unsupported");
+    } else {
+        return None;
+    }
+    print_str(", ");
+    print_value(&s, item(&s, p, 1))?;
+    print_str(", ");
+    entries(&s, item(&s, p, 2), false)?;
+    print_str(", ");
+    entries(&s, item(&s, p, 3), false)?;
+    print_str(", ");
+    print_value(&s, item(&s, p, 4))?;
+    print_str(", ");
+    entries(&s, item(&s, p, 5), true)?;
+    print_str("⟩");
+    Some(true)
+}
+
+fn render(s: &[u8], kind: usize) -> Option<bool>
+    uses io, alloc
+{
+    if s.len() == 0 || s[0] != 91 {
+        return None;
+    }
+    if kind == 0 {
+        print_str("some (");
+        entries(&s, item(&s, 0, 0), true)?;
+        print_str(", ");
+        print_value(&s, item(&s, 0, 1))?;
+        print_str(") := by decide\n");
+    } else if kind == 3 {
+        if item(&s, 0, 3) < s.len() {
+            return None;
+        }
+        print_str("open ScopedPremises.Cases\n");
+        for i in 0usize..3 {
+            print_str("example : (observe ");
+            if i == 0 {
+                print_str("[opaqueBody (.list 0), .var 30]");
+            } else if i == 1 {
+                print_str("[opaqueBody (.list 0)]");
+            } else {
+                print_str("[opaqueBody .int, .var 30]");
+            }
+            print_str(").map (fun t => t.2.2) = ");
+            let p = item(&s, 0, i);
+            if is_value(&s, p, b"null") {
+                print_str("none");
+            } else {
+                print_str("some ");
+                print_value(&s, p)?;
+            }
+            print_str(" := by cbv\n");
+        }
+    } else {
+        print_str("[");
+        for i in 0usize..65 {
+            let p = item(&s, 0, i);
+            if p >= s.len() {
+                if i == 0 {
+                    return None;
+                }
+                print_str("] := by decide +kernel\n");
+                return Some(true);
+            }
+            if i != 0 {
+                print_str(", ");
+            }
+            snapshot(&s, p, kind == 2 && i == 0)?;
+        }
+        return None;
+    }
+    Some(true)
+}
+
+pub fn trace(s: &[u8], kind: usize) -> bool {
+    if kind > 3 || s.len() == 0 {
+        return false;
+    }
+    match render(&s, kind) {
+        Some(true) => true,
+        _ => false,
+    }
+}

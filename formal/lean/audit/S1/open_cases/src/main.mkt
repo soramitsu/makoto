@@ -1,0 +1,432 @@
+// Source plans, release controls and Lean reductions for the three
+// private-program families. No certificate or Lean object is trusted.
+mod release;
+mod actions;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::fs::read;
+use std::hex::decode;
+use std::json::count;
+use std::json::field;
+use std::json::member;
+use std::json::item;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::path::join;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+use std::source_text::section;
+
+fn input(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    read_argument(i,16*1024*1024)
+}
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let value = encode(&text)?;
+    put(&mut out,&value);
+    Some(())
+}
+
+fn suite(doc: &[u8], kind: &[u8]) -> Option<usize> uses alloc {
+    let pos = field(&doc,0,&kind);
+    let name = string(&doc,field(&doc,pos,b"module"))?;
+    let blocks = unsigned(&doc,field(&doc,pos,b"blocks"))?;
+    let cases = count(&doc,field(&doc,pos,b"cases"))?;
+    if !(equal(&kind,b"loans") && equal(&name,b"OpenLoans") && blocks == 42 && cases == 11
+        || equal(&kind,b"boxes") && equal(&name,b"OpenBoxes") && blocks == 48 && cases == 3
+        || equal(&kind,b"combined") && equal(&name,b"Combined") && blocks == 56 && cases == 3) {
+        return None;
+    }
+    let state = array_offsets(&doc,field(&doc,pos,b"boundary"))?;
+    if state.len() != 8 { return None; }
+    for i in 0usize..8 {
+        if i >= state.len() || unsigned(&doc,state[i])? > 4294967295 { return None; }
+    }
+    Some(pos)
+}
+
+fn fixture(kind: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if name.len() == 0 { return None; }
+    for i in 0usize..name.len() {
+        if name[i] < 97 || name[i] > 122 { return None; }
+    }
+    let mut out = writer();
+    if equal(&kind,b"boxes") { put(&mut out,b"linear/"); }
+    else if equal(&kind,b"combined") { put(&mut out,b"combined/"); }
+    else if equal(&name,b"entry") {
+        put(&mut out,b"OpenLoansMain.mkt");
+        return finish(out);
+    } else if equal(&name,b"swap") || equal(&name,b"mixed") || equal(&name,b"ahead") {
+        put(&mut out,b"mutable/");
+    } else { put(&mut out,b"control/"); }
+    put(&mut out,&name);
+    put(&mut out,b".mkt");
+    finish(out)
+}
+
+fn plan(doc: &[u8], pos: usize, kind: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let cases = field(&doc,pos,b"cases");
+    let n = count(&doc,cases)?;
+    if cases >= doc.len() || doc[cases] != 123 || n > 11 { return None; }
+    let mut p = cases + 1;
+    let mut seen = pool();
+    let mut out = writer();
+    let mut total = 0u64;
+    put(&mut out,b"[");
+    for i in 0usize..n {
+        let row = member(&doc,p)?;
+        let name = string(&doc,row.key)?;
+        let id = intern(&mut seen,&name)?;
+        if id != i { return None; }
+        let size = unsigned(&doc,row.value)?;
+        if size == 0 || size > 13 || total > 143 { return None; }
+        total += size;
+        let path = fixture(&kind,&name)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        let alias = quote(&mut out,&name)?;
+        put(&mut out,b",");
+        number(&mut out,size);
+        put(&mut out,b",");
+        let file = quote(&mut out,&path)?;
+        put(&mut out,b"]");
+        p = row.next;
+    }
+    if equal(&kind,b"boxes") && total != 7 || equal(&kind,b"combined") && total != 17
+       || equal(&kind,b"loans") && total != 75 { return None; }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// For the linear examples use the original negative fixture, whose
+// assertion ID need not coincide with the edit index. For the combined
+// examples pair one edit with each published goal in order.
+fn edits(out: &mut Writer, src: &[u8], data: &[u8], edits: usize,
+         goals: &[u8], combined: bool, invalid: bool, expected: usize)
+    -> Option<()> uses alloc
+{
+    let entries = array_offsets(&data,edits)?;
+    if entries.len() != expected { return None; }
+    let from_inventory = combined && !invalid;
+    let list = field(&goals,0,b"goals");
+    if from_inventory && count(&goals,list)? != expected { return None; }
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = entries[i];
+        let linear = !combined && !invalid;
+        let offset = if linear { 1usize } else { 0usize };
+        let before = string(&data,item(&data,row,offset))?;
+        let after = string(&data,item(&data,row,offset+1))?;
+        if equal(&before,&after) { return None; }
+        let changed = replace_unique(&src,&before,&after)?;
+        let label = if from_inventory {
+            string(&goals,field(&goals,item(&goals,list,i),b"id"))?
+        } else if linear { string(&data,item(&data,row,5))? }
+        else { string(&data,item(&data,row,2))? };
+        if label.len() == 0 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        let source = quote(&mut out,&changed)?;
+        put(&mut out,b",");
+        let target = quote(&mut out,&label)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn controls(kind: &[u8], index: &[u8], doc: &[u8], pos: usize,
+            src: &[u8], data: &[u8], goals: &[u8]) -> Option<Vec<u8>> uses alloc
+{
+    let size = unsigned(&doc,field(&doc,field(&doc,pos,b"cases"),&index))?;
+    if size > 7 || size == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    if equal(&kind,b"boxes") {
+        let i = if equal(&index,b"split") { 0usize } else if equal(&index,b"cycle") { 1usize }
+                else if equal(&index,b"recursion") { 2usize } else { return None; };
+        let x = item(&data,field(&data,0,b"cases"),i);
+        let label = string(&data,item(&data,x,0))?;
+        if i == 0 && !equal(&label,b"Split") || i == 1 && !equal(&label,b"Cycle")
+           || i == 2 && !equal(&label,b"Recursion") { return None; }
+        let a = edits(&mut out,&src,&data,item(&data,x,3),&goals,false,false,2)?;
+        put(&mut out,b",");
+        let invalid = field(&data,field(&data,0,b"invalid"),&label);
+        let b = edits(&mut out,&src,&data,invalid,&goals,false,true,if i == 0 { 2usize } else { 1usize })?;
+    } else if equal(&kind,b"combined") {
+        let x = field(&data,0,&index);
+        let a = edits(&mut out,&src,&data,field(&data,x,b"proofs"),&goals,true,false,size as usize)?;
+        put(&mut out,b",");
+        let b = edits(&mut out,&src,&data,field(&data,x,b"invalid"),&goals,true,true,2)?;
+    } else { return None; }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// The program, release, manifest and identity reductions come from the
+// shared CoreVC reader. Keep the exact spans that the sample imports,
+// exchanging its entry theorem for this family's structural decoder.
+fn header(out: &mut Writer, name: &[u8], dependency: &[u8], direct: bool) uses alloc {
+    put(&mut out,b"import ");
+    put(&mut out,&name);
+    put(&mut out,&dependency);
+    if direct { put(&mut out,b"\nimport OpenLoansDirect"); }
+    put(&mut out,b"\n\nnamespace Makoto.S1.CoreVC.Native.");
+    put(&mut out,&name);
+    put(&mut out,b".Sample\nopen Bridge Verify NativeProof EvidenceReplay Windows SHA256\n");
+    put(&mut out,b"set_option autoImplicit false\nset_option maxRecDepth 131072\n");
+    put(&mut out,b"set_option maxHeartbeats 100000000\n");
+}
+
+fn emit(out: &mut Writer, body: &mut Writer, name: &[u8], suffix: &[u8]) -> Option<()> uses alloc {
+    put(&mut body,b"end Makoto.S1.CoreVC.Native.");
+    put(&mut body,&name);
+    put(&mut body,b".Sample\n");
+    let source = take(&mut body)?;
+    if !equal(&suffix,b"Program") { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    put(&mut out,&name);
+    put(&mut out,&suffix);
+    put(&mut out,b"\":");
+    quote(&mut out,&source)
+}
+
+fn digest(out: &mut Writer, tag: &[u8]) -> Option<()> uses alloc {
+    if tag.len() != 71 || find(&tag,b"sha256:",0) != 0 { return None; }
+    let bytes = decode(&tag[7..tag.len()])?;
+    if bytes.len() != 32 { return None; }
+    put(&mut out,b"[");
+    for i in 0usize..32 {
+        if i >= bytes.len() { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        number(&mut out,bytes[i] as u64);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn weights(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        let row = array_offsets(&doc,rows[i])?;
+        put(&mut out,b"[");
+        for j in 0usize..row.len() {
+            if j >= row.len() { return None; }
+            if j != 0 { put(&mut out,b", "); }
+            number(&mut out,unsigned(&doc,row[j])?);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn receipt(template: &[u8], i: &[u8], kind: &[u8], ws: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = replace_unique(&template,b"@weights@",&ws)?;
+    let b = if equal(&kind,b"loans") { replace_unique(&a,b"@check@",b"direct_check")? }
+            else { replace_unique(&a,b"@check@",b"OpenLoans.direct_check")? };
+    let c = if equal(&kind,b"combined") {
+        let plan = replace_unique(&b,b"@plan@",b"def plain := Mixed.estimate Goal@i@.goal weights\ndef plan := Combined.extend plain")?;
+        replace_unique(&plan,b"@inferred@",b"plain")?
+    } else {
+        let plan = replace_unique(&b,b"@plan@",b"def plan := Mixed.estimate Goal@i@.goal weights")?;
+        replace_unique(&plan,b"@inferred@",b"plan")?
+    };
+    replace_all(&c,b"@i@",&i)
+}
+
+fn published(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match join(&folder,&name) {
+        Ok(path) => path,
+        Err(_) => { return None; },
+    };
+    match read(&path,16*1024*1024) {
+        Ok(raw) => compact(&raw),
+        Err(_) => None,
+    }
+}
+
+// The verifier owns the evidence digest check. Here we only select
+// the corresponding file, using the exact lowercase key from the Ofuda.
+fn evidence_key(key: &[u8]) -> bool {
+    for i in 0usize..key.len() {
+        let c = key[i];
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false; }
+    }
+    true
+}
+
+fn witness(folder: &[u8], doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let tag = string(&doc,field(&doc,pos,b"evidence"))?;
+    if tag.len() != 71 || find(&tag,b"sha256:",0) != 0 { return None; }
+    if !evidence_key(&tag[7..tag.len()]) { return None; }
+    let entry = published(&folder,&tag[7..tag.len()])?;
+    weights(&entry,field(&entry,0,b"weights"))
+}
+
+fn sample(kind: &[u8], plan: &[u8], pos: usize, folder: &[u8], program: &[u8], package: &[u8],
+          manifest: &[u8], binding: &[u8], table: &[u8], item_template: &[u8])
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let doc = published(&folder,b"arith.ofuda")?;
+    let files = match join(&folder,b"arith.evidence") {
+        Ok(path) => path,
+        Err(_) => { return None; },
+    };
+    let name = string(&plan,field(&plan,pos,b"module"))?;
+    let base = string(&doc,field(&doc,0,b"base"))?;
+    let vectors = array_offsets(&doc,field(&doc,0,b"obligations"))?;
+    let n = vectors.len();
+    if equal(&kind,b"loans") && n != 3 || equal(&kind,b"boxes") && n != 2
+       || equal(&kind,b"combined") && n != 4 { return None; }
+    let mut out = writer();
+    let mut body = writer();
+    put(&mut out,b"{");
+    header(&mut body,&name,b"Ledger",false);
+    let code = section(&program,b"def octets :",b"def entry :=")?;
+    put(&mut body,&code);
+    put(&mut body,&table);
+    let p = emit(&mut out,&mut body,&name,b"Program")?;
+
+    header(&mut body,&name,b"Program",false);
+    put(&mut body,b"def base : EvidenceReplay.Bytes := ");
+    let label = digest(&mut body,&base)?;
+    put(&mut body,b"\n\n");
+    let entries = section(&package,b"def Goal0.goal :",b"end Makoto.S1.CoreVC.Native")?;
+    put(&mut body,&entries);
+    let q = emit(&mut out,&mut body,&name,b"Package")?;
+
+    header(&mut body,&name,b"Package",false);
+    let published = section(&manifest,b"theorem manifest_encoded :",b"end Makoto.S1.CoreVC.Native")?;
+    put(&mut body,&published);
+    let r = emit(&mut out,&mut body,&name,b"Manifest")?;
+
+    header(&mut body,&name,b"Manifest",false);
+    let cut = find(&binding,b"theorem front :",0);
+    if cut >= binding.len() { return None; }
+    put(&mut body,&binding[0..cut]);
+    put(&mut body,b"#print axioms all_files\n#print axioms all_goals\n#print axioms base_hash\n");
+    let s = emit(&mut out,&mut body,&name,b"Hashes")?;
+
+    header(&mut body,&name,b"Hashes",false);
+    let blocks = unsigned(&plan,field(&plan,pos,b"blocks"))?;
+    let mut index = writer();
+    number(&mut index,blocks);
+    let size = take(&mut index)?;
+    let scaled = replace_all(&binding[cut..binding.len()],b"(64*64)",b"(@size@*64)")?;
+    let hint = replace_all(&scaled,b"(n := 64)",b"(n := @size@)")?;
+    let configured = replace_all(&hint,b"@size@",&size)?;
+    put(&mut body,&configured);
+    put(&mut body,b"\ntheorem identities : Identity.Bound preludeBytes pkg refs header observed.goals :=\n");
+    put(&mut body,b"  \xe2\x9f\xa8core_hash,definitions_hash,prelude_hash,all_goals,base_hash,all_files\xe2\x9f\xa9\n\n#print axioms identities\n");
+    let t = emit(&mut out,&mut body,&name,b"Tags")?;
+
+    for j in 0usize..n {
+        if j >= vectors.len() { return None; }
+        number(&mut index,j as u64);
+        let digits = take(&mut index)?;
+        let ws = witness(&files,&doc,vectors[j])?;
+        let text = receipt(&item_template,&digits,&kind,&ws)?;
+        header(&mut body,&name,b"Package",true);
+        put(&mut body,&text);
+        put(&mut index,b"Case");
+        put(&mut index,&digits);
+        let suffix = take(&mut index)?;
+        let case_done = emit(&mut out,&mut body,&name,&suffix)?;
+    }
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn run(mode: &[u8], kind: &[u8]) -> Option<Vec<u8>> uses env,fs,alloc {
+    if equal(&mode,b"action") { return actions::run(&kind); }
+    if equal(&mode,b"producers") || equal(&mode,b"prior-controls") {
+        let dir = std::file_args::path_argument(3)?;
+        return release::producers(&kind,&dir,equal(&mode,b"prior-controls"));
+    }
+    if equal(&mode,b"identity") {
+        let dir = std::file_args::path_argument(3)?;
+        let fixture = std::file_args::path_argument(4)?;
+        if equal(&kind,b"counter") {
+            return release::identify(&dir,&fixture,24,b"39e11af694814b764780b3429f6b9049f34bc38ec16499bc5add266999910e02");
+        }
+        if !equal(&kind,b"sample") { return None; }
+        let n = std::decimal::argument(5,65536)?;
+        let pin = std::file_args::path_argument(6)?;
+        return release::identify(&dir,&fixture,n as usize,&pin);
+    }
+    let raw = input(3)?;
+    let doc = compact(&raw)?;
+    let pos = suite(&doc,&kind)?;
+    if equal(&mode,b"plan") { return plan(&doc,pos,&kind); }
+    if equal(&mode,b"rows") {
+        let cases = plan(&doc,pos,&kind)?;
+        return release::rows(&cases);
+    }
+    if equal(&mode,b"inventory") {
+        let cases = plan(&doc,pos,&kind)?;
+        let archive = std::file_args::path_argument(4)?;
+        let results = std::file_args::path_argument(5)?;
+        let format = std::file_args::path_argument(6)?;
+        return release::inventory(&cases,&archive,&results,&format);
+    }
+    if equal(&mode,b"binding") {
+        let mut fields: Vec<u8> = vec_new();
+        std::json_members::add_value(&mut fields,b"boundary",&doc,field(&doc,pos,b"boundary"))?;
+        std::json_members::add(&mut fields,b"alignment",b"formatted_ok",true)?;
+        return std::json_members::object(&fields);
+    }
+    if equal(&mode,b"controls") {
+        let mut key = [0u8;32];
+        let n = os_arg(4,&mut key);
+        if n <= 0 { return None; }
+        let src = input(5)?;
+        let fixture_data = input(6)?;
+        let data = compact(&fixture_data)?;
+        let inventory = input(7)?;
+        let goals = compact(&inventory)?;
+        return controls(&kind,&key[0..n as usize],&doc,pos,&src,&data,&goals);
+    }
+    if equal(&mode,b"sample") {
+        let mut folder = [0u8;4096];
+        let n = os_arg(4,&mut folder);
+        if n <= 0 { return None; }
+        let program = input(5)?;
+        let package = input(6)?;
+        let manifest = input(7)?;
+        let binding = input(8)?;
+        let table = input(9)?;
+        let template = input(10)?;
+        return sample(&kind,&doc,pos,&folder[0..n as usize],&program,&package,&manifest,&binding,&table,&template);
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut command = [0u8;32];
+    let mut suite_name = [0u8;32];
+    let n = os_arg(1,&mut command);
+    let m = os_arg(2,&mut suite_name);
+    if n <= 0 || m <= 0 { return 2; }
+    match run(&command[0..n as usize],&suite_name[0..m as usize]) {
+        Some(output) => { print_bytes(&output); 0 },
+        None => { eprint_bytes(b"invalid S1 release or sample\n"); 1 },
+    }
+}

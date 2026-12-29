@@ -1,9 +1,9 @@
 //! Bottom-up enumeration modulo typed observational equivalence. The
 //! representation is rebuilt from the current distinguishing examples.
-//! The hash table is only for membership. Vector order determines all ties.
+//! Hash lookups return the first representative. Vector order breaks ties.
 use super::{program::integer, Example, Op, Ranking, Round, Stats, Step};
 use makoto_core::{BinOp, IntTy, UnOp};
-use std::{collections::HashSet, ops::Range, rc::Rc};
+use std::{collections::HashMap, ops::Range, rc::Rc};
 
 pub(super) const OUT_OF_WORK: &str = "program induction exhausted its work budget";
 pub(super) const OUT_OF_SPACE: &str = "program induction exceeded its class storage budget";
@@ -26,6 +26,8 @@ fn slot(width: u32) -> usize {
 pub(super) struct Grammar {
     words: Vec<u32>,
     groups: Vec<Rules>,
+    pub(super) residuals: bool,
+    pub(super) shift_seeds: Vec<u32>,
 }
 
 impl Grammar {
@@ -40,7 +42,7 @@ impl Grammar {
             let mut add = |op, out| {
                 let cost = match ranking {
                     Ranking::Size => 1,
-                    Ranking::Learned(costs) => costs.cost(op, w, out),
+                    Ranking::Learned(costs) | Ranking::Adaptive(costs) => costs.cost(op, w, out),
                 };
                 if groups.len() < cost {
                     groups.resize_with(cost, Rules::default);
@@ -77,7 +79,12 @@ impl Grammar {
             }
             add(Op::If, w);
         }
-        Self { words, groups }
+        Self {
+            words,
+            groups,
+            residuals: false,
+            shift_seeds: Vec::new(),
+        }
     }
 }
 
@@ -86,7 +93,7 @@ struct Bank<'a> {
     output: u32,
     fuel: &'a mut usize,
     candidates: usize,
-    seen: HashSet<(u32, Signature)>,
+    seen: [HashMap<Signature, usize>; 7],
     code: Vec<Step>,
     values: Vec<Signature>,
     layers: Vec<Range<usize>>,
@@ -107,13 +114,15 @@ impl Bank<'_> {
             .enumerate()
             .map(|(k, e)| step.eval(&e.row, |i| self.values[i][k]))
             .collect();
-        if !self.seen.insert((step.width, sig.clone())) {
-            return Ok(None);
-        }
         let id = self.code.len();
+        let entry = self.seen[slot(step.width)].entry(sig.clone());
+        let std::collections::hash_map::Entry::Vacant(entry) = entry else {
+            return Ok(None);
+        };
         if id >= 1 << 18 || id >= (1 << 22) / self.panel.len() {
             return Err(OUT_OF_SPACE);
         }
+        entry.insert(id);
         let exact = step.width == self.output
             && self
                 .panel
@@ -123,6 +132,51 @@ impl Bank<'_> {
         self.code.push(step);
         self.values.push(sig);
         Ok(exact.then_some(id))
+    }
+
+    // For a reversible binary root, an operand and the requested answers
+    // determine the other operand on the entire witness panel. Only scan
+    // the newest layer. Older pairs were already tried when they appeared.
+    fn residual_join(&mut self, begin: usize) -> Result<Option<usize>, &'static str> {
+        let ty = integer(self.output).expect("unsigned output");
+        let mask = u64::MAX >> (64 - self.output);
+        let mut needed = Vec::with_capacity(self.panel.len());
+        for i in begin..self.code.len() {
+            if self.code[i].width != self.output {
+                continue;
+            }
+            for (op, reverse) in [
+                (BinOp::AddWrap, false),
+                (BinOp::BitXor, false),
+                (BinOp::SubWrap, false),
+                (BinOp::SubWrap, true),
+            ] {
+                self.spend(self.panel.len())?;
+                needed.clear();
+                for (e, &x) in self.panel.iter().zip(self.values[i].iter()) {
+                    let Some(x) = x else { break };
+                    let y = match op {
+                        BinOp::AddWrap => e.answer.wrapping_sub(x),
+                        BinOp::BitXor => e.answer ^ x,
+                        BinOp::SubWrap if reverse => e.answer.wrapping_add(x),
+                        BinOp::SubWrap => x.wrapping_sub(e.answer),
+                        _ => unreachable!(),
+                    };
+                    needed.push(Some(y & mask));
+                }
+                if needed.len() != self.panel.len() {
+                    break; // A strict root cannot use an undefined operand.
+                }
+                if let Some(&j) = self.seen[slot(self.output)].get(needed.as_slice()) {
+                    return self.insert(Step {
+                        op: Op::Binary(op, ty),
+                        width: self.output,
+                        args: if reverse { vec![j, i] } else { vec![i, j] },
+                    });
+                }
+            }
+        }
+        Ok(None)
     }
 
     // Look up a final conditional by matching the requested observations
@@ -267,6 +321,17 @@ impl Bank<'_> {
                 }
             }
         }
+        // A shifted probe that exposed an error supplies a possible shift
+        // distance. Like other seeds it still has to fit all witnesses.
+        for &distance in &grammar.shift_seeds {
+            if let Some(id) = self.insert(Step {
+                op: Op::Literal(distance.into()),
+                width: 32,
+                args: vec![],
+            })? {
+                return Ok(id);
+            }
+        }
         self.layers.push(0..self.code.len());
         if let Some(id) = self.join()? {
             return Ok(id);
@@ -282,6 +347,13 @@ impl Bank<'_> {
             self.layers.push(begin..self.code.len());
             if let Some(id) = self.join()? {
                 return Ok(id);
+            }
+            // A single comparison and its conditional can finish even
+            // on small budgets before paying for inverse lookups.
+            if grammar.residuals && total >= 3 {
+                if let Some(id) = self.residual_join(begin)? {
+                    return Ok(id);
+                }
             }
             self.spend(total)?;
         }
@@ -335,7 +407,7 @@ pub(super) fn solve(
         output,
         fuel,
         candidates: 0,
-        seen: HashSet::new(),
+        seen: std::array::from_fn(|_| HashMap::new()),
         code: vec![],
         values: vec![],
         layers: vec![Range::default()],

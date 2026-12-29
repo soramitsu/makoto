@@ -1,0 +1,102 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::decimal::digits;
+
+fn start(mode: &[u8], templates: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"mode",&mode,true)?;
+    add(&mut fields,b"templates",&templates,false)?;
+    Some(fields)
+}
+
+fn packet(fields: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = object(&fields)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}
+
+fn flag(fields: &mut Vec<u8>, name: &[u8], value: bool) -> Option<()> uses alloc {
+    if value { return add(&mut fields,&name,b"true",false); }
+    add(&mut fields,&name,b"false",false)
+}
+
+pub fn witness(table: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    if equal(&table,b"loop") || equal(&table,b"rec") { return copy(&data); }
+    if !equal(&table,b"minimum") && !equal(&table,b"distance") { return None; }
+    let out = std::source_text::replace_all(&data,b"Makoto.S1.CoreVC.Calls.Distance",b"Makoto.S1.CoreVC.Calls.Sample")?;
+    if out.len() == 0 || equal(&out,&data) { return None; }
+    Some(out)
+}
+
+pub fn kernel(templates: &[u8], ids: &[u8], ledger: &[u8]) -> Option<Vec<u8>> {
+    let mut fields = start(b"kernel",&templates)?;
+    add(&mut fields,b"ids",&ids,false)?;
+    add_value(&mut fields,b"base",&ledger,field(&ledger,0,b"base"))?;
+    let doc = packet(&fields)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}
+
+pub fn complete(templates: &[u8], program: &[u8], n: usize) -> Option<Vec<u8>> {
+    if n == 0 { return None; }
+    let mut fields = start(b"complete",&templates)?;
+    add(&mut fields,b"program",&program,true)?;
+    let size = digits(n as u64)?;
+    add(&mut fields,b"count",&size,false)?;
+    let doc = packet(&fields)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}
+
+pub fn split(templates: &[u8], i: usize, trace: &[u8]) -> Option<Vec<u8>> {
+    let mut fields = start(b"split",&templates)?;
+    let row = digits(i as u64)?;
+    add(&mut fields,b"row",&row,false)?;
+    add_value(&mut fields,b"branches",&trace,field(&trace,0,b"branches"))?;
+    add_value(&mut fields,b"weights",&trace,field(&trace,0,b"weights"))?;
+    flag(&mut fields,b"joins",false)?;
+    let doc = packet(&fields)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}
+
+pub fn unit(templates: &[u8], i: usize, goal: &[u8], trace: &[u8], terms: &[u8],
+            matrices: &[u8], stop: bool, joins: bool) -> Option<Vec<u8>> {
+    let source = field(&trace,0,b"mixedSource");
+    let n = count(&trace,field(&trace,source,b"hyps"))?;
+    let lines = std::json_lines::strings(&terms)?;
+    let offsets = array_offsets(&lines,0)?;
+    if n >= offsets.len() || offsets.len()-n != 1 || count(&matrices,0)? != count(&trace,field(&trace,0,b"weights"))? {
+        return None;
+    }
+    let premises = std::json_array::subarray(&lines,0,0,n)?;
+    let mut fields = start(b"unit",&templates)?;
+    let index = digits(i as u64)?;
+    add(&mut fields,b"index",&index,false)?;
+    add(&mut fields,b"goal",&goal,false)?;
+    add_value(&mut fields,b"binders",&trace,field(&trace,source,b"binders"))?;
+    add(&mut fields,b"premises",&premises,false)?;
+    add_value(&mut fields,b"conclusion",&lines,offsets[n])?;
+    add(&mut fields,b"branches",&matrices,false)?;
+    add_value(&mut fields,b"weights",&trace,field(&trace,0,b"weights"))?;
+    flag(&mut fields,b"stop_first",stop)?;
+    flag(&mut fields,b"joins",joins)?;
+    let doc = packet(&fields)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}

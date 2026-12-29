@@ -1,0 +1,153 @@
+// The observer and the independent source renderers exchange compact
+// JSON. Keep array conventions and all report binding here.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_members::overlay;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn read(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let raw = read_argument(i,67108864)?;
+    std::json_text::compact(&raw)
+}
+
+fn digest(i: usize) -> Option<[u8;64]> uses env, fs, alloc {
+    let raw = read_argument(i,268435456)?;
+    if raw.len() == 0 { return None; }
+    Some(hex(&raw))
+}
+
+fn parser(data: &[u8], progress: bool) -> Option<Vec<u8>> uses env, fs, alloc {
+    let packet = read(3)?;
+    let mut out: Vec<u8> = vec_new();
+    if !progress {
+        add_value(&mut out,b"start",&data,field(&data,0,b"start"))?;
+        add_value(&mut out,b"utf",&data,field(&data,0,b"utf"))?;
+        add_value(&mut out,b"prefix",&data,field(&data,0,b"crc"))?;
+        add(&mut out,b"graph",&packet,false)?;
+        return object(&out);
+    }
+    let scan = read(4)?;
+    let info = item(&packet,0,1);
+    add_value(&mut out,b"seen",&packet,field(&packet,info,b"reachable_words"))?;
+    add_value(&mut out,b"variants",&packet,field(&packet,info,b"exhaustive_paths"))?;
+    add_value(&mut out,b"controls",&packet,field(&packet,info,b"mutation_checks"))?;
+    add_value(&mut out,b"head",&scan,item(&scan,0,2))?;
+    add_value(&mut out,b"calls",&scan,item(&scan,0,3))?;
+    let facts = object(&out)?;
+    overlay(&data,&facts)
+}
+
+fn routes(cases: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&cases,item(&cases,0,1))?;
+    if rows.len() != 9 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..(rows.len()) {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        let row = rows[i];
+        if count(&cases,row)? != 5 || unsigned(&cases,item(&cases,row,0))? != i as u64 { return None; }
+        put(&mut out,b"[");
+        put_json(&mut out,&cases,item(&cases,row,0))?;
+        put(&mut out,b",");
+        put_json(&mut out,&cases,item(&cases,row,1))?;
+        put(&mut out,b",");
+        put_json(&mut out,&cases,item(&cases,row,3))?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn windows(cases: &[u8], bits: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    if bits > 3 { return None; }
+    let stores = read(7+bits)?;
+    let mut group: Vec<u8> = vec_new();
+    let n = std::decimal::digits(bits as u64)?;
+    let table = routes(&cases)?;
+    add(&mut group,b"bits",&n,false)?;
+    add_value(&mut group,b"namespace",&cases,item(&cases,0,0))?;
+    add_value(&mut group,b"args",&cases,item(&cases,0,3))?;
+    add_value(&mut group,b"binders",&cases,item(&cases,0,4))?;
+    add(&mut group,b"routes",&table,false)?;
+    let metadata = object(&group)?;
+    overlay(&stores,&metadata)
+}
+
+fn formatter(data: &[u8], saved: bool) -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut out = writer();
+    if saved { put(&mut out,b"{\"groups\":["); }
+    else { put(&mut out,b"{\"cases\":["); }
+    for i in 0usize..4usize {
+        if i > 3 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let cases = read(3+i)?;
+        if count(&cases,0)? != 6 { return None; }
+        if saved {
+            let group = windows(&cases,i)?;
+            put(&mut out,&group);
+        } else {
+            put(&mut out,b"[");
+            for j in 0usize..5usize {
+                if j > 0 { put(&mut out,b","); }
+                put_json(&mut out,&cases,item(&cases,0,j))?;
+            }
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b"]}");
+    let packet = finish(out)?;
+    overlay(&data,&packet)
+}
+
+fn receipt(packet: &[u8], slots: bool) -> Option<Vec<u8>> uses env, fs, alloc {
+    let rows = encoded(&packet,item(&packet,0,if slots { 2usize } else { 1usize }))?;
+    let mut out: Vec<u8> = vec_new();
+    let image = digest(3)?;
+    add(&mut out,b"image_sha256",&image,true)?;
+    if slots {
+        let core = digest(4)?;
+        add(&mut out,b"core_sha256",&core,true)?;
+        let mut proofs: Vec<u8> = vec_new();
+        for i in 0usize..4usize {
+            if i >= 4 { return None; }
+            let source = digest(5+i)?;
+            let suffix = std::decimal::digits(i as u64)?;
+            let key = std::bytes::concat(b"LiteralWindows",&suffix)?;
+            add(&mut proofs,&key,&source,true)?;
+        }
+        let table = object(&proofs)?;
+        add(&mut out,b"theorems",&table,false)?;
+    }
+    let fields = object(&out)?;
+    overlay(&rows,&fields)
+}
+
+pub fn assemble(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    let data = read(2)?;
+    if equal(&mode,b"scan") || equal(&mode,b"parse-final") {
+        return parser(&data,equal(&mode,b"parse-final"));
+    }
+    if equal(&mode,b"slot-final") || equal(&mode,b"format-final") {
+        return formatter(&data,equal(&mode,b"slot-final"));
+    }
+    if equal(&mode,b"slot-receipt") || equal(&mode,b"loan-receipt") {
+        return receipt(&data,equal(&mode,b"slot-receipt"));
+    }
+    None
+}

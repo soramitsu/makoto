@@ -1,0 +1,246 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::sha256::hex;
+use std::json::field;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::object;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+use std::source_text::unique;
+use patterns::roles;
+use patterns::function;
+
+fn elem_read() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"function Elem_read (vector_name, e, size) = {\n");
+    put(&mut out,b"    assert(e >= 0 & (e + 1) * size <= 'N);\n");
+    put(&mut out,b"    return(vector_name[e * size + size - 1 .. e * size])\n");
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn elem_set() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"function Elem_set (vector_name__arg, e, size, value_name) = {\n");
+    put(&mut out,b"    vector_name : bits('N) = vector_name__arg;\n");
+    put(&mut out,b"    assert(e >= 0 & (e + 1) * size <= 'N);\n");
+    put(&mut out,b"    vector_name[(e + 1) * size - 1 .. e * size] = value_name;\n");
+    put(&mut out,b"    return(vector_name)\n");
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn check_bounds() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"\n");
+    put(&mut out,b"{ bool @inBounds;\n");
+    put(&mut out,b"  { bool @natural;\n");
+    put(&mut out,b"    { RECREATE(sail_int)(&@zero);\n");
+    put(&mut out,b"      CONVERT_OF(sail_int, mach_int)(&@zero, INT64_C(0));\n");
+    put(&mut out,b"      @natural = gteq(ze, @zero);\n");
+    put(&mut out,b"    }\n");
+    put(&mut out,b"    bool @fits;\n");
+    put(&mut out,b"    if (@natural) {\n");
+    put(&mut out,b"      RECREATE(sail_int)(&@end);\n");
+    put(&mut out,b"      { RECREATE(sail_int)(&@next);\n");
+    put(&mut out,b"        { RECREATE(sail_int)(&@one);\n");
+    put(&mut out,b"          CONVERT_OF(sail_int, mach_int)(&@one, INT64_C(1));\n");
+    put(&mut out,b"          add_int(&@next, ze, @one);\n");
+    put(&mut out,b"        }\n");
+    put(&mut out,b"        mult_int(&@end, @next, zsizze);\n");
+    put(&mut out,b"      }\n");
+    put(&mut out,b"      RECREATE(sail_int)(&@length);\n");
+    put(&mut out,b"      length_lbits(&@length, #INPUT);\n");
+    put(&mut out,b"      @fits = lteq(@end, @length);\n");
+    put(&mut out,b"    } else { @fits = false; }\n");
+    put(&mut out,b"    @inBounds = @fits;\n");
+    put(&mut out,b"  }\n");
+    put(&mut out,b"  unit @checked;\n");
+    put(&mut out,b"  @checked = sail_assert(@inBounds, \"src/builtins.sail:#LINE.40-#LINE.41\");\n");
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn access() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"\n");
+    put(&mut out,b"{ RECREATE(sail_int)(&@hi);\n");
+    put(&mut out,b"  { RECREATE(sail_int)(&@limit);\n");
+    put(&mut out,b"    { #LIMIT }\n");
+    put(&mut out,b"    { RECREATE(sail_int)(&@delta);\n");
+    put(&mut out,b"      CONVERT_OF(sail_int, mach_int)(&@delta, INT64_C(1));\n");
+    put(&mut out,b"      sub_int(&@hi, @limit, @delta);\n");
+    put(&mut out,b"    }\n");
+    put(&mut out,b"  }\n");
+    put(&mut out,b"  RECREATE(sail_int)(&@lo);\n");
+    put(&mut out,b"  mult_int(&@lo, ze, zsizze);\n");
+    put(&mut out,b"  #ACTION\n");
+    put(&mut out,b"}\n");
+    put(&mut out,b"COPY(lbits)((*(&@ret)), @result);\n");
+    put(&mut out,b"goto @cleanup;\n");
+    put(&mut out,b"/* unreachable after return */\n");
+    put(&mut out,b"goto @after;\n");
+    put(&mut out,b"@cleanup: ;\n");
+    put(&mut out,b"goto @exit;\n");
+    put(&mut out,b"@after: ;\n");
+    put(&mut out,b"@exit: ;\n");
+    put(&mut out,b"goto @finish;\n");
+    put(&mut out,b"@exception: ;\n");
+    put(&mut out,b"goto @finish;\n");
+    put(&mut out,b"@finish: ;\n");
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn limit_read() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"\n");
+    put(&mut out,b"RECREATE(sail_int)(&@offset);\n");
+    put(&mut out,b"mult_int(&@offset, ze, zsizze);\n");
+    put(&mut out,b"add_int(&@limit, @offset, zsizze);\n");
+    finish(out)
+}
+
+fn limit_set() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"\n");
+    put(&mut out,b"RECREATE(sail_int)(&@following);\n");
+    put(&mut out,b"{ RECREATE(sail_int)(&@increment);\n");
+    put(&mut out,b"  CONVERT_OF(sail_int, mach_int)(&@increment, INT64_C(1));\n");
+    put(&mut out,b"  add_int(&@following, ze, @increment);\n");
+    put(&mut out,b"}\n");
+    put(&mut out,b"mult_int(&@limit, @following, zsizze);\n");
+    finish(out)
+}
+
+fn runtime_0() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"\n");
+    put(&mut out,b"void normalize_lbits(lbits *rop) {\n");
+    put(&mut out,b"  /* TODO optimisation: keep a set of masks of various sizes handy */\n");
+    put(&mut out,b"  mpz_set_ui(sail_lib_tmp1, 1);\n");
+    put(&mut out,b"  mpz_mul_2exp(sail_lib_tmp1, sail_lib_tmp1, rop->len);\n");
+    put(&mut out,b"  mpz_sub_ui(sail_lib_tmp1, sail_lib_tmp1, 1);\n");
+    put(&mut out,b"  mpz_and(*rop->bits, *rop->bits, sail_lib_tmp1);\n");
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn runtime_1() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"\n");
+    put(&mut out,b"void vector_subrange_lbits(lbits *rop, const lbits op, const sail_int n_mpz, const sail_int m_mpz)\n");
+    put(&mut out,b"{\n");
+    put(&mut out,b"  uint64_t n = mpz_get_ui(n_mpz);\n");
+    put(&mut out,b"  uint64_t m = mpz_get_ui(m_mpz);\n");
+    put(&mut out,b"  rop->len = n - (m - 1ul);\n");
+    put(&mut out,b"  mpz_fdiv_q_2exp(*rop->bits, *op.bits, m);\n");
+    put(&mut out,b"  normalize_lbits(rop);\n");
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn runtime_2() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"\n");
+    put(&mut out,b"void vector_update_subrange_lbits(lbits *rop, const lbits op, const sail_int n_mpz,\n");
+    put(&mut out,b"                                  const sail_int m_mpz, const lbits slice)\n");
+    put(&mut out,b"{\n");
+    put(&mut out,b"  uint64_t n = mpz_get_ui(n_mpz);\n");
+    put(&mut out,b"  uint64_t m = mpz_get_ui(m_mpz);\n");
+    put(&mut out,b"  mpz_set(*rop->bits, *op.bits);\n");
+    put(&mut out,b"  rop->len = op.len;\n");
+    put(&mut out,b"  for (uint64_t i = 0; i < n - (m - 1ul); i++) {\n");
+    put(&mut out,b"    if (mpz_tstbit(*slice.bits, i)) {\n");
+    put(&mut out,b"      mpz_setbit(*rop->bits, i + m);\n");
+    put(&mut out,b"    } else {\n");
+    put(&mut out,b"      mpz_clrbit(*rop->bits, i + m);\n");
+    put(&mut out,b"    }\n");
+    put(&mut out,b"  }\n");
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn runtime_entries(data: &mut Vec<u8>, source: &[u8]) -> Option<()> uses alloc {
+    let expected0 = runtime_0()?;
+    runtime(&mut data,&source,b"normalize_lbits",b"void normalize_lbits(",&expected0)?;
+    let expected1 = runtime_1()?;
+    runtime(&mut data,&source,b"vector_subrange_lbits",b"void vector_subrange_lbits(",&expected1)?;
+    let expected2 = runtime_2()?;
+    runtime(&mut data,&source,b"vector_update_subrange_lbits",b"void vector_update_subrange_lbits(",&expected2)?;
+    Some(())
+}
+
+
+fn expected(write: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if write {
+        put(&mut out,b"void zElem_set(lbits *@ret,lbits zvector_name__arg,sail_int ze,sail_int zsizze,lbits zvalue_name)");
+    } else {
+        put(&mut out,b"void zElem_read(lbits *@ret,lbits zvector_name,sail_int ze,sail_int zsizze)");
+    }
+    put(&mut out,b"{ __label__ @cleanup,@after,@exit,@exception,@finish;");
+    let create = b"RECREATE(lbits)(&@result);";
+    if write {
+        put(&mut out,&create);
+        put(&mut out,b"COPY(lbits)(&@result,zvector_name__arg);");
+    }
+    let guard = check_bounds()?;
+    let input = if write { replace_all(&guard,b"#INPUT",b"zvector_name__arg")? }
+                else { replace_all(&guard,b"#INPUT",b"zvector_name")? };
+    let checked = if write { replace_all(&input,b"#LINE",b"205")? }
+                  else { replace_all(&input,b"#LINE",b"195")? };
+    put(&mut out,&checked);
+    if !write { put(&mut out,&create); }
+    let slice = access()?;
+    let limit = if write { limit_set()? } else { limit_read()? };
+    let ranged = replace_unique(&slice,b"#LIMIT",&limit)?;
+    let action = if write {
+        replace_unique(&ranged,b"#ACTION",b"vector_update_subrange_lbits(&@result, @result, @hi, @lo, zvalue_name); unit @done; @done = UNIT;")?
+    } else {
+        replace_unique(&ranged,b"#ACTION",b"vector_subrange_lbits(&@result, zvector_name, @hi, @lo);")?
+    };
+    put(&mut out,&action);
+    finish(out)
+}
+
+fn helper(out: &mut Vec<u8>, source: &[u8], generated: &[u8], name: &[u8], write: bool) -> Option<()> uses alloc {
+    let sail = if write { elem_set()? } else { elem_read()? };
+    if !unique(&source,&sail) { return None; }
+    let key = std::bytes::concat(b"z",&name)?;
+    let actual = string(&generated,field(&generated,0,&key))?;
+    let pattern = expected(write)?;
+    let bound = roles(&pattern,&actual,false)?;
+    let original = hex(&sail);
+    let emitted = hex(&actual);
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"sail",&original,true)?;
+    add(&mut data,b"generated",&emitted,true)?;
+    add(&mut data,b"roles",&bound,false)?;
+    let entry = object(&data)?;
+    add(&mut out,&name,&entry,false)
+}
+
+fn runtime(out: &mut Vec<u8>, source: &[u8], name: &[u8], head: &[u8], pattern: &[u8]) -> Option<()> uses alloc {
+    let actual = function(&source,&head)?;
+    let locals = roles(&pattern,&actual,false)?;
+    if !equal(&locals,b"{}") { return None; }
+    let digest = hex(&actual);
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"runtime",&digest,true)?;
+    let entry = object(&data)?;
+    add(&mut out,&name,&entry,false)
+}
+
+pub fn extract(source: &[u8], generated: &[u8], library: &[u8]) -> Option<Vec<u8>> {
+    let mut data: Vec<u8> = vec_new();
+    helper(&mut data,&source,&generated,b"Elem_read",false)?;
+    helper(&mut data,&source,&generated,b"Elem_set",true)?;
+    runtime_entries(&mut data,&library)?;
+    let doc = object(&data)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}

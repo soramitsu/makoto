@@ -1,0 +1,57 @@
+use std::byte_fields::word;
+use std::byte_fields::contains_word;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+// Reconstruct the entry set independently from the released Ukehi body
+// table. Only Echo excludes bodies, in the three unchecked worker slots.
+pub fn check(doc: &[u8], name: &[u8], row: &[u8]) -> Option<Vec<u8>> {
+    let label = word(&row,0)?;
+    if !equal(&row[label.start..label.end],&name) { return None; }
+    let machine = word(&row,label.next)?;
+    let route = std::bytes::copy(&row[machine.start..machine.end])?;
+    let service = contains_word(b"gate files echo crypto tls",&name);
+    if service && !equal(&route,b"host") || !service && !equal(&route,b"guarded") { return None; }
+    let observed = std::json_text::compact(&row[machine.end..row.len()])?;
+    let bodies = array_offsets(&doc,field(&doc,0,b"bodies"))?;
+    let echo = equal(&name,b"echo");
+    let mut slots = writer();
+    put(&mut slots,b"[");
+    let mut first = true;
+    let mut previous = 0u64;
+    let mut omitted = 0usize;
+    for i in 0usize..bodies.len() {
+        if i >= bodies.len() { return None; }
+        let id = unsigned(&doc,field(&doc,bodies[i],b"id"))?;
+        if i > 0 && id <= previous { return None; }
+        previous = id;
+        if echo && (id == 7 || id == 10 || id == 14) {
+            if omitted >= 3 { return None; }
+            omitted += 1;
+        } else {
+            if !first { put(&mut slots,b","); }
+            first = false;
+            number(&mut slots,id);
+        }
+    }
+    put(&mut slots,b"]");
+    let expected = finish(slots)?;
+    if !equal(&observed,&expected) || echo && omitted != 3 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    let core = string(&doc,field(&doc,0,b"core"))?;
+    add(&mut fields,b"core",&core,true)?;
+    add(&mut fields,b"route",&route,true)?;
+    add(&mut fields,b"slots",&expected,false)?;
+    if echo { add(&mut fields,b"excluded",b"[7,10,14]",false)?; }
+    else { add(&mut fields,b"excluded",b"[]",false)?; }
+    object(&fields)
+}

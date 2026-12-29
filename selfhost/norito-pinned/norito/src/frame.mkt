@@ -1,0 +1,473 @@
+// Uncompressed typed Norito frames. Integer fields are little-endian.
+const HEADER_SIZE: usize = 40;
+const MAX_PAYLOAD: usize = 67_108_864;
+
+fn crc64_xz(data: &[u8], start: usize, end: usize) -> u64
+    requires start <= end <= data.len()
+    ensures result == checksum(data, start as int, end as int)
+{
+    let table = CRC_NIBBLE;
+    let mut crc = u64::MAX;
+    let mut i = start;
+    while i < end
+        invariant start <= i <= end
+        invariant !crc == checksum(data, start as int, i as int)
+        decreases end - i
+    {
+        crc ^= data[i] as u64;
+        crc = (crc >> 4) ^ table[(crc & 15) as usize];
+        crc = (crc >> 4) ^ table[(crc & 15) as usize];
+        i += 1;
+    }
+    !crc
+}
+
+fn write_word(out: &mut [u8], at: usize, value: u64)
+    requires at + 8 <= out.len()
+    ensures payload::wrote(old(out), out, at as int, at + 8)
+    ensures word(out, at as int, 8) == value
+    ensures forall |j in 0..8| out[at + j] == ((value >> ((j * 8) as u32)) as% u8)
+{
+    let mut i: usize = 0;
+    while i < 8
+        invariant i <= 8
+        invariant forall |j in 0..i| out[at + j] == ((value >> ((j * 8) as u32)) as% u8)
+        invariant forall |j in 0..out.len()| (j < at || j >= at + i) ==> out[j] == old(out)[j]
+        decreases 8 - i
+    {
+        out[at + i] = (value >> ((i as u32) * 8)) as% u8;
+        i += 1;
+    }
+}
+
+fn read_word(data: &[u8], at: usize) -> u64
+    requires at + 8 <= data.len()
+    ensures result == word(data, at as int, 8)
+{
+    let mut word: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8
+        invariant i <= 8
+        invariant word == frame::word(data, at as int, i as int)
+        decreases 8 - i
+    {
+        word |= (data[at + i] as u64) <<% ((i as u32) * 8);
+        i += 1;
+    }
+    word
+}
+
+// Zero marks an invalid alignment. Dense frames are always unpadded.
+pub fn payload_start(layout: Layout, alignment: usize) -> usize {
+    if alignment == 0 || (alignment & (alignment - 1)) != 0 {
+        return 0;
+    }
+    if layout == Layout::Dense || alignment <= 8 {
+        return HEADER_SIZE;
+    }
+    // The only powers of two between eight and the header width are 16 and 32.
+    if alignment == 16 { 48 } else if alignment == 32 { 64 } else { alignment }
+}
+
+fn write_header(out: &mut [u8], schema: &[u8], layout: Layout, start: usize, payload_len: usize)
+    requires HEADER_SIZE <= start <= out.len()
+    requires schema.len() == 16
+    requires payload_len <= MAX_PAYLOAD
+    ensures metadata(out, schema) && declared(out) == layout
+    ensures word(out, 23, 8) == payload_len && padded(out, start as int)
+    ensures (forall |j in 0..8| out[23 + j] == (((payload_len as u64) >> ((j * 8) as u32)) as% u8))
+    ensures payload::wrote(old(out), out, 0, start as int)
+{
+    out[0] = 78;
+    out[1] = 82;
+    out[2] = 84;
+    out[3] = 48;
+    out[4] = 0;
+    out[5] = if layout == Layout::Dense { 1 } else { 0 };
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        invariant magic(out) && out[5] == (if layout == Layout::Dense { 1 } else { 0 })
+        invariant forall |j in 0..i| out[6 + j] == schema[j]
+        invariant forall |j in start..out.len()| out[j] == old(out)[j]
+        decreases 16 - i
+    {
+        out[6 + i] = schema[i];
+        i += 1;
+    }
+    out[22] = 0;
+    write_word(&mut out, 23, payload_len as u64);
+    out[39] = if layout == Layout::Compact { 2 } else { 0 };
+    i = HEADER_SIZE;
+    while i < start
+        invariant HEADER_SIZE <= i <= start
+        invariant metadata(out, schema)
+            && declared(out) == layout
+            && word(out, 23, 8) == payload_len
+        invariant (forall |j in 0..8|
+            out[23 + j] == (((payload_len as u64) >> ((j * 8) as u32)) as% u8))
+        invariant padded(out, i as int)
+        invariant forall |j in start..out.len()| out[j] == old(out)[j]
+        decreases start - i
+    {
+        out[i] = 0;
+        i += 1;
+    }
+}
+
+pub fn seal_frame(
+    out: &mut [u8],
+    schema: &[u8],
+    layout: Layout,
+    alignment: usize,
+    used: usize,
+) -> Option<usize> {
+    let start = payload_start(layout, alignment);
+    if start == 0 || used > out.len() || used < start || schema.len() != 16 {
+        return None;
+    }
+    let size = used - start;
+    if size > MAX_PAYLOAD {
+        return None;
+    }
+    let crc = crc64_xz(&out, start, used);
+    write_header(&mut out, &schema, layout, start, size);
+    write_word(&mut out, 31, crc);
+    Some(used)
+}
+
+#[test]
+fn in_place_and_prepared_frames_agree() {
+    let schema = [1u8; 16];
+    let body = [7u8, 9, 11];
+    let mut expected = [0xffu8; 52];
+    let mut actual = [0xffu8; 52];
+    let compact_start = payload_start(Layout::Compact, 16);
+    let dense_start = payload_start(Layout::Dense, 16);
+    assert compact_start == 48 && dense_start == 40;
+    let written = write_frame(&mut expected, &schema, Layout::Compact, 16, &body, 3);
+    actual[48] = 7;
+    actual[49] = 9;
+    actual[50] = 11;
+    let sealed = seal_frame(&mut actual, &schema, Layout::Compact, 16, 51);
+    assert written == Some(51) && sealed == written && actual == expected;
+    let empty = seal_frame(&mut actual, &schema, Layout::Fixed, 8, 40);
+    let empty_view = open_frame(&actual, 40, &schema, 8);
+    assert empty == Some(40) && empty_view == Some(Frame { start: 40, layout: Layout::Fixed });
+    let saved = actual;
+    let short = seal_frame(&mut actual, &schema, Layout::Fixed, 16, 47);
+    let long = seal_frame(&mut actual, &schema, Layout::Dense, 8, 53);
+    let missing = [0u8; 0];
+    let schema_error = seal_frame(&mut actual, &missing, Layout::Compact, 16, 48);
+    assert short == None && long == None && schema_error == None && actual == saved;
+}
+
+pub fn write_frame(
+    out: &mut [u8],
+    schema: &[u8],
+    layout: Layout,
+    alignment: usize,
+    payload: &[u8],
+    payload_len: usize,
+) -> Option<usize> {
+    let start = payload_start(layout, alignment);
+    if start == 0
+        || start > out.len()
+        || schema.len() != 16
+        || payload_len > MAX_PAYLOAD
+        || payload_len > payload.len() {
+        return None;
+    }
+    if payload_len > out.len() - start {
+        return None;
+    }
+    write_header(&mut out, &schema, layout, start, payload_len);
+    let mut i: usize = 0;
+    while i < payload_len
+        invariant i <= payload_len
+        invariant metadata(out, schema)
+            && declared(out) == layout
+            && word(out, 23, 8) == payload_len
+        invariant (forall |j in 0..8|
+            out[23 + j] == (((payload_len as u64) >> ((j * 8) as u32)) as% u8))
+        invariant padded(out, start as int)
+        invariant forall |j in 0..i| out[start + j] == payload[j]
+        invariant forall |j in start + payload_len..out.len()| out[j] == old(out)[j]
+        decreases payload_len - i
+    {
+        out[start + i] = payload[i];
+        i += 1;
+    }
+    let crc = crc64_xz(&payload, 0, payload_len);
+    write_word(&mut out, 31, crc);
+    Some(start + payload_len)
+}
+
+pub fn open_frame(input: &[u8], used: usize, schema: &[u8], alignment: usize) -> Option<Frame> {
+    if used < HEADER_SIZE || used > input.len() {
+        return None;
+    }
+    let header = match inspect_header(&input, &schema) {
+        Some(h) => h,
+        None => {
+            return None;
+        }
+    };
+    let layout = header.layout;
+    let start = payload_start(layout, alignment);
+    if start == 0 || start > used || used - start != header.size {
+        return None;
+    }
+    let mut i = HEADER_SIZE;
+    while i < start
+        invariant HEADER_SIZE <= i <= start
+        invariant padded(input, i as int)
+        decreases start - i
+    {
+        if input[i] != 0 {
+            return None;
+        }
+        i += 1;
+    }
+    if header.checksum != crc64_xz(&input, start, used) {
+        return None;
+    }
+    Some(Frame { start: start, layout: layout })
+}
+
+#[test]
+fn checksum_and_alignment() {
+    let bytes = b"123456789";
+    let crc = crc64_xz(&bytes, 0, 9);
+    assert crc == 0x995dc9bbdf1939fa;
+    let empty = crc64_xz(&bytes, 4, 4);
+    assert empty == 0;
+    let schema: [u8; 16] = [0xab; 16];
+    let mut buffer: [u8; 80] = [0xff; 80];
+    let fixed = write_frame(&mut buffer, &schema, Layout::Fixed, 16, &bytes, 9);
+    assert fixed == Some(57usize);
+    let start = open_frame(&buffer, 57, &schema, 16);
+    assert start == Some(Frame { start: 48, layout: Layout::Fixed });
+    assert buffer[40] == 0 && buffer[47] == 0 && buffer[48] == 49 && buffer[56] == 57;
+    assert buffer[57] == 0xff;
+    let wrong_alignment = open_frame(&buffer, 57, &schema, 1);
+    assert wrong_alignment == None;
+    let dense = write_frame(&mut buffer, &schema, Layout::Dense, 64, &bytes, 9);
+    assert dense == Some(49usize);
+    assert buffer[5] == 1 && buffer[39] == 0;
+    let opened = open_frame(&buffer, 49, &schema, 64);
+    assert match opened {
+        Some(f) => f.start == 40 && f.layout == Layout::Dense,
+        None => false,
+    };
+}
+
+#[test]
+fn invalid_output_is_atomic() {
+    let schema: [u8; 16] = [5; 16];
+    let short_schema: [u8; 15] = [0; 15];
+    let data: [u8; 2] = [1, 2];
+    let mut buffer: [u8; 41] = [0x55; 41];
+    let full = write_frame(&mut buffer, &schema, Layout::Compact, 1, &data, 2);
+    assert full == None;
+    let short = write_frame(&mut buffer, &short_schema, Layout::Compact, 8, &data, 0);
+    assert short == None;
+    let beyond = write_frame(&mut buffer, &schema, Layout::Compact, 8, &data, 3);
+    assert beyond == None;
+    let align = write_frame(&mut buffer, &schema, Layout::Compact, 3, &data, 0);
+    assert align == None;
+    assert forall |i in 0..buffer.len()| buffer[i] == 0x55;
+}
+
+#[test]
+fn rejects_malformed_frames() {
+    let schema: [u8; 16] = [5; 16];
+    let wrong: [u8; 16] = [6; 16];
+    let data: [u8; 1] = [12];
+    let mut buffer: [u8; 50] = [0; 50];
+    let filled = write_frame(&mut buffer, &schema, Layout::Compact, 16, &data, 1);
+    assert filled == Some(49usize);
+    let valid = open_frame(&buffer, 49, &schema, 16);
+    assert valid == Some(Frame { start: 48, layout: Layout::Compact });
+    let other = open_frame(&buffer, 49, &wrong, 16);
+    assert other == None;
+    let cut = open_frame(&buffer, 48, &schema, 16);
+    assert cut == None;
+    let extra = open_frame(&buffer, 50, &schema, 16);
+    assert extra == None;
+    let out_of_bounds = open_frame(&buffer, usize::MAX, &schema, 16);
+    assert out_of_bounds == None;
+    buffer[0] = 0;
+    let magic = open_frame(&buffer, 49, &schema, 16);
+    assert magic == None;
+    buffer[0] = 78;
+    buffer[4] = 1;
+    let major = open_frame(&buffer, 49, &schema, 16);
+    assert major == None;
+    buffer[4] = 0;
+    buffer[5] = 2;
+    let minor = open_frame(&buffer, 49, &schema, 16);
+    assert minor == None;
+    buffer[5] = 1;
+    let dense_flags = open_frame(&buffer, 49, &schema, 16);
+    assert dense_flags == None;
+    buffer[5] = 0;
+    buffer[39] = 128;
+    let unknown_flags = open_frame(&buffer, 49, &schema, 16);
+    assert unknown_flags == None;
+    buffer[39] = 2;
+    buffer[22] = 1;
+    let compressed = open_frame(&buffer, 49, &schema, 16);
+    assert compressed == None;
+    buffer[22] = 0;
+    buffer[30] = 255;
+    let length = open_frame(&buffer, 49, &schema, 16);
+    assert length == None;
+    buffer[30] = 0;
+    buffer[47] = 1;
+    let padding = open_frame(&buffer, 49, &schema, 16);
+    assert padding == None;
+    buffer[47] = 0;
+    buffer[48] = 13;
+    let corrupt = open_frame(&buffer, 49, &schema, 16);
+    assert corrupt == None;
+    buffer[48] = 12;
+    buffer[32] ^= 1;
+    let checksum = open_frame(&buffer, 49, &schema, 16);
+    assert checksum == None;
+}
+
+pub fn inspect_header(input: &[u8], schema: &[u8]) -> Option<Header> {
+    inspect_header_bounded(&input, &schema, MAX_PAYLOAD)
+}
+
+pub fn inspect_header_bounded(input: &[u8], schema: &[u8], maximum: usize) -> Option<Header> {
+    if input.len() < HEADER_SIZE || schema.len() != 16 {
+        return None;
+    }
+    if input[0] != 78
+        || input[1] != 82
+        || input[2] != 84
+        || input[3] != 48
+        || input[4] != 0
+        || input[22] != 0 {
+        return None;
+    }
+    let minor = input[5];
+    let flags = input[39];
+    if (minor == 0 && flags != 0 && flags != 2) || (minor == 1 && flags != 0) || minor > 1 {
+        return None;
+    }
+    let layout = if minor == 1 {
+        Layout::Dense
+    } else if flags == 2 {
+        Layout::Compact
+    } else {
+        Layout::Fixed
+    };
+    let mut i: usize = 0;
+    while i < 16
+        invariant i <= 16
+        invariant forall |j in 0..i| input[6 + j] == schema[j]
+        decreases 16 - i
+    {
+        if input[6 + i] != schema[i] {
+            return None;
+        }
+        i += 1;
+    }
+    let size = read_word(&input, 23);
+    if size > maximum as u64 {
+        return None;
+    }
+    Some(Header { layout: layout, size: size as usize, checksum: read_word(&input, 31) })
+}
+
+// Continue from a finalized CRC. The same nibble table serves the bulk kernel.
+pub fn extend_crc(previous: u64, byte: u8) -> u64 {
+    let table = CRC_NIBBLE;
+    let mut crc = (!previous) ^ (byte as u64);
+    crc = (crc >> 4) ^ table[(crc & 15) as usize];
+    crc = (crc >> 4) ^ table[(crc & 15) as usize];
+    !crc
+}
+
+#[test]
+fn streamed_header_and_checksum() {
+    let schema = [7u8; 16];
+    let mut data = [23u8; 43];
+    let sealed = seal_frame(&mut data, &schema, Layout::Compact, 8, 43);
+    let first = extend_crc(0, 23);
+    let second = extend_crc(first, 23);
+    let crc = extend_crc(second, 23);
+    let header = inspect_header(&data, &schema);
+    assert sealed == Some(43);
+    assert header == Some(Header { layout: Layout::Compact, size: 3, checksum: crc });
+    data[30] = 255;
+    let huge = inspect_header(&data, &schema);
+    assert huge == None;
+}
+
+#[test]
+fn streamed_header_uses_the_protocol_payload_limit() {
+    let schema = [7u8; 16];
+    let mut data = [0u8; 40];
+    let sealed = seal_frame(&mut data, &schema, Layout::Compact, 8, 40);
+    assert sealed == Some(40usize);
+    write_word(&mut data, 23, 134217688);
+    let parsed = match inspect_header_bounded(&data, &schema, 134217688) {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let too_large = inspect_header_bounded(&data, &schema, 134217687);
+    let default_bound = inspect_header(&data, &schema);
+    data[39] = 255;
+    let bad_flags = inspect_header_bounded(&data, &schema, 134217688);
+    assert parsed.size == 134217688
+        && too_large == None
+        && default_bound == None
+        && bad_flags == None;
+}
+
+pub fn extend_crc_range(previous: u64, data: &[u8], start: usize, end: usize) -> Option<u64> {
+    if start > end || end > data.len() {
+        return None;
+    }
+    let mut crc = previous;
+    let mut i = start;
+    while i < end
+        invariant start <= i <= end
+        invariant crc == continued(previous, data, start as int, i as int)
+        decreases end - i
+    {
+        crc = extend_crc(crc, data[i]);
+        i += 1;
+    }
+    Some(crc)
+}
+
+#[test]
+fn segmented_checksum_has_identical_crc_across_each_join() {
+    let wire = b"123456789";
+    let mut join: usize = 0;
+    while join <= 9
+        decreases 10 - join
+    {
+        let first = match extend_crc_range(0, &wire, 0, join) {
+            Some(v) => v,
+            None => {
+                assert false;
+                return;
+            }
+        };
+        let rest = extend_crc_range(first, &wire, join, 9);
+        assert rest == Some(0x995dc9bbdf1939fau64);
+        join += 1;
+    }
+    let bad = extend_crc_range(11, &wire, 9, 8);
+    let over = extend_crc_range(9, &wire, 8, 10);
+    assert bad == None && over == None;
+}

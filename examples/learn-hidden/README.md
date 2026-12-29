@@ -51,20 +51,23 @@ shows how a second hidden channel can also help with a single input channel.
 
 ## Benchmark
 
+The [Makoto workload](../learn-graph/bench/src/main.mkt) generates the input graphs and
+reference outputs. The launcher requires a POSIX shell, Clang and `jq`.
+
 ```sh
-python3 -B examples/learn-hidden/benchmark.py \
+examples/learn-hidden/benchmark.sh \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
     --report "$out/balance.json"
 ```
 
-The [driver](benchmark.py) checks scalar rejection and learns widths two,
+The [driver](benchmark.sh) checks scalar rejection and learns widths two,
 three and four. It recomputes the winner from raw native timing pairs.
 For each width it times a standard implementation and one that handles
 short edge lists by gathering the needed messages directly. The winner
 can vary by machine and workload.
 
 The driver then checks all seven contract examples, 12 malformed or
-oversized inputs and 224 unseen graphs against an independent Python
+oversized inputs and 224 unseen graphs against an independent Makoto
 calculation. It varies vertex count from 8 to 4,096 and covers both sides
 of the 16-edge and 64-vertex thresholds. The [C harness](../learn-features/bench.c)
 shares the same slice layout as the attributed graph example. Result

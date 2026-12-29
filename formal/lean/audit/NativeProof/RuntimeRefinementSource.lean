@@ -1,4 +1,4 @@
--- Generated from kernel.rs and makoto-interp by runtime_refinement.py.
+-- Generated from kernel.rs and makoto-interp by runtime_refinement.sh.
 namespace NativeProof.RuntimeRefinement
 
 /-- `makoto_interp::Value`, keeping only the Boolean variant distinct. -/

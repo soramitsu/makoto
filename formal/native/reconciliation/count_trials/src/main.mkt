@@ -1,0 +1,472 @@
+// Reconstruct the request and expected result independently of the C
+// execution. Vector lanes beyond VL retain their original sentinel bytes.
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::little_endian::store64;
+use std::little_endian::load64;
+use std::source_text::replace_unique;
+
+struct Operation {
+    kind: u8,
+    width: usize,
+    counting: bool,
+    saturate: bool,
+    subtract: bool,
+}
+
+struct Records {
+    requests: Writer,
+    expected: Writer,
+    total: usize,
+}
+
+fn operation(d: &[u8], row: usize) -> Option<Operation> uses alloc {
+    let name = string(&d, field(&d, row, b"source"))?;
+    let width = unsigned(&d, field(&d, row, b"width"))?;
+    if width != 32 && width != 64 { return None; }
+    let pred = equal(&name, b"pred");
+    let counting = equal(&name, b"count");
+    let vector = equal(&name, b"zadd") || equal(&name, b"zsub") ||
+                 equal(&name, b"zqadd") || equal(&name, b"zqsub");
+    let scalar = equal(&name, b"add") || equal(&name, b"sub") ||
+                 equal(&name, b"qadd") || equal(&name, b"qsub");
+    if !pred && !vector && !counting && !scalar { return None; }
+    let kind = if pred { 2u8 } else if vector { 1u8 } else { 0u8 };
+    Some(Operation { kind: kind, width: width as usize, counting: counting,
+                     saturate: find(&name, b"q", 0) < name.len(),
+                     subtract: find(&name, b"sub", 0) < name.len() })
+}
+
+fn modulus(width: usize) -> Option<i128> {
+    if width == 8 { return Some(256); }
+    if width == 16 { return Some(65536); }
+    if width == 32 { return Some(4294967296); }
+    if width == 64 { return Some(18446744073709551616); }
+    None
+}
+
+fn sample(width: usize, index: usize) -> Option<u64> {
+    let m = modulus(width)?;
+    if m < 256 || m > 18446744073709551616 { return None; }
+    let hi = m / 2;
+    let values = [0i128,m-1,hi-1,hi,hi/2,m-2,1,hi+1];
+    let n = values[index % 8];
+    if n < 0 || n > 18446744073709551615 { return None; }
+    Some(n as u64)
+}
+
+fn adjust(op: &Operation, width: usize, x: u64, amount: u64, positive: bool) -> Option<u64> {
+    let m = modulus(width)?;
+    if m < 256 || m > 18446744073709551616 || amount > 4096 { return None; }
+    let mut value = (x as i128) % m;
+    let mut lower = 0i128;
+    if op.saturate && !positive {
+        lower = -(m/2);
+        if value >= m/2 { value -= m; }
+    }
+    if value < -18446744073709551616 || value > 18446744073709551616 { return None; }
+    if op.subtract { value -= amount as i128; } else { value += amount as i128; }
+    if op.saturate {
+        if lower < -18446744073709551616 || lower > 0 { return None; }
+        let upper = lower + m - 1;
+        if value < lower { value = lower; }
+        if value > upper { value = upper; }
+    } else {
+        // The ordinary increment and decrement wrap at the operand width.
+        value = value % m;
+        if value < 0 { value += m; }
+    }
+    if value < 0 { value += 18446744073709551616; }
+    if value < 0 || value > 18446744073709551615 { return None; }
+    Some(value as u64)
+}
+
+fn packed(out: &mut Writer, value: u64, bytes: usize) -> Option<()> uses alloc {
+    let mut raw = [0u8;8];
+    let ok = store64(&mut raw, 0, value);
+    if !ok || bytes > 8 { return None; }
+    put(&mut out, &raw[0..bytes]);
+    Some(())
+}
+
+fn scalar(records: &mut Records, op: &Operation, i: usize, dest: usize, amount: u64, positive: bool)
+    -> Option<()> uses alloc
+{
+    let mut x = sample(op.width, i)?;
+    if op.width == 32 { x = x | 0xfacecafe00000000u64; }
+    packed(&mut records.requests, x, 8)?;
+    let mut y = x;
+    if dest != 31 {
+        if op.counting { y = amount; }
+        else { y = adjust(&op, op.width, x, amount, positive)?; }
+    }
+    packed(&mut records.expected, y, 8)
+}
+
+fn vector(records: &mut Records, op: &Operation, i: usize, vl: usize, width: usize, amount: u64, positive: bool)
+    -> Option<()> uses alloc
+{
+    if width < 8 || width > 64 || i >= 8 { return None; }
+    let lanes = 2048usize / width;
+    let active = vl / width;
+    for j in 0usize..lanes {
+        if j >= 256 { return None; }
+        let x = sample(width, i+j)?;
+        let mut y = x;
+        if j < active { y = adjust(&op, width, x, amount, positive)?; }
+        packed(&mut records.requests, x, width/8)?;
+        packed(&mut records.expected, y, width/8)?;
+    }
+    Some(())
+}
+
+fn predicate(records: &mut Records, i: usize, vl: usize, width: usize, k: usize) -> Option<()> uses alloc {
+    if i >= 8 || width < 8 || width > 64 { return None; }
+    let spacing = width/8;
+    if spacing == 0 { return None; }
+    let mask = [1u8,2,4,8,16,32,64,128];
+    let mut input = [255u8;32];
+    input[0] = 255 - (i as u8);
+    put(&mut records.requests, &input);
+    for j in 0usize..32 {
+        if j < vl/64 {
+            let mut byte = 0u8;
+            for h in 0usize..8 {
+                let bit = j*8+h;
+                if bit % spacing == 0 && bit / spacing < k { byte = byte | mask[h]; }
+            }
+            input[j] = byte;
+        }
+    }
+    put(&mut records.expected, &input);
+    Some(())
+}
+
+fn trials(r: &mut Records, op: &Operation, index: usize, vl: usize, width: usize, pat: usize, k: usize)
+    -> Option<()> uses alloc
+{
+    if index >= 64 || vl > 2048 || width > 64 || pat >= 32 || k > 256 || op.width > 64 { return None; }
+    for i in 0usize..8 {
+        let imm = (i*3+pat)%16+1;
+        let positive = i == 0 || i == 1 || i == 5 || i == 7;
+        let mut flags = (i+pat)%16;
+        let mut dest = (index+pat+i)%31;
+        if op.kind == 2 { dest = (pat+i)%16; }
+        else if i == 7 { dest = 31; }
+        if imm > 16 || dest > 31 || flags > 15 { return None; }
+        let ctl = if positive { 1u8 } else { 0u8 };
+        let header = [index as u8,op.kind,dest as u8,width as u8,op.width as u8,
+                      imm as u8,pat as u8,ctl,flags as u8,(vl/128) as u8];
+        put(&mut r.requests, &header);
+        if op.kind == 2 && positive { flags = if k > 0 { 8usize } else { 6usize }; }
+        packed(&mut r.expected, k as u64, 8)?;
+        packed(&mut r.expected, flags as u64, 8)?;
+        let amount = (k as u64) * (imm as u64);
+        if op.kind == 0 { scalar(&mut r, &op, i, dest, amount, positive)?; }
+        else if op.kind == 1 { vector(&mut r, &op, i, vl, width, amount, positive)?; }
+        else { predicate(&mut r, i, vl, width, k)?; }
+    }
+    Some(())
+}
+
+fn patterns(d: &[u8], banks: &[usize], vl: usize, width: usize) -> Option<Vec<usize>> uses alloc {
+    let mut start = d.len();
+    for i in 0usize..banks.len() {
+        if i >= banks.len() || count(&d, banks[i])? != 3 { return None; }
+        let p = banks[i];
+        if unsigned(&d, item(&d, p, 0))? == vl as u64 && unsigned(&d, item(&d, p, 1))? == width as u64 {
+            if start != d.len() { return None; }
+            start = item(&d, p, 2);
+        }
+    }
+    array_offsets(&d, start)
+}
+
+fn series(out: &mut Records, d: &[u8], banks: &[usize], row: usize, index: usize) -> Option<()> uses alloc {
+    let op = operation(&d, row)?;
+    let sizes = array_offsets(&d, field(&d, row, b"sizes"))?;
+    let lengths = [128usize,256,512,1024,2048];
+    for i in 0usize..5 {
+        let vl = lengths[i];
+        for j in 0usize..sizes.len() {
+            if j >= sizes.len() { return None; }
+            let size = unsigned(&d, sizes[j])?;
+            if size != 8 && size != 16 && size != 32 && size != 64 { return None; }
+            let w = size as usize;
+            let values = patterns(&d, &banks, vl, w)?;
+            if values.len() != 32 || w == 0 { return None; }
+            for pat in 0usize..32 {
+                if pat >= values.len() { return None; }
+                let pair = values[pat];
+                let n = unsigned(&d, item(&d, pair, 0))?;
+                if count(&d, pair)? != 2 || n > (vl/w) as u64 ||
+                   n != unsigned(&d, item(&d, pair, 1))? { return None; }
+                if out.total > 89592 { return None; }
+                out.total += 8;
+                trials(&mut out, &op, index, vl, w, pat, n as usize)?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn cases(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if count(&d, 0)? != 2 { return None; }
+    let rows = array_offsets(&d, item(&d, 0, 0))?;
+    let banks = array_offsets(&d, item(&d, 0, 1))?;
+    if rows.len() != 64 || banks.len() != 20 { return None; }
+    let mut batch = Records { requests: writer(), expected: writer(), total: 0 };
+    let mut counts = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let prior = batch.total;
+        series(&mut batch, &d, &banks, rows[i], i)?;
+        if batch.total <= prior { return None; }
+        if i > 0 { put(&mut counts, b","); }
+        number(&mut counts, (batch.total-prior) as u64);
+    }
+    if batch.total != 89600 { return None; }
+    let inputs = take(&mut batch.requests)?;
+    let expected = take(&mut batch.expected)?;
+    let groups = finish(counts)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    number(&mut out, inputs.len() as u64);
+    put(&mut out, b",[");
+    put(&mut out, &groups);
+    put(&mut out, b"]]\n");
+    put(&mut out, &inputs);
+    put(&mut out, &expected);
+    finish(out)
+}
+
+fn traps(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if data.len() != 21840 || load64(&data, 0) != 1 || load64(&data, 8) != 0x66000000 { return None; }
+    for i in 336usize..21840 {
+        if i >= data.len() || data[i] != data[i%336] { return None; }
+    }
+    let mut out = writer();
+    put(&mut out, b"65\n");
+    finish(out)
+}
+
+fn line_present(model: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    let mut pattern = writer();
+    put(&mut pattern, b"\n");
+    put(&mut pattern, &text);
+    put(&mut pattern, b"\n");
+    let bytes = finish(pattern)?;
+    if find(&model, &bytes, 0) >= model.len() { return None; }
+    Some(())
+}
+
+fn declarations(model: &[u8], abi: &[u8]) -> Option<()> uses alloc {
+    let mut i = 0usize;
+    while i < abi.len()
+        decreases abi.len() - i
+    {
+        let s = line(&abi, i)?;
+        if s.start > s.end || s.end > abi.len() { return None; }
+        if find(&abi[s.start..s.end], b"extern ", 0) == 0 {
+            if s.end-s.start < 7 { return None; }
+            line_present(&model, &abi[s.start+7..s.end])?;
+        } else if find(&abi[s.start..s.end], b"struct zC", 0) == 0 ||
+                  find(&abi[s.start..s.end], b"struct zZ", 0) == 0 {
+            line_present(&model, &abi[s.start..s.end])?;
+        }
+        i = s.next;
+    }
+    line_present(&model, b"zz5vecz8z5bvz9 z_P;")?;
+    line_present(&model, b"zz5vecz8z5bvz9 z_Z;")?;
+    line_present(&model, b"struct zz5vecz8z5bvz9 {\n  size_t len;\n  lbits *data;\n};")?;
+    line_present(&model, b"uint64_t zSP_EL0;")?;
+    line_present(&model, b"struct zexception *current_exception = NULL;")?;
+    line_present(&model, b"sail_string *throw_location = NULL;")?;
+    line_present(&model, b"uint64_t zSP_EL3;")
+}
+
+fn registers(out: &mut Writer, model: &[u8]) -> Option<()> uses alloc {
+    put(&mut out, b"extern uint64_t ");
+    let mut refs = writer();
+    for i in 0usize..31 {
+        let mut decl = writer();
+        put(&mut decl, b"uint64_t zR");
+        number(&mut decl, i as u64);
+        put(&mut decl, b";");
+        let bytes = finish(decl)?;
+        line_present(&model, &bytes)?;
+        if i > 0 { put(&mut out, b", "); put(&mut refs, b","); }
+        put(&mut out, b"zR");
+        number(&mut out, i as u64);
+        put(&mut refs, b"&zR");
+        number(&mut refs, i as u64);
+    }
+    put(&mut out, b";\nstatic uint64_t *const gprs[]={");
+    let pointers = finish(refs)?;
+    put(&mut out, &pointers);
+    put(&mut out, b"};\n");
+    Some(())
+}
+
+fn first_call(d: &[u8], calls: &[usize], name: &[u8]) -> Option<usize> uses alloc {
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let c = calls[i];
+        let target = string(&d, item(&d, c, 3))?;
+        if equal(&target, &name) {
+            let vl = unsigned(&d, item(&d, c, 8))?;
+            if count(&d, c)? != 12 || vl != 0 && vl != 128 { return None; }
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn argument(enabled: &mut Writer, disabled: &mut Writer, d: &[u8], c: usize, name: &[u8]) -> Option<()> uses alloc {
+    if equal(&name, b"VL") {
+        put(&mut enabled, b"vl");
+        put(&mut disabled, b"128");
+    } else if equal(&name, b"d") || equal(&name, b"dn") {
+        put(&mut enabled, b"d");
+        put(&mut disabled, b"4");
+    } else if equal(&name, b"esize") {
+        put(&mut enabled, b"size");
+        let size = unsigned(&d, item(&d, c, 9))?;
+        if size == 0 { put(&mut disabled, b"8"); }
+        else { number(&mut disabled, size); }
+    } else if equal(&name, b"ssize") {
+        put(&mut enabled, b"width");
+        number(&mut disabled, unsigned(&d, item(&d, c, 10))?);
+    } else if equal(&name, b"imm") {
+        put(&mut enabled, b"imm");
+        put(&mut disabled, b"1");
+    } else if equal(&name, b"pat") {
+        put(&mut enabled, b"pat");
+        put(&mut disabled, b"31");
+    } else if equal(&name, b"is_unsigned") || equal(&name, b"setflags") {
+        put(&mut enabled, b"u");
+        let control = item(&d, c, 11);
+        if is_value(&d, control, b"\"true\"") { put(&mut disabled, b"true"); }
+        else if is_value(&d, control, b"\"false\"") { put(&mut disabled, b"false"); }
+        else { return None; }
+    } else { return None; }
+    Some(())
+}
+
+fn branch(out: &mut Writer, i: usize, name: &[u8]) uses alloc {
+    put(&mut out, b"case ");
+    number(&mut out, i as u64);
+    put(&mut out, b": result=");
+    put(&mut out, &name);
+    put(&mut out, b"(");
+}
+
+fn switches(out: &mut Writer, model: &[u8], d: &[u8], pre: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d, item(&d, 0, 0))?;
+    let calls = array_offsets(&d, item(&d, 0, 1))?;
+    let mut enabled = writer();
+    let mut disabled = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let name = string(&d, field(&d, row, b"target"))?;
+        let c = first_call(&d, &calls, &name)?;
+        let parameters = array_offsets(&d, field(&d, row, b"parameters"))?;
+        let mut proto = writer();
+        put(&mut proto, b"unit ");
+        put(&mut proto, &name);
+        put(&mut proto, b"(");
+        put(&mut enabled, b"\n          ");
+        if i > 0 { put(&mut disabled, b"\n"); }
+        put(&mut disabled, b"               ");
+        branch(&mut enabled, i, &name);
+        branch(&mut disabled, i, &name);
+        for j in 0usize..parameters.len() {
+            if j >= parameters.len() { return None; }
+            let p = parameters[j];
+            let key = string(&d, item(&d, p, 0))?;
+            let decl = string(&d, item(&d, p, 3))?;
+            if j > 0 {
+                put(&mut proto, b", ");
+                put(&mut enabled, b",");
+                put(&mut disabled, b",");
+            }
+            put(&mut proto, &decl);
+            argument(&mut enabled, &mut disabled, &d, c, &key)?;
+        }
+        put(&mut proto, b");");
+        put(&mut enabled, b"); break;");
+        put(&mut disabled, b"); break;");
+        let bytes = finish(proto)?;
+        line_present(&model, &bytes)?;
+        put(&mut out, &bytes);
+        put(&mut out, b"\n");
+    }
+    put(&mut out, &pre);
+    let active = finish(enabled)?;
+    put(&mut out, &active);
+    put(&mut out, b"\n");
+    finish(disabled)
+}
+
+fn harness(d: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    if count(&d, 0)? != 2 { return None; }
+    let model = read_argument(3, 512*1024*1024)?;
+    let reset = read_argument(4, 1024*1024)?;
+    let abi = read_argument(5, 1024*1024)?;
+    let pre = read_argument(6, 1024*1024)?;
+    let post = read_argument(7, 1024*1024)?;
+    let deny = read_argument(8, 1024*1024)?;
+    declarations(&model, &abi)?;
+    let start = find(&model, b"\nenum kind_zexception {", 0);
+    let stop = find(&model, b"\nstatic void CREATE(zexception)", start);
+    if start >= stop || stop >= model.len() { return None; }
+    let mut out = writer();
+    put(&mut out, &abi);
+    put(&mut out, b"\n");
+    put(&mut out, &reset);
+    put(&mut out, b"\n");
+    registers(&mut out, &model)?;
+    let disabled = switches(&mut out, &model, &d, &pre)?;
+    let faults = replace_unique(&deny, b"DISABLED", &disabled)?;
+    put(&mut out, &post);
+    put(&mut out, b"\n");
+    put(&mut out, &model[start..stop]);
+    put(&mut out, &faults);
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let raw = read_argument(2, 16*1024*1024)?;
+    if equal(&mode, b"traps") { return traps(&raw); }
+    let d = compact(&raw)?;
+    if equal(&mode, b"cases") { return cases(&d); }
+    if equal(&mode, b"harness") { return harness(&d); }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid SVE trial or exception record\n"); 1 },
+    }
+}

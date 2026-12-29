@@ -1,0 +1,46 @@
+/// Select the ordered source closure of all job roots and HostReadyInputs.
+/// Input is a sequence of NUL-terminated name and source pairs. Every
+/// selected module must have a definition. Return one name per line.
+pub fn dependencies(data: &[u8], root: &[u8], modules: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(v) => data.len() > 0 && root.len() > 0 && v.len() > 0, None => true, };
+
+example dependencies(b"A\0\0HostReadyInputs\0\0",b"A",b"A") admits Some([65,10,72,111,115,116,82,101,97,100,121,73,110,112,117,116,115,10]);
+example dependencies(b"A\0import B\0",b"A",b"A") admits None;
+example dependencies(b"",b"A",b"A") forbids Some([]);
+
+pub struct Groups {
+    pub checked: Vec<u8>,
+    pub pending: Vec<u8>,
+}
+
+/// Reuse only dependencies reached from specified checked roots. Retain
+/// source order for all newly built modules. Reject unresolved imports.
+pub fn split(data: &[u8], prior: &[u8]) -> Option<Groups> uses alloc
+    ensures match result { Some(g) => g.pending.len() > 0 && g.checked.len() > 0, None => true, };
+
+example split(b"Z\0import A\0A\0\0",b"A") admits Some(Groups { checked:[65,10], pending:[90,10] });
+example split(b"Z\0import A\0",b"A") admits None;
+example split(b"A\0\0",b"A") forbids Some(Groups { checked:[65,10], pending:[] });
+
+/// In addition to splitting, require each named module to be present
+/// among the fresh proofs. A checked parent cannot discharge a new job.
+pub fn partition(data: &[u8], prior: &[u8], required: &[u8]) -> Option<Groups> uses alloc
+    ensures match result { Some(g) => g.pending.len() > 0 && g.checked.len() > 0, None => true, };
+
+example partition(b"Z\0import A\0A\0\0",b"A",b"Z") admits Some(Groups { checked:[65,10], pending:[90,10] });
+example partition(b"Z\0import A\0A\0\0",b"A",b"A") admits None;
+example partition(b"Z\0import A\0A\0\0",b"A",b"M") admits None;
+example partition(b"A\0\0",b"A",b"A") forbids Some(Groups { checked:[65,10], pending:[] });
+
+/// Traverse only the previously checked imports of the supplied proof
+/// modules and MakotoPkg.Defs. Extra roots follow those imports. Require
+/// every selected prior module and qualify the rules v2 library when used.
+pub fn release_parents(emitted: &[u8], available: &[u8], extra: &[u8]) -> Option<Vec<u8>> uses alloc
+    ensures match result { Some(v) => v.len() >= 2, None => true, };
+
+example release_parents(b"MakotoPkg.Defs\0\0",b"",b"") admits Some([91,93]);
+example release_parents(b"MakotoPkg.Defs\0import X\0",b"X\0\0",b"") admits Some([91,34,88,34,93]);
+example release_parents(b"MakotoPkg.Defs\0import X\0",b"X\0import Y\0",b"") admits None;
+example release_parents(b"MakotoPkg.Defs\0import Makoto.V2\0",b"Makoto.V2\0changed\0",b"") admits None;
+example release_parents(b"X\0\0",b"X\0\0",b"") admits None;
+example release_parents(b"MakotoPkg.Defs\0import X\0",b"",b"") forbids Some([]);

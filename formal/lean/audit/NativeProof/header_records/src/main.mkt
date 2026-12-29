@@ -1,0 +1,347 @@
+// Check chronology on the complete unsplit log. Counting moves only
+// after chronology is checked keeps reordering across file columns visible.
+mod source;
+use source::rewrite;
+use source::dispatch;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::decimal::parse_u128;
+use std::decimal::canonical_u64;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::little_endian::load64;
+
+struct Scan {
+    row: u128, next: u128, live: bool, searched: bool,
+    base: u64, moved: u64, first: bool, done: u64,
+    frames: Writer, records: Writer,
+}
+
+fn comma(w: &mut Writer, first: bool) uses alloc {
+    if !first { put(&mut w,b","); }
+}
+
+fn decimal(w: &mut Writer, n: u64) uses alloc {
+    put(&mut w,b",");
+    number(&mut w,n);
+}
+
+fn operand(d: &[u8], i: usize) -> Option<u64> {
+    let p = column(&d,i,32)?;
+    if p.start > p.end || p.end > d.len() { return None; }
+    canonical_u64(&d[p.start..p.end])
+}
+
+fn timestamp(d: &[u8], i: usize) -> Option<u128> {
+    let p = column(&d,i,32)?;
+    if p.start >= p.end || p.end > d.len() || p.end-p.start > 20 { return None; }
+    parse_u128(&d[p.start..p.end])
+}
+
+fn operands(d: &[u8], n: usize) -> Option<[u64;6]> {
+    if n > 6 { return None; }
+    let mut values = [0u64;6];
+    for i in 0usize..n {
+        if i >= 6 { return None; }
+        values[i] = operand(&d,i+1)?;
+    }
+    Some(values)
+}
+
+fn image(w: &mut Writer, d: &[u8]) -> Option<()> uses alloc {
+    let p = column(&d,4,32)?;
+    if p.start > p.end || p.end > d.len() || p.end-p.start != 192 { return None; }
+    for i in p.start..p.end {
+        if i >= d.len() || (d[i] >= 65 && d[i] <= 70) { return None; }
+    }
+    let bytes = decode(&d[p.start..p.end])?;
+    if bytes.len() != 96 { return None; }
+    put(&mut w,b"[");
+    for i in 0usize..4 {
+        comma(&mut w,i == 0);
+        put(&mut w,b"[");
+        number(&mut w,load64(&bytes,i*24));
+        decimal(&mut w,load64(&bytes,i*24+8));
+        decimal(&mut w,load64(&bytes,i*24+16));
+        put(&mut w,b"]");
+    }
+    put(&mut w,b"]");
+    Some(())
+}
+
+fn observe(s: &mut Scan, d: &[u8], tag: u8, err: &mut Writer) -> Option<()> uses alloc {
+    let boundary = tag == 66 || tag == 69;
+    let mut fields = 0usize;
+    for i in 0usize..d.len() {
+        if i >= d.len() { return None; }
+        if d[i] == 32 {
+            if fields > 6 { break; }
+            fields += 1;
+        }
+    }
+    if !((boundary && fields == 4) || (tag == 87 && fields == 6)) {
+        put(&mut err,b"malformed header observation"); return None;
+    }
+    let n = if boundary { 3usize } else { 6usize };
+    let args = match operands(&d,n) {
+        Some(values) => values,
+        None => { put(&mut err,b"malformed header operand"); return None; },
+    };
+    if s.done > 35 || args[0] != s.done+1 { put(&mut err,b"wrong header row"); return None; }
+    let mut bytes = writer();
+    if boundary {
+        let read = image(&mut bytes,&d);
+        match read {
+            None => { put(&mut err,b"bad table bytes"); return None; },
+            Some(_) => {},
+        }
+    }
+    if tag == 66 {
+        if s.live { put(&mut err,b"second header start"); return None; }
+        let before = finish(bytes)?;
+        comma(&mut s.frames,s.done == 0);
+        put(&mut s.frames,b"[");
+        number(&mut s.frames,args[2]);
+        decimal(&mut s.frames,args[1]);
+        put(&mut s.frames,b",");
+        put(&mut s.frames,&before);
+        put(&mut s.frames,b",[");
+        s.live = true;
+        s.searched = false;
+        s.first = true;
+        s.base = args[2];
+        s.moved = 0;
+    } else if tag == 87 {
+        if !s.live || !s.searched { put(&mut err,b"header write outside update"); return None; }
+        comma(&mut s.frames,s.first);
+        s.first = false;
+        put(&mut s.frames,b"[");
+        number(&mut s.frames,args[2]);
+        decimal(&mut s.frames,args[1]);
+        decimal(&mut s.frames,s.moved);
+        decimal(&mut s.frames,args[3]);
+        decimal(&mut s.frames,args[4]);
+        decimal(&mut s.frames,args[5]);
+        put(&mut s.frames,b"]");
+    } else {
+        if !s.live || !s.searched || args[2] != s.base { put(&mut err,b"wrong header end"); return None; }
+        let after = finish(bytes)?;
+        put(&mut s.frames,b"]");
+        decimal(&mut s.frames,args[1]);
+        put(&mut s.frames,b",");
+        put(&mut s.frames,&after);
+        put(&mut s.frames,b"]");
+        s.live = false;
+        s.done += 1;
+    }
+    Some(())
+}
+
+fn scan(s: &mut Scan, d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let row = match timestamp(&d,1) {
+        Some(v) => v,
+        None => { put(&mut err,b"bad header timestamp"); return None; },
+    };
+    let clock = match timestamp(&d,2) {
+        Some(v) => v,
+        None => { put(&mut err,b"bad header timestamp"); return None; },
+    };
+    let tag = if d.len() >= 2 && d[1] == 32 { d[0] } else { 0u8 };
+    if s.row != row {
+        if s.row > 35 || row != s.row+1 || s.live || (row <= 35 && tag != 66) || (row == 36 && tag != 70) {
+            put(&mut err,b"bad header row boundary"); return None;
+        }
+        s.row = row;
+        s.next = 0;
+    }
+    if clock < s.next { put(&mut err,b"allocation clock went backwards"); return None; }
+    s.next = clock;
+    if tag == 70 {
+        // The free hook runs just before the allocator advances the clock.
+        if clock == u128::MAX { return None; }
+        s.next = clock+1;
+        if s.live && !s.searched { put(&mut err,b"release before search"); return None; }
+    } else if tag == 83 {
+        if !s.live || s.searched { put(&mut err,b"misplaced search"); return None; }
+        s.searched = true;
+    } else if tag == 84 {
+        if !s.live || !s.searched { put(&mut err,b"transfer outside update"); return None; }
+        if s.moved == u64::MAX { return None; }
+        s.moved += 1;
+    } else { return observe(&mut s,&d,tag,&mut err); }
+    put(&mut s.records,&d);
+    put(&mut s.records,b"\n");
+    Some(())
+}
+
+fn parse(text: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut s = Scan { row: 0, next: 0, live: false, searched: false,
+                       base: 0, moved: 0, first: true, done: 0, frames: writer(), records: writer() };
+    put(&mut s.frames,b"[");
+    let mut at = 0usize;
+    while at < text.len()
+        invariant at <= text.len()
+        decreases text.len()-at
+    {
+        let row = line(&text,at)?;
+        if row.next <= at || row.next > text.len() || row.end < at || row.end > row.next { return None; }
+        scan(&mut s,&text[at..row.end],&mut err)?;
+        at = row.next;
+    }
+    if s.live || s.done != 35 { put(&mut err,b"incomplete header trace"); return None; }
+    put(&mut s.frames,b"]\n");
+    let records = take(&mut s.records)?;
+    put(&mut s.frames,&records);
+    take(&mut s.frames)
+}
+
+fn markers(text: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut at = 0usize;
+    let mut n = 0usize;
+    let mut w = writer();
+    put(&mut w,b"[");
+    while at < text.len()
+        invariant at <= text.len()
+        decreases text.len()-at
+    {
+        let p = line(&text,at)?;
+        if p.next <= at || p.next > text.len() || p.end <= at || p.end > p.next { return None; }
+        let tag = text[at];
+        comma(&mut w,n == 0);
+        put(&mut w,b"[");
+        number(&mut w,tag as u64);
+        decimal(&mut w,operand(&text[at..p.end],1)?);
+        decimal(&mut w,operand(&text[at..p.end],2)?);
+        if tag == 84 || tag == 87 || tag == 70 { decimal(&mut w,operand(&text[at..p.end],3)?); }
+        else { decimal(&mut w,0); }
+        put(&mut w,b"]");
+        if n > 242 { break; }
+        n += 1;
+        at = p.next;
+    }
+    if n != 242 { put(&mut err,b"incomplete table log"); return None; }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn move_after(text: &[u8], source: &[u8], dest: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut at = 0usize;
+    let mut begin = 0usize;
+    let mut end = 0usize;
+    let mut after = 0usize;
+    while at < text.len()
+        invariant at <= text.len()
+        decreases text.len()-at
+    {
+        let row = line(&text,at)?;
+        if row.next <= at || row.next > text.len() || row.end < at || row.end > row.next { return None; }
+        if starts_with(&text[at..row.end],&source) {
+            if end != 0 { return None; }
+            begin = at;
+            end = row.next;
+        }
+        if starts_with(&text[at..row.end],&dest) {
+            if after != 0 { return None; }
+            after = row.next;
+        }
+        at = row.next;
+    }
+    if begin >= end || end >= after || after > text.len() { return None; }
+    let mut out = writer();
+    put(&mut out,&text[0..begin]);
+    put(&mut out,&text[end..after]);
+    put(&mut out,&text[begin..end]);
+    put(&mut out,&text[after..text.len()]);
+    finish(out)
+}
+
+fn edit(text: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return move_after(&text,b"F 10 ",b"W 10 3 0 "); }
+    if i == 1 { return move_after(&text,b"T 16 1 2 ",b"E 16 "); }
+    if i == 2 { return move_after(&text,b"T 4 1 2 ",b"E 4 "); }
+    if i == 3 { return move_after(&text,b"S 22 ",b"T 22 1 3 "); }
+    move_after(&text,b"F 9 1 ",b"E 9 ")
+}
+
+fn controls(text: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"[");
+    for i in 0usize..5 {
+        let changed = edit(&text,i)?;
+        let mut message = writer();
+        let checked = parse(&changed,&mut message);
+        match checked {
+            Some(_) => { put(&mut err,b"accepted reordering of combined header log"); return None; },
+            None => {
+                let diagnostic = finish(message)?;
+                let matched = if i == 2 || i == 3 { equal(&diagnostic,b"transfer outside update") }
+                              else { equal(&diagnostic,b"allocation clock went backwards") };
+                if !matched { put(&mut err,&diagnostic); return None; }
+            },
+        }
+        let timeline = markers(&changed,&mut err)?;
+        comma(&mut w,i == 0);
+        put(&mut w,&timeline);
+    }
+    put(&mut w,b"]");
+    finish(w)
+}
+
+fn arg(mode: &[u8]) -> bool uses env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    n > 0 && n <= 32 && equal(&name[0..n as usize],&mode)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let text = read_argument(2,33554432)?;
+    if arg(b"parse") { return parse(&text,&mut err); }
+    if arg(b"markers") { return markers(&text,&mut err); }
+    if arg(b"controls") { return controls(&text,&mut err); }
+    if arg(b"dispatch") {
+        match dispatch(&text) {
+            Some(v) => { return Some(v); },
+            None => { put(&mut err,b"review header harness"); return None; },
+        }
+    }
+    if arg(b"program") || arg(b"caller") || arg(b"variants") {
+        let rules = read_argument(3,65536)?;
+        let mut mode = 0u8;
+        if arg(b"caller") { mode = 1; }
+        if arg(b"variants") { mode = 2; }
+        match rewrite(&text,&rules,mode) {
+            Ok(v) => { return Some(v); },
+            Err(code) => {
+                if code == 1 { put(&mut err,b"duplicate header instrumentation"); }
+                if code == 2 { put(&mut err,b"missing or ambiguous header site"); }
+                if code == 3 { put(&mut err,b"header observations changed source"); }
+                if code == 4 { put(&mut err,b"review header control site"); }
+                return None;
+            },
+        }
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

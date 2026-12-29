@@ -1,5 +1,4 @@
 """Profile validation and opt-in end-to-end Metal tests."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -74,12 +73,9 @@ class Feedback(unittest.TestCase):
 @unittest.skipUnless(os.getenv("MAKOTOC_METAL"), "set MAKOTOC_METAL for GPU tests")
 class ProfileIntegration(unittest.TestCase):
     def test_map_pgo_reuse_and_failure_preserve_the_last_good_result(self):
-        spec = importlib.util.spec_from_file_location("pixel_data", PACKAGE / "data.py")
-        data = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(data)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            data.generate(root)
+            a.generate_pixels(os.environ["MAKOTOC_METAL"], root)
             src, ref, out = root/"pixels.bin", root/"expected.bin", root/"result"
 
             def train(reuse=False):

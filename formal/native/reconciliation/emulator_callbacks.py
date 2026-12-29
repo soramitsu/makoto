@@ -3,10 +3,10 @@ import json
 import re
 
 if __package__:
-    from . import sail_preflight as pin, regenerated_census as census
+    from . import sail_preflight as pin, regenerated_tokens as census
 else:
     import sail_preflight as pin
-    import regenerated_census as census
+    import regenerated_tokens as census
 
 check = pin.check
 COMMON = "3abd5b1214933b7011623df54bea79f0f04441df384e4d909cd1b81fe0a671f8"

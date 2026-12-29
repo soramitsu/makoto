@@ -1,0 +1,407 @@
+// Rebuild the lookup plan from the keys and the previous table. The
+// harness reports the resulting buckets and capacities independently.
+use std::byte_fields::column;
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::fs::write_new;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_text::compact;
+
+fn bit(value: bool) -> u64 { if value { 1 } else { 0 } }
+
+fn tab(out: &mut Writer, n: u64) uses alloc {
+    number(&mut out,n);
+    put(&mut out,b"\t");
+}
+
+fn comma(out: &mut Writer, n: u64) uses alloc {
+    put(&mut out,b",");
+    number(&mut out,n);
+}
+
+fn pair(out: &mut Writer, a: u64, b: u64) uses alloc {
+    put(&mut out,b"[");
+    number(&mut out,a);
+    comma(&mut out,b);
+    put(&mut out,b"]");
+}
+
+fn octets(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let values = array_offsets(&doc,pos)?;
+    if values.len() > 8 { return None; }
+    let mut out = writer();
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let v = unsigned(&doc,values[i])?;
+        if v > 255 { return None; }
+        let byte = [v as u8];
+        put(&mut out,&byte);
+    }
+    finish(out)
+}
+
+fn hex(out: &mut Writer, bytes: &[u8]) uses alloc {
+    put(&mut out,b"0x");
+    for i in 0usize..bytes.len() { hexadecimal(&mut out,bytes[i] as u64,2); }
+    put(&mut out,b"\t");
+}
+
+struct Table {
+    // An entry names the input row supplying its current key and value.
+    row: [usize;32],
+    sizes: [usize;4],
+    caps: [usize;4],
+    width: [u64;81],
+}
+
+struct Probe {
+    slot: usize, size: usize, cap: usize, stop: usize, target: usize,
+    insert: bool, hit: bool, refused: bool,
+}
+
+struct Report {
+    lookups: Writer, candidates: Writer, conditions: Writer,
+    lookup: Writer, limits: Writer, order: Writer,
+    probes: usize, tests: usize, markers: usize,
+}
+
+fn register(t: &mut Table, owner: u64, width: usize) -> Option<()> {
+    if owner > 80 || width == 0 || width > 8 || owner == 0 { return None; }
+    let n = owner as usize;
+    if n >= 81 || t.width[n] != 0 { return None; }
+    t.width[n] = width as u64;
+    Some(())
+}
+
+fn lookup(r: &mut Report, t: &mut Table, n: u64, rows: &[u8], row: usize, owners: &[u8], call: usize)
+    -> Option<Probe> uses alloc
+{
+    let key = octets(&rows,field(&rows,row,b"key"))?;
+    let insert = is_value(&rows,field(&rows,row,b"op"),b"\"insert\"");
+    if !insert && !is_value(&rows,field(&rows,row,b"op"),b"\"remove\"") { return None; }
+    let k = unsigned(&owners,field(&owners,call,b"key"))?;
+    if k > 0 { register(&mut t,k,key.len())?; }
+    if insert {
+        let v = unsigned(&owners,field(&owners,call,b"value"))?;
+        let data = octets(&rows,field(&rows,row,b"value"))?;
+        if v > 0 { register(&mut t,v,data.len())?; }
+    }
+    tab(&mut r.lookups,n);
+    hex(&mut r.lookups,&key);
+    let mut hash = 0u64;
+    put(&mut r.lookup,b"[[");
+    if key.len() == 0 { put(&mut r.lookups,b"-"); }
+    for i in 0usize..key.len() {
+        if i >= key.len() { return None; }
+        let byte = key[i] as u64;
+        if hash > 3 { return None; }
+        hash = (3*hash + byte)%4;
+        if i != 0 { put(&mut r.lookups,b","); put(&mut r.lookup,b","); }
+        number(&mut r.lookups,hash);
+        pair(&mut r.lookup,byte,hash);
+    }
+    put(&mut r.lookups,b"\t");
+    put(&mut r.lookup,b"],[");
+    let slot = hash as usize;
+    if slot >= 4 { return None; }
+    let size = t.sizes[slot];
+    let cap = t.caps[slot];
+    if size > cap || cap > 8 { return None; }
+    let mut stop = size;
+    for i in 0usize..size {
+        if i >= 8 || slot >= 4 { return None; }
+        let earlier = t.row[8*slot+i];
+        let pos = field(&rows,earlier,b"key");
+        let stored = octets(&rows,pos)?;
+        let same = equal(&key,&stored);
+        let compare = key.len() != 0 && key.len() == stored.len();
+        let code = if !compare { 0u64 } else if same { 2u64 } else { 1u64 };
+        if i != 0 { put(&mut r.lookup,b","); }
+        put(&mut r.lookup,b"[");
+        number(&mut r.lookup,i as u64);
+        put(&mut r.lookup,b",");
+        let limit = end(&rows,pos);
+        if pos >= limit || limit > rows.len() { return None; }
+        put(&mut r.lookup,&rows[pos..limit]);
+        comma(&mut r.lookup,code);
+        put(&mut r.lookup,b"]");
+        tab(&mut r.candidates,n);
+        tab(&mut r.candidates,i as u64);
+        hex(&mut r.candidates,&stored);
+        if !compare && same { put(&mut r.candidates,b"empty"); }
+        else if !compare { put(&mut r.candidates,b"length"); }
+        else if same { put(&mut r.candidates,b"equal"); }
+        else { put(&mut r.candidates,b"different"); }
+        put(&mut r.candidates,b"\t");
+        number(&mut r.candidates,if compare { key.len() as u64 } else { 0u64 });
+        put(&mut r.candidates,b"\n");
+        if r.probes >= 56 { return None; }
+        r.probes += 1;
+        if same { stop = i; break; }
+    }
+    put(&mut r.lookup,b"]");
+    let hit = stop < size;
+    let grows = insert && !hit && size == cap;
+    let target = if !grows { cap } else if cap == 0 { 1usize } else { 2*cap };
+    if target > 8 { return None; }
+    let request = if grows { 48*(target as u64) } else { 0u64 };
+    if request != unsigned(&owners,field(&owners,call,b"request"))? { return None; }
+    let details = [hash,size as u64,cap as u64,stop as u64,bit(hit),bit(grows),target as u64];
+    for j in 0usize..7usize {
+        tab(&mut r.lookups,details[j]);
+        comma(&mut r.lookup,details[j]);
+    }
+    number(&mut r.lookups,request);
+    put(&mut r.lookups,b"\n");
+    put(&mut r.lookup,b"]");
+    let refused = grows && unsigned(&rows,field(&rows,row,b"fail_at"))? == 1;
+    if boolean(&owners,field(&owners,call,b"error"))? != refused { return None; }
+    Some(Probe { slot: slot, size: size, cap: cap, stop: stop, target: target,
+                 insert: insert, hit: hit, refused: refused })
+}
+
+fn same_value(rows: &[u8], source: usize, dest: usize) -> bool {
+    let limit = end(&rows,source);
+    source < limit && limit <= rows.len() && is_value(&rows,dest,&rows[source..limit])
+}
+
+fn update(t: &mut Table, p: &Probe, rows: &[u8], row: usize) -> Option<()> uses alloc {
+    let slot = p.slot;
+    let stop = p.stop;
+    let size = p.size;
+    if slot >= 4 || stop > size || size > 8 { return None; }
+    if p.insert && !p.refused {
+        if stop >= 8 { return None; }
+        t.row[8*slot+stop] = row;
+        if !p.hit {
+            t.sizes[slot] = size+1;
+            t.caps[slot] = p.target;
+        }
+    } else if p.hit {
+        if size == 0 || stop >= size { return None; }
+        for i in stop..size-1 {
+            if i >= 7 || slot >= 4 { return None; }
+            t.row[8*slot+i] = t.row[8*slot+i+1];
+        }
+        t.sizes[slot] = size-1;
+    }
+    let buckets = array_offsets(&rows,field(&rows,row,b"buckets"))?;
+    let caps = array_offsets(&rows,field(&rows,row,b"capacity"))?;
+    if buckets.len() != 4 || caps.len() != 4 { return None; }
+    for j in 0usize..4usize {
+        if j >= buckets.len() || j >= caps.len() { return None; }
+        if unsigned(&rows,caps[j])? != t.caps[j] as u64 { return None; }
+        let chain = array_offsets(&rows,buckets[j])?;
+        if chain.len() != t.sizes[j] { return None; }
+        for i in 0usize..chain.len() {
+            if i >= chain.len() || i >= 8 || j >= 4 { return None; }
+            let entry = array_offsets(&rows,chain[i])?;
+            let source = t.row[8*j+i];
+            if entry.len() != 2 { return None; }
+            if !same_value(&rows,field(&rows,source,b"key"),entry[0]) { return None; }
+            if !same_value(&rows,field(&rows,source,b"value"),entry[1]) { return None; }
+        }
+    }
+    Some(())
+}
+
+fn col(text: &[u8], index: usize) -> Option<u64> {
+    let s = column(&text,index,9)?;
+    if s.start >= s.end || s.end > text.len() { return None; }
+    parse_u64(&text[s.start..s.end])
+}
+
+struct Cursor {
+    guard: usize, sample: usize, n: u64, zero: usize, first: usize,
+}
+
+fn marker(r: &mut Report, c: &Cursor, site: u64, value: u64) -> Option<()> uses alloc {
+    if r.markers >= 902 { return None; }
+    if r.markers > c.zero { put(&mut r.order,b","); }
+    pair(&mut r.order,site,value);
+    r.markers += 1;
+    Some(())
+}
+
+fn limit(r: &mut Report, c: &Cursor, site: u64, a: u64, b: u64, taken: u64, tick: u64, owner: u64)
+    -> Option<()> uses alloc
+{
+    marker(&mut r,&c,site,taken)?;
+    if r.tests >= 92 || r.markers < c.zero { return None; }
+    if r.tests > c.first { put(&mut r.limits,b","); }
+    r.tests += 1;
+    put(&mut r.limits,b"[");
+    number(&mut r.limits,site);
+    comma(&mut r.limits,if site == 41 { tick } else { a });
+    comma(&mut r.limits,if site == 41 { a } else { b });
+    comma(&mut r.limits,taken);
+    put(&mut r.limits,b"]");
+    tab(&mut r.conditions,c.n);
+    tab(&mut r.conditions,(r.markers-c.zero) as u64);
+    tab(&mut r.conditions,site);
+    tab(&mut r.conditions,a);
+    tab(&mut r.conditions,b);
+    tab(&mut r.conditions,taken);
+    if site == 41 {
+        tab(&mut r.conditions,tick);
+        number(&mut r.conditions,owner);
+        put(&mut r.conditions,b"\n");
+    } else { put(&mut r.conditions,b"-\t-\n"); }
+    Some(())
+}
+
+fn markers(r: &mut Report, c: &mut Cursor, t: &Table, p: &Probe, samples: &[u8], guards: &[u8])
+    -> Option<()> uses alloc
+{
+    put(&mut r.limits,b"[");
+    put(&mut r.order,b"[");
+    let mut k = 0u64;
+    let mut step = 0u64;
+    let size = p.size as u64;
+    let stop = p.stop as u64;
+    let target = p.target as u64;
+    // Consume the next guard only after all its preceding samples.
+    for i in 0usize..902usize {
+        let mut pending = false;
+        if c.guard < guards.len() {
+            let s = line(&guards,c.guard)?;
+            if s.start >= s.end || s.end > guards.len() { return None; }
+            if col(&guards[s.start..s.end],0)? == c.n {
+                let before = col(&guards[s.start..s.end],2)?;
+                if before < k { return None; }
+                if before == k {
+                    let site = col(&guards[s.start..s.end],3)?;
+                    let taken = col(&guards[s.start..s.end],6)?;
+                    if step >= 262 || taken > 1 || site == 0 || site > 11 { return None; }
+                    step += 1;
+                    if col(&guards[s.start..s.end],1)? != step { return None; }
+                    marker(&mut r,&c,site,taken)?;
+                    if site == 4 && taken == 0 {
+                        limit(&mut r,&c,28,size,target,bit(size >= target),0,0)?;
+                    } else if site == 2 && taken == 1 {
+                        limit(&mut r,&c,31,stop,size,bit(stop < size),0,0)?;
+                    } else if site == 3 && taken == 1 {
+                        limit(&mut r,&c,32,stop,size,bit(stop >= size),0,0)?;
+                    }
+                    c.guard = s.next;
+                    continue;
+                }
+                pending = true;
+            }
+        }
+        if c.sample == samples.len() {
+            if pending { return None; }
+            break;
+        }
+        let pos = line(&samples,c.sample)?;
+        if pos.start >= pos.end || pos.end > samples.len() { return None; }
+        if col(&samples[pos.start..pos.end],0)? != c.n {
+            if pending { return None; }
+            break;
+        }
+        let site = col(&samples[pos.start..pos.end],2)?;
+        if k >= 548 || site == 0 || site > 41 { return None; }
+        k += 1;
+        if col(&samples[pos.start..pos.end],1)? != k { return None; }
+        marker(&mut r,&c,0,site)?;
+        if site == 41 {
+            let owner = col(&samples[pos.start..pos.end],7)?;
+            let tick = col(&samples[pos.start..pos.end],5)?;
+            let id = owner as usize;
+            if owner > 80 || id >= 81 { return None; }
+            let width = t.width[id];
+            if id != 0 && width == 0 { return None; }
+            limit(&mut r,&c,41,width,0,bit(width > 0),tick,owner)?;
+        }
+        c.sample = pos.next;
+    }
+    if step == 0 || k == 0 { return None; }
+    put(&mut r.limits,b"]");
+    put(&mut r.order,b"]");
+    Some(())
+}
+
+fn save(name: &[u8], out: &mut Writer) -> Option<()> uses alloc,fs {
+    let bytes = take(&mut out)?;
+    match write_new(&name,&bytes) { Ok(_) => { Some(()) }, Err(_) => { None } }
+}
+
+fn render(rows: &[u8], owners: &[u8], samples: &[u8], guards: &[u8])
+    -> Option<Vec<u8>> uses alloc,fs
+{
+    let input = array_offsets(&rows,0)?;
+    let calls = array_offsets(&owners,field(&owners,0,b"calls"))?;
+    if input.len() != 35 || calls.len() != 35 { return None; }
+    let mut t = Table { row: [0usize;32], sizes: [0usize;4], caps: [0usize;4], width: [0u64;81] };
+    let mut r = Report { lookups: writer(), candidates: writer(), conditions: writer(),
+                         lookup: writer(), limits: writer(), order: writer(), probes: 0, tests: 0, markers: 0 };
+    let s = line(&samples,0)?;
+    let g = line(&guards,0)?;
+    let mut c = Cursor { guard: g.next, sample: s.next, n: 0, zero: 0, first: 0 };
+    put(&mut r.lookups,b"call\tquery\thash_slots\tbucket\tlength\tcapacity\tstop\thit\tgrows\ttarget\trequest_bytes\n");
+    put(&mut r.candidates,b"call\tindex\tstored\tresult\tmemcmp_width\n");
+    put(&mut r.conditions,b"call\tmarker\tsite\tleft\tright\ttaken\tdrop_tick\towner\n");
+    for i in 0usize..35usize {
+        if i >= calls.len() || i >= input.len() { return None; }
+        if i != 0 {
+            put(&mut r.lookup,b",");
+            put(&mut r.limits,b",");
+            put(&mut r.order,b",");
+        }
+        c.n = (i+1) as u64;
+        c.zero = r.markers;
+        c.first = r.tests;
+        let p = lookup(&mut r,&mut t,c.n,&rows,input[i],&owners,calls[i])?;
+        markers(&mut r,&mut c,&t,&p,&samples,&guards)?;
+        update(&mut t,&p,&rows,input[i])?;
+    }
+    if c.guard != guards.len() || c.sample != samples.len() { return None; }
+    if r.probes != 56 || r.tests != 92 || r.markers != 902 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"lookup\":[");
+    let lookups = take(&mut r.lookup)?;
+    put(&mut out,&lookups);
+    put(&mut out,b"],\"limits\":[");
+    let limits = take(&mut r.limits)?;
+    put(&mut out,&limits);
+    put(&mut out,b"],\"limit_order\":[");
+    let order = take(&mut r.order)?;
+    put(&mut out,&order);
+    put(&mut out,b"]}");
+    save(b"lookups.tsv",&mut r.lookups)?;
+    save(b"candidates.tsv",&mut r.candidates)?;
+    save(b"conditions.tsv",&mut r.conditions)?;
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let a = read_argument(1,1048576)?;
+    let b = read_argument(2,1048576)?;
+    let samples = read_argument(3,1048576)?;
+    let guards = read_argument(4,1048576)?;
+    let rows = compact(&a)?;
+    let owners = compact(&b)?;
+    render(&rows,&owners,&samples,&guards)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid lookup projection\n"); 1 },
+    }
+}

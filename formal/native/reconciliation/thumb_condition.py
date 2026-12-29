@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 import thumb_gate as gate
 from decode_syntax import require
-from thumb_reset import ARM_INPUTS, abi
+from thumb_reset import ARM_INPUTS, abi, copy_reader
 from top_control import MODEL, c_index, checked, digest, write_json
 from top_native import NEW_RUNTIME
 
@@ -21,11 +21,23 @@ THEOREMS = ["encoded", "setup_eq", "default_t16", "setter", "stored", "always", 
             "bne_zero_set", "sail_conditions", "c_conditions", *("native" + str(i) for i in range(14))]
 SCRIPTS = [
     "thumb_condition.c", "thumb_condition.py", "thumb_gate.py", "ThumbCondition.lean",
-    "thumb_reset.py", "thumb_patch.py", "top_control.py", "top_lower.py", "top_reader.py",
+    "thumb_reset.py", "top_control.py", "top_lower.py", "top_reader.py",
     "top_native.py", "top_correction.py", "decode_syntax.py", "TopControl.lean", "dispatch_c.py",
-    "dispatch_source.py", "regenerated_census.py", "regenerated_binding.py", "sail_preflight.py",
+    "regenerated_tokens.py", "regenerated_binding.py", "sail_preflight.py",
     "branch_project.py", "path_evidence.py",
 ]
+
+
+def copy_readers(out):
+    for name in SCRIPTS:
+        shutil.copyfile(HERE/name,out/name)
+    shutil.copyfile(HERE/"top_depth.json",out/"top_depth.json")
+    root = HERE if (HERE/"core_binding.py").is_file() else HERE.parent
+    copy_reader(out)
+    for name in ("dispatch_clauses","compiler_views"):
+        package = Path("reconciliation")/name
+        shutil.copytree(root/package/"src",out/package/"src")
+        shutil.copyfile(root/package/"Kamotsu.toml",out/package/"Kamotsu.toml")
 
 
 def record(model, obj, runtime, gmp, clang, out):
@@ -166,8 +178,7 @@ def main():
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    for file in SCRIPTS:
-        shutil.copyfile(HERE/file, out/file)
+    copy_readers(out)
     src = {"fetch.sail", "instrs32.sail", "v8_base.sail"}
     fetch, base, instr = (checked(args.arm/"src"/k, ARM_INPUTS[k]).decode()
                           for k in ("fetch.sail", "v8_base.sail", "instrs32.sail"))
@@ -195,7 +206,8 @@ def main():
               "conditions": 14, "words": 3584, "C_gate_paths": 7168, "disagreements": 112,
               "scope": "T16 B T1, condition 0 through 13, IT zero. Predicate and gate checks "
                        "exercise both truth outcomes. Reset observations use imm8=1 and PC=4096.",
-              "files": {p.name: digest(p.read_bytes()) for p in sorted(out.iterdir()) if p.is_file()}}
+              "files": {str(p.relative_to(out)): digest(p.read_bytes())
+                        for p in sorted(out.rglob("*")) if p.is_file()}}
     write_json(out/"report.json", result)
     print("All 224 branch trials taken. 112 encoded predicates false, 29 theorems rechecked.")
 

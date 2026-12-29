@@ -1,0 +1,306 @@
+// Turn snapshots from each allocator run into input for the independent
+// Lean readers. All five byte streams are packed from their on-disk bytes.
+mod payload;
+use payload::payload;
+use std::json_text::compact;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::fs::write_new;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+
+fn join(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    put(&mut out, &a);
+    put(&mut out, &b);
+    put(&mut out, &c);
+    finish(out)
+}
+
+fn input(path: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc
+{
+    match read(&path, 67108864) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn snapshot(layout: &[u8], tag: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc
+{
+    let path = join(&layout, b".", &tag)?;
+    input(&path)
+}
+
+fn template(name: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc
+{
+    let path = join(b"templates/", &name, b".lean.in")?;
+    input(&path)
+}
+
+fn render(layout: &[u8], name: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc
+{
+    let source = template(&name)?;
+    if find(&source, b"@layout@", 0) >= source.len() {
+        return None;
+    }
+    replace_all(&source, b"@layout@", &layout)
+}
+
+fn save(layout: &[u8], name: &[u8], data: &[u8]) -> Option<bool>
+    uses fs, io, alloc
+{
+    if find(&data, b"@", 0) < data.len() || data.len() == 0 {
+        return None;
+    }
+    let path = join(&layout, &name, b".evidence")?;
+    match write_new(&path, &data) {
+        Ok(_) => {},
+        Err(_) => {
+            return None;
+        },
+    };
+    print_bytes(&layout);
+    print_bytes(&name);
+    println();
+    Some(true)
+}
+
+// A line includes its original CR, LF or CRLF terminator. The high marker
+// byte distinguishes trailing zeroes and bounds the reader's decoding.
+fn packed(raw: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    put(&mut out, b"[\n    ");
+    let mut p = 0usize;
+    while p < raw.len()
+        decreases raw.len() - p
+    {
+        if p > 0 {
+            put(&mut out, b",\n    ");
+        }
+        put(&mut out, b"0x1");
+        let mut stop = p;
+        while stop < raw.len()
+            decreases raw.len() - stop
+        {
+            let c = raw[stop];
+            stop += 1;
+            if c == 13 {
+                if stop < raw.len() && raw[stop] == 10 {
+                    stop += 1;
+                }
+                break;
+            }
+            if c == 10 {
+                break;
+            }
+        }
+        if stop <= p || stop > raw.len() {
+            return None;
+        }
+        let mut end = stop;
+        while end > p
+            decreases end - p
+        {
+            if end > raw.len() {
+                return None;
+            }
+            end -= 1;
+            hexadecimal(&mut out, raw[end] as u64, 2);
+        }
+        p = stop;
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn bind(source: &[u8], layout: &[u8], tag: &[u8]) -> Option<Vec<u8>>
+    uses alloc, fs
+{
+    let raw = snapshot(&layout, &tag)?;
+    let bytes = packed(&raw)?;
+    let marker = join(b"@", &tag, b"@")?;
+    replace_unique(&source, &marker, &bytes)
+}
+
+fn arena(layout: &[u8]) -> Option<Vec<u8>>
+    uses alloc, fs
+{
+    let mut out = writer();
+    if equal(&layout, b"Reuse") {
+        let raw = snapshot(&layout, b"base")?;
+        let base = parse_u64(&raw)?;
+        if base == 0 || base % 8 != 0 {
+            return None;
+        }
+        put(&mut out, b"some ");
+        number(&mut out, base);
+    } else {
+        put(&mut out, b"none");
+    }
+    finish(out)
+}
+
+fn streams(layout: &[u8]) -> Option<bool>
+    uses fs, alloc, io
+{
+    let source = render(&layout, b"Streams")?;
+    let address = arena(&layout)?;
+    let base = replace_unique(&source, b"@base@", &address)?;
+    let grants = bind(&base, &layout, b"arenaLog")?;
+    let searches = bind(&grants, &layout, b"searchLog")?;
+    let replies = bind(&searches, &layout, b"replyLog")?;
+    save(&layout, b"Streams", &replies)
+}
+
+fn wire(layout: &[u8]) -> Option<bool>
+    uses fs, alloc, io
+{
+    let source = render(&layout, b"Wire")?;
+    let shared = bind(&source, &layout, b"sharedBytes")?;
+    let lookup = bind(&shared, &layout, b"lookupBytes")?;
+    save(&layout, b"Wire", &lookup)
+}
+
+fn proofs(name: &[u8]) -> Option<bool>
+    uses fs, alloc, io
+{
+    let source = template(&name)?;
+    let key = join(&name, b"Proof", b"")?;
+    let system = render(b"System", &key)?;
+    let reuse = render(b"Reuse", &key)?;
+    let fresh = render(b"Fresh", &key)?;
+    let evidence = join(&system, &reuse, &fresh)?;
+    let body = replace_unique(&source, b"@proofs@", &evidence)?;
+    save(b"", &name, &body)
+}
+
+fn output(layout: &[u8], reuse: bool) -> Option<bool>
+    uses alloc, fs, io
+{
+    let journal = snapshot(&layout, b"lines")?;
+    if journal.len() == 0 {
+        return None;
+    }
+    let source = render(&layout, b"Output")?;
+    let body = if reuse {
+        replace_unique(&source, b"@reused@", b"true")?
+    } else {
+        replace_unique(&source, b"@reused@", b"false")?
+    };
+    save(&layout, b"Output", &body)
+}
+
+fn submissions(layout: &[u8], reuse: bool) -> Option<bool>
+    uses alloc, fs, io
+{
+    let log = snapshot(&layout, b"submissions")?;
+    if log.len() == 0 {
+        return None;
+    }
+    let source = render(&layout, b"Submissions")?;
+    // The reuse allocator has one more submission for its slab header.
+    let body = if reuse {
+        replace_unique(&source, b"@operations@", b"13046")?
+    } else {
+        replace_unique(&source, b"@operations@", b"13045")?
+    };
+    save(&layout, b"Submissions", &body)?;
+    let routed = render(&layout, b"Recorded")?;
+    save(&layout, b"Recorded", &routed)?;
+    let words = render(&layout, b"Canonical")?;
+    save(&layout, b"Canonical", &words)
+}
+
+fn process(layout: &[u8], step: usize) -> Option<bool>
+    uses alloc, fs, io
+{
+    let reuse = equal(&layout, b"Reuse");
+    if step == 0 {
+        return streams(&layout);
+    }
+    if step == 1 {
+        return wire(&layout);
+    }
+    if step == 2 {
+        let text = render(&layout, b"Snapshots")?;
+        return save(&layout, b"Snapshots", &text);
+    }
+    if step == 3 {
+        return output(&layout, reuse);
+    }
+    submissions(&layout, reuse)
+}
+
+fn run() -> Option<bool>
+    uses fs, alloc, io
+{
+    for step in 0usize..5 {
+        process(b"System", step)?;
+        process(b"Reuse", step)?;
+        process(b"Fresh", step)?;
+        if step == 1 {
+            proofs(b"WireDecoding")?;
+            proofs(b"ProcessDecoding")?;
+        }
+        if step == 3 {
+            proofs(b"OutputDecoding")?;
+        }
+    }
+    proofs(b"SubmissionDecoding")
+}
+
+fn render_payload(rows: &[u8], s: &[u8], name: &[u8], kind: usize) -> Option<bool>
+    uses io, fs, alloc
+{
+    let path = join(b"", &name, b".lean.inc")?;
+    let source = input(&path)?;
+    let data = payload(&rows, &s, &source, kind)?;
+    save(b"", &name, &data)
+}
+
+fn dispatch() -> Option<bool>
+    uses io, env, fs, alloc
+{
+    let mut bytes = [0u8; 24];
+    let n = os_arg(1, &mut bytes);
+    if n <= 0 {
+        return run();
+    }
+    if !equal(&bytes[0..n as usize], b"--payload") {
+        return None;
+    }
+    let raw = input(b"table_cases.json")?;
+    let owner = input(b"payload_owners.json")?;
+    let rows = compact(&raw)?;
+    let s = compact(&owner)?;
+    render_payload(&rows, &s, b"PayloadFixture", 0)?;
+    render_payload(&rows, &s, b"PayloadReplay", 1)?;
+    render_payload(&rows, &s, b"PayloadLedger", 2)
+}
+
+fn main() -> u8
+    uses fs, alloc, io, env
+{
+    match dispatch() {
+        Some(true) => 0,
+        _ => {
+            eprint_bytes(b"missing or invalid process snapshot, template or output\n");
+            1
+        },
+    }
+}

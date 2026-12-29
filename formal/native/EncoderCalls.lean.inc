@@ -3,7 +3,7 @@ import Lean
 -- Symbolic outcomes retain exact input/new cursor identity, private stack
 -- balance and called argument provenance in the object lifter. Call bits
 -- denote the callee's full verified output-memory transformer.
-def records : Array Nat := #--TABLE
+def records : Array Nat := #@0@
 
 def field (b : Bool) := b.toNat
 

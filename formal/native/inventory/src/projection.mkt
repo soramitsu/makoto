@@ -1,0 +1,273 @@
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::member;
+use std::json_string::encode_ascii;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::store64;
+
+fn value(d: &[u8], row: usize, index: usize) -> Option<u64> {
+    unsigned(&d, item(&d, row, index))
+}
+
+fn qualified(d: &[u8], pos: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut module_name = string(&d, field(&d, pos, b"module"))?;
+    let name = string(&d, field(&d, pos, b"name"))?;
+    let joined = append(&mut module_name, b"::");
+    let saved = append(&mut module_name, &name);
+    if !joined || !saved { return None; }
+    encode_ascii(&module_name)
+}
+
+// Function starts and retained Core slots can be in different orders.
+// Resolve by pointer, including all compiler helpers in the byte stream.
+fn bindings(d: &[u8], fns: &[usize]) -> Option<Vec<[u64; 2]>>
+    uses alloc
+{
+    let slots = array_offsets(&d, field(&d, 0, b"bound"))?;
+    if slots.len() > 4096 { return None; }
+    let mut result_rows: Vec<[u64; 2]> = vec_new();
+    let mut next = 0usize;
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        if !is_value(&d, fns[i], b"null") {
+            if next >= slots.len() { return None; }
+            let slot = slots[next];
+            let id = value(&d, slot, 0)?;
+            let pc = value(&d, slot, 1)?;
+            if id != i as u64 || item(&d, slot, 2) != d.len() { return None; }
+            let ready = vec_try_reserve(&mut result_rows, 1);
+            if !ready { return None; }
+            vec_push(&mut result_rows, [id, pc]);
+            next += 1;
+        }
+    }
+    if next != slots.len() { return None; }
+    Some(result_rows)
+}
+
+pub fn prepare(doc: &[u8], image: &[u8]) -> Option<Inputs> {
+    if doc.len() == 0 || image.len() == 0 { return None; }
+    let starts = array_offsets(&doc, field(&doc, 0, b"functions"))?;
+    if starts.len() == 0 || starts.len() > 4096 { return None; }
+    let fns = array_offsets(&doc, field(&doc, 0, b"fns"))?;
+    let bound = bindings(&doc, &fns)?;
+    let mut data = writer();
+    let mut code = writer();
+    let mut count = 0usize;
+    let mut limit = 0usize;
+    put(&mut data, b"{\"entries\":[");
+    for i in 0usize..starts.len() {
+        if i >= starts.len() { return None; }
+        let row = starts[i];
+        let pc = value(&doc, row, 0)?;
+        let start = value(&doc, row, 1)? as usize;
+        let size = value(&doc, row, 2)? as usize;
+        if item(&doc, row, 3) != doc.len() || size == 0 || start < limit ||
+            start > image.len() || size > image.len() - start { return None; }
+        limit = start + size;
+        if i > 0 { put(&mut data, b","); }
+        let mut flag = 0u64;
+        for j in 0usize..bound.len() {
+            if j >= bound.len() { return None; }
+            if bound[j][1] == pc {
+                let id = bound[j][0] as usize;
+                if flag != 0 || id >= fns.len() || count >= 4096 { return None; }
+                let name = qualified(&doc, fns[id])?;
+                put(&mut data, b"[");
+                number(&mut data, id as u64);
+                put(&mut data, b",");
+                put(&mut data, &name);
+                put(&mut data, b"]");
+                flag = 1;
+                count += 1;
+            }
+        }
+        if flag == 0 { put(&mut data, b"null"); }
+        let mut header = [0u8; 24];
+        let a = store64(&mut header, 0, pc);
+        let b = store64(&mut header, 8, size as u64);
+        let c = store64(&mut header, 16, flag);
+        if !a || !b || !c { return None; }
+        put(&mut code, &header);
+        put(&mut code, &image[start..limit]);
+    }
+    if count != bound.len() { return None; }
+    put(&mut data, b"],\"groups\":");
+    put_json(&mut data, &doc, field(&doc, 0, b"groups"))?;
+    put(&mut data, b",\"labels\":");
+    put_json(&mut data, &doc, field(&doc, 0, b"labels"))?;
+    put(&mut data, b"}");
+    Some(Inputs { data: finish(data)?, code: finish(code)? })
+}
+
+// Sort on decoded names. Encoded JSON byte order would put non-ASCII
+// names before lowercase ASCII and order supplementary characters by
+// surrogate pair instead of scalar value.
+fn add_key(d: &[u8], pos: usize, ordinal: usize, text: &mut Vec<u8>, keys: &mut Vec<Key>) -> Option<()>
+    uses alloc
+{
+    let name = string(&d, pos)?;
+    let start = text.len();
+    let saved = append(&mut text, &name);
+    let ready = vec_try_reserve(&mut keys, 1);
+    if !saved || !ready { return None; }
+    let key = Key { start: start, end: text.len(), value: ordinal };
+    vec_push(&mut keys, key);
+    Some(())
+}
+
+fn ordered(d: &[u8], names: &[usize]) -> Option<Vec<Key>>
+    uses alloc
+{
+    let mut text: Vec<u8> = vec_new();
+    let mut keys: Vec<Key> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if names[i] != 0 { add_key(&d, names[i], i, &mut text, &mut keys)?; }
+    }
+    let ok = sort_unique(&text, &mut keys);
+    if !ok { return None; }
+    Some(keys)
+}
+
+// Attach each checked proof to the corresponding group label and row.
+// Empty groups have labels too. Never merge two checkers with the same name.
+fn sources(d: &[u8], rows: &[usize]) -> Option<Vec<[usize; 3]>>
+    uses alloc
+{
+    let labels = array_offsets(&d, field(&d, 0, b"labels"))?;
+    let groups = array_offsets(&d, field(&d, 0, b"groups"))?;
+    if groups.len() != labels.len() { return None; }
+    let unique = ordered(&d, &labels)?;
+    if unique.len() != groups.len() { return None; }
+    let mut out: Vec<[usize; 3]> = vec_new();
+    let mut at = 0usize;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() || i >= labels.len() { return None; }
+        let label = labels[i];
+        let items = array_offsets(&d, groups[i])?;
+        for j in 0usize..items.len() {
+            if j >= items.len() || at >= rows.len() || rows.len() - at < 2 { return None; }
+            let next = rows[at];
+            if next < at + 2 || next > rows.len() { return None; }
+            let ready = vec_try_reserve(&mut out, 1);
+            if !ready { return None; }
+            vec_push(&mut out, [label, items[j], at]);
+            at = next;
+        }
+    }
+    if at != rows.len() { return None; }
+    Some(out)
+}
+
+fn evidence(out: &mut Writer, d: &[u8], pos: usize, label: usize) -> Option<()>
+    uses alloc
+{
+    if pos >= d.len() || d[pos] != 123 { return None; }
+    put(&mut out, b"{");
+    let mut at = pos + 1;
+    while at < d.len() && d[at] != 125
+        decreases d.len() - at
+    {
+        let m = member(&d, at)?;
+        if !is_value(&d, at, b"\"requires_entries\"") {
+            if m.limit < at || m.limit > d.len() { return None; }
+            put(&mut out, &d[at..m.limit]);
+            put(&mut out, b",");
+        }
+        at = m.next;
+    }
+    put(&mut out, b"\"checker\":");
+    put_json(&mut out, &d, label)?;
+    put(&mut out, b",\"requires_entries\":");
+    Some(())
+}
+
+fn edges(out: &mut Writer, d: &[u8], names: &[usize], order: &[Key], selected: &[u8]) -> Option<()>
+    uses alloc
+{
+    put(&mut out, b"[");
+    let mut first = true;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let j = order[i].value;
+        if j >= selected.len() || j >= names.len() { return None; }
+        if selected[j] != 0 {
+            if !first { put(&mut out, b","); }
+            put_json(&mut out, &d, names[j])?;
+            first = false;
+        }
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+pub fn report(doc: &[u8], names: &[usize], rows: &[usize], paths: &[u8]) -> Option<Vec<u8>> {
+    let count = names.len();
+    if doc.len() == 0 || count == 0 || count > 4096 { return None; }
+    if paths.len() / count != count || paths.len() % count != 0 { return None; }
+    let order = ordered(&doc, &names)?;
+    let proofs = sources(&doc, &rows)?;
+    let mut out = writer();
+    let mut calls = writer();
+    put(&mut out, b"[{");
+    put(&mut calls, b"},{");
+    let mut first = true;
+    for i in 0usize..count {
+        if i >= names.len() || i >= 4096 { return None; }
+        if names[i] != 0 {
+            if !first {
+                put(&mut out, b",");
+                put(&mut calls, b",");
+            }
+            first = false;
+            put_json(&mut out, &doc, names[i])?;
+            put(&mut out, b":[");
+            let mut seen = false;
+            for k in 0usize..proofs.len() {
+                if k >= proofs.len() { return None; }
+                let head = proofs[k][2];
+                if head >= rows.len() || rows.len() - head < 2 { return None; }
+                if rows[head + 1] == i {
+                    if seen { put(&mut out, b","); }
+                    seen = true;
+                    evidence(&mut out, &doc, proofs[k][1], proofs[k][0])?;
+                    let mut selected = [0u8; 4096];
+                    let next = rows[head];
+                    if next < head + 2 || next > rows.len() { return None; }
+                    for j in head + 2..next {
+                        if j >= rows.len() || rows[j] >= 4096 || rows[j] >= names.len()
+                            || names[rows[j]] == 0 { return None; }
+                        selected[rows[j]] = 1;
+                    }
+                    edges(&mut out, &doc, &names, &order, &selected)?;
+                    put(&mut out, b"}");
+                }
+            }
+            put(&mut out, b"]");
+            put_json(&mut calls, &doc, names[i])?;
+            put(&mut calls, b":");
+            let start = i * count;
+            if start > paths.len() || count > paths.len() - start { return None; }
+            edges(&mut calls, &doc, &names, &order, &paths[start..start + count])?;
+        }
+    }
+    let suffix = finish(calls)?;
+    put(&mut out, &suffix);
+    put(&mut out, b"}]\n");
+    finish(out)
+}

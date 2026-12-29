@@ -52,9 +52,10 @@ theorem step (p : Nat → Option Fn) (pid aid fuel : Nat) (fn : p pid=some (Prod
         MatrixRead.check_sign p (fuel+379)] at ok
       simp only [Bool.false_eq_true,↓reduceIte] at ok
       rw [MatrixClassify.rebind z] at ok
+      have nz : weight m (MatrixRead.row z) ≠ 0 := by simpa [bne] using bit
       have validSign : sg≤1 := by simpa [MatrixRead.badSign,sg,r,c] using bad
       obtain ⟨f,t,ts,lower,upper,bound,change,memory,survive⟩ :=
-        MatrixUpdate.select p pid aid (fuel+40) fn adder z s _ (Matrix.nextRow ++ Matrix.rowLoop pid :: tail) range validSign ok
+        MatrixUpdate.select p pid aid (fuel+40) fn adder z s _ (Matrix.nextRow ++ Matrix.rowLoop pid :: tail) range validSign nz ok
       rw [show f=f-3+3 by omega, MatrixLoops.advance_row _ _ z] at survive
       exact ⟨_,t,_,by omega, by omega,bound,change,MatrixUpdate.preserve memory old,survive⟩
 

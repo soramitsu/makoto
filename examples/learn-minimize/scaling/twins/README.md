@@ -99,7 +99,7 @@ remains held out. The extensions do not contribute to the success totals.
 
 ### Time to return
 
-The [stopping benchmark](../target_time.py) passes the 50% ceiling
+The [stopping benchmark](../target_time.sh) passes the 50% ceiling
 to the [native optimizer](../plateau/target.rs). It measures the full
 call including model destruction. The [first](target.csv.gz) and
 [second](target-repeat.csv.gz) runs each warm both versions, then
@@ -245,20 +245,20 @@ fixed and 214 scaled targets and tied on all 471,040 best values.
 
 ## Reproduce
 
-Start in `examples/learn-minimize/scaling`. The [archive audit](../twins.py)
-needs only Python's standard library. Live replay uses Rust and the
+Start in `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
+needs Kamotsu, gzip and shell utilities. Live replay uses Rust and the
 [pinned dependencies](../requirements.txt). It checks the first changed
 batch on both recovered cases, every best cost through 2,048 calls
 and the previous search on 2347 through 4,096 calls. The original
 environment used Python 3.12.16 and rustc 1.95.0 on an Apple M2 Ultra.
 
 ```sh
-python3 -S twins.py
+./study.sh twins
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 unset PYTHONPATH
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -278,13 +278,14 @@ patch -d "$src" -p1 < fourlate/previous.patch
 patch -d "$src" -p1 < ninth/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < twins/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R twins sweep "$runner/"
-python "$runner/twins.py" --replay "$old"
+"$runner/study.sh" twins --replay "$old"
 ```
 
 For the input control, run
-`python "$runner/overhead.py" --previous "$old" --check-inputs`
+`"$runner/overhead.sh" --previous "$old" --check-inputs`
 in the same environment so it uses both restored versions.
 To regenerate all 37 trial files and replay them, run
 `bash twins/reproduce.sh`. The [script](reproduce.sh) stages both optimizer

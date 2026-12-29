@@ -6,17 +6,17 @@ import json
 from pathlib import Path
 import re
 import shutil
+import sys
 import tempfile
 
 import approval
 import core_link
 import diagnostic_schedules
-import pair_controls
-import pair_sweep
-import provenance
 import receipt
 import refine
+import release_bundle
 import write_schedules
+from core_binding import encoded, run_checker
 
 
 # These modules are copied from the audit checkout. All other Lean files
@@ -30,7 +30,7 @@ STATIC = {
                     "DiagnosticGenerator", "WriteInstructions", "WriteCalls", "WriteSeek", "WritePlan",
                     "DiagnosticProof", "ControlRun", *refine.READ_MODEL, "RegisterUpdates", "ReadControl",
                     "OctetNonfatal", "PairBytes", "PairNormalEof", "PairNormalHandle", "PairNormalPipe",
-                    "PairNonfatal", *pair_controls.PATCH, "PairFailures", "StackUpdates", "HandleCalls",
+                    "PairNonfatal", *diagnostic_schedules.PATCH, "PairFailures", "StackUpdates", "HandleCalls",
                     "PairCoverage", "CoreSource", "OctetSource", "PairSource", "WorkspaceSource",
                     *core_link.release_modules(False)),
 }
@@ -56,11 +56,11 @@ def generated_modules(kind, entries):
         parts = range(0, entry["frames"], write_schedules.PART)
         yield from (module + suffix for suffix in suffixes)
         yield from (f"{module}Part{i}" for i in parts)
-        if case in pair_controls.FAILURES:
+        if case in diagnostic_schedules.FAILURES:
             yield from (module + suffix for suffix in ("Parsed", "Terminals", "Stable", "Arrivals", "All"))
             yield from (f"{module}StablePart{i}" for i in parts)
-            seconds = ("Fatal",) if case == "pair_second_read" else pair_controls.PATHS
-            yield from (module + a + b for a in pair_controls.PATHS for b in seconds)
+            seconds = ("Fatal",) if case == "pair_second_read" else diagnostic_schedules.PATHS
+            yield from (module + a + b for a in diagnostic_schedules.PATHS for b in seconds)
 
 
 def check_modules(kind, report):
@@ -87,102 +87,50 @@ def build_id(arch, origin):
     # manifests must come from the same invocation of the workflow.
     if origin == {"unsigned": True} and origin["unsigned"] is True:
         return None
-    build = provenance.identity(arch, origin["run_id"], origin["attempt"], origin["commit"])
+    build = receipt.producer_identity(arch, origin["run_id"], origin["attempt"], origin["commit"])
     if (origin != dict(build, manifest_sha256=origin["manifest_sha256"])
             or not re.fullmatch("[0-9a-f]{64}", origin["manifest_sha256"])):
         raise ValueError(f"unexpected producer identity for {arch}")
     return build["run_id"], build["attempt"], build["commit"]
 
 
+def observations(report):
+    # Local files and authenticated producer identity are checked separately.
+    return {k: v for k, v in report.items() if k not in ("source_sha256", "provenance")}
+
+
+def compare(mode, *inputs, **fields):
+    verdict = run_checker("windows/report_checks", [], [encoded(dict(mode=mode, **fields)), *inputs])
+    if verdict != b"ok":
+        raise ValueError(f"invalid Windows {mode} comparison result")
+
+
 def check_pair(x86, arm):
-    for arch, report in (("x86_64", x86), ("aarch64", arm)):
-        if report["architecture"] != arch or report["entries"].keys() != refine.FIXTURES.keys():
-            raise ValueError(f"wrong architecture or incomplete Windows inventory for {arch}")
-        if report["mutations"] is not True:
-            raise ValueError(f"missing mutation checks for {arch}")
-        if len({entry["toolchain"] for entry in report["entries"].values()}) != 1:
-            raise ValueError(f"mixed compiler builds for {arch}")
-        if (report["stream_theorems"] != dict(octet="stream_entry", pair="pair_stream_entry")
-                or report["read_theorems"] != dict(octet="octet_read_entry", pair="pair_read_entry")):
-            raise ValueError(f"missing stream or read proofs for {arch}")
+    compare("entries", fixtures=list(refine.FIXTURES.items()), inputs=refine.PAIR_INPUTS,
+            left=observations(x86), right=observations(arm))
+    for report in (x86, arm):
         check_modules("entries", report)
     if build_id("x86_64", x86["provenance"]) != build_id("aarch64", arm["provenance"]):
         raise ValueError("Windows reports have different provenance")
-    for name, count in refine.FIXTURES.items():
-        left, right = x86["entries"][name], arm["entries"][name]
-        for key in ("core", "exit_status", "stdout_hex", "obligations", "reference_cases"):
-            if left[key] != right[key]:
-                raise ValueError(f"Windows targets disagree on {name} {key}")
-        output = bytes.fromhex(left["stdout_hex"])
-        cases = {case for case, _, _ in refine.cases(name, output, left["exit_status"])}
-        expected_samples = {"octet": 257, "pair": len(refine.PAIR_INPUTS)}.get(name, 1)
-        status = {"pair": 16, "octet": 77, "workspace": 36}.get(name, 0)
-        for entry in (left, right):
-            for key in ("ofuda", "core", "toolchain", "artifact"):
-                if not re.fullmatch("sha256:[0-9a-f]{64}", entry[key]):
-                    raise ValueError(f"invalid {key} digest for {name}")
-            if type(entry["reference_cases"]) is not int or entry["reference_cases"] != expected_samples:
-                raise ValueError(f"incomplete Core comparison for {name}")
-            if (type(entry["obligations"]) is not int or entry["obligations"] != count
-                    or entry["steps"].keys() != cases):
-                raise ValueError(f"different obligations or execution cases for {name}")
-            if (type(entry["exit_status"]) is not int or entry["exit_status"] != status
-                    or entry["stdout_hex"] != output.hex() or (name in core_link.DIAGNOSTICS and output)):
-                raise ValueError(f"unexpected entry observation for {name}")
-            if any(type(n) is not int or n < 1 for n in entry["steps"].values()):
-                raise ValueError(f"invalid transition counts for {name}")
 
 
 def check_statuses(statuses):
-    # Equal archives can both be truncated. Check the complete ordered domain.
-    if len(statuses) != pair_sweep.COUNT:
-        raise ValueError("incomplete pair sweep")
-    for index, status in enumerate(statuses):
-        if index < 65536:
-            first, second = divmod(index, 256)
-        else:
-            first, second = (index - 65536 if index < 65792 else 23), 7
-        if status != (first - second) % 256:
-            raise ValueError(f"incorrect pair status at index {index}")
+    compare("statuses", statuses)
 
 
 def check_schedules(parent, digest, kind, report):
     """Bind both sets of schedule theorems to this exact entry report."""
-    if report["architecture"] != parent["architecture"] or report["report_sha256"] != digest:
-        raise ValueError(f"wrong entry report for {kind}")
-    writers = kind == "writes"
-    controls = dict(workspace="workspace_all", octet="octet_all", octet_read="octet_read_fatal",
-                    pair_first_read="pair_first_read_fatal", pair_second_read="pair_second_read_fatal",
-                    pair="pair_normal", pair_all="pair_all", pair_first_alloc="pair_first_alloc_failure",
-                    pair_second_alloc="pair_second_alloc_failure")
-    if not writers and report.get("controls") != controls:
-        raise ValueError("missing diagnostic control proofs")
-    if report.get("core_theorems") != core_link.theorems(writers):
-        raise ValueError("missing Core equivalence proofs")
-    if report.get("release_theorems") != core_link.release_theorems(writers):
-        raise ValueError("missing Core byte correspondence proofs")
-    if report.get("contract_theorems") != core_link.contract_theorems(writers):
-        raise ValueError("missing sealed public contract proofs")
-    cases = write_schedules.CHUNKS if writers else diagnostic_schedules.CASES
-    if report["entries"].keys() != cases.keys():
-        raise ValueError(f"incomplete {kind} inventory")
-    for name, result in report["entries"].items():
-        if writers:
-            entry = parent["entries"][name]
-            chunks = write_schedules.split_output(name, bytes.fromhex(entry["stdout_hex"]))
-            expected = dict(artifact=entry["artifact"], chunks=chunks, theorem=f"{name}_writes",
-                            success_theorem=f"{name}_successful_writes", mixed_theorem=f"{name}_mixed_writes")
-        else:
-            fixture, fields, message, live = cases[name]
-            expected = dict(artifact=parent["entries"][fixture]["artifact"], trigger=fields,
-                            live=live, message_hex=message.hex(), theorem=f"{name}_diagnostic")
-        for key in ("frames", "responses"):
-            count = result[key]
-            if type(count) is not int or count < 1:
-                raise ValueError(f"invalid {key} count for {name}")
-            expected[key] = count
-        if result != expected:
-            raise ValueError(f"wrong linked {kind} proof for {name}")
+    if kind == "writes":
+        cases = list(write_schedules.CHUNKS.items())
+        targets = core_link.WRITERS
+    elif kind == "diagnostics":
+        cases = [[case, name, trigger, message.hex(), live]
+                 for case, (name, trigger, message, live) in diagnostic_schedules.CASES.items()]
+        targets = core_link.DIAGNOSTICS
+    else:
+        raise ValueError("unknown Windows schedule kind")
+    compare(kind, digest=digest, parent=observations(parent), report=observations(report),
+            targets=targets, cases=cases)
     check_modules(kind, report)
 
 
@@ -365,13 +313,94 @@ def check_archive(directory, arch, report, digest, cores):
     return check_core(directory, report, cores), schedules
 
 
+QUALIFICATION = "windows/qualification"
+REPORT = "windows-qualification.json"
+
+
+def proof_claims(inputs, proofs, origins):
+    """Submit only the conclusions of the already checked proof archives."""
+    if refine.FIXTURES != {k: release_bundle.COUNTS[k] for k in release_bundle.CONSOLE}:
+        raise ValueError("Windows proof inventory differs from the reviewed console releases")
+    claims, reports = {}, {}
+    cores = None
+    for arch, origin in origins.items():
+        directory = proofs / arch
+        report, digest = read_report(directory)
+        if report["architecture"] != arch or report["provenance"] != origin:
+            raise ValueError(f"wrong Windows proof producer for {arch}")
+        refine.check_inventory(inputs / arch, origin == {"unsigned": True})
+        check_bindings(inputs / arch, arch, report)
+        cores, schedules = check_archive(directory, arch, report, digest, cores)
+        observations = {"entries": (report, digest), **schedules}
+        claims[arch] = json.loads(run_checker(QUALIFICATION, ["proofs"], [encoded(observations)]))
+        reports[arch] = report
+    check_pair(reports["x86_64"], reports["aarch64"])
+    return claims
+
+
+def reader_claims(root, proofs, origins):
+    observations, cores = {}, {}
+    for arch, origin in origins.items():
+        report, _ = read_report(proofs / arch)
+        cores[arch], goals, digest = refine.check_reader_archive(
+            proofs / arch / "reader", root / arch, arch, origin, report["entries"]["octet"]["toolchain"])
+        observations[arch] = (goals, digest)
+    return json.loads(run_checker(QUALIFICATION, ["reader"],
+                                  [encoded(observations), cores["x86_64"], cores["aarch64"]]))
+
+
+def qualification(root, run_id, attempt, commit, *, proofs, unsigned=False, operator=False,
+                  delegated=None, output=None):
+    if unsigned and (operator or delegated is not None or output is not None):
+        raise ValueError("external approvals and publication require attestation")
+    if delegated is not None:
+        approval.check_delegation(delegated)
+    manifests, sources, origins, readers = release_bundle.qualification_inputs(
+        root, (run_id, attempt, commit), unsigned, operator)
+    observations = dict(run_id=run_id, attempt=attempt, commit=commit, unsigned=unsigned,
+                        operator=operator, delegated_review=delegated, manifests=manifests,
+                        sources=sources, counts=release_bundle.COUNTS,
+                        proofs=proof_claims(root / "inputs", proofs, origins),
+                        reader=reader_claims(root / "reader", proofs, readers))
+    return run_checker(QUALIFICATION, ["publish" if output else "report"], [encoded(observations)],
+                       trailing=[output] if output else [])
+
+
+def qualify(argv):
+    parser = argparse.ArgumentParser(description="Compare signed releases and both checked proof archives.")
+    parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--proofs", type=Path, required=True)
+    parser.add_argument("--operator-env", action="store_true")
+    parser.add_argument("--delegated-review", help="externally approved SHA-256 of the contributor review scope")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--output", type=Path, help="write a report for isolated signing")
+    action.add_argument("--verify", type=Path, help="require a matching signed qualification file")
+    receipt.add_producer_arguments(parser)
+    args = parser.parse_args(argv)
+    receipt.check_producer_arguments(parser, args)
+    if args.unsigned and (args.output or args.verify or args.operator_env or args.delegated_review is not None):
+        parser.error("unsigned comparisons cannot produce or verify a qualification")
+    if args.verify and args.verify.name != REPORT:
+        parser.error(f"expected {REPORT}")
+    body = qualification(args.inputs, args.run_id, args.attempt, args.commit, proofs=args.proofs,
+                         unsigned=args.unsigned, operator=args.operator_env,
+                         delegated=args.delegated_review, output=args.output)
+    if args.verify:
+        receipt.verify_attestation(args.verify, body, args.run_id, args.attempt, args.commit)
+    report = json.loads(body)
+    print(f"Both targets agree on {len(report['entries'])} {report['review']} reviews, {report['goals']} goals "
+          f"and {len(release_bundle.CONSOLE)} certified console translations plus the unreviewed reader regression")
+
+
 def main():
+    if sys.argv[1:2] == ["--qualify"]:
+        return qualify(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reports", type=Path, help="directory with x86_64 and aarch64 proof subdirectories")
     parser.add_argument("--inputs", type=Path, help="recheck the two Windows gate exports under this directory")
-    provenance.add_arguments(parser)
+    receipt.add_producer_arguments(parser)
     args = parser.parse_args()
-    provenance.check_arguments(parser, args)
+    receipt.check_producer_arguments(parser, args)
     reports = []
     cores = None
     for arch in ("x86_64", "aarch64"):

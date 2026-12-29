@@ -1,6 +1,27 @@
 use makoto_core::QName;
-use makoto_learn::{Architecture, Objective};
+use makoto_learn::{
+    induction::{Counterexamples, MAX_OPAQUE_QUERIES, QUERY_LIMIT},
+    Architecture, Objective,
+};
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Order {
+    #[default]
+    Size,
+    Learned,
+    Adaptive,
+}
+
+impl Order {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Size => "size",
+            Self::Learned => "learned",
+            Self::Adaptive => "adaptive",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Structure {
@@ -77,7 +98,10 @@ pub struct Options {
     pub(super) discover: bool,
     pub(super) learn_representation: bool,
     pub(super) induce: bool,
-    pub(super) learned_ranking: bool,
+    pub(super) ranking: Order,
+    pub(super) counterexamples: Counterexamples,
+    pub(super) probe_values: Option<PathBuf>,
+    pub(super) probe_limit: usize,
     pub(super) learn_memory: bool,
     pub(super) warm_start: bool,
     // The fixed-width fitter uses Task::max_error. Wide seeds have no
@@ -216,6 +240,9 @@ impl Options {
         let mut equivalence = None;
         let mut policy = None;
         let mut ranking = None;
+        let mut counterexamples = None;
+        let mut probe_values = None;
+        let mut probe_limit = None;
         let mut warm_start = false;
         let mut warm_error = None;
         let mut it = args.iter().map(String::as_str);
@@ -249,12 +276,42 @@ impl Options {
                 "--examples" if examples.is_none() => examples = Some(PathBuf::from(value)),
                 "--as" if target.is_none() => target = Some(qualified(value)?),
                 "--out" if out.is_none() => out = Some(value.into()),
+                "--probe-values" if probe_values.is_none() => probe_values = Some(value.into()),
+                "--probe-limit" if probe_limit.is_none() => {
+                    probe_limit = Some(
+                        value
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| (QUERY_LIMIT..=MAX_OPAQUE_QUERIES).contains(n))
+                            .ok_or_else(|| {
+                                format!("--probe-limit takes {QUERY_LIMIT}..={MAX_OPAQUE_QUERIES}")
+                            })?,
+                    )
+                }
                 "--ranking" if ranking.is_none() => {
                     ranking = Some(match value {
-                        "size" => false,
-                        "learned" => true,
-                        _ => return Err("--ranking takes size or learned".into()),
+                        "size" => Order::Size,
+                        "learned" => Order::Learned,
+                        "adaptive" => Order::Adaptive,
+                        _ => return Err("--ranking takes size, learned or adaptive".into()),
                     });
+                }
+                "--counterexamples" if counterexamples.is_none() => {
+                    counterexamples =
+                        Some(match value {
+                            "off" => Counterexamples::Off,
+                            "auto" => Counterexamples::Auto,
+                            "opaque" => Counterexamples::Opaque,
+                            "bit" => Counterexamples::Bit,
+                            "feedback" => Counterexamples::Feedback,
+                            "guided" => Counterexamples::Guided,
+                            "exhaustive" => Counterexamples::Exhaustive,
+                            "boundary" => Counterexamples::Boundary,
+                            _ => return Err(
+                                "--counterexamples takes off, auto, opaque, bit, feedback, guided, exhaustive or boundary"
+                                    .into(),
+                            ),
+                        });
                 }
                 "--max-error" if limit.is_none() && keys.is_none() => {
                     if args.iter().any(|arg| arg == "--warm-start") {
@@ -399,6 +456,22 @@ impl Options {
                 }
                 _ => return Err(format!("unexpected or repeated learn option `{flag}`")),
             }
+        }
+        if counterexamples.is_some() && policy != Some("--induce") {
+            return Err("--counterexamples requires --induce".into());
+        }
+        if probe_values.is_some() && counterexamples != Some(Counterexamples::Opaque) {
+            return Err("--probe-values requires --induce --counterexamples opaque".into());
+        }
+        if probe_limit.is_some()
+            && !matches!(
+                counterexamples,
+                Some(Counterexamples::Opaque | Counterexamples::Bit | Counterexamples::Feedback)
+            )
+        {
+            return Err(
+                "--probe-limit requires --induce --counterexamples opaque, bit or feedback".into(),
+            );
         }
         if ranking.is_some() && policy != Some("--induce") {
             return Err("--ranking requires --induce".into());
@@ -580,7 +653,10 @@ impl Options {
             discover: policy == Some("--discover"),
             learn_representation: policy == Some("--learn-representation"),
             induce: policy == Some("--induce"),
-            learned_ranking: ranking.unwrap_or(false),
+            ranking: ranking.unwrap_or_default(),
+            counterexamples: counterexamples.unwrap_or_default(),
+            probe_values,
+            probe_limit: probe_limit.unwrap_or(QUERY_LIMIT),
             learn_memory: policy == Some("--learn-memory"),
             warm_start,
             warm_error,
@@ -638,14 +714,40 @@ mod tests {
     fn ranking_is_an_explicit_induction_option_only() {
         let args = "--item m::foo --as m::bar --samples 64 --max-error 0";
         let options = |flags| parse(&format!("{args} {flags}"));
-        assert!(!options("--induce").unwrap().learned_ranking);
-        assert!(!options("--induce --ranking size").unwrap().learned_ranking);
-        assert!(
-            options("--ranking learned --induce")
+        assert_eq!(options("--induce").unwrap().ranking, Order::Size);
+        assert_eq!(
+            options("--induce --ranking size").unwrap().ranking,
+            Order::Size
+        );
+        assert_eq!(
+            options("--ranking learned --induce").unwrap().ranking,
+            Order::Learned
+        );
+        let adaptive = options("--counterexamples auto --induce --ranking adaptive").unwrap();
+        assert_eq!(adaptive.ranking, Order::Adaptive);
+        assert_eq!(adaptive.counterexamples, Counterexamples::Auto);
+        assert_eq!(
+            options("--induce --counterexamples opaque")
                 .unwrap()
-                .learned_ranking
+                .counterexamples,
+            Counterexamples::Opaque
+        );
+        assert_eq!(
+            options("--induce --counterexamples guided")
+                .unwrap()
+                .counterexamples,
+            Counterexamples::Guided
+        );
+        assert_eq!(
+            options("--induce").unwrap().counterexamples,
+            Counterexamples::Off
         );
         for flags in [
+            "--counterexamples auto",
+            "--counterexamples bit",
+            "--induce --counterexamples exhaustive --counterexamples off",
+            "--induce --counterexamples small",
+            "--discover --counterexamples boundary",
             "--induce --ranking",
             "--induce --ranking accuracy",
             "--induce --ranking size --ranking learned",
@@ -655,6 +757,66 @@ mod tests {
             "--architecture bit-tree --ranking learned",
         ] {
             assert!(options(flags).is_err(), "{flags}");
+        }
+    }
+
+    #[test]
+    fn probe_values_require_explicit_opaque_induction() {
+        let parse_flags =
+            |flags: &str| parse(&format!("--item m::foo --samples 64 --max-error 0 {flags}"));
+        let flags = "--induce --counterexamples opaque";
+        assert!(parse_flags(flags).unwrap().probe_values.is_none());
+        let options = parse_flags(&format!("--probe-values values.json {flags}")).unwrap();
+        assert_eq!(options.probe_values, Some(PathBuf::from("values.json")));
+        for bad in [
+            "--probe-values values.json",
+            "--induce --probe-values values.json",
+            "--counterexamples opaque --probe-values values.json",
+            "--induce --counterexamples guided --probe-values values.json",
+            "--induce --counterexamples bit --probe-values values.json",
+            "--induce --counterexamples feedback --probe-values values.json",
+            "--induce --counterexamples auto --probe-values values.json",
+            "--induce --counterexamples opaque --probe-values",
+            "--induce --counterexamples opaque --probe-values a --probe-values b",
+        ] {
+            assert!(parse_flags(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn probe_limits_are_bounded_and_require_opaque_or_feedback_induction() {
+        let parse_flags =
+            |flags: &str| parse(&format!("--item m::foo --samples 64 --max-error 0 {flags}"));
+        let flags = "--induce --counterexamples opaque";
+        assert_eq!(parse_flags(flags).unwrap().probe_limit, QUERY_LIMIT);
+        for n in [QUERY_LIMIT, 100000, MAX_OPAQUE_QUERIES] {
+            let options =
+                parse_flags(&format!("--probe-limit {n} {flags} --probe-values a")).unwrap();
+            assert_eq!(options.probe_limit, n);
+            for mode in [Counterexamples::Bit, Counterexamples::Feedback] {
+                let feedback = parse_flags(&format!(
+                    "--induce --counterexamples {} --probe-limit {n}",
+                    mode.name()
+                ))
+                .unwrap();
+                assert_eq!(feedback.counterexamples, mode);
+                assert_eq!(feedback.probe_limit, n);
+            }
+        }
+        for bad in [
+            "--probe-limit 131072",
+            "--induce --probe-limit 65536",
+            "--induce --counterexamples auto --probe-limit 65536",
+            "--induce --counterexamples guided --probe-limit 131072",
+            "--induce --counterexamples bit --probe-limit 131073",
+            "--induce --counterexamples feedback --probe-limit 131073",
+            "--induce --counterexamples opaque --probe-limit",
+            "--induce --counterexamples opaque --probe-limit invalid",
+            "--induce --counterexamples opaque --probe-limit 65535",
+            "--induce --counterexamples opaque --probe-limit 131073",
+            "--induce --counterexamples opaque --probe-limit 70000 --probe-limit 80000",
+        ] {
+            assert!(parse_flags(bad).is_err(), "{bad}");
         }
     }
 

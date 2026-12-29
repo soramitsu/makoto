@@ -1,0 +1,190 @@
+mod controls;
+mod observed;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_members::object;
+use std::json_members::add;
+use std::json_object::index;
+use std::sha256::hex;
+
+fn join(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&file) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+fn read(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let path = join(&dir,&file)?;
+    match std::file_snapshot::read(&path,67108864) { Ok(bytes) => Some(bytes), Err(_) => None, }
+}
+
+fn inputs(dispatch: &[u8], recognized: &[u8], label: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    if equal(&label,b"combined") {
+        let head = read(&dispatch,b"rebase/observed.json.gz")?;
+        let tail = read(&dispatch,b"weights/observed.json.gz")?;
+        return observed::traces(&head,&tail,true);
+    }
+    let stream = if equal(&label,b"nested") { read(&dispatch,b"nested-observed.json.gz")? }
+        else { read(&recognized,b"observed.json.gz")? };
+    observed::traces(&stream,b"",false)
+}
+
+fn capture(files: &mut Vec<u8>, hashes: &mut Vec<u8>, dispatch: &[u8], recognized: &[u8],
+           name: &[u8], label: &[u8]) -> Option<()> uses fs,alloc {
+    let root = join(&dispatch,&name)?;
+    let inventory = read(&root,b"inventory.json")?;
+    let core = read(&root,b"core.json")?;
+    let ofuda = read(&root,b"arith.ofuda")?;
+    let defs = read(&root,b"definitions.txt")?;
+    let traces = inputs(&dispatch,&recognized,&label)?;
+    let mut set = controls::edits(&core)?;
+    observed::collect(&mut set,&inventory,&traces)?;
+    let mut evidence: Vec<u8> = vec_new();
+    let core_hash = hex(&core);
+    let release_hash = hex(&ofuda);
+    let def_hash = hex(&defs);
+    let source_hash = hex(&inventory);
+    let trace_hash = hex(&traces);
+    let generated = object(&set.hashes)?;
+    add(&mut evidence,b"core",&core_hash,true)?;
+    add(&mut evidence,b"ofuda",&release_hash,true)?;
+    add(&mut evidence,b"definitions",&def_hash,true)?;
+    add(&mut evidence,b"inventory",&source_hash,true)?;
+    add(&mut evidence,b"traces",&trace_hash,true)?;
+    add(&mut evidence,b"generated",&generated,false)?;
+    let record = object(&evidence)?;
+    let group = object(&set.files)?;
+    add(&mut files,&label,&group,false)?;
+    add(&mut hashes,&name,&record,false)
+}
+
+fn captures(dispatch: &[u8], recognized: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut files: Vec<u8> = vec_new();
+    let mut hashes: Vec<u8> = vec_new();
+    capture(&mut files,&mut hashes,&dispatch,&recognized,b"combined",b"combined")?;
+    capture(&mut files,&mut hashes,&dispatch,&recognized,b"nested",b"nested")?;
+    capture(&mut files,&mut hashes,&dispatch,&recognized,b"canonical/release",b"release")?;
+    let generated = object(&files)?;
+    let bindings = object(&hashes)?;
+    let mut packet: Vec<u8> = vec_new();
+    add(&mut packet,b"files",&generated,false)?;
+    add(&mut packet,b"hashes",&bindings,false)?;
+    object(&packet)
+}
+
+fn sample(files: &mut Vec<u8>, hashes: &mut Vec<u8>, base: &[u8], name: &[u8],
+          traces: &[u8], count: usize) -> Option<()> uses fs,alloc {
+    let dir = join(&base,&name)?;
+    let inventory = read(&dir,b"inventory.json")?;
+    let defs = read(&dir,b"definitions.txt")?;
+    let mut set = controls::Capture { prior:vec_new(), files:vec_new(), hashes:vec_new() };
+    controls::record(&mut set,b"definitions.txt",&defs)?;
+    observed::sample(&mut set,&inventory,&traces,&name,count)?;
+    let content = object(&set.files)?;
+    let signatures = object(&set.hashes)?;
+    std::json_object::index(&content,0)?;
+    add(&mut files,&name,&content,false)?;
+    add(&mut hashes,&name,&signatures,false)
+}
+
+fn samples(dispatch: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let mut files: Vec<u8> = vec_new();
+    let mut hashes: Vec<u8> = vec_new();
+    let forward = join(&dispatch,b"forward")?;
+    let stream = read(&forward,b"observed.json.gz")?;
+    let calls = observed::traces(&stream,b"",false)?;
+    sample(&mut files,&mut hashes,&forward,b"Forward",&calls,3)?;
+    let lengths = join(&dispatch,b"lengths")?;
+    let compressed = read(&lengths,b"observed.json.gz")?;
+    let traces = observed::traces(&compressed,b"",false)?;
+    let base = join(&lengths,b"samples")?;
+    sample(&mut files,&mut hashes,&base,b"Flat",&traces,3)?;
+    sample(&mut files,&mut hashes,&base,b"Single",&traces,1)?;
+    sample(&mut files,&mut hashes,&base,b"Pair",&traces,3)?;
+    sample(&mut files,&mut hashes,&base,b"Deep",&traces,3)?;
+    let generated = object(&files)?;
+    let bindings = object(&hashes)?;
+    let mut packet: Vec<u8> = vec_new();
+    add(&mut packet,b"files",&generated,false)?;
+    add(&mut packet,b"hashes",&bindings,false)?;
+    object(&packet)
+}
+
+fn filename(name: &[u8]) -> bool uses alloc {
+    if equal(&name,b"rows.json") || equal(&name,b"matrices.json") || equal(&name,b"renamed.json") {
+        return true;
+    }
+    if starts_with(&name,b"mutations/") && ends_with(&name,b".json") && name.len() > 15 {
+        let key = b"entry positive source overlap callee shared width increment guard variant header argument exit pre promise step destination main branch continue break";
+        return std::byte_fields::contains_word(&key,&name[10..name.len()-5]);
+    }
+    if name.len() <= 4 || !ends_with(&name,b".txt") { return false; }
+    match std::decimal::canonical_u64(&name[0..name.len()-4]) { Some(_) => true, None => false, }
+}
+
+// The writer accepts only the generated packet names, even when invoked
+// separately to stage a second set of controls for the goal audit.
+fn publish(root: &[u8], doc: &[u8], name: &[u8], entry: usize) -> Option<()> uses fs,alloc {
+    if !equal(&name,b"combined") && !equal(&name,b"nested") && !equal(&name,b"release") { return None; }
+    let dir = join(&root,&name)?;
+    let files = index(&doc,entry)?;
+    for i in 0usize..files.keys.len() {
+        if i >= files.keys.len() { return None; }
+        let a = files.keys[i].start;
+        let b = files.keys[i].end;
+        if a >= b || b > files.names.len() || !filename(&files.names[a..b]) { return None; }
+        let path = join(&dir,&files.names[a..b])?;
+        let folder = if starts_with(&files.names[a..b],b"mutations/") {
+            join(&dir,b"mutations")?
+        } else { std::bytes::copy(&dir)? };
+        let bytes = std::json_value::string(&doc,files.keys[i].value)?;
+        match std::fs::create_dir_all(&folder) { Ok(_) => {}, Err(_) => { return None; }, }
+        match std::fs::write_new(&path,&bytes) { Ok(_) => {}, Err(_) => { return None; }, }
+    }
+    Some(())
+}
+
+fn write(raw: &[u8], dir: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let doc = std::json_object::checked(&raw)?;
+    let groups = index(&doc,0)?;
+    for i in 0usize..groups.keys.len() {
+        if i >= groups.keys.len() { return None; }
+        let a = groups.keys[i].start;
+        let b = groups.keys[i].end;
+        if a >= b || b > groups.names.len() { return None; }
+        publish(&dir,&doc,&groups.names[a..b],groups.keys[i].value)?;
+    }
+    Some(vec_new())
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"controls") {
+        let bytes = read_argument(2,16777216)?;
+        let set = controls::edits(&bytes)?;
+        return object(&set.files);
+    }
+    if equal(&mode,b"capture") {
+        let dispatch = path_argument(2)?;
+        let recognized = path_argument(3)?;
+        return captures(&dispatch,&recognized);
+    }
+    if equal(&mode,b"samples") {
+        let dispatch = path_argument(2)?;
+        return samples(&dispatch);
+    }
+    if equal(&mode,b"write") {
+        let doc = read_argument(2,67108864)?;
+        let tree = path_argument(3)?;
+        return write(&doc,&tree);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,io,fs,env {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"Invalid counter sources, observations, matrices or output path\n"); 1 },
+    }
+}

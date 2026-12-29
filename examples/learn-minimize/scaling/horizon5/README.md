@@ -221,20 +221,20 @@ third-party solvers.
 ## Reproduce
 
 Run from `examples/learn-minimize/scaling`. The first command checks
-the archive with the Python standard library. The remaining commands
+the archive with Kamotsu, gzip and shell utilities. The remaining commands
 install [the pinned packages](../requirements.txt) and restore both
 solver versions in a temporary directory. Use Rust 1.95.0.
-The [audit](../horizon5.py) with `--replay` reruns the five cases
+The [audit](../study.sh) with `--replay` reruns the five cases
 through 4,096 calls, checks each incumbent and reconstructs the
 center, radius and balanced signs at the first changed batch.
 
 ```sh
-python3 -S horizon5.py
+./study.sh horizon5
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 unset PYTHONPATH
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -248,11 +248,12 @@ patch -d "$src" -F0 -p1 < bend8/previous.patch
 patch -d "$src" -F0 -p1 < trough7/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -F0 -p1 < horizon5/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R horizon5 range14 reconsider crossing "$runner/"
 cp plateau/target.rs "$runner/plateau/"
-python "$runner/horizon5.py" --replay "$old"
-python "$runner/overhead.py" --previous "$old" --check-inputs
+"$runner/study.sh" horizon5 --replay "$old"
+"$runner/overhead.sh" --previous "$old" --check-inputs
 ```
 
 The separate integer control matched all 869,120 proposals. Run

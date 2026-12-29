@@ -1,0 +1,218 @@
+use fixtures::read_file;
+use ledger::code;
+use ledger::position;
+use ledger::audited;
+use ledger::matches;
+use ledger::sites;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::pool;
+use std::byte_pool::ordered;
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::digits;
+use std::json::field;
+use std::json::is_value;
+use std::json_text::from_lines;
+use std::json_object::unique_names;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::render_one;
+use std::template::render_three;
+
+pub fn messages(raw: &[u8]) -> Option<Vec<u8>> {
+    let data = from_lines(&raw)?;
+    if !unique_names(&data) || data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn transcript(folder: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = read_file(&folder,&file)?;
+    messages(&raw)
+}
+
+fn diagnostic(data: &[u8], p: usize) -> bool {
+    is_value(&data,field(&data,p,b"kind"),b"\"diagnostic\"") && is_value(&data,field(&data,p,b"severity"),b"\"error\"")
+}
+
+fn required(data: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&data,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if diagnostic(&data,rows[i]) {
+            let actual = string(&data,field(&data,rows[i],b"code"))?;
+            if equal(&actual,&expected) { return Some(()); }
+        }
+    }
+    None
+}
+
+fn site(source: &[u8], needle: &[u8]) -> Option<[u64;2]> uses alloc {
+    let p = find(&source,&needle,0);
+    if p >= source.len() { return None; }
+    position(&source,p)
+}
+
+fn located(data: &[u8], pos: usize) -> Option<[u64;2]> {
+    let loc = field(&data,pos,b"location");
+    Some([unsigned(&data,field(&data,loc,b"line"))?,unsigned(&data,field(&data,loc,b"column"))?])
+}
+
+fn open_goal(sample: &Case, data: &[u8], codes: &[u8]) -> Option<()> uses alloc {
+    let target = site(&sample.source,b"    assert x == 2;")?;
+    let expected = code(&codes,b"OPEN_OBLIGATION")?;
+    let rows = array_offsets(&data,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        if diagnostic(&data,p) {
+            let actual = string(&data,field(&data,p,b"code"))?;
+            if equal(&actual,&expected) {
+                let at = located(&data,p)?;
+                if at[0] == target[0] { return Some(()); }
+            }
+        }
+    }
+    None
+}
+
+fn profile(sample: &Case, data: &[u8], p: usize) -> Option<()> uses alloc {
+    let loc = field(&data,p,b"location");
+    let file = string(&data,field(&data,loc,b"file"))?;
+    if !equal(&file,b"src/main.mkt") { return None; }
+    if equal(&sample.code,b"UNEXPECTED_TOKEN") {
+        let expected = render_one(b"not supported in 0.1: @0@",&sample.label)?;
+        let msg = string(&data,field(&data,p,b"message"))?;
+        if !equal(&msg,&expected) { return None; }
+    }
+    Some(())
+}
+
+fn reject(sample: &Case, data: &[u8], expected: &[u8], ledger_code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&data,0)?;
+    let mut codes = pool();
+    let mut hit = false;
+    let mut seen = false;
+    let regression = equal(&sample.action,b"regression");
+    let confined = equal(&sample.action,b"profile");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        if !diagnostic(&data,p) { continue; }
+        if seen && confined { return None; }
+        seen = true;
+        let actual = string(&data,field(&data,p,b"code"))?;
+        if equal(&actual,&ledger_code) { return None; }
+        let mut matched = equal(&actual,&expected);
+        let label = if regression || confined {
+            let want = site(&sample.source,&sample.at)?;
+            let at = located(&data,p)?;
+            matched = matched && at[0] == want[0] && at[1] == want[1];
+            if confined { profile(&sample,&data,p)?; }
+            let l = digits(at[0])?;
+            let c = digits(at[1])?;
+            render_three(b"@0@ at @1@:@2@",&actual,&l,&c)?
+        } else { copy(&actual)? };
+        let ok = intern(&mut codes,&label);
+        ok?;
+        if matched { hit = true; }
+    }
+    if !hit { return None; }
+    let order = ordered(&codes)?;
+    let mut summary: Vec<u8> = vec_new();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let value = entry(&codes,order[i])?;
+        if i > 0 {
+            let add = append(&mut summary,b", ");
+            if !add { return None; }
+        }
+        let put = append(&mut summary,&value);
+        if !put { return None; }
+    }
+    Some(summary)
+}
+
+fn before_ledger(sample: &Case, data: &[u8], crates: &[u8], ledger_code: &[u8]) -> Option<()> uses alloc,fs,io {
+    if !equal(&sample.owner,b"makoto-front") && !equal(&sample.owner,b"makoto-syntax") { return None; }
+    let path = render_one(b"@0@/src/codes.rs",&sample.owner)?;
+    let declarations = read_file(&crates,&path)?;
+    let expected = code(&declarations,&sample.code)?;
+    let seen = reject(&sample,&data,&expected,&ledger_code)?;
+    if equal(&sample.action,b"profile") { return Some(()); }
+    if equal(&sample.action,b"regression") {
+        print_bytes(b"regression ");
+        print_bytes(&sample.label);
+        print_bytes(b": as expected: refused (check 1) with ");
+        print_bytes(&seen);
+    } else if equal(&sample.action,b"restricted") {
+        print_bytes(&sample.label);
+        print_bytes(b": the assume form was refused with ");
+        print_bytes(&seen);
+        print_bytes(b" and the statement-free form passed");
+    } else {
+        if !equal(&sample.action,b"blocked") { return None; }
+        print_bytes(&sample.label);
+        print_bytes(b": refused before the ledger with ");
+        print_bytes(&seen);
+    }
+    print_bytes(b"\n");
+    Some(())
+}
+
+pub fn verify(sample: &Case, crates: &[u8], folder: &[u8]) -> Option<()> {
+    if folder.len() == 0 { return None; }
+    let codes = read_file(&crates,b"kamotsu/src/codes.rs")?;
+    let ledger_code = code(&codes,b"LEDGER_ENTRY")?;
+    let check = transcript(&folder,b"check.log")?;
+    if sample.owner.len() > 0 { return before_ledger(&sample,&check,&crates,&ledger_code); }
+    if equal(&sample.action,b"ordinary") { return Some(()); }
+    let audit = transcript(&folder,b"audit.log")?;
+    let entries = audited(&audit,&ledger_code)?;
+    if equal(&sample.action,b"positive") || equal(&sample.action,b"clean")
+        || equal(&sample.action,b"open") || equal(&sample.action,b"accepted") {
+        if !equal(&entries,b"[]") { return None; }
+        if equal(&sample.action,b"open") { return open_goal(&sample,&check,&codes); }
+        if equal(&sample.action,b"accepted") {
+            print_bytes(b"regression ");
+            print_bytes(&sample.label);
+            print_bytes(b": as expected: accepted (check 0, audit 0, ledger [[]])\n");
+        }
+        if equal(&sample.action,b"clean") {
+            print_bytes(&sample.label);
+            print_bytes(b": the assume-free control passed\n");
+        }
+        if equal(&sample.action,b"positive") {
+            transcript(&folder,b"build.log")?;
+            transcript(&folder,b"verify.log")?;
+        }
+        return Some(());
+    }
+    let n = sites(&sample.source,&entries)?;
+    if n == 0 { return None; }
+    matches(&check,&entries,&ledger_code)?;
+    let refused = code(&codes,b"COMPILATION_REFUSED")?;
+    required(&check,&refused)?;
+    if equal(&sample.action,b"positions") {
+        print_bytes(&sample.label);
+        print_bytes(b": the ledger listed exactly the ");
+        print_uint(n as u64);
+        print_bytes(b" source site(s) and check refused them\n");
+        return Some(());
+    }
+    let build = transcript(&folder,b"build.log")?;
+    matches(&build,&entries,&ledger_code)?;
+    let blocked = code(&codes,b"RELEASE_LEDGER")?;
+    required(&build,&blocked)?;
+    if equal(&sample.action,b"all") {
+        if n != 26 { return None; }
+        edits::controls(&sample.source,&entries,&check,&ledger_code)?;
+        print_bytes(b"Rejected 5 altered ledgers and 4 altered sets of ");
+        print_bytes(&ledger_code);
+        print_bytes(b" errors.\n");
+    } else if !equal(&sample.action,b"uses") { return None; }
+    Some(())
+}

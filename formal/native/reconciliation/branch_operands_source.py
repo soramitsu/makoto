@@ -5,17 +5,15 @@ from enum import Enum
 import z3 as z
 
 if __package__:
-    from . import decode_bodies as bodies, decode_export, effect_terms, execute_bodies
+    from . import decode_bodies as bodies, execute_bodies
     from . import sail_correspondence as sc
 else:
     import decode_bodies as bodies
-    import decode_export
-    import effect_terms
     import execute_bodies
     import sail_correspondence as sc
 
 check = bodies.check
-NAMES = {i: n for n, i in decode_export.TARGETS.items() if 1 <= i <= 5}
+NAMES = {i: n for n, i in bodies.TARGETS.items() if 1 <= i <= 5}
 
 
 def inputs(sail, snapshot, obs):
@@ -124,7 +122,7 @@ def program(paths, c):
 
 
 def read_pair(pair, tag, args):
-    terms = effect_terms.Terms()
+    terms = bodies.EffectObservations()
     sides = [{}, {}]
 
     def record(bits, left, right):
@@ -134,7 +132,8 @@ def read_pair(pair, tag, args):
             sides[c][bits] = state.events, state.guards
     report = execute_bodies.compare(pair, NAMES[tag], args, emit=record)
     terms.save(tag, args)
-    return tuple(program(p, c) for c, p in enumerate(sides)), report, (terms.patterns, terms.rows)
+    patterns, _, _, rows = terms.observed()
+    return tuple(program(p, c) for c, p in enumerate(sides)), report, (patterns, rows)
 
 
 RecordKind = Enum("RecordKind", "PRET PRETAA PRETAB")

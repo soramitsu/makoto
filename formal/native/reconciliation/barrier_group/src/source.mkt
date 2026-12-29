@@ -1,0 +1,241 @@
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::template::render_one;
+use std::template::render_two;
+use std::source_text::unique;
+use std::json_members::add;
+
+// Domain and access tables are independent of the projected C. In the
+// split A64 encoding access 00 overrides the domain selected above it.
+fn pair(i: usize) -> Option<Vec<u8>> uses alloc {
+    match i {
+        0 => copy(b"00"),
+        1 => copy(b"01"),
+        2 => copy(b"10"),
+        3 => copy(b"11"),
+        _ => None,
+    }
+}
+
+fn domain(out: &mut Writer, i: usize) uses alloc {
+    put(&mut out,b"domain = MBReqDomain_");
+    if i == 0 { put(&mut out,b"OuterShareable"); }
+    else if i == 1 { put(&mut out,b"Nonshareable"); }
+    else if i == 2 { put(&mut out,b"InnerShareable"); }
+    else { put(&mut out,b"FullSystem"); }
+}
+
+fn access(out: &mut Writer, i: usize) uses alloc {
+    put(&mut out,b"types = MBReqTypes_");
+    if i == 1 { put(&mut out,b"Reads"); }
+    else if i == 2 { put(&mut out,b"Writes"); }
+    else { put(&mut out,b"All"); }
+}
+
+fn table(out: &mut Writer, low: bool) -> Option<()> uses alloc {
+    for i in 0usize..4usize {
+        let bits = pair(i)?;
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"0b");
+        put(&mut out,&bits);
+        put(&mut out,b" => { ");
+        if low {
+            access(&mut out,i);
+            if i == 0 {
+                put(&mut out,b"; ");
+                domain(&mut out,3);
+            }
+        } else { domain(&mut out,i); }
+        put(&mut out,b" }");
+    }
+    put(&mut out,b" }; ");
+    Some(())
+}
+
+fn a64(i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let d = b"domain : MBReqDomain = undefined; ";
+    let t = b"types : MBReqTypes = undefined; ";
+    if i == 6 {
+        put(&mut out,b"imm2 = { if not_bool(HaveFeatXS()) then { throw(Error_Undefined()) }; ");
+        put(&mut out,b"let types : MBReqTypes = MBReqTypes_All; let nXS : bool = true; ");
+        put(&mut out,b"let alias : DSBAlias = DSBAlias_DSB; ");
+        put(&mut out,&d);
+        put(&mut out,b"match imm2 { ");
+        table(&mut out,false)?;
+        put(&mut out,b"let domain = domain; ");
+    } else {
+        put(&mut out,b"(opc, CRm) = { ");
+        if i == 5 {
+            put(&mut out,b"let nXS : bool = false; alias : DSBAlias = undefined; match CRm { ");
+            put(&mut out,b"0b0000 => { alias = DSBAlias_SSBB }, 0b0100 => { alias = DSBAlias_PSSBB }, ");
+            put(&mut out,b"_ => { alias = DSBAlias_DSB } }; let alias = alias; ");
+        }
+        put(&mut out,&d);
+        if i == 4 { put(&mut out,&t); }
+        put(&mut out,b"match CRm[3 .. 2] { ");
+        table(&mut out,false)?;
+        if i == 5 { put(&mut out,&t); }
+        put(&mut out,b"match CRm[1 .. 0] { ");
+        table(&mut out,true)?;
+        if i == 4 { put(&mut out,b"let types = types; "); }
+    }
+    if i == 4 {
+        put(&mut out,b"execute_aarch64_instrs_system_barriers_dmb(domain, types) }");
+    } else {
+        put(&mut out,b"execute_aarch64_instrs_system_barriers_dsb(alias, domain, nXS, types) }");
+    }
+    finish(out)
+}
+
+fn a32(sync: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"option_name = { ");
+    if sync {
+        put(&mut out,b"nXS : bool = undefined; if HaveFeatXS() then {\n");
+        put(&mut out,b"    nXS = (((PSTATE.EL == EL0 | PSTATE.EL == EL1) & not_bool(ELUsingAArch32(EL2)))\n");
+        put(&mut out,b"      & IsHCRXEL2Enabled()) & HCRX_EL2[FnXS] == 0b1 } else { nXS = false };\n");
+    }
+    put(&mut out,b"domain : MBReqDomain = undefined; types : MBReqTypes = undefined; match option_name { ");
+    for i in 1usize..15usize {
+        if i%4 == 0 { continue; }
+        let high = pair(i/4)?;
+        let low = pair(i%4)?;
+        put(&mut out,b"0b");
+        put(&mut out,&high);
+        put(&mut out,&low);
+        put(&mut out,b" => { ");
+        domain(&mut out,i/4);
+        put(&mut out,b"; ");
+        access(&mut out,i%4);
+        put(&mut out,b" }, ");
+    }
+    put(&mut out,b"_ => { ");
+    if sync {
+        put(&mut out,b"assert(not_bool((match option_name {\n");
+        put(&mut out,b"    [bitzero, _, bitzero, bitzero] => true, _ => false }) : bool));\n");
+    }
+    put(&mut out,b"domain = MBReqDomain_FullSystem; types = MBReqTypes_All } }; let types = types; ");
+    put(&mut out,b"if (PSTATE.EL == EL0 | PSTATE.EL == EL1) & EL2Enabled() then {\n");
+    put(&mut out,b"    if HCR_read()[BSU] == 0b11 then { domain = MBReqDomain_FullSystem };\n");
+    put(&mut out,b"    if HCR_read()[BSU] == 0b10 & domain != MBReqDomain_FullSystem then {\n");
+    put(&mut out,b"      domain = MBReqDomain_OuterShareable };\n");
+    put(&mut out,b"    if HCR_read()[BSU] == 0b01 & domain == MBReqDomain_Nonshareable then {\n");
+    put(&mut out,b"      domain = MBReqDomain_InnerShareable }; () };\n");
+    if sync { put(&mut out,b"DataSynchronizationBarrier(domain, types, nXS) }"); }
+    else { put(&mut out,b"DataMemoryBarrier(domain, types) }"); }
+    finish(out)
+}
+
+fn execution() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"(alias, domain, nXS__arg, types) = {\n");
+    put(&mut out,b"    nXS : bool = nXS__arg;\n");
+    put(&mut out,b"    match alias {\n");
+    put(&mut out,b"      DSBAlias_SSBB => { SpeculativeStoreBypassBarrierToVA() },\n");
+    put(&mut out,b"      DSBAlias_PSSBB => { SpeculativeStoreBypassBarrierToPA() },\n");
+    put(&mut out,b"      DSBAlias_DSB => {\n");
+    put(&mut out,b"        if HaveTME() & TSTATE.depth > 0 then { FailTransaction(TMFailure_ERR, false) };\n");
+    put(&mut out,b"        if not_bool(nXS) & HaveFeatXS() then {\n");
+    put(&mut out,b"          nXS = ((PSTATE.EL == EL0 | PSTATE.EL == EL1) & IsHCRXEL2Enabled()) & HCRX_EL2[FnXS] == 0b1\n");
+    put(&mut out,b"        }; DataSynchronizationBarrier(domain, types, nXS)\n");
+    put(&mut out,b"      }, _ => { Unreachable() }\n");
+    put(&mut out,b"    }\n");
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn equation(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"(domain, types) = { DataMemoryBarrier(domain, types) }"); }
+    if i == 1 { return execution(); }
+    if i < 4 { return a32(i == 3); }
+    if i < 7 { return a64(i); }
+    if i < 11 {
+        let name = layout::symbol(if i < 9 { 2 } else { 3 })?;
+        return render_one(b"option_name = { if ConditionPassed() then { @0@(option_name) }; () }",&name[1..name.len()]);
+    }
+    if i < 13 { return copy(b"() = { return() }"); }
+    if i == 13 {
+        return copy(b"(domain, types) = { sail_barrier(Barrier_DMB(struct { domain = domain, types = types, nXS = false })) }");
+    }
+    copy(b"(domain, types, nXS) = { sail_barrier(Barrier_DSB(struct { domain = domain, types = types, nXS = nXS })) }")
+}
+
+fn sail_name(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 13 { return copy(b"DataMemoryBarrier"); }
+    if i == 14 { return copy(b"DataSynchronizationBarrier"); }
+    if i >= 15 { return None; }
+    let c = layout::symbol(if i >= 11 { i+9 } else { i })?;
+    copy(&c[1..c.len()])
+}
+
+fn definition(text: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let head = render_one(b"function @0@ ",&name)?;
+    let mut offset = 0usize;
+    let mut answer: Vec<u8> = vec_new();
+    while offset < text.len()
+        decreases text.len()-offset
+    {
+        let a = find(&text,&head,offset);
+        if a >= text.len() { break; }
+        if a < offset || head.len() > text.len()-a { return None; }
+        offset = a+1;
+        if a > 0 && text[a-1] != 10 { continue; }
+        let pos = a+head.len();
+        let b = find(&text,b"\n",pos);
+        if b > text.len() || b < pos || b-pos < 5 || b == text.len() { continue; }
+        if find(&text,b"=",pos) != b-3 || !std::bytes::ends_with(&text[pos..b],b" = {") { continue; }
+        let end = find(&text,b"\n}",b);
+        if end < a || end > text.len() || text.len()-end < 2 || answer.len() != 0 { return None; }
+        answer = copy(&text[a..end+2])?;
+    }
+    if answer.len() == 0 { return None; }
+    Some(answer)
+}
+
+fn bitfield(text: &[u8], ty: &[u8], field: &[u8]) -> Option<()> uses alloc {
+    let pattern = render_one(b"bitfield @0@ : bits(@@d@@) =\n  {",&ty)?;
+    let hits = std::byte_pattern::all(&text,&pattern)?;
+    let mut found = false;
+    for i in 0usize..hits.len() {
+        if i >= hits.len() { return None; }
+        let start = hits[i].start;
+        if start > text.len() { return None; }
+        if start > 0 && text[start-1] != 10 { continue; }
+        let a = hits[i].end;
+        let b = find(&text,b"}",a);
+        if found || a >= b || b >= text.len() || !unique(&text[a..b],&field) { return None; }
+        found = true;
+    }
+    if !found { return None; }
+    Some(())
+}
+
+pub fn source(text: &[u8]) -> Option<Vec<u8>> {
+    bitfield(&text,b"HCR_Type",b"BSU : 11..10,")?;
+    bitfield(&text,b"HCRX_EL2_Type",b"FnXS : 3..3,")?;
+    for i in 0usize..3usize {
+        let digit = std::decimal::digits(i as u64)?;
+        let bits = pair(i)?;
+        let decl = render_two(b"let EL@0@ : bits(2) = 0b@1@\n",&digit,&bits)?;
+        if !unique(&text,&decl) { return None; }
+    }
+    let mut entries: Vec<u8> = vec_new();
+    for i in 0usize..15usize {
+        let name = sail_name(i)?;
+        let raw = definition(&text,&name)?;
+        let body = equation(i)?;
+        let expected = render_two(b"function @0@ @1@",&name,&body)?;
+        if !std::source_text::same_tokens(&raw,&expected,b"=> == != ..") { return None; }
+        let hash = std::sha256::hex(&raw);
+        add(&mut entries,&name,&hash,true)?;
+    }
+    let doc = std::json_members::object(&entries)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}

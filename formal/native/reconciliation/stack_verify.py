@@ -9,9 +9,10 @@ import json
 from pathlib import Path
 
 if __package__:
-    from . import caller_verify as caller
+    from . import caller_verify as caller, trajectory
 else:
     import caller_verify as caller
+    import trajectory
 
 HERE = Path(__file__).resolve().parent
 arm, verify, expect, require = caller.arm, caller.verify, caller.expect, caller.require
@@ -29,17 +30,7 @@ PRINTS = {
 }
 
 
-def run_source():
-    # Use exactly the same branch dispatch and simulation cases as the
-    # record-only audit, generalized from a final outcome to any cut.
-    source = "DeferredStoreRun.lean"
-    dispatch = caller.part(source, "private def condition ", "/-- Replay the same segment")
-    branch = caller.part(source, "private theorem picked ", "private theorem dispatchEq ")
-    require(branch.count("Related x mem out") == 9, "changed replay relation")
-    return caller.project((HERE / "SpillRun.lean.in").read_text(), {
-        "DISPATCH": dispatch.rstrip(),
-        "BRANCH": branch.replace("Related x mem out", "Related e n mem out").rstrip(),
-    })
+CHECKER = "reconciliation/stack_checks"
 
 
 def compile_graph(modules, out, lean_bin, jobs, *, extra_prints=None):
@@ -95,86 +86,28 @@ PRINTS["SpillImage"] = (PHYSICAL + "Image", "bound counters outcome iffValid fir
 PRINTS["SpillControls"] = (NS + ".Controls", "changed single pair edits")
 
 
-def live_send(raw):
-    """Thread x21 through x28 into the adapter and check them after the BL."""
-    changes = (
-        ("import SpillHandoff", "import SpillLive", 1),
-        ("open Path (args link lengths)", "open Path (link lengths)", 1),
-        ("args s c ", "Live.args x s c ", 4),
-        ("Path.counterEq (s := s)", "Live.counterEq (x := x) (s := s)", 1),
-        ("r.fp = s.fp ∧", "r.fp = s.fp ∧ Live.retained y z = true ∧", 1),
-        ("y 29 = s.fp ∧", "y 29 = s.fp ∧ Live.retained y z = true ∧", 2),
-        ("⟨rfl, rfl, rfl, rfl, rfl, rfl⟩", "⟨rfl, rfl, rfl, rfl, Live.restored y slide out, rfl, rfl⟩", 1),
-    )
-    for before, after, count in changes:
-        require(raw.count(before) == count, "changed caller projection " + before)
-        raw = raw.replace(before, after)
-    return raw
-
-
-def lift(suffix):
-    """Reuse the caller theorem statements and proofs with the byte-backed handoff."""
-    name = "Deferred" + suffix
-    raw = (HERE / (name + ".lean")).read_text()
-    scope = "NiuePay.A64.Deferred." + suffix
-    require(raw.count(scope) == 2, "ambiguous caller module " + name)
-    raw = raw.replace(scope, "NiuePay." + PHYSICAL + suffix)
-    for dep in ("Handoff", *LIFT):
-        raw = raw.replace("import Deferred" + dep + "\n", "import Spill" + dep + "\n")
-    return (live_send(raw) if suffix == "Send" else raw).encode()
-
-
 def sources():
-    generated = {"Spill" + suffix: lift(suffix) for suffix in LIFT}
-    generated["SpillRun"] = run_source()
+    generated = {
+        "Spill" + suffix: trajectory.run_checker(
+            CHECKER, ["lift", HERE / ("Deferred" + suffix + ".lean"), suffix], ())
+        for suffix in LIFT
+    }
+    generated["SpillRun"] = trajectory.run_checker(
+        CHECKER, ["run", HERE / "DeferredStoreRun.lean", HERE / "SpillRun.lean.in"], ())
     return caller.sources(PRINTS, generated)
 
 
-def stack_operand(w):
-    """Independent bit fields for the SP forms in this fragment."""
-    if w & 0xffc003ff in (0xd10003ff, 0x910003ff):
-        name = "sub" if w & 0x40000000 else "add"
-        return f".{name}Sp {w >> 10 & 4095}"
-    base = w & 0xffc003e0
-    if base in (0xa90003e0, 0xa94003e0):
-        name = "ldp" if w & 0x400000 else "stp"
-        imm = w >> 15 & 127
-        distance = (imm - 128 if imm >= 64 else imm) * 8
-        return f".{name} {w & 31} {w >> 10 & 31} 31 {distance}"
-    if base in (0xf90003e0, 0xf94003e0):
-        name = "ldr" if w & 0x400000 else "str"
-        return f".{name} {w & 31} 31 {(w >> 10 & 4095) * 8}"
-    return None
-
-
-def inventory(raw, ops):
-    """Check SP fields at every PC against the independently parsed LLVM listing."""
-    from collections import Counter
-    import struct
-
-    expect("ARM64 extent", [len(raw), len(ops)], [1416, 354])
-    sites, counts = [], Counter()
-    for pc, (w, op) in enumerate(zip(struct.unpack("<354I", raw), ops, strict=True)):
-        fields = op.split()
-        name = fields[0]
-        stack = name in (".subSp", ".addSp") or (
-            name in (".stp", ".ldp", ".str", ".ldr", ".indexed") and fields[-2] == "31")
-        expect("SP operands at " + str(pc), stack_operand(w), op if stack else None)
-        if not stack:
-            continue
-        counts[name] += 1
-        sites.append({"pc": pc, "word": hex(w), "operands": op})
-        for bit in range(32):
-            require(stack_operand(w ^ (1 << bit)) != op, "undetected SP operand edit")
-    expect("stack forms", dict(counts), {".addSp": 1, ".subSp": 1, ".stp": 10, ".ldp": 6, ".ldr": 17})
-    return {"sites": sites, "counts": dict(counts), "changed_bits": 32 * len(sites)}
+def inventory(raw, ops, *, controls=False):
+    """Compare each native SP decode with the independently parsed LLVM listing."""
+    mode = "operands" if controls else "inventory"
+    return json.loads(trajectory.run_checker(CHECKER, [mode], [raw, trajectory.encoded(ops)]))
 
 
 def inspect(root, out):
     from tempfile import TemporaryDirectory
     image = root / "arm/validation/delta-run/measure"
     with TemporaryDirectory(prefix="deferred-sp-") as folder:
-        raw, ops = arm.deferred_code.listing(image, Path(folder), saved=out / "deferred-llvm.txt")
+        raw, ops = arm.listing(image, Path(folder), saved=out / "deferred-llvm.txt")
     return inventory(raw, ops)
 
 
@@ -190,7 +123,7 @@ def report(root, out, modules):
             "theorems": caller.base.count_verify.checked(name, out, prints=PRINTS),
         }
     return {"caller_sha256": caller.base.mixes.digest(out / "caller-report.json"),
-            "body_sha256": arm.deferred_code.BODY, "stack": inspect(root, out), "modules": checked}
+            "body_sha256": arm.BODY, "stack": inspect(root, out), "modules": checked}
 
 
 def build(root, out, lean_bin, jobs, objdump=None):

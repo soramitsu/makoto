@@ -279,7 +279,7 @@ def audit(image, kind, *, mutations=False):
     cases = {name: replay(link, stop) for name, stop in CASES.items()}
     return dict(kind=kind, image_sha256=link.digest, batch_sha256=sha256(link.batch).hexdigest(),
                 scalar_sha256=sha256(link.tail).hexdigest(), unicorn=uc.__version__, rows=ce.ROWS,
-                ledger_fields=arm.FIELDS, tuple_fields=vc.driver.RESULT, cases=cases,
+                ledger_fields=arm.FIELDS, tuple_fields=arm.RESULT, cases=cases,
                 rejected=controls(link) if mutations else {})
 
 

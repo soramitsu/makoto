@@ -1,0 +1,509 @@
+// Rebuild execution programs with stable first-use identifiers. Expressions
+// are shared across both sides, but neither side is derived from the other.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::entry;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::count;
+use std::json::end;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::source_text::replace_unique;
+
+struct Rows {
+    exprs: Pool,
+    symbols: Pool,
+    actions: Pool,
+    lines: Writer,
+}
+
+fn rows() -> Rows uses alloc {
+    Rows { exprs: pool(), symbols: pool(), actions: pool(), lines: writer() }
+}
+
+fn named(out: &mut Writer, prefix: &[u8], n: usize) uses alloc {
+    put(&mut out, &prefix);
+    number(&mut out, n as u64);
+}
+
+fn entries(out: &mut Writer, keys: &Pool) -> Option<()> uses alloc {
+    put(&mut out, b"[");
+    for i in 0usize..size(&keys) {
+        if i != 0 { put(&mut out, b","); }
+        let key = entry(&keys, i)?;
+        put(&mut out, &key);
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn atom(out: &mut Writer, symbols: &mut Pool, key: &[u8]) -> Option<()> uses alloc {
+    let id = intern(&mut symbols, &key)?;
+    named(&mut out, b"(.atom ", id);
+    put(&mut out, b")");
+    Some(())
+}
+
+fn expr(r: &mut Rows, doc: &[u8], p: usize, depth: usize) -> Option<usize> uses alloc decreases depth {
+    let last = end(&doc, p);
+    if depth == 0 || p >= last || last > doc.len() { return None; }
+    match locate(&r.exprs, &doc[p..last]) {
+        Some(id) => { return Some(id); },
+        None => (),
+    }
+    let mut body = writer();
+    if doc[p] != 91 {
+        let mut constant = writer();
+        put(&mut constant, b"[\"constant\",");
+        put(&mut constant, &doc[p..last]);
+        put(&mut constant, b"]");
+        let key = finish(constant)?;
+        let done = atom(&mut body, &mut r.symbols, &key)?;
+    } else {
+        let op = string(&doc, item(&doc, p, 0))?;
+        let n = count(&doc, p)?;
+        if equal(&op, b"budget") || equal(&op, b"carry") || equal(&op, b"exit")
+            || equal(&op, b"reply") || equal(&op, b"arg") || equal(&op, b"index") {
+            let done = atom(&mut body, &mut r.symbols, &doc[p..last])?;
+        } else if equal(&op, b"ite") || equal(&op, b"andThen") || equal(&op, b"orElse") {
+            let full = equal(&op, b"ite");
+            if (full && n != 4) || (!full && n != 3) { return None; }
+            let test = expr(&mut r, &doc, item(&doc, p, 1), depth-1)?;
+            let yes = if equal(&op, b"orElse") {
+                expr(&mut r, b"\"true\"", 0, depth-1)?
+            } else { expr(&mut r, &doc, item(&doc, p, 2), depth-1)? };
+            let no = if equal(&op, b"andThen") {
+                expr(&mut r, b"\"false\"", 0, depth-1)?
+            } else { expr(&mut r, &doc, item(&doc, p, n-1), depth-1)? };
+            named(&mut body, b"(.choose e", test);
+            named(&mut body, b" e", yes);
+            named(&mut body, b" e", no);
+            put(&mut body, b")");
+        } else {
+            if n == 0 { return None; }
+            let start = item(&doc, p, 0);
+            let stop = end(&doc, start);
+            if start >= stop || stop > doc.len() { return None; }
+            let mut symbol = writer();
+            put(&mut symbol, b"[\"operation\",");
+            put(&mut symbol, &doc[start..stop]);
+            named(&mut symbol, b",", n-1);
+            put(&mut symbol, b"]");
+            let key = finish(symbol)?;
+            for i in 1usize..n { put(&mut body, b"(.app "); }
+            let done = atom(&mut body, &mut r.symbols, &key)?;
+            for i in 1usize..n {
+                let operand = expr(&mut r, &doc, item(&doc, p, i), depth-1)?;
+                named(&mut body, b" e", operand);
+                put(&mut body, b")");
+            }
+        }
+    }
+    let text = finish(body)?;
+    let id = intern(&mut r.exprs, &doc[p..last])?;
+    named(&mut r.lines, b"def e", id);
+    put(&mut r.lines, b" : Expr := ");
+    put(&mut r.lines, &text);
+    put(&mut r.lines, b"\n");
+    Some(id)
+}
+
+fn arguments(out: &mut Writer, r: &mut Rows, doc: &[u8], p: usize, start: usize)
+    -> Option<()> uses alloc
+{
+    let args = array_offsets(&doc, p)?;
+    if start > args.len() { return None; }
+    put(&mut out, b"[");
+    for i in start..args.len() {
+        if i >= args.len() { return None; }
+        if i > start { put(&mut out, b","); }
+        let id = expr(&mut r, &doc, args[i], 192)?;
+        named(&mut out, b"e", id);
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn action(out: &mut Writer, r: &mut Rows, doc: &[u8], p: usize, op: &[u8])
+    -> Option<()> uses alloc
+{
+    let n = count(&doc, p)?;
+    let call = equal(&op, b"call");
+    let cut = if call { 3usize } else if equal(&op, b"write") { 2usize }
+        else if equal(&op, b"read") { n } else {
+            if !equal(&op, b"throw") && !equal(&op, b"cutoff") { return None; }
+            1usize
+        };
+    if cut == 0 || cut > n || (call && n != 4) { return None; }
+    let last = end(&doc, item(&doc, p, cut-1));
+    if p >= last || last > doc.len() { return None; }
+    let mut key = writer();
+    put(&mut key, &doc[p..last]);
+    put(&mut key, b"]");
+    let raw = finish(key)?;
+    let id = intern(&mut r.actions, &raw)?;
+    named(&mut out, b"(.action ", id);
+    put(&mut out, b" ");
+    if call {
+        let done = arguments(&mut out, &mut r, &doc, item(&doc, p, 3), 0)?;
+    } else {
+        let done = arguments(&mut out, &mut r, &doc, p, cut)?;
+    }
+    put(&mut out, b")");
+    Some(())
+}
+
+// A block is a right-associated sequence. Visit its final statement first,
+// then emit the pieces in program order without copying the suffix again.
+fn statement(r: &mut Rows, doc: &[u8], p: usize, block: bool, depth: usize)
+    -> Option<Vec<u8>> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let mut out = writer();
+    if block {
+        let offsets = array_offsets(&doc, p)?;
+        let n = offsets.len();
+        let mut parts: Vec<Vec<u8>> = vec_new();
+        for i in 0usize..n {
+            if i >= n || n > offsets.len() { return None; }
+            let s = statement(&mut r, &doc, offsets[n-i-1], false, depth-1)?;
+            let ok = vec_try_reserve(&mut parts, 1);
+            if !ok { return None; }
+            vec_push(&mut parts, s);
+        }
+        if n == 0 { put(&mut out, b".skip"); }
+        for i in 0usize..n {
+            if i >= n || n > parts.len() { return None; }
+            if i+1 < n { put(&mut out, b"(.seq "); }
+            put(&mut out, &parts[n-i-1]);
+            if i+1 < n { put(&mut out, b" "); }
+        }
+        for i in 0usize..n { if i != 0 { put(&mut out, b")"); } }
+        return finish(out);
+    }
+    let op = string(&doc, item(&doc, p, 0))?;
+    if equal(&op, b"branch") {
+        if count(&doc, p)? != 4 { return None; }
+        let test = expr(&mut r, &doc, item(&doc, p, 1), 192)?;
+        let yes = statement(&mut r, &doc, item(&doc, p, 2), true, depth-1)?;
+        let no = statement(&mut r, &doc, item(&doc, p, 3), true, depth-1)?;
+        named(&mut out, b"(.cond e", test);
+        put(&mut out, b" ");
+        put(&mut out, &yes);
+        put(&mut out, b" ");
+        put(&mut out, &no);
+        put(&mut out, b")");
+    } else if equal(&op, b"loop") {
+        if count(&doc, p)? != 8 { return None; }
+        let step = item(&doc, p, 4);
+        let before = item(&doc, p, 5);
+        let after = item(&doc, p, 7);
+        if count(&doc, before)? != count(&doc, after)? { return None; }
+        put(&mut out, b"(.loop ");
+        number(&mut out, unsigned(&doc, item(&doc, p, 1))?);
+        if is_value(&doc, step, b"1") { put(&mut out, b" true"); }
+        else if is_value(&doc, step, b"-1") { put(&mut out, b" false"); }
+        else { return None; }
+        for j in 2usize..4 {
+            let id = expr(&mut r, &doc, item(&doc, p, j), 192)?;
+            named(&mut out, b" e", id);
+        }
+        put(&mut out, b" ");
+        let a = arguments(&mut out, &mut r, &doc, before, 0)?;
+        let inner = statement(&mut r, &doc, item(&doc, p, 6), true, depth-1)?;
+        put(&mut out, b" ");
+        put(&mut out, &inner);
+        put(&mut out, b" ");
+        let b = arguments(&mut out, &mut r, &doc, after, 0)?;
+        put(&mut out, b")");
+    } else {
+        let done = action(&mut out, &mut r, &doc, p, &op)?;
+    }
+    finish(out)
+}
+
+fn header(out: &mut Writer, r: &Rows) -> Option<()> uses alloc {
+    put(&mut out, b"[");
+    let a = entries(&mut out, &r.symbols)?;
+    put(&mut out, b",");
+    let b = entries(&mut out, &r.actions)?;
+    Some(())
+}
+
+fn search(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut r = rows();
+    let p = item(&doc, 0, 4);
+    if !is_value(&doc, item(&doc, p, 0), b"\"loop\"") { return None; }
+    let isolated = statement(&mut r, &doc, p, false, 128)?;
+    let full = statement(&mut r, &doc, 0, true, 128)?;
+    let mut out = writer();
+    let first = header(&mut out, &r)?;
+    put(&mut out, b"]\n");
+    put(&mut out, &isolated);
+    put(&mut out, b"\n");
+    put(&mut out, &full);
+    put(&mut out, b"\n");
+    let parts = mem_replace(&mut r.lines, writer());
+    let lines = finish(parts)?;
+    put(&mut out, &lines);
+    finish(out)
+}
+fn groups(out: &mut Writer, n: usize, bindings: bool) uses alloc {
+    put(&mut out, b"def batches := [");
+    for i in 0usize..n {
+        if i % 48 == 0 {
+            if i > 0 {
+                if bindings { put(&mut out, b","); } else { put(&mut out, b", "); }
+            }
+            if bindings { named(&mut out, b"batch", i); } else { named(&mut out, b"rows", i); }
+        }
+    }
+    put(&mut out, b"]\n");
+    if bindings {
+        put(&mut out, b"theorem checked : batches.all (\xc2\xb7.all present) = true := by\n");
+        put(&mut out, b"  simp only [batches,List.all_cons,List.all_nil,Bool.and_true,\n    ");
+    } else {
+        put(&mut out, b"theorem complete : batches.flatten.map target = batches.flatten.map source := by\n");
+        put(&mut out, b"  simp only [List.map_flatten,batches,List.map_cons,List.map_nil,\n    ");
+    }
+    for i in 0usize..n {
+        if i % 48 == 0 {
+            if i > 0 { put(&mut out, b","); }
+            if bindings { named(&mut out, b"batch", i); } else { named(&mut out, b"rows", i); }
+            put(&mut out, b"_ok");
+        }
+    }
+    put(&mut out, b"]");
+}
+
+fn rows_module(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut r = rows();
+    let mut programs = pool();
+    let mut keys = pool();
+    let mut defs = writer();
+    let mut list = writer();
+    let items = array_offsets(&doc, 0)?;
+    let n = items.len();
+    for i in 0usize..n {
+        if i >= items.len() { return None; }
+        let row = items[i];
+        let key = item(&doc, row, 0);
+        let name = string(&doc, key)?;
+        let symbol = intern(&mut keys, &name)?;
+        if symbol != i { return None; }
+        let pair = item(&doc, row, 1);
+        let stop = end(&doc, pair);
+        if pair >= stop || stop > doc.len() || count(&doc, pair)? != 2 { return None; }
+        let previous = size(&programs);
+        let id = intern(&mut programs, &doc[pair..stop])?;
+        if id == previous {
+            let sail = statement(&mut r, &doc, item(&doc, pair, 0), true, 192)?;
+            let c = statement(&mut r, &doc, item(&doc, pair, 1), true, 192)?;
+            named(&mut defs, b"def p", id);
+            put(&mut defs, b" : Pair := \xe2\x9f\xa8");
+            put(&mut defs, &sail);
+            put(&mut defs, b",\n  ");
+            put(&mut defs, &c);
+            put(&mut defs, b"\xe2\x9f\xa9\n");
+        }
+        if i % 48 == 0 {
+            named(&mut list, b"def rows", i);
+            put(&mut list, b" : List Entry := [");
+        } else { put(&mut list, b",\n  "); }
+        let last = end(&doc, key);
+        if key >= last || last > doc.len() { return None; }
+        put(&mut list, b"(");
+        put(&mut list, &doc[key..last]);
+        named(&mut list, b",p", id);
+        put(&mut list, b")");
+        if i%48 == 47 || i+1 == n {
+            let start = (i/48)*48;
+            named(&mut list, b"]\ntheorem rows", start);
+            named(&mut list, b"_ok : rows", start);
+            named(&mut list, b".map target = rows", start);
+            put(&mut list, b".map source := by rfl\n");
+        }
+    }
+    groups(&mut list, n, false);
+    let statements = finish(defs)?;
+    let batches = finish(list)?;
+    put(&mut r.lines, &statements);
+    put(&mut r.lines, &batches);
+    let parts = mem_replace(&mut r.lines, writer());
+    let body = finish(parts)?;
+    let module = replace_unique(&template, b"@rows@", &body)?;
+    let mut out = writer();
+    let ok = header(&mut out, &r)?;
+    named(&mut out, b",", size(&programs));
+    named(&mut out, b",", size(&r.exprs));
+    put(&mut out, b"]\n");
+    put(&mut out, &module);
+    finish(out)
+}
+
+fn occurrences(found: &mut Vec<usize>, doc: &[u8], p: usize, depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if p >= doc.len() || depth == 0 { return None; }
+    if doc[p] != 91 { return Some(()); }
+    let children = array_offsets(&doc, p)?;
+    for i in 0usize..children.len() {
+        if i >= children.len() { return None; }
+        let done = occurrences(&mut found, &doc, children[i], depth-1)?;
+    }
+    if is_value(&doc, item(&doc, p, 0), b"\"arg\"") {
+        let arg = unsigned(&doc, item(&doc, p, 1))? as usize;
+        let ok = vec_try_reserve(&mut found, 1);
+        if !ok { return None; }
+        vec_push(&mut found, arg);
+    }
+    Some(())
+}
+
+fn swaps(doc: &[u8], params: &[usize], uses_list: &[usize]) -> Option<usize> {
+    let mut changes = 0usize;
+    for j in 0usize..uses_list.len() {
+        if uses_list[j] >= params.len() { return None; }
+    }
+    for i in 0usize..params.len() {
+        let mut seen = false;
+        for j in 0usize..uses_list.len() {
+            if uses_list[j] == i { seen = true; }
+        }
+        if !seen { return None; }
+        let t = item(&doc, params[i], 3);
+        let last = end(&doc, t);
+        if t >= last || last > doc.len() { return None; }
+        for j in 0usize..i {
+            if j >= params.len() { return None; }
+            if is_value(&doc, item(&doc, params[j], 3), &doc[t..last]) {
+                let mut changed = false;
+                for k in 0usize..uses_list.len() {
+                    let x = uses_list[k];
+                    let y = if x == i { j } else if x == j { i } else { x };
+                    if x != y { changed = true; }
+                }
+                if !changed || changes >= 33300 { return None; }
+                changes = changes + 1;
+            }
+        }
+    }
+    Some(changes)
+}
+
+fn pattern(out: &mut Writer, n: usize, items: &[usize], lean: bool) uses alloc {
+    if lean { put(&mut out, b"("); } else { put(&mut out, b"["); }
+    number(&mut out, n as u64);
+    put(&mut out, b",[");
+    for i in 0usize..items.len() {
+        if i != 0 {
+            if lean { put(&mut out, b", "); } else { put(&mut out, b","); }
+        }
+        number(&mut out, items[i] as u64);
+    }
+    if lean { put(&mut out, b"])"); } else { put(&mut out, b"]]"); }
+}
+
+fn bindings(doc: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut patterns = pool();
+    let mut keys = pool();
+    let mut names = writer();
+    let mut defs = writer();
+    let mut total = 0usize;
+    let mut edits = 0usize;
+    let rows = array_offsets(&doc, 0)?;
+    if rows.len() != 2509 { return None; }
+    put(&mut names, b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let key = item(&doc, row, 0);
+        let name = string(&doc, key)?;
+        let symbol = intern(&mut keys, &name)?;
+        if symbol != i { return None; }
+        let params = array_offsets(&doc, item(&doc, row, 1))?;
+        let mut found: Vec<usize> = vec_new();
+        let done = occurrences(&mut found, &doc, item(&doc, row, 2), 192)?;
+        let changed = swaps(&doc, &params, &found)?;
+        if edits > 33300 || changed > 33300 || total > 46669 || found.len() > 46669 { return None; }
+        edits = edits + changed;
+        total = total + found.len();
+        let mut raw = writer();
+        pattern(&mut raw, params.len(), &found, false);
+        let bytes = finish(raw)?;
+        let previous = size(&patterns);
+        let id = intern(&mut patterns, &bytes)?;
+        if i > 0 { put(&mut names, b","); }
+        let last = end(&doc, key);
+        if key >= last || last > doc.len() { return None; }
+        put(&mut names, &doc[key..last]);
+        named(&mut names, b":", id);
+        if id == previous {
+            if id%48 == 0 {
+                named(&mut defs, b"def batch", id);
+                put(&mut defs, b" : List (Nat \xc3\x97 List Nat) := [");
+            } else { put(&mut defs, b",\n  "); }
+            pattern(&mut defs, params.len(), &found, true);
+            if id%48 == 47 {
+                named(&mut defs, b"]\ntheorem batch", id-47);
+                named(&mut defs, b"_ok : batch", id-47);
+                put(&mut defs, b".all present = true := by decide +kernel\n");
+            }
+        }
+    }
+    if total != 46669 || edits != 33300 { return None; }
+    let n = size(&patterns);
+    if n%48 != 0 {
+        let start = (n/48)*48;
+        named(&mut defs, b"]\ntheorem batch", start);
+        named(&mut defs, b"_ok : batch", start);
+        put(&mut defs, b".all present = true := by decide +kernel\n");
+    }
+    groups(&mut defs, n, true);
+    let body = finish(defs)?;
+    let module = replace_unique(&template, b"@rows@", &body)?;
+    let targets = finish(names)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    let all = entries(&mut out, &patterns)?;
+    put(&mut out, b",");
+    put(&mut out, &targets);
+    named(&mut out, b"},", total);
+    named(&mut out, b",", edits);
+    put(&mut out, b"]\n");
+    put(&mut out, &module);
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
+    let raw = read_argument(2, 128 * 1024 * 1024)?;
+    let doc = compact(&raw)?;
+    if equal(&mode, b"search") { return search(&doc); }
+    let template = read_argument(3, 1024*1024)?;
+    if equal(&mode, b"bindings") { return bindings(&doc, &template); }
+    if equal(&mode, b"programs") { return rows_module(&doc, &template); }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode = [0u8; 32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid effect program or formal inventory\n"); 1 },
+    }
+}

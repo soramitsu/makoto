@@ -1,0 +1,93 @@
+// Independent implementation for serde_urlencoded's negotiation interface.
+// Inputs have already been parsed into wildcard (0), English (1), Niuean
+// (2), Japanese (3), or an unsupported language (all other kinds).
+pub enum Language {
+    English,
+    Niuean,
+    Japanese,
+}
+
+#[derive(Copy)]
+pub struct GwState {
+    pub weight: u16,
+    pub language: Language,
+}
+
+pub const GW_START: GwState = GwState { weight: 0, language: Language::English };
+
+/// Consume in header order. The first maximum wins and * means English.
+pub fn gw_observe(state: &mut GwState, kind: u8, quality: u16, position: u64)
+    ensures kind > 3 || quality <= old(state).weight ==> state == old(state)
+    ensures kind <= 3 && quality > old(state).weight ==> state.weight == quality
+    ensures kind <= 1 && quality > old(state).weight ==> state.language == Language::English
+    ensures kind == 2 && quality > old(state).weight ==> state.language == Language::Niuean
+    ensures kind == 3 && quality > old(state).weight ==> state.language == Language::Japanese;
+
+example gw_observe(GW_START => GwState { weight: 800, language: Language::Japanese }, 3, 800, 0);
+example gw_observe(GW_START => GW_START, 2, 1, 0) != ();
+
+pub fn gw_finish(state: &GwState, visible: bool) -> Language
+    ensures !visible || state.weight == 0 ==> result == Language::English
+    ensures visible && state.weight > 0 ==> result == state.language;
+
+example gw_finish(GW_START, true) == Language::English;
+example gw_finish(GwState { weight: 9, language: Language::Japanese }, false) != Language::Japanese;
+
+// An explicit q=0 and the absence of a language have distinct meanings.
+// Flat slots keep this interface usable by the bootstrap compiler.
+#[derive(Copy)]
+pub struct FiState {
+    pub wildcard_present: bool,
+    pub wildcard_weight: u16,
+    pub wildcard_position: u64,
+    pub english_present: bool,
+    pub english_weight: u16,
+    pub english_position: u64,
+    pub niuean_present: bool,
+    pub niuean_weight: u16,
+    pub niuean_position: u64,
+    pub japanese_present: bool,
+    pub japanese_weight: u16,
+    pub japanese_position: u64,
+}
+
+pub const FI_START: FiState = FiState {
+    wildcard_present: false, wildcard_weight: 0, wildcard_position: 0,
+    english_present: false, english_weight: 0, english_position: 0,
+    niuean_present: false, niuean_weight: 0, niuean_position: 0,
+    japanese_present: false, japanese_weight: 0, japanese_position: 0,
+};
+
+spec fn wins(present: bool, weight: u16, place: u64, quality: u16, position: u64) -> bool {
+    !present || quality > weight || (quality == weight && position < place)
+}
+
+/// Keep the earliest greatest weight separately for each recognized kind.
+pub fn fi_observe(state: &mut FiState, kind: u8, quality: u16, position: u64)
+    ensures state.wildcard_present == if kind == 0 && wins(old(state).wildcard_present, old(state).wildcard_weight, old(state).wildcard_position, quality, position) { true } else { old(state).wildcard_present }
+    ensures state.wildcard_weight == if kind == 0 && wins(old(state).wildcard_present, old(state).wildcard_weight, old(state).wildcard_position, quality, position) { quality } else { old(state).wildcard_weight }
+    ensures state.wildcard_position == if kind == 0 && wins(old(state).wildcard_present, old(state).wildcard_weight, old(state).wildcard_position, quality, position) { position } else { old(state).wildcard_position }
+    ensures state.english_present == if kind == 1 && wins(old(state).english_present, old(state).english_weight, old(state).english_position, quality, position) { true } else { old(state).english_present }
+    ensures state.english_weight == if kind == 1 && wins(old(state).english_present, old(state).english_weight, old(state).english_position, quality, position) { quality } else { old(state).english_weight }
+    ensures state.english_position == if kind == 1 && wins(old(state).english_present, old(state).english_weight, old(state).english_position, quality, position) { position } else { old(state).english_position }
+    ensures state.niuean_present == if kind == 2 && wins(old(state).niuean_present, old(state).niuean_weight, old(state).niuean_position, quality, position) { true } else { old(state).niuean_present }
+    ensures state.niuean_weight == if kind == 2 && wins(old(state).niuean_present, old(state).niuean_weight, old(state).niuean_position, quality, position) { quality } else { old(state).niuean_weight }
+    ensures state.niuean_position == if kind == 2 && wins(old(state).niuean_present, old(state).niuean_weight, old(state).niuean_position, quality, position) { position } else { old(state).niuean_position }
+    ensures state.japanese_present == if kind == 3 && wins(old(state).japanese_present, old(state).japanese_weight, old(state).japanese_position, quality, position) { true } else { old(state).japanese_present }
+    ensures state.japanese_weight == if kind == 3 && wins(old(state).japanese_present, old(state).japanese_weight, old(state).japanese_position, quality, position) { quality } else { old(state).japanese_weight }
+    ensures state.japanese_position == if kind == 3 && wins(old(state).japanese_present, old(state).japanese_weight, old(state).japanese_position, quality, position) { position } else { old(state).japanese_position };
+
+example fi_observe(FI_START => FI_START, 4, 1000, 0);
+example fi_observe(FI_START => FI_START, 1, 0, 0) != ();
+
+/// A supported explicit selection takes precedence over the header. An
+/// invalid header falls back to English when no selection was made.
+pub fn fi_finish(state: &FiState, selected: u8, visible: bool) -> Language
+    ensures selected == 1 ==> result == Language::English
+    ensures selected == 2 ==> result == Language::Niuean
+    ensures selected == 3 ==> result == Language::Japanese
+    ensures (selected == 0 || selected > 3) && !visible ==> result == Language::English;
+
+example fi_finish(FI_START, 3, false) == Language::Japanese;
+example fi_finish(FI_START, 0, true) == Language::English;
+example fi_finish(FI_START, 2, true) != Language::Japanese;

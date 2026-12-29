@@ -1,0 +1,92 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+
+fn infix(name: &[u8]) -> bool {
+    equal(&name,b"le") || equal(&name,b"lt") || equal(&name,b"gt") || equal(&name,b"ge")
+        || equal(&name,b"eq") || equal(&name,b"ne") || equal(&name,b"add") || equal(&name,b"sub")
+        || equal(&name,b"mul") || equal(&name,b"and") || equal(&name,b"or") || equal(&name,b"imp")
+        || equal(&name,b"iff")
+}
+
+// Return whether the left operand calls for the Boolean equality rules.
+// Lean separately checks every constructor against both observed trees.
+fn node(out: &mut Writer, doc: &[u8], pos: usize, types: &[usize], depth: usize)
+    -> Option<bool> uses alloc
+    decreases depth
+{
+    if depth == 0 { return None; }
+    let op = string(&doc,item(&doc,pos,0))?;
+    let n = count(&doc,pos)?;
+    let a = item(&doc,pos,1);
+    if n == 2 && equal(&op,b"var") {
+        let i = unsigned(&doc,a)? as usize;
+        if i >= types.len() { return None; }
+        if is_value(&doc,types[i],b"\"Bool\"") {
+            put(&mut out,b"(.bit rfl)");
+            return Some(true);
+        }
+        put(&mut out,b"(.number rfl)");
+        return Some(false);
+    }
+    if n == 2 && equal(&op,b"int") {
+        if a >= doc.len() || doc[a] != 34 { return None; }
+        put(&mut out,b"(.int (by decide))");
+        return Some(false);
+    }
+    if n == 2 && (equal(&op,b"bool") || equal(&op,b"truth")) {
+        let value = boolean(&doc,a)?;
+        let bit = equal(&op,b"bool");
+        if bit { put(&mut out,b".bool"); } else { put(&mut out,b".truth"); }
+        return Some(bit);
+    }
+    if n == 2 && (equal(&op,b"decide") || equal(&op,b"neg")) {
+        let bit = equal(&op,b"decide");
+        if bit { put(&mut out,b"(.toBit "); } else { put(&mut out,b"(.neg "); }
+        let inner = node(&mut out,&doc,a,&types,depth-1)?;
+        put(&mut out,b")");
+        return Some(bit);
+    }
+    if n != 3 || !infix(&op) { return None; }
+    let mut left = writer();
+    let bit = node(&mut left,&doc,a,&types,depth-1)?;
+    let term = finish(left)?;
+    put(&mut out,b"(.");
+    put(&mut out,&op);
+    if bit && (equal(&op,b"eq") || equal(&op,b"ne")) { put(&mut out,b"Bit"); }
+    put(&mut out,b" ");
+    put(&mut out,&term);
+    put(&mut out,b" ");
+    let right = node(&mut out,&doc,item(&doc,pos,2),&types,depth-1)?;
+    put(&mut out,b")");
+    Some(false)
+}
+
+pub fn derive(doc: &[u8], pos: usize, carriers: usize, list: bool) -> Option<Vec<u8>> {
+    if pos >= doc.len() || carriers >= doc.len() { return None; }
+    let types = array_offsets(&doc,carriers)?;
+    let mut out = writer();
+    if list {
+        let rows = array_offsets(&doc,pos)?;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            put(&mut out,b"(.cons ");
+            let head = node(&mut out,&doc,rows[i],&types,512)?;
+            put(&mut out,b" ");
+        }
+        put(&mut out,b".nil");
+        for i in 0usize..rows.len() { put(&mut out,b")"); }
+    } else {
+        let bit = node(&mut out,&doc,pos,&types,512)?;
+    }
+    finish(out)
+}

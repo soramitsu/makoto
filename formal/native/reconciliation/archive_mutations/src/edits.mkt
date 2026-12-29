@@ -1,0 +1,130 @@
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::byte_writer::number;
+use std::json_string::encode;
+use std::bytes::find;
+use std::bytes::equal;
+use std::source_text::replace_first;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+use std::source_text::replace_span;
+
+pub fn record(out: &mut Vec<u8>, part: &[u8], label: &[u8], reason: &[u8], data: &[u8]) -> Option<()> {
+    if part.len() == 0 || label.len() == 0 || reason.len() == 0 { return None; }
+    let mut header = writer();
+    let target = encode(&part)?;
+    let name = encode(&label)?;
+    let refusal = encode(&reason)?;
+    put(&mut header,b"[");
+    put(&mut header,&target);
+    put(&mut header,b",");
+    put(&mut header,&name);
+    put(&mut header,b",");
+    put(&mut header,&refusal);
+    put(&mut header,b",");
+    number(&mut header,data.len() as u64);
+    put(&mut header,b"]\n");
+    let line = finish(header)?;
+    let mut ok = append(&mut out,&line);
+    if !ok { return None; }
+    ok = append(&mut out,&data);
+    if !ok { return None; }
+    Some(())
+}
+
+fn capacity_edit(out: &mut Vec<u8>, raw: &[u8], kind: &[u8], label: &[u8],
+            before: &[u8], after: &[u8]) -> Option<()> uses alloc {
+    let edit = replace_unique(&raw,&before,&after)?;
+    record(&mut out,&kind,&label,b"changed capacity source",&edit)
+}
+
+fn grouped(out: &mut Vec<u8>, raw: &[u8], label: &[u8], before: &[u8], after: &[u8])
+    -> Option<()> uses alloc
+{
+    let edit = replace_first(&raw,&before,&after)?;
+    if equal(&edit,&raw) { return None; }
+    record(&mut out,b"module",&label,b"changed grouped source",&edit)
+}
+
+fn count(out: &mut Vec<u8>, raw: &[u8], start: usize, label: &[u8], before: &[u8], after: &[u8])
+    -> Option<()> uses alloc
+{
+    if start >= raw.len() { return None; }
+    let at = find(&raw,&before,start);
+    if at >= raw.len() || before.len() > raw.len()-at { return None; }
+    let edit = replace_span(&raw,at,at+before.len(),&after)?;
+    record(&mut out,b"module",&label,b"changed count source",&edit)
+}
+
+fn contract_edit(out: &mut Vec<u8>, raw: &[u8], label: &[u8], before: &[u8]) -> Option<()> uses alloc {
+    let changed = replace_first(&raw,&before,b"")?;
+    record(&mut out,b"spec",&label,b"changed payment source",&changed)
+}
+
+fn carry(out: &mut Vec<u8>, raw: &[u8], contract: &[u8], payment: bool) -> Option<()> uses alloc {
+    let low = replace_first(&raw,b"l +% v;",b"l +% l;")?;
+    if !payment {
+        return record(&mut out,b"module",b"low operand",b"changed carry source",&low);
+    }
+    record(&mut out,b"module",b"low operand",b"changed payment source",&low)?;
+    contract_edit(&mut out,&contract,b"conservation priority",
+                  b"    ensures !conserves(s, c, w) ==> result == 1")?;
+    contract_edit(&mut out,&contract,b"shape refusal",
+                  b"    ensures result.code == 7 ==> !shape_ok")?;
+    contract_edit(&mut out,&contract,b"counter identity",
+                  b"    ensures result == 4 && k == 1 ==>")?;
+    contract_edit(&mut out,&contract,b"actual overflow",
+                  b"    ensures result == 5 && k == 0 ==>")?;
+    let guard = replace_first(&raw,b"if s != c {",b"if s > c {")?;
+    record(&mut out,b"module",b"payment guard",b"changed payment source",&guard)
+}
+
+pub fn sources(out: &mut Vec<u8>, family: &[u8], source: &[u8], contract: &[u8]) -> Option<()> {
+    if source.len() == 0 { return None; }
+    if equal(&family,b"carry") || equal(&family,b"payment") {
+        return carry(&mut out,&source,&contract,equal(&family,b"payment"));
+    }
+    if equal(&family,b"room") {
+        capacity_edit(&mut out,&source,b"module",b"capacity guard",b"if has_room(acc, len)",b"if len > 0")?;
+        capacity_edit(&mut out,&source,b"module",b"carry",b"let nh = h + c;",b"let nh = h;")?;
+        capacity_edit(&mut out,&source,b"module",b"remaining rows",b"flags[i], len - i);",b"flags[i], len);")?;
+        capacity_edit(&mut out,&contract,b"spec",b"capacity contract",
+                 b"t.payment_collected.hi as int + rows",b"t.payment_collected.hi as int")
+    } else if equal(&family,b"grouped") {
+        grouped(&mut out,&source,b"borrow direction",b"if c > s {",b"if c < s {")?;
+        grouped(&mut out,&source,b"difference",b"if s - c != w {",b"if s - c > w {")?;
+        grouped(&mut out,&source,b"collected amount",
+                b"add_wide(t.maintenance_collected, c)",b"add_wide(t.maintenance_collected, w)")?;
+        grouped(&mut out,&source,b"premature store",b"match a2 {",
+                b"t.maintenance_scheduled = ns;\n        match a2 {")
+    } else if equal(&family,b"count") {
+        let marker = b"fn record_room(";
+        let start = find(&source,&marker,0);
+        if start >= source.len() || marker.len() > source.len()-start { return None; }
+        let pos = start+marker.len();
+        count(&mut out,&source,pos,b"kind",b"if k == 1 {",b"if k == 0 {")?;
+        count(&mut out,&source,pos,b"count",b"if n != 0 {",b"if n == 0 {")?;
+        count(&mut out,&source,pos,b"count column",b"let n = count[i];",b"let n = collected[i];")?;
+        count(&mut out,&source,pos,b"borrow",b"if c > s {",b"if c < s {")
+    } else { None }
+}
+
+pub fn references(out: &mut Vec<u8>, matched: &[u8], room: &[u8]) -> Option<()> {
+    if matched.len() == 0 || room.len() == 0 { return None; }
+    let a = replace_all(&matched,b"if s != c",b"if s < c")?;
+    let b = replace_all(&room,b"t.6 += u128::from(coll[i])",b"t.6 += u128::from(cnt[i])")?;
+    if equal(&a,&matched) || equal(&b,&room) { return None; }
+    record(&mut out,b"matched.rs",b"matched.rs",b"changed matched reference",&a)?;
+    record(&mut out,b"room.rs",b"room.rs",b"changed Rust comparison",&b)
+}
+
+pub fn axiom_edit(log: &[u8]) -> Option<Vec<u8>> {
+    let line = find(&log,b"\n",0);
+    let end = find(&log,b"' ",0);
+    if end >= line || line > log.len() { return None; }
+    let changed = replace_span(&log,end,line,b"' depends on axioms: [sorryAx]")?;
+    if changed.len() == 0 { return None; }
+    Some(changed)
+}

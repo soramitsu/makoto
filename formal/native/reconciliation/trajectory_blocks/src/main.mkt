@@ -1,0 +1,553 @@
+// Straight-line proposals for the reached retail code. Every new PC
+// consumes a check in the generated term. The Lean kernel establishes
+// the block equations separately from this instruction recognizer.
+use std::bit_fields::sign_extend;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number128;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::copy;
+use std::bytes::ascii_lowercase;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::little_endian::load32;
+use std::source_text::replace_all;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+// Slots 0..31 include SP, slot 32 holds flags, slots 33..64 hold Q0..Q31.
+struct Frame {
+    regs: Vec<Vec<u8>>,
+    stack: Vec<u8>,
+    pc: Vec<u8>,
+    ok: Vec<u8>,
+    lines: Writer,
+    count: u64,
+}
+
+fn initial() -> Option<Frame> uses alloc {
+    let mut regs: Vec<Vec<u8>> = vec_new();
+    for i in 0u64..65 {
+        let idx = digits(i)?;
+        let name = concat(b"s.regs.r",&idx)?;
+        let room = vec_try_reserve(&mut regs,1);
+        if !room { return None; }
+        vec_push(&mut regs,name);
+    }
+    Some(Frame { regs: regs, stack: copy(b"s.stack")?, pc: copy(b"s.pc")?,
+        ok: copy(b"s.ok")?, lines: writer(), count: 0 })
+}
+
+fn reg(s: &Frame, i: usize) -> Option<Vec<u8>> uses alloc {
+    if i >= s.regs.len() { return None; }
+    copy(&s.regs[i])
+}
+
+fn assign(s: &mut Frame, i: usize, value: Vec<u8>) -> Option<()> uses alloc {
+    if i >= s.regs.len() { return None; }
+    s.regs[i] = value;
+    Some(())
+}
+
+fn operand(s: &Frame, i: usize, simd: bool) -> Option<Vec<u8>> uses alloc {
+    if i >= 32 { return None; }
+    if simd { return reg(&s,33+i); }
+    if i == 31 { return copy(b"0"); }
+    reg(&s,i)
+}
+
+fn bind(s: &mut Frame, expr: Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    if s.count == u64::MAX { return None; }
+    let id = digits(s.count)?;
+    let name = concat(b"v",&id)?;
+    put(&mut s.lines,b"  let ");
+    put(&mut s.lines,&name);
+    put(&mut s.lines,b" := ");
+    put(&mut s.lines,&expr);
+    put(&mut s.lines,b"\n");
+    s.count += 1;
+    Some(name)
+}
+
+fn write_reg(s: &mut Frame, i: usize, expr: Vec<u8>, simd: bool) -> Option<()> uses alloc {
+    if i >= 32 { return None; }
+    if !simd && i == 31 { return Some(()); }
+    let cut = if simd { render_one(b"cut (@0@) 128",&expr)? }
+        else { render_one(b"cut (@0@) 64",&expr)? };
+    let name = bind(&mut s,cut)?;
+    let slot = if simd { 33+i } else { i };
+    assign(&mut s,slot,name)
+}
+
+fn hex(value: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"0x");
+    hexadecimal(&mut out,value,0);
+    finish(out)
+}
+
+fn truth(bit: u64) -> Option<Vec<u8>> uses alloc {
+    if bit == 0 { return copy(b"false"); }
+    copy(b"true")
+}
+
+fn condition(flags: &[u8], cc: u64) -> Option<Vec<u8>> uses alloc {
+    if cc == 0 { return concat(&flags,b".testBit 2"); }
+    if cc == 1 { return render_one(b"!@0@.testBit 2",&flags); }
+    if cc == 2 { return concat(&flags,b".testBit 1"); }
+    if cc == 3 { return render_one(b"!@0@.testBit 1",&flags); }
+    if cc == 8 { return render_one(b"(@0@.testBit 1 && !@0@.testBit 2)",&flags); }
+    if cc == 9 { return render_one(b"(!@0@.testBit 1 || @0@.testBit 2)",&flags); }
+    None
+}
+
+// SIMD expressions whose lane result must be truncated to the active
+// vector width. The destination operand is read before a bitwise select.
+fn lanes(w: u64, x: &[u8], y: &[u8], prior: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let key = w & 0xffe0fc00;
+    if (w & 0xffffffe0) == 0x6f00e400 { return copy(b"0"); }
+    if (w & 0xfff8fc00) == 0x0f00e400 {
+        let byte = digits(((w >> 16) & 7)*32 + ((w >> 5) & 31))?;
+        return render_one(b"lanes 8 8 (fun _ => @0@)",&byte);
+    }
+    if key == 0x4ee08400 {
+        return render_two(b"lanes 2 64 (fun j => field @0@ (64*j) 64 + field @1@ (64*j) 64)",&x,&y);
+    }
+    if key == 0x6ee08400 {
+        return render_two(b"lanes 2 64 (fun j => pad (field @0@ (64*j) 64) - field @1@ (64*j) 64)",&x,&y);
+    }
+    if key == 0x4ee08c00 {
+        return render_two(b"lanes 2 64 (fun j => if field @0@ (64*j) 64 &&& field @1@ (64*j) 64 != 0 then mask 64 else 0)",&x,&y);
+    }
+    if key == 0x6ee03400 {
+        return render_two(b"lanes 2 64 (fun j => if decide (field @0@ (64*j) 64 > field @1@ (64*j) 64) then mask 64 else 0)",&x,&y);
+    }
+    if (w & 0xfffffc00) == 0x4ee09800 {
+        return render_one(b"lanes 2 64 (fun j => if field @0@ (64*j) 64 == 0 then mask 64 else 0)",&x);
+    }
+    if key == 0x0e208400 {
+        return render_two(b"lanes 8 8 (fun j => field @0@ (8*j) 8 + field @1@ (8*j) 8)",&x,&y);
+    }
+    if key == 0x2e208c00 {
+        return render_two(b"lanes 8 8 (fun j => if field @0@ (8*j) 8 == field @1@ (8*j) 8 then 255 else 0)",&x,&y);
+    }
+    if key == 0x0e201c00 || key == 0x4e201c00 { return render_two(b"@0@ &&& @1@",&x,&y); }
+    if key == 0x0ea01c00 || key == 0x4ea01c00 { return render_two(b"@0@ ||| @1@",&x,&y); }
+    if key == 0x2e201c00 || key == 0x6e201c00 { return render_two(b"@0@ ^^^ @1@",&x,&y); }
+    if key == 0x4e601c00 { return render_two(b"@0@ &&& (mask 128 - @1@)",&x,&y); }
+    if key == 0x2e601c00 {
+        return render_three(b"(@0@ &&& @2@) ||| (@1@ &&& (mask 128 - @2@))",&x,&y,&prior);
+    }
+    None
+}
+
+fn vector(s: &mut Frame, w: u64, d: usize, n: usize, m: usize) -> Option<()> uses alloc {
+    let x = operand(&s,n,true)?;
+    let y = operand(&s,m,true)?;
+    let prior = operand(&s,d,true)?;
+    let key = w & 0xffe0fc00;
+    let unary = w & 0xfffffc00;
+    let high = (w >> 30) & 1;
+    let offset = digits(64*high)?;
+    if unary == 0x4e183c00 { return write_reg(&mut s,d,concat(&x,b" >>> 64")?,false); }
+    if unary == 0x0e013c00 { return write_reg(&mut s,d,render_one(b"cut @0@ 8",&x)?,false); }
+    if unary == 0x9e660000 { return write_reg(&mut s,d,x,false); }
+    if unary == 0x1e260000 { return write_reg(&mut s,d,render_one(b"cut @0@ 32",&x)?,false); }
+    let expr = if unary == 0x5ef1b800 {
+        render_one(b"cut (@0@ + (@0@ >>> 64)) 64",&x)?
+    } else if unary == 0x2e303800 {
+        render_one(b"((List.range 8).map (fun j => field @0@ (8*j) 8)).sum",&x)?
+    } else if unary == 0x2e30a800 || unary == 0x6e30a800 {
+        let count = digits(8+8*high)?;
+        render_two(b"(List.range @0@).foldl (fun a j => max a (field @1@ (8*j) 8)) 0",&count,&x)?
+    } else if unary == 0x2f08a400 || unary == 0x2f10a400 || unary == 0x6f10a400 {
+        let width = if unary == 0x2f08a400 { 8u64 } else { 16u64 };
+        let args = [digits(64/width)?, digits(width*2)?, x, offset, digits(width)?];
+        render(b"lanes @0@ @1@ (fun j => field @2@ (@3@+j*@4@) @4@)",&args)?
+    } else if key == 0x2ea01000 || key == 0x6ea01000 {
+        render_three(b"lanes 2 64 (fun j => field @0@ (64*j) 64 + field @1@ (@2@+32*j) 32)",&x,&y,&offset)?
+    } else {
+        let z = lanes(w,&x,&y,&prior)?;
+        let size = digits(64+64*high)?;
+        render_two(b"cut (@0@) @1@",&z,&size)?
+    };
+    write_reg(&mut s,d,expr,true)
+}
+
+fn delta(s: &Frame, w: u64, size: u64, pair: bool, m: usize) -> Option<Vec<u8>> uses alloc {
+    let tag = w >> 22;
+    let key = w & 0xffe0fc00;
+    if pair {
+        // The Lean expression multiplies the extended 64-bit bit pattern
+        // by the access size in Nat. Only the final address is truncated.
+        let bits = sign_extend((w >> 15) & 127,7)? as% u64;
+        let mut out = writer();
+        number128(&mut out,(bits as u128)*(size as u128));
+        return finish(out);
+    }
+    if tag == 0x3e4 || tag == 0x3e5 {
+        if size != 8 { return None; }
+        return digits(((w >> 10) & 4095)*8);
+    }
+    if key == 0x38606800 || key == 0xf8607800 || key == 0xfc606800 {
+        let b = operand(&s,m,false)?;
+        let factor = digits(if (w & 4096) != 0 { size } else { 1u64 })?;
+        return render_two(b"@0@ * @1@",&b,&factor);
+    }
+    if (tag == 0xe0 || tag == 0x3e0 || tag == 0x3e1) && ((w >> 10) & 3) == 0 {
+        return digits(sign_extend((w >> 12) & 511,9)? as% u64);
+    }
+    None
+}
+
+fn transfer(s: &mut Frame, w: u64, d: usize, n: usize, m: usize) -> Option<()> uses alloc {
+    let t = ((w >> 10) & 31) as usize;
+    let tag = w >> 22;
+    let pair = tag == 0x2a4 || tag == 0x2a5 || (tag >= 0x1b3 && tag <= 0x1b6)
+        || tag == 0x2b4 || tag == 0x2b5;
+    let simd = ((w >> 26) & 1) != 0;
+    let size = if tag == 0xe0 || tag == 0xe1 { 1u64 }
+        else if tag == 0x2b4 || tag == 0x2b5 { 16u64 } else { 8u64 };
+    let bits = digits(size*8)?;
+    let width = digits(if pair { size*2 } else { size })?;
+    let change = delta(&s,w,size,pair,m)?;
+    let base = reg(&s,n)?;
+    let adjusted = bind(&mut s,render_two(b"cut (@0@ + @1@) 64",&change,&base)?)?;
+    let addr = if tag == 0x1b3 { base } else { copy(&adjusted)? };
+    if (tag & 1) != 0 {
+        let fetch = render_three(b"fetch @0@ @1@ @2@",&s.stack,&addr,&width)?;
+        let v = bind(&mut s,fetch)?;
+        let valid = render_two(b"@0@.2 && @1@",&v,&s.ok)?;
+        let ok = bind(&mut s,valid)?;
+        s.ok = ok;
+        write_reg(&mut s,d,render_two(b"cut @0@.1 @1@",&v,&bits)?,simd)?;
+        if pair { write_reg(&mut s,t,render_two(b"@0@.1 >>> @1@",&v,&bits)?,simd)?; }
+    } else {
+        let lo = operand(&s,d,simd)?;
+        let upper = if pair {
+            let hi = operand(&s,t,simd)?;
+            render_two(b"cut @0@ @1@ <<< @1@",&hi,&bits)?
+        } else { copy(b"0")? };
+        let val = bind(&mut s,render_three(b"cut @0@ @1@ + (@2@)",&lo,&bits,&upper)?)?;
+        let args = [copy(&s.stack)?, copy(&addr)?, copy(&width)?, val];
+        let stack = bind(&mut s,render(b"write @0@ (@1@ - base) @2@ @3@",&args)?)?;
+        s.stack = stack;
+        let valid = render_three(b"storeOK @0@ @1@ && @2@",&addr,&width,&s.ok)?;
+        let ok = bind(&mut s,valid)?;
+        s.ok = ok;
+    }
+    if tag == 0x1b3 || tag == 0x1b6 { assign(&mut s,n,adjusted)?; }
+    Some(())
+}
+
+fn branch(s: &mut Frame, pc: u64, w: u64, d: usize, bits: &[u8]) -> Option<()> uses alloc {
+    if w == 0xd65f03c0 {
+        let link = reg(&s,30)?;
+        s.pc = link;
+        return Some(());
+    }
+    if w >> 26 == 5 || w >> 26 == 37 {
+        if w >> 31 != 0 {
+            let link = render_one(b"(@0@ : Nat)",&s.pc)?;
+            assign(&mut s,30,link)?;
+        }
+        let offset = sign_extend(w & 0x3ffffff,26)? as% u64;
+        s.pc = hex(pc +% (offset <<% 2))?;
+        return Some(());
+    }
+    let op = w >> 24;
+    let offset = if op == 0x37 { sign_extend((w >> 5) & 0x3fff,14)? }
+        else { sign_extend((w >> 5) & 0x7ffff,19)? };
+    let target = hex(pc +% ((offset as% u64) <<% 2))?;
+    let x = operand(&s,d,false)?;
+    let cond = if op == 0x54 {
+        let flags = reg(&s,32)?;
+        condition(&flags,d as u64)?
+    } else if op == 0x37 {
+        let bit = digits((w >> 19) & 31)?;
+        render_two(b"@0@.testBit @1@",&x,&bit)?
+    } else {
+        let test = truth(op & 1)?;
+        render_three(b"(cut @0@ @1@ == 0) != @2@",&x,&bits,&test)?
+    };
+    let expr = render_three(b"if @0@ then @1@ else @2@",&cond,&target,&s.pc)?;
+    let next = bind(&mut s,expr)?;
+    s.pc = next;
+    Some(())
+}
+
+fn arithmetic(s: &mut Frame, w: u64, d: usize, n: usize, m: usize,
+              bits: &[u8], immediate: bool) -> Option<()> uses alloc {
+    let sub = (w >> 30) & 1;
+    let x = if immediate { reg(&s,n)? } else { operand(&s,n,false)? };
+    let y = if immediate {
+        let value = (w >> 10) & 4095;
+        digits(if ((w >> 22) & 1) != 0 { value <<% 12 } else { value })?
+    } else { operand(&s,m,false)? };
+    let carry = if immediate || ((w >> 24) & 1) != 0 {
+        digits(sub)?
+    } else {
+        let flags = reg(&s,32)?;
+        render_one(b"(field @0@ 1 1)",&flags)?
+    };
+    let args = [copy(&bits)?, x, y, carry, truth(sub)?];
+    let z = bind(&mut s,render(b"arithmetic @0@ @1@ @2@ @3@ @4@",&args)?)?;
+    let value = concat(&z,b".1")?;
+    if ((w >> 29) & 1) != 0 {
+        assign(&mut s,32,concat(&z,b".2")?)?;
+    } else if immediate {
+        // Register 31 denotes SP for the non-flag-setting immediate form.
+        return assign(&mut s,d,value);
+    }
+    write_reg(&mut s,d,value,false)
+}
+
+fn scalar(s: &mut Frame, w: u64, d: usize, n: usize, m: usize, bits: &[u8]) -> Option<()> uses alloc {
+    let op = w >> 24;
+    let key = w & 0xffe0fc00;
+    if op == 0x91 || op == 0xd1 || op == 0xb1 || op == 0xf1 || op == 0x71 {
+        return arithmetic(&mut s,w,d,n,m,&bits,true);
+    }
+    if key == 0x8b000000 || key == 0xab000000 || key == 0xcb000000 || key == 0xeb000000
+            || key == 0x9a000000 || key == 0xba000000 || key == 0xfa000000 {
+        return arithmetic(&mut s,w,d,n,m,&bits,false);
+    }
+    let a = operand(&s,n,false)?;
+    let b = operand(&s,m,false)?;
+    let flags = reg(&s,32)?;
+    if key == 0x9a803400 || key == 0x1a803400 {
+        let args = [condition(&flags,(w >> 12) & 15)?, a, b, copy(&bits)?];
+        return write_reg(&mut s,d,render(b"cut (if @0@ then @1@ else @2@+1) @3@",&args)?,false);
+    }
+    if key == 0xfa400000 || key == 0xfa402000 || key == 0xfa400800
+            || key == 0x7a400800 || key == 0x7a401800 {
+        let y = if (w & 2048) != 0 { digits(m as u64)? } else { b };
+        let args = [condition(&flags,(w >> 12) & 15)?, copy(&bits)?, a, y, digits(w & 15)?];
+        let z = bind(&mut s,render(b"if @0@ then (arithmetic @1@ @2@ @3@ 1 true).2 else @4@",&args)?)?;
+        return assign(&mut s,32,z);
+    }
+    if (op == 0x52 || op == 0xd2 || op == 0x72) && ((w >> 23) & 1) != 0 {
+        if op == 0x72 { return None; }
+        let value = digits((w >> 5) & 65535)?;
+        let shift = digits(((w >> 21) & 3)*16)?;
+        let expr = render_three(b"cut (0 ||| (@0@ <<< @1@)) @2@",&value,&shift,&bits)?;
+        return write_reg(&mut s,d,expr,false);
+    }
+    if op == 0x12 || op == 0x32 || op == 0x72 {
+        let rot = ((w >> 16) & 63) as u32;
+        if rot > 32 { return None; }
+        let ones = u64::MAX >> (63 - (((w >> 10) & 63) as u32));
+        let imm = digits(((ones >> rot) | (ones <<% (32-rot))) & 0xffffffff)?;
+        let expr = if op == 0x32 { render_two(b"cut (@0@ ||| @1@) 32",&a,&imm)? }
+            else { render_two(b"@0@ &&& @1@",&a,&imm)? };
+        let v = bind(&mut s,expr)?;
+        if op == 0x72 {
+            let z = bind(&mut s,concat(b"nz 32 ",&v)?)?;
+            assign(&mut s,32,z)?;
+        }
+        return write_reg(&mut s,d,v,false);
+    }
+    let expr = if key == 0xaa000000 || key == 0x2a000000 {
+        render_three(b"cut (@0@ ||| @1@) @2@",&a,&b,&bits)?
+    } else if key == 0xaa200000 {
+        render_two(b"@0@ ||| (mask 64 - @1@)",&a,&b)?
+    } else if (w & 0xfffffc00) == 0xd37df000 {
+        concat(&a,b" <<< 3")?
+    } else if (w & 0xfffffc00) == 0xd350fc00 {
+        concat(&a,b" >>> 16")?
+    } else { return None; };
+    write_reg(&mut s,d,expr,false)
+}
+
+fn step(s: &mut Frame, pc: u64, w: u64) -> Option<()> uses alloc {
+    if pc > u64::MAX-4 || w > 0xffffffff { return None; }
+    let current = hex(pc)?;
+    if !equal(&s.pc,&current) {
+        let check = render_three(b"(@0@ == @1@) && @2@",&s.pc,&current,&s.ok)?;
+        let ok = bind(&mut s,check)?;
+        s.ok = ok;
+    }
+    s.pc = hex(pc+4)?;
+    let d = (w & 31) as usize;
+    let n = ((w >> 5) & 31) as usize;
+    let m = ((w >> 16) & 31) as usize;
+    let bits = digits(if w >> 31 != 0 { 64u64 } else { 32u64 })?;
+    if (w & 0xa000000) == 0x8000000 { return transfer(&mut s,w,d,n,m); }
+    if (w & 0x1c000000) == 0x14000000 { return branch(&mut s,pc,w,d,&bits); }
+    if (w & 0xe000000) == 0xe000000 { return vector(&mut s,w,d,n,m); }
+    scalar(&mut s,w,d,n,m,&bits)
+}
+
+struct Block {
+    state: Frame,
+    code: Writer,
+}
+
+fn segment(block: &mut Block, boot: &[u8], start: usize, count: usize) -> Option<()> uses alloc {
+    // The mapped code starts at 0x100174000, after a 5416-byte header.
+    if start > 0xffff || count > 256 { return None; }
+    for i in 0usize..count {
+        let off = start+4*i;
+        let pos = 5416+0x3c000+off;
+        if pos+4 > boot.len() { return None; }
+        let pc = 0x1001b0000u64 + (off as u64);
+        let w = load32(&boot,pos) as u64;
+        if block.state.count != 0 { put(&mut block.code,b", "); }
+        put(&mut block.code,b"(0x");
+        hexadecimal(&mut block.code,pc,0);
+        put(&mut block.code,b",0x");
+        hexadecimal(&mut block.code,w,0);
+        put(&mut block.code,b")");
+        step(&mut block.state,pc,w)?;
+    }
+    Some(())
+}
+
+fn title(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"Setup"); }
+    if i == 1 { return copy(b"Enter"); }
+    if i == 2 { return copy(b"Body"); }
+    if i == 3 { return copy(b"Leave"); }
+    if i == 4 { return copy(b"Prepare"); }
+    if i == 5 { return copy(b"Maintenance"); }
+    if i == 6 { return copy(b"Payment"); }
+    if i == 7 { return copy(b"Finish"); }
+    None
+}
+
+fn specialize(boot: &[u8], i: usize, name: &[u8]) -> Option<Block> uses alloc {
+    let mut block = Block { state: initial()?, code: writer() };
+    put(&mut block.code,b"def ");
+    put(&mut block.code,&name);
+    put(&mut block.code,b"Code : List (Nat \xc3\x97 Nat) := [");
+    if i == 0 {
+        segment(&mut block,&boot,0x89d0,47)?;
+        segment(&mut block,&boot,0x8acc,20)?;
+    } else if i == 1 {
+        segment(&mut block,&boot,0x8b1c,31)?;
+    } else if i == 2 {
+        segment(&mut block,&boot,0x8b98,156)?;
+    } else if i == 3 {
+        segment(&mut block,&boot,0x8e08,98)?;
+    } else if i == 4 {
+        segment(&mut block,&boot,0x8f90,44)?;
+        segment(&mut block,&boot,0x927c,69)?;
+        segment(&mut block,&boot,0xa100,27)?;
+    } else if i == 5 {
+        segment(&mut block,&boot,0xa24c,26)?;
+        segment(&mut block,&boot,0xa240,3)?;
+    } else if i == 6 {
+        segment(&mut block,&boot,0xa24c,13)?;
+        segment(&mut block,&boot,0xa2b4,21)?;
+        segment(&mut block,&boot,0xa240,3)?;
+    } else if i == 7 {
+        segment(&mut block,&boot,0xa5e8,30)?;
+        segment(&mut block,&boot,0xaa08,16)?;
+        segment(&mut block,&boot,0x9040,2)?;
+        segment(&mut block,&boot,0x904c,7)?;
+        segment(&mut block,&boot,0x8a9c,12)?;
+    } else { return None; }
+    put(&mut block.code,b"]\n");
+    Some(block)
+}
+
+fn frame(s: &mut Frame) -> Option<Vec<u8>> uses alloc {
+    put(&mut s.lines,b"  \xe2\x9f\xa8");
+    put(&mut s.lines,&s.pc);
+    put(&mut s.lines,b",\xe2\x9f\xa8");
+    for i in 0usize..65 {
+        if i >= s.regs.len() { return None; }
+        if i != 0 { put(&mut s.lines,b","); }
+        put(&mut s.lines,&s.regs[i]);
+    }
+    put(&mut s.lines,b"\xe2\x9f\xa9,");
+    put(&mut s.lines,&s.stack);
+    put(&mut s.lines,b",");
+    put(&mut s.lines,&s.ok);
+    put(&mut s.lines,b"\xe2\x9f\xa9");
+    take(&mut s.lines)
+}
+
+fn theorem(out: &mut Writer, label: &[u8], name: &[u8], decl: &[u8], body: &[u8],
+           factored: bool) -> Option<()> uses alloc {
+    put(&mut out,b"Trajectory");
+    put(&mut out,&label);
+    put(&mut out,b"\nimport TrajectoryRefl\n");
+    if factored { put(&mut out,b"import TrajectoryScalar\n"); }
+    else { put(&mut out,b"import TrajectoryProgram\n"); }
+    put(&mut out,b"namespace NiuePay.Trajectory\nset_option maxHeartbeats 30000000\nset_option maxRecDepth 131072\n");
+    put(&mut out,&decl);
+    if factored {
+        let fast = replace_all(&body,b"arithmetic ",b"alu ")?;
+        let defn = render_one(b"\nopen RetailDecode\nprivate def @0@Fast (alu : Arithmetic) (fetch : Reader) (s : Frame) : Frame :=\n",&name)?;
+        let shape = render_one(b"\nprivate theorem @0@_shape (alu : Arithmetic) (fetch : Reader) (s : Frame) :\n    expand alu @0@Code fetch s = @0@Fast alu fetch s := by kernel_refl\n",&name)?;
+        let fixed = render_one(b"private theorem @0@_fixed : @0@Fast arithmetic = @0@ := by kernel_refl\n",&name)?;
+        put(&mut out,&defn);
+        put(&mut out,&fast);
+        put(&mut out,&shape);
+        put(&mut out,&fixed);
+    }
+    let claim = render_one(b"theorem @0@_eq (fetch : Reader) (s : Frame) :\n    eval @0@Code fetch s = @0@ fetch s := by",&name)?;
+    put(&mut out,&claim);
+    if factored {
+        let steps = render_one(b"\n  rw [\xe2\x86\x90 standard,@0@_shape,@0@_fixed]",&name)?;
+        put(&mut out,&steps);
+    } else { put(&mut out,b" kernel_refl"); }
+    put(&mut out,b"\n#print axioms ");
+    put(&mut out,&name);
+    put(&mut out,b"_eq\nend NiuePay.Trajectory\n\0");
+    Some(())
+}
+
+fn generate(boot: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut program = writer();
+    let mut modules = writer();
+    let mut edges = writer();
+    put(&mut program,b"TrajectoryProgram\nimport Trajectory\nnamespace NiuePay.Trajectory\nopen RetailDecode\nset_option autoImplicit false\n");
+    put(&mut program,b"set_option maxRecDepth 65536\nset_option maxHeartbeats 30000000\nset_option linter.unusedVariables false\n");
+    put(&mut edges,b"TrajectoryEdges\nimport TrajectoryProgram\nnamespace NiuePay.Trajectory\n");
+    for i in 0usize..8 {
+        let label = title(i)?;
+        let name = ascii_lowercase(&label)?;
+        let mut block = specialize(&boot,i,&name)?;
+        let body = frame(&mut block.state)?;
+        let decl = take(&mut block.code)?;
+        put(&mut program,b"\ndef ");
+        put(&mut program,&name);
+        put(&mut program,b" (fetch : Reader) (s : Frame) : Frame :=\n");
+        put(&mut program,&body);
+        put(&mut program,b"\n");
+        if i == 0 || i == 4 { put(&mut edges,&decl); }
+        else { theorem(&mut modules,&label,&name,&decl,&body,i == 5 || i == 6)?; }
+    }
+    let claims = finish(modules)?;
+    let declarations = finish(edges)?;
+    put(&mut program,b"\nend NiuePay.Trajectory\n\0");
+    put(&mut program,&claims);
+    put(&mut program,&declarations);
+    put(&mut program,b"end NiuePay.Trajectory\n\0");
+    finish(program)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    if !equal(&mode,b"blocks") { return None; }
+    let boot = read_argument(2,50542768)?;
+    generate(&boot)
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"incomplete retail code or unsupported instruction\n"); 1 },
+    }
+}

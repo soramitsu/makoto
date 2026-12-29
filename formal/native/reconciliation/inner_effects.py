@@ -5,16 +5,40 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import execution_sites as sites
 import inner_effects_helpers as helpers
-import inner_effects_reader as reader
-import inner_effects_trials as trials
+import terminal_boot as native
 import operand_proofs as proof
 from open_operands import abi,base,check,dims,read
 
 REPORT = "aaba82cc16b3eefad52627e430de2e46fc23633be065301e479d002f2064aa2e"
 digest = proof.digest
 VL,WIDTHS = list(helpers.LENGTHS),list(helpers.WIDTHS)
+
+
+TRIALS = proof.HERE/"count_trials"
+ABI,PRE,POST,TRAPS = ((TRIALS/(k+".c.in")).read_text() for k in ("ABI","PRE","POST","TRAPS"))
+
+
+def harness(model,rows,calls):
+    return proof.run_checker("reconciliation/count_trials",["harness"],
+        [proof.serialized([rows,calls]),model,native.reset.abi(model).encode(),
+         ABI.encode(),PRE.encode(),POST.encode(),TRAPS.encode()])
+
+
+def cases(rows,banks):
+    raw = proof.run_checker("reconciliation/count_trials",["cases"],[proof.serialized([rows,banks])])
+    header,body = raw.split(b"\n",1)
+    split,counts = json.loads(header)
+    check(0<split<len(body) and sum(counts)==89600,"trial domain")
+    groups = Counter()
+    for row,n in zip(rows,counts,strict=True):
+        groups[row["source"]] += n
+    return body[:split],body[split:],groups
+
+
+def checked_traps(data):
+    check(proof.run_checker("reconciliation/count_trials",["traps"],[data])==b"65\n",
+          "unexpected trap count")
 
 
 def layout(mode):
@@ -27,10 +51,20 @@ def layout(mode):
     return "VL dn esize imm pat".split()+(["is_unsigned"] if "q" in mode else [])
 
 
+def source_effect(text):
+    return proof.run_checker("reconciliation/vector_reader",["count-s"],[text.encode()]).decode()
+
+
+def generated_effect(key,text,parameters):
+    typ,args,ins = proof.helper_c(key,text)
+    data = proof.serialized([parameters,typ,args,ins])
+    return tuple(json.loads(proof.run_checker("reconciliation/vector_reader",["count-c"],[data])))
+
+
 def target(k,decl,c,sig):
     s = decl.body
-    op = reader.sail(s)
-    kind,n,visits = reader.generated(k,c,sig["parameters"])
+    op = source_effect(s)
+    kind,n,visits = generated_effect(k,c,sig["parameters"])
     xs = layout(op)
     check(kind==op and xs==[x[0] for x in sig["parameters"]] and
           decl.pattern=="("+", ".join(xs)+")","incompatible body or parameters")
@@ -84,11 +118,11 @@ def bindings(rows,parent,info,sites_data):
 
 def load(a):
     _,parent = dims.pinned(a.root/"execution-operands",base.REPORT)
-    report,sites_data = dims.pinned(a.operands/"sites",sites.REPORT)
+    report,sites_data = dims.pinned(a.operands/"sites",proof.SITE_REPORT)
     _,doc = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
     sigs = json.loads(doc["signatures.json"])
     check(report["signatures"] == abi.REPORT and
-          report["model"] == abi.dec.MODEL == trials.native.MODEL,"different model")
+          report["model"] == abi.dec.MODEL == native.MODEL,"different model")
     tree = a.packet/"inputs/new/arm-v9.4-a"
     pins = abi.source.pin.arm(tree,"new")[0]["inputs"]
     files = {k:read(tree/k,12<<20,p).decode() for k,p in pins}
@@ -105,72 +139,12 @@ def load(a):
         examples.append((decls[k].body,c))
     bodies = helpers.sources("\n".join(files.values()),model,spans)
     calls = bindings(rows,parent,json.loads(doc["sites.json"]),sites_data)
-    return parent,rows,calls,bodies,examples,trials.harness(model,rows,calls)
-
-
-HEAD = """import InnerArguments
-namespace NiuePay.InnerEffects
-open ExecutionOperands
-set_option autoImplicit false
-set_option maxRecDepth 65536
-set_option maxHeartbeats 64000000
-noncomputable section"""
-
-TAIL = """
-theorem paired : fromC = fromSail := by rfl
-theorem tabulated : ∀ l ∈ lengths, ∀ w ∈ sizes, ∀ p : BitVec 5,
-    (fromSail l w)[p.toNat]? = some (count (l/w) p.toNat) := by decide +kernel
-
-theorem checked : sites.length = 176 ∧ sites.all legal = true := by decide +kernel
-
-theorem exact_rows :
-    sites.map (fun s => Fixed.rows[s.row]?) = sites.map (fun s => some (schema s)) := by rfl
-
-theorem both_calls (s : Site) (mem : s ∈ sites) (word vl : Nat) (sel : Selected s vl) :
-    Fixed.rows[s.row]? = some (schema s) ∧
-    sailCall word (fun _ => ()) 0 (schema s) = parameters s.source (decode s word vl) ∧
-    cCall word (fun _ => ()) 0 (schema s) = some (parameters s.source (decode s word vl)) := by
-  have validSite := List.all_eq_true.mp checked.2 s mem
-  exact ⟨List.map_inj_left.mp exact_rows s mem,
-    source_args s word vl validSite sel,generated_args s word vl validSite sel⟩
-
-theorem every_site {ε : Type} (s : Site) (mem : s ∈ sites) (word vl : Nat)
-    (sel : Selected s vl) (left right : Nat → Nat) (before : Outcome ε) :
-    let a := decode s word vl
-    ∃ after,
-      run false true s.source a left (fromSail vl a.size)[a.pattern.toNat]? before = some after ∧
-      run true false s.emitted a right (fromC vl a.size)[a.pattern.toNat]? before = some after := by
-  have h := List.all_eq_true.mp checked.2 s mem
-  have validArgs := valid s word vl h sel
-  have same : s.emitted = s.source :=
-    of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp
-      (Bool.and_eq_true_iff.mp h).1).1).1
-  rw [paired,same]
-  exact refinement _ _ _ _ _ _ _ (tabulated vl validArgs.1 _ validArgs.2.1 _) rfl
-
-#print axioms paired
-#print axioms tabulated
-#print axioms checked
-#print axioms exact_rows
-#print axioms both_calls
-#print axioms every_site
-end
-end NiuePay.InnerEffects
-"""
+    return parent,rows,calls,bodies,examples,harness(model,rows,calls)
 
 
 def table(calls,banks):
-    lines = [HEAD]
-    for i,key in enumerate(("fromSail","fromC")):
-        lines.append("def "+key+" (vl size : Nat) : List Nat := match vl, size with")
-        for vl,width,values in banks:
-            lines.append(f"  | {vl},{width} => "+str([v[i] for v in values]))
-        lines.append("  | _,_ => []")
-    rows = []
-    for n,k,i,t,program,idx,op,kind,vl,size,w,ctl in calls:
-        rows.append(f'  ⟨{n},"{k}",{i},"{t}",{program},{idx},.{op},.{kind},{vl},{size},{w},{ctl}⟩')
-    lines.extend(["def sites : List Site := [",",\n".join(rows)+"]",TAIL])
-    return "\n".join(lines)
+    return proof.count_table("effects",[proof.serialized(calls),proof.serialized(banks)],
+                             "InnerRows.lean.in")
 
 
 def controls(rows,examples,bodies):
@@ -190,11 +164,11 @@ def controls(rows,examples,bodies):
 
     for r,(s,c) in zip(rows,examples,strict=True):
         mode = r["source"]
-        reject("source argument order",reader.sail,
+        reject("source argument order",source_effect,
                edit(s,"DecodePredCount(pat, esize)","DecodePredCount(esize, pat)"))
 
         def agree(text):
-            op,*_ = reader.generated(r["target"],text,r["parameters"])
+            op,*_ = generated_effect(r["target"],text,r["parameters"])
             check(op==mode,"wrong operation")
 
         reject("exception gate",agree,edit(c,"if (have_exception)","if (true)"))
@@ -243,7 +217,7 @@ def main():
     edits = controls(rows,examples,bodies)
     check(sum(edits.values())==281 and stats["lanes"]==1860 and stats["flags"]==214,
           "different controls or helper coverage")
-    inputs,expected,groups = trials.cases(rows,banks)
+    inputs,expected,groups = cases(rows,banks)
     runtime = base.values.runtime(a.packet)
     files = {k:parent[k+".lean"].decode() for k in ("ExecutionOperands","ExecutionRows")}
     for k in ("InnerEffects","InnerArguments"):
@@ -255,13 +229,13 @@ def main():
         trapped = read(a.archive/"traps.bin",1<<20)
         raw = read(a.archive/"observed.bin",16<<20)
     else:
-        data,program = trials.native.run(a.packet,a.object,a.gmp.resolve(),
+        data,program = native.run(a.packet,a.object,a.gmp.resolve(),
                                          a.clang.resolve(),driver,inputs)
         split = 65*(10+32)*8
         trapped,raw = data[:split],data[split:]
         with TemporaryDirectory() as tmp:
             logs = base.dispatch_audit.replay(files,Path(tmp)/"proof",a.lean_bin.resolve(),1)
-    trials.checked_traps(trapped)
+    checked_traps(trapped)
     check(raw == expected and len(raw)==8110080,"different native observations")
     audited = proof.validate(files,logs)
     check(audited==129,"different number of dependencies")
@@ -270,8 +244,8 @@ def main():
                  "rows.json":proof.serialized(rows),"calls.json":proof.serialized(calls),
                  "counts.json":proof.serialized(banks),"observed.bin":raw,
                  "traps.bin":trapped,"effects.c":driver})
-    report = dict(model=abi.dec.MODEL,object=trials.native.OBJECT,signatures=abi.REPORT,
-                  operands=base.REPORT,sites=sites.REPORT,runtime=digest(proof.serialized(runtime)),
+    report = dict(model=abi.dec.MODEL,object=native.OBJECT,signatures=abi.REPORT,
+                  operands=base.REPORT,sites=proof.SITE_REPORT,runtime=digest(proof.serialized(runtime)),
                   targets=len(rows),calls=len(calls),programs=len({c[4] for c in calls}),
                   modes=Counter(r["source"] for r in rows),native=groups,inputs=digest(inputs),
                   disabled=64,syndrome="0x66000000",

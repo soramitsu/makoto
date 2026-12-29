@@ -1,0 +1,209 @@
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_object::index;
+use std::json_object::get;
+use decode::Sample;
+
+pub fn driver(common: &[u8]) -> Option<Vec<u8>> {
+    let end = std::bytes::find(&common,b"int main(",0);
+    if end >= common.len() { return None; }
+    let head = std::source_text::replace_unique(&common[0..end],b"p.zN, p.zPAN",b"p.zN, p.zC, p.zPAN")?;
+    let mut out = writer();
+    put(&mut out,&head);
+    put(&mut out,b"\n");
+    put(&mut out,b"int main(int argc, char **argv) {\n");
+    put(&mut out,b"    if (argc != 4) return 1;\n");
+    put(&mut out,b"    const unsigned mode = (unsigned)strtoul(argv[1], NULL, 10);\n");
+    put(&mut out,b"    const uint32_t word = (uint32_t)strtoul(argv[2], NULL, 10);\n");
+    put(&mut out,b"    const unsigned nzcv = (unsigned)strtoul(argv[3], NULL, 10);\n");
+    put(&mut out,b"    if (mode > 3 || nzcv > 15) return 2;\n");
+    put(&mut out,b"    const uint32_t boot[] = {\n");
+    put(&mut out,b"        0xd280a021, 0xd51e1101, 0xd5033fdf,\n");
+    put(&mut out,b"        0xd2b00001, 0xd51c1101, 0xd5033fdf,\n");
+    put(&mut out,b"        mode == 1 ? 0xd2803a01 : 0xd2803e01,\n");
+    put(&mut out,b"        0xf2a00001 | (nzcv << 17), 0xd51e4001,\n");
+    put(&mut out,b"        0xd2820001, 0xd51e4021, 0xd69f03e0\n");
+    put(&mut out,b"    };\n");
+    put(&mut out,b"    model_init();\n");
+    put(&mut out,b"    z__InitSystem(UNIT);\n");
+    put(&mut out,b"    if (mode) {\n");
+    put(&mut out,b"        for (unsigned i = 0; i < sizeof boot / sizeof *boot; ++i)\n");
+    put(&mut out,b"            store(4*i, boot[i], 4);\n");
+    put(&mut out,b"        if (mode == 3) {\n");
+    put(&mut out,b"            store(4096, word >> 16, 2);\n");
+    put(&mut out,b"            store(4098, word, 2);\n");
+    put(&mut out,b"        } else {\n");
+    put(&mut out,b"            store(4096, word, mode == 2 ? 2 : 4);\n");
+    put(&mut out,b"        }\n");
+    put(&mut out,b"        for (unsigned i = 0; i < sizeof boot / sizeof *boot; ++i) {\n");
+    put(&mut out,b"            if (have_exception) return 3;\n");
+    put(&mut out,b"            zstep_model(UNIT);\n");
+    put(&mut out,b"        }\n");
+    put(&mut out,b"    } else {\n");
+    put(&mut out,b"        store(0, word, 4);\n");
+    put(&mut out,b"    }\n");
+    put(&mut out,b"    if (have_exception) return 4;\n");
+    put(&mut out,b"    observe();\n");
+    put(&mut out,b"    zstep_model(UNIT);\n");
+    put(&mut out,b"    observe();\n");
+    put(&mut out,b"    if (have_exception) return 0;\n");
+    put(&mut out,b"    model_fini();\n");
+    put(&mut out,b"    return 0;\n");
+    put(&mut out,b"}\n");
+    let doc = finish(out)?;
+    if doc.len() <= 128 { return None; }
+    Some(doc)
+}
+
+fn runs(mode: u64) -> usize { if mode == 0 { 1 } else { 16 } }
+
+pub fn plan(rows: &[u8]) -> Option<Vec<u8>> {
+    let map = index(&rows,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..map.keys.len() {
+        if i >= map.keys.len() { return None; }
+        let a = map.keys[i].start;
+        let b = map.keys[i].end;
+        if a > b || b > map.names.len() { return None; }
+        let name = std::json_string::encode(&map.names[a..b])?;
+        let s = decode::sample(&rows,map.keys[i].value)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put(&mut out,&name);
+        put(&mut out,b",");
+        number(&mut out,s.mode);
+        put(&mut out,b",");
+        number(&mut out,s.word);
+        put(&mut out,b",");
+        number(&mut out,runs(s.mode) as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let doc = finish(out)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
+fn observation(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    put(&mut out,b"[");
+    for i in 0usize..56usize {
+        let word = std::byte_fields::word(&text,pos)?;
+        if i != 0 { put(&mut out,b","); }
+        let value = std::decimal::parse_i128(&text[word.start..word.end])?;
+        std::byte_writer::integer128(&mut out,value);
+        pos = word.end;
+    }
+    match std::byte_fields::word(&text,pos) {
+        Some(_) => { return None; },
+        None => {},
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn parse(data: &[u8]) -> Option<Vec<u8>> {
+    let all = array_offsets(&data,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let text = string(&data,all[i])?;
+        let mut pos = 0usize;
+        put(&mut out,b"[");
+        while pos < text.len()
+            decreases text.len()-pos
+        {
+            if pos != 0 { put(&mut out,b","); }
+            let line = std::byte_fields::text_line(&text,pos)?;
+            observation(&mut out,&text[line.start..line.end])?;
+            pos = line.next;
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let doc = finish(out)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
+// In thumb_machine.c: pc, enc, opcode, cond, exception occupy slots
+// 0,3,4,5,8. The additional carry flag shifts PAN and all later fields.
+fn prior(data: &[u8], at: usize, mode: u64, flags: usize) -> Option<()> uses alloc {
+    let before = array_offsets(&data,at)?;
+    let pc = if mode == 0 { 0u64 } else { 4096u64 };
+    if before.len() != 56 || unsigned(&data,before[0])? != pc || unsigned(&data,before[8])? != 0 { return None; }
+    if mode == 0 { return Some(()); }
+    let thumb = if mode == 1 { 0u64 } else { 1u64 };
+    if unsigned(&data,before[54])? != 1 || unsigned(&data,before[48])? != thumb ||
+       unsigned(&data,before[35])? != 0 || unsigned(&data,before[29])? != 0 { return None; }
+    let bits = flags as u64;
+    if unsigned(&data,before[38])? != ((bits >> 3u32) & 1) ||
+       unsigned(&data,before[52])? != ((bits >> 2u32) & 1) ||
+       unsigned(&data,before[39])? != ((bits >> 1u32) & 1) ||
+       unsigned(&data,before[51])? != (bits & 1) { return None; }
+    Some(())
+}
+
+fn outcome(data: &[u8], at: usize, s: &Sample, flags: usize) -> Option<usize> uses alloc {
+    let obs = array_offsets(&data,at)?;
+    if obs.len() != 3 { return None; }
+    let code = unsigned(&data,obs[0])?;
+    let err = string(&data,obs[1])?;
+    let pair = array_offsets(&data,obs[2])?;
+    if pair.len() == 0 { return None; }
+    prior(&data,pair[0],s.mode,flags)?;
+    if s.tag >= 3896 && s.tag <= 3899 {
+        if code != 1 || pair.len() != 1 ||
+           !equal(&err,b"Assertion failed: src/instrs32.sail:3029.20-3029.21\n") { return None; }
+        return Some(2);
+    }
+    if pair.len() != 2 || code != 0 || err.len() != 0 { return None; }
+    let after = array_offsets(&data,pair[1])?;
+    let earlier = s.tag == 3893 || s.tag == 3895 || s.tag == 3939;
+    let see = if earlier { 3771u64 } else { s.tag };
+    if after.len() != 56 || unsigned(&data,after[5])? != 14 || unsigned(&data,after[3])? != s.mode ||
+       unsigned(&data,after[4])? != s.word || unsigned(&data,after[55])? != see { return None; }
+    let pending = s.tag == 3892 || s.tag == 3894;
+    let raised = if pending { 1u64 } else { 0u64 };
+    let pc = if pending { 4096u64 } else if s.tag == 1017 { 512u64 } else if s.mode == 0 { 4u64 }
+             else if s.mode == 2 { 4098u64 } else { 4100u64 };
+    if unsigned(&data,after[8])? != raised || unsigned(&data,after[0])? != pc { return None; }
+    if pending { return Some(3); }
+    if earlier { return Some(1); }
+    Some(0)
+}
+
+pub fn inspect(rows: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    let cases = index(&rows,0)?;
+    let results = index(&data,0)?;
+    if cases.keys.len() != results.keys.len() { return None; }
+    let mut counts = [0usize;4];
+    for i in 0usize..cases.keys.len() {
+        if i >= cases.keys.len() { return None; }
+        let a = cases.keys[i].start;
+        let b = cases.keys[i].end;
+        if a > b || b > cases.names.len() { return None; }
+        let at = get(&results,&cases.names[a..b])?;
+        let list = array_offsets(&data,at)?;
+        let s = decode::sample(&rows,cases.keys[i].value)?;
+        if list.len() != runs(s.mode) { return None; }
+        for j in 0usize..list.len() {
+            if j >= list.len() { return None; }
+            let k = outcome(&data,list[j],&s,j)?;
+            if k >= 4 || counts[k] >= 435 { return None; }
+            counts[k] += 1;
+        }
+    }
+    if counts[0] != 291 || counts[1] != 48 || counts[2] != 64 || counts[3] != 32 { return None; }
+    std::bytes::copy(b"{\"own\":291,\"assertion\":64,\"pending\":32,\"earlier\":48}")
+}

@@ -5,7 +5,7 @@ import re
 import execution_provenance as ep
 import execution_writes_paths as paths
 from open_operands import abi,check,dims,read
-import execution_sites
+import operand_proofs as proof
 
 INSERT = "zdecode_ins_advsimd_elt_aarch64_instrs_vector_transfer_vector_insert"
 SPECIAL = ("EndOfInstruction","SetBTypeCompatible","Unreachable","CheckMOPSEnabled",
@@ -22,7 +22,7 @@ def corpus(args):
     shapes = abi.dec.read_source({k:files[k] for k in abi.source.INSTRUCTIONS})
     info,raw = dims.pinned(args.arm/"compiler/execution-formals",abi.REPORT)
     forms,dispatch = dims.pinned(args.arm/"compiler/formals",abi.dec.REPORT)
-    _,closed = dims.pinned(args.operands/"sites",execution_sites.REPORT)
+    _,closed = dims.pinned(args.operands/"sites",proof.SITE_REPORT)
     sites = json.loads(raw["sites.json"])
     bindings = json.loads(dispatch["bindings.json"])
     order = json.loads(closed["labels.json"])

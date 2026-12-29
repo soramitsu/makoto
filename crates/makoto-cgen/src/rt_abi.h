@@ -95,6 +95,7 @@ int64_t mk_os_path_stat(const uint8_t *path, uint64_t cap, uint64_t n, uint8_t *
 
 /* --- time */
 int64_t mk_os_steady_ms(void);
+int64_t mk_os_steady_ns(void);
 int64_t mk_os_unix_seconds(void);
 int64_t mk_os_unix_ms(void);
 int64_t mk_os_sleep_ms(uint32_t ms);

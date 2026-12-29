@@ -1,0 +1,115 @@
+use terms::Goal;
+use terms::goal;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::join;
+use std::bytes::starts_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+
+fn int_variable(g: &Goal, name: &[u8]) -> bool {
+    for i in 0usize..g.names.len() {
+        if i < g.names.len() && i < g.types.len() && equal(&g.names[i],&name) && equal(&g.types[i],b"Int") {
+            return true;
+        }
+    }
+    false
+}
+
+fn added(g: &Goal, normalized: &Goal) -> Option<usize> {
+    if normalized.names.len() < g.names.len() { return None; }
+    for i in 0usize..normalized.names.len() {
+        if i >= normalized.names.len() || i >= normalized.types.len() { return None; }
+        if i < g.names.len() {
+            if i >= g.types.len() || !equal(&g.names[i],&normalized.names[i]) ||
+                !equal(&g.types[i],&normalized.types[i]) { return None; }
+        } else if !equal(&normalized.types[i],b"Int") { return None; }
+    }
+    Some(normalized.names.len()-g.names.len())
+}
+
+fn quotient(g: &Goal, extra: usize) -> Option<Vec<u8>> uses alloc {
+    if extra == 0 { return copy(b"  exact leaf0\n"); }
+    if extra != 1 { return None; }
+    let ts = std::lean_tokens::tokens(&g.statement)?;
+    let mut x: Vec<u8> = vec_new();
+    let mut divisor: Vec<u8> = vec_new();
+    for i in 0usize..ts.len() {
+        if i >= ts.len() || ts.len()-i < 9 { break; }
+        if equal(&ts[i],b"(") && equal(&ts[i+2],b"/") && equal(&ts[i+3],b"(") &&
+            equal(&ts[i+5],b":") && equal(&ts[i+6],b"Int") && equal(&ts[i+7],b")") && equal(&ts[i+8],b")") {
+            if !int_variable(&g,&ts[i+1]) || !std::decimal::is_canonical_positive(&ts[i+4]) { return None; }
+            if x.len() > 0 && (!equal(&x,&ts[i+1]) || !equal(&divisor,&ts[i+4])) { return None; }
+            x = copy(&ts[i+1])?;
+            divisor = copy(&ts[i+4])?;
+        }
+    }
+    if x.len() == 0 { return None; }
+    let args = [copy(&g.intro)?,x,divisor,join(&g.names,b" ")?];
+    render(b"  intro @0@\n  have division := NativeProof.Derivation.division_rows @1@ @2@ (by decide)\n  apply leaf0 @3@ (@1@/@2@)\n  all_goals first | assumption | omega\n",&args)
+}
+
+fn recursion(g: &Goal, extra: usize) -> Option<Vec<u8>> uses alloc {
+    if extra == 0 || extra > 4 { return None; }
+    let ts = std::lean_tokens::tokens(&g.statement)?;
+    let mut function: Vec<u8> = vec_new();
+    let mut x: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    while i < ts.len() && ts.len()-i >= 4
+        decreases ts.len()-i
+    {
+        if equal(&ts[i],b"(") && starts_with(&ts[i+1],b"MakotoPkg.") &&
+            int_variable(&g,&ts[i+2]) && equal(&ts[i+3],b")") {
+            if x.len() > 0 && (!equal(&x,&ts[i+2]) || !equal(&function,&ts[i+1])) { return None; }
+            function = copy(&ts[i+1])?;
+            x = copy(&ts[i+2])?;
+        }
+        i += 1;
+    }
+    if x.len() == 0 { return None; }
+    let mut out = writer();
+    let names = join(&g.names,b" ")?;
+    put(&mut out,&names);
+    for k in 0usize..extra {
+        let call = render_two(b" (@0@ @1@)",&function,&x)?;
+        put(&mut out,&call);
+        x = render_one(b"(@0@-(1 : Int))",&x)?;
+    }
+    let values = [copy(&g.intro)?,finish(out)?,function];
+    render(b"  intro @0@\n  apply classLeaf0 @1@\n  all_goals first | assumption | (intro h; omega) | (intro h; rw [@2@.eq_def]; simp_all <;> first | rfl | omega) | omega\n",&values)
+}
+
+fn transfer(d: &[u8], g: &Goal, bridge: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let dags = array_offsets(&d,field(&d,0,b"dags"))?;
+    let classes = array_offsets(&d,field(&d,0,b"classes"))?;
+    if dags.len() == 1 {
+        let text = string(&d,field(&d,field(&d,dags[0],b"goal"),b"statement"))?;
+        if equal(&text,&g.statement) { return copy(b"  exact leaf0\n"); }
+    }
+    if bridge.len() > 0 { return std::bytes::concat(&bridge,b"\n"); }
+    if dags.len() == 1 && classes.len() == 0 {
+        let normalized = goal(&d,field(&d,dags[0],b"goal"))?;
+        return quotient(&g,added(&g,&normalized)?);
+    }
+    if classes.len() == 1 && dags.len() == 0 {
+        let normalized = goal(&d,field(&d,classes[0],b"goal"))?;
+        return recursion(&g,added(&g,&normalized)?);
+    }
+    None
+}
+
+pub fn source(d: &[u8], bridge: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let g = goal(&d,field(&d,0,b"goal"))?;
+    let text = string(&d,field(&d,0,b"statement"))?;
+    if !equal(&text,&g.statement) { return None; }
+    let witness = transfer(&d,&g,&bridge)?;
+    render_two(b"def original : Prop :=\n@0@\n\ntheorem source : original := by\n\n@1@\nrun_cmd checkNativeProofAxioms \x60source\n",&text,&witness)
+}

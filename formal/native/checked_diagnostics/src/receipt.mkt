@@ -1,0 +1,272 @@
+// The launcher stages the original byte streams in its private directory.
+// Use canonical JSON for structural comparisons and the original bytes for pins.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::find;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::member_offsets;
+use std::json_order::sorted_ascii;
+use std::json_edit::remove_member;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::file_args::path_argument;
+
+fn doc(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::read(&file,67108864) {
+        Ok(bytes) => sorted_ascii(&bytes),
+        Err(_) => None,
+    }
+}
+
+fn hash(file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match std::file_snapshot::digest(&file,67108864) {
+        Ok(data) => copy(&data.hash),
+        Err(_) => None,
+    }
+}
+
+fn pretty(value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let text = std::json_text::indented(&value,2)?;
+    concat(&text,b"\n")
+}
+
+pub fn directory(doc: &[u8]) -> Option<Vec<u8>> {
+    let data = sorted_ascii(&doc)?;
+    member_offsets(&data,0)?;
+    let at = field(&data,0,b"proof_directory");
+    if at >= data.len() { return copy(b"."); }
+    let value = string(&data,at)?;
+    if value.len() == 0 { return None; }
+    if equal(&value,b".") { return Some(value); }
+    if !std::bytes::starts_with(&value,b"proofs-") { return None; }
+    for i in 0usize..value.len() {
+        if i >= value.len() { return None; }
+        let c = value[i];
+        if c < 32 || c == 47 || c == 92 { return None; }
+    }
+    if value.len() == 0 { return None; }
+    Some(value)
+}
+
+fn strip(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if field(&data,0,b"proof_directory") >= data.len() { return copy(&data); }
+    remove_member(&data,0,b"proof_directory")
+}
+
+fn comparable(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let body = strip(&data)?;
+    let source = remove_member(&body,0,b"image_sha256")?;
+    remove_member(&source,0,b"source_certificate")
+}
+
+fn has(data: &[u8], key: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let value = string(&data,field(&data,0,&key))?;
+    if !equal(&value,&expected) { return None; }
+    Some(())
+}
+
+fn literal(data: &[u8], key: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let value = encoded(&data,field(&data,0,&key))?;
+    if !equal(&value,&expected) { return None; }
+    Some(())
+}
+
+fn agree(a: &[u8], b: &[u8], key: &[u8]) -> Option<()> uses alloc {
+    let value = encoded(&a,field(&a,0,&key))?;
+    literal(&b,&key,&value)
+}
+
+fn bind(pin: &[u8]) -> Option<()> uses alloc,fs {
+    let previous = doc(b"reference")?;
+    let base = doc(b"baseline")?;
+    let current = doc(b"candidate")?;
+    let signed = doc(b"binding")?;
+    let digest = hash(b"reference")?;
+    if !equal(&digest,&pin) { return None; }
+    let before = hash(b"before.dylib")?;
+    has(&previous,b"image_sha256",&before)?;
+    has(&base,b"image_sha256",&before)?;
+    agree(&previous,&base,b"source_certificate")?;
+    let after = hash(b"after.dylib")?;
+    has(&current,b"image_sha256",&after)?;
+    let ofuda = string(&signed,field(&signed,0,b"ofuda"))?;
+    has(&current,b"source_certificate",&ofuda)?;
+    let core = string(&signed,field(&signed,0,b"core"))?;
+    has(&previous,b"core",&core)?;
+    has(&base,b"canonical_core",&core)?;
+    has(&current,b"canonical_core",&core)?;
+    agree(&base,&current,b"generated_c_sha256")?;
+    agree(&base,&current,b"entries")?;
+    agree(&base,&current,b"functions")?;
+    agree(&base,&current,b"emitter_source_obligations")
+}
+
+fn coverage(raw: &[u8]) -> Option<()> uses alloc {
+    let report = sorted_ascii(&raw)?;
+    literal(&report,b"write_exit_pairs",b"103")?;
+    literal(&report,b"distinct_faults",b"83")?;
+    literal(&report,b"source_sites_with_guard_correspondence",b"83")?;
+    literal(&report,b"diagnostics_without_guard_correspondence",b"[]")?;
+    literal(&report,b"guard_correspondence_scope",
+        b"{\"at_UTF_loop_head\":0,\"at_other_typed_operand_states_only\":0,\"from_entry_or_entry_prefix\":103}")
+}
+
+pub fn complete(report: &[u8]) -> bool {
+    if report.len() == 0 { return false; }
+    match coverage(&report) { Some(_) => true, None => false, }
+}
+
+fn join(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+fn rules(report: &[u8], faults: &[u8], root: &[u8]) -> Option<()> uses alloc,fs {
+    let fields = member_offsets(&report,field(&report,0,b"guard_rule_sha256"))?;
+    if fields.len() == 0 { return None; }
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let name = string(&report,fields[i].key)?;
+        if !std::path::is_normal_relative(&name) { return None; }
+        let expected = string(&report,fields[i].value)?;
+        let local = join(&faults,&name)?;
+        let actual = match std::file_snapshot::digest(&local,67108864) {
+            Ok(data) => copy(&data.hash)?,
+            Err(code) => {
+                if code != -2 { return None; }
+                let shared = join(&root,&name)?;
+                hash(&shared)?
+            },
+        };
+        if !equal(&expected,&actual) { return None; }
+    }
+    Some(())
+}
+
+fn correspondence(faults: &[u8], root: &[u8]) -> Option<()> uses alloc,fs {
+    let previous = doc(b"reference")?;
+    let current = doc(b"current")?;
+    let loader = doc(b"checked/loader.json")?;
+    let signed = doc(b"binding")?;
+    let ofuda = string(&signed,field(&signed,0,b"ofuda"))?;
+    has(&current,b"source_certificate",&ofuda)?;
+    agree(&current,&loader,b"image_sha256")?;
+    let a = comparable(&previous)?;
+    let b = comparable(&current)?;
+    if !equal(&a,&b) || !complete(&current) { return None; }
+    rules(&current,&faults,&root)?;
+    let modules = doc(b"modules")?;
+    let before = doc(b"old-modules")?;
+    if !equal(&modules,&before) { return None; }
+    let fields = member_offsets(&modules,0)?;
+    let positive = string(&current,field(&current,0,b"generated_proof_sha256"))?;
+    let mut candidate = false;
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let name = string(&modules,fields[i].key)?;
+        let digest = string(&modules,field(&modules,fields[i].value,b"source_sha256"))?;
+        if equal(&name,b"Candidate") {
+            if !equal(&digest,&positive) { return None; }
+            candidate = true;
+        } else {
+            if find(&name,b"/",0) < name.len() { return None; }
+            let file = concat(&name,b".lean")?;
+            let local = join(&faults,&file)?;
+            let expected = hash(&local)?;
+            if !equal(&digest,&expected) { return None; }
+        }
+    }
+    if !candidate { return None; }
+    Some(())
+}
+
+fn attach(out: &mut Vec<u8>, key: &[u8], value: &[u8], quote: bool) -> Option<()> uses alloc {
+    let ok = add(&mut out,&key,&value,quote);
+    ok
+}
+
+fn include_file(out: &mut Vec<u8>, key: &[u8], file: &[u8], digest: bool) -> Option<()> uses alloc,fs {
+    let data = if digest { hash(&file)? } else { doc(&file)? };
+    let ok = attach(&mut out,&key,&data,digest);
+    ok
+}
+
+fn include_field(out: &mut Vec<u8>, key: &[u8], data: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let ok = add_value(&mut out,&key,&data,field(&data,0,&name));
+    ok
+}
+
+// Called after the fresh status module passes leanchecker and the six
+// independent child processes have finished. Keep every byte pin explicit.
+fn receipt(archive: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let original = doc(b"reference")?;
+    let current = doc(b"current")?;
+    let loader = doc(b"checked/loader.json")?;
+    let rebuilt = doc(b"checked/rebuild/build.json")?;
+    let mut out: Vec<u8> = vec_new();
+    attach(&mut out,b"proof_directory",&archive,true)?;
+    attach(&mut out,b"mode",b"checked",true)?;
+    include_field(&mut out,b"baseline_image_sha256",&original,b"image_sha256")?;
+    include_field(&mut out,b"baseline_ofuda",&original,b"source_certificate")?;
+    include_field(&mut out,b"rebuilt_image_sha256",&rebuilt,b"image_sha256")?;
+    include_field(&mut out,b"compiler_sha256",&rebuilt,b"compiler_sha256")?;
+    include_field(&mut out,b"generated_c_sha256",&rebuilt,b"generated_c_sha256")?;
+    include_field(&mut out,b"image_sha256",&loader,b"image_sha256")?;
+    include_field(&mut out,b"uuid",&loader,b"uuid")?;
+    include_field(&mut out,b"instruction_and_stub_bytes",&loader,b"identical_instruction_and_stub_bytes")?;
+    include_field(&mut out,b"loader_mutations",&loader,b"mutation_controls")?;
+    include_field(&mut out,b"blocks",&current,b"write_exit_pairs")?;
+    include_field(&mut out,b"obligations",&current,b"distinct_faults")?;
+    include_field(&mut out,b"scope",&current,b"guard_correspondence_scope")?;
+    include_field(&mut out,b"finite_traces",&current,b"finite_traces")?;
+    include_file(&mut out,b"source",b"binding",false)?;
+    include_file(&mut out,b"baseline_faults_sha256",b"reference",true)?;
+    include_file(&mut out,b"baseline_build_sha256",b"baseline",true)?;
+    include_file(&mut out,b"candidate_build_sha256",b"candidate",true)?;
+    include_file(&mut out,b"diagnostics_sha256",b"current",true)?;
+    include_file(&mut out,b"loader_receipt_sha256",b"checked/loader.json",true)?;
+    include_file(&mut out,b"compiled_modules",b"modules",false)?;
+    include_file(&mut out,b"status_mutations",b"statuses",false)?;
+    include_file(&mut out,b"status_object_sha256",b"checked/CheckedStatus.olean",true)?;
+    include_file(&mut out,b"status_source_sha256",b"checked/CheckedStatus.lean",true)?;
+    include_file(&mut out,b"physical_rotate_cases",b"physical",false)?;
+    include_file(&mut out,b"driver_sha256",b"driver",true)?;
+    attach(&mut out,b"domain",
+        b"Each diagnostic guard is derived from entry or a checked entry prefix with its documented ABI hypotheses. Darwin fwrite and exit supply external effects. This receipt covers diagnostic selection and rendering on the checked image. Optimized-library Saniwa evidence is separately image-scoped.",true)?;
+    let output = std::json_members::object(&out)?;
+    pretty(&output)
+}
+
+pub fn audit(command: &[u8]) -> Option<Vec<u8>> {
+    if command.len() == 0 { return None; }
+    if equal(&command,b"finish") {
+        let archive = path_argument(2)?;
+        return receipt(&archive);
+    }
+    if equal(&command,b"canonical") {
+        let file = path_argument(2)?;
+        return doc(&file);
+    }
+    if equal(&command,b"directory") || equal(&command,b"strip") || equal(&command,b"same") {
+        let file = path_argument(2)?;
+        let one = doc(&file)?;
+        if equal(&command,b"directory") { return directory(&one); }
+        if equal(&command,b"strip") {
+            let body = strip(&one)?;
+            return pretty(&body);
+        }
+        let other = path_argument(3)?;
+        let two = doc(&other)?;
+        if !equal(&one,&two) { return None; }
+    } else if equal(&command,b"bind") {
+        let pin = path_argument(2)?;
+        bind(&pin)?;
+    } else if equal(&command,b"correspondence") {
+        let faults = path_argument(2)?;
+        let root = path_argument(3)?;
+        correspondence(&faults,&root)?;
+    } else { return None; }
+    copy(b"")
+}

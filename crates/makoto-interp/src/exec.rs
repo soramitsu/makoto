@@ -204,6 +204,8 @@ impl Recorder {
 
 pub(crate) struct Machine<'p> {
     pub(crate) coverage: Option<&'p crate::ExecutionCoverage>,
+    /// Per-call observation sink used only by the comparison runner.
+    pub(crate) comparisons: Option<&'p mut Vec<std::cmp::Ordering>>,
     pub(crate) p: &'p Program,
     pub(crate) limits: Limits,
     pub(crate) explicit_call_depth: bool,
@@ -472,6 +474,7 @@ impl<'p> Machine<'p> {
             check,
             reduction: None,
             coverage,
+            comparisons: None,
             input: None,
             stream: None,
             err_stream: None,
@@ -1083,6 +1086,14 @@ impl<'p> Machine<'p> {
         }
     }
 
+    fn observe_equality(&mut self, a: &Value, b: &Value) {
+        if let (Some(orders), Value::Int(x, t), Value::Int(y, u)) = (&mut self.comparisons, a, b) {
+            if orders.len() < 32 && t == u && !t.is_wide() {
+                orders.push(x.cmp(y));
+            }
+        }
+    }
+
     fn rvalue(&mut self, fr: &mut Frame<'p>, s: &Stmt, dst: LocalId, rv: &Rvalue) -> X<Slot<'p>> {
         match rv {
             Rvalue::Use(o) => return self.operand_slot(fr, o),
@@ -1142,9 +1153,15 @@ impl<'p> Machine<'p> {
                         // Equality observes both values without consuming or modifying either slot.
                         let a = Self::slot_value(fr, *left)?;
                         let b = Self::slot_value(fr, *right)?;
+                        self.observe_equality(a, b);
                         std::ptr::eq(a, b) || a == b
                     }
-                    _ => self.operand(fr, lhs)? == self.operand(fr, rhs)?,
+                    _ => {
+                        let a = self.operand(fr, lhs)?;
+                        let b = self.operand(fr, rhs)?;
+                        self.observe_equality(&a, &b);
+                        a == b
+                    }
                 };
                 Ok(Value::Bool(if *op == BinOp::Eq { equal } else { !equal }))
             }

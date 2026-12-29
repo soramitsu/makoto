@@ -8,16 +8,16 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 import concrete_initial as initial
-import concrete_memory as memory
-import concrete_cases as cases
+import operand_proofs as proof
 import concrete_trace as trace
 import integrated_policy as policy
 import regenerate_sail as regen
 from open_operands import abi, check, read
-from operand_proofs import serialized, digest
+from operand_proofs import serialized, digest, run_checker
 
 HERE = Path(__file__).resolve().parent
 PRIOR = "6884375d44a0f2890bae04affa45d31a18135c34870170f85c7127ba31560c36"
@@ -82,11 +82,20 @@ def plugin():
         "  execute state\n","  execute_bank state;\n  execute state\n").encode()
 
 
-def sail_run(packet,work,switch,z3,memo,helpers,requests,seeds,bank):
+def sail_workspace(packet,work,switch,z3):
     root = work/"arm-v9.4-a"
     root.mkdir()
     arm = regen.stage_arm(packet/"inputs/new/arm-v9.4-a",root)
     regen.stage_library(packet/"inputs/releases/sail-0.19.tbz",work/"lib")
+    (work/"z3").symlink_to(z3.resolve(strict=True))
+    switch = switch.resolve(strict=True)
+    env = dict(os.environ,SAIL_DIR=str(work),SAIL_PLUGIN_DIR=str(switch/"share/libsail/plugins"),
+               PATH=os.pathsep.join([str(work),str(switch/"bin"),os.environ["PATH"]]),LC_ALL="C")
+    return root,arm,env
+
+
+def sail_run(packet,work,switch,z3,memo,helpers,requests,seeds,bank):
+    root,arm,env = sail_workspace(packet,work,switch,z3)
     check(not any((p/"sail_config.json").exists() for p in (root,*root.parents)),"implicit config")
     (root/"concrete_sail.ml").write_bytes(plugin())
     (root/"bank").write_bytes(bank)
@@ -95,10 +104,6 @@ def sail_run(packet,work,switch,z3,memo,helpers,requests,seeds,bank):
     (root/"events").write_bytes(requests)
     if memo:
         (root/"z3_problems").write_bytes(read(memo,8<<20,MEMO))
-    (work/"z3").symlink_to(z3.resolve(strict=True))
-    switch = switch.resolve(strict=True)
-    env = dict(os.environ,SAIL_DIR=str(work),SAIL_PLUGIN_DIR=str(switch/"share/libsail/plugins"),
-               PATH=os.pathsep.join([str(work),str(switch/"bin"),os.environ["PATH"]]),LC_ALL="C")
     args = ["ocamlfind","ocamlopt","-package","libsail","-shared","-o","compare.cmxs","concrete_sail.ml"]
     subprocess.run(args,cwd=root,env=env,check=True)
     inputs = regen.recipe(arm)[8:-2]
@@ -109,6 +114,13 @@ def sail_run(packet,work,switch,z3,memo,helpers,requests,seeds,bank):
         result = subprocess.run(cmd,cwd=root,env=env,stdout=out,stderr=subprocess.STDOUT)
     check(result.returncode==0,"Sail failed\n"+(work/"sail.log").read_text()[-1600:])
     return tuple(read(root/k,8<<20) for k in ("verdicts","independent","traffic"))
+
+
+def requests_for(stage,keys,sigs,programs):
+    rows = [[k,sigs[k],programs[k]] for k in keys]
+    records = run_checker("reconciliation/concrete_abi",[stage],[serialized(rows)])
+    check(len(records)==len(keys)*4*35*8,"wrong direct ABI request count")
+    return records
 
 
 def generate(a):
@@ -134,18 +146,7 @@ def generate(a):
     _,src = policy.source(a.packet)
     raw = trace.direct(trace.Schema(types,src),programs,sigs,bodies,types)
     probes = trace.observer(trace.Schema(types,src),programs,sigs,headers,bodies)
-    primary = [cases.make(i,sigs[k],programs[k]) for i,k in enumerate(keys)]
-    secondary = [[i,mode|4,*args] for i,mode,*args in primary]
-    inputs = primary+secondary
-    for i,mode,*args in inputs:
-        sig = sigs[keys[i]]
-        check(trace.name(keys[i])==sig["name"],"Sail target")
-        for (k,_,typ,ct),v in zip(sig["parameters"],args,strict=True):
-            if ct=="int64_t":
-                check(v in sig["finite"][k.removesuffix("__arg")],"outside finite domain")
-            if typ.startswith("bits(") and "'" not in typ:
-                check(0<=v<(1<<int(typ[5:-1])),"unrepresentable bit vector")
-    requests = b"".join(map(cases.encode,inputs))
+    requests = requests_for("projection",keys,sigs,programs)
     return model,runtime,raw,probes,helpers,requests,keys
 
 
@@ -257,7 +258,7 @@ def endpoint(keys,events,seeds,actual,traffic,reference):
         profiles[outcome] += 1
         if outcome=="ok":
             clean.add(keys[i%len(keys)])
-    mem = memory.validate(reference)
+    mem = ram_validate(reference)
     check(traffic==reference+"".join(f"{i} 0\n" for i in range(4180,4186)).encode(),
           "Sail memory observations do not reproduce the full C log")
     return dict(counts=dict(counts),initial=modes,memory=mem,outcomes=dict(profiles),
@@ -276,21 +277,192 @@ def assemble(keys,raw,probes,helpers,requests,plain,pairs,verdicts,seed_driver,
             "c-memory.txt":reference,"inventory.json":serialized(inventory)}
     stats.update(model=policy.MODEL,object=policy.OBJECT,direct=digest(raw),instrumentation=digest(probes),
                  sail_target=digest(plugin()),seed_driver=digest(seed_driver),
-                 memory_observer=digest(memory.instrument(runtime["rts.c"])),
+                 memory_observer=digest(ram_instrument(runtime["rts.c"])),
                  bank_suite=digest(initial.suite(plain,requests)),
                  files={k:digest(v) for k,v in data.items()})
     data["report.json"] = serialized(stats)
     return data
 
 
+ARGUMENT_REPORT = "07ad867a4c559e89a376856be39f463bd343cbaf4be0eee54278aa5daa1d58df"
+
+
+def typed_calls(packet,arm,plain,targets=2090):
+    sigs = json.loads(read(arm/"compiler/execution-formals/signatures.json",32<<20,FORMALS))
+    sigs = {s["name"]:s for s in sigs.values()}
+    src = packet/"inputs/new/arm-v9.4-a"
+    info = regen.pin.arm(src,"new")[0]
+    files = {k:read(src/k,12<<20,h) for k,h in info["inputs"]}
+    data = run_checker("reconciliation/typed_calls",["calls"],
+                       [serialized([targets,sigs,list(files)]),plain,*files.values()])
+    header,code = data.split(b"\n",1)
+    return code,json.loads(header)
+
+
+def typed_variants(source,supplement=False):
+    modes = ("supplement",) if supplement else ("vector-length","register","lane","matrix","width")
+    files = {"calls.sail":source}
+    for mode in modes:
+        name = "vector-length" if supplement else mode
+        files[name+".sail"] = run_checker("reconciliation/typed_calls",[mode],[source])
+    return files
+
+
+def check_types(packet,switch,z3,variants):
+    with TemporaryDirectory() as tmp:
+        root,_,env = sail_workspace(packet,Path(tmp),switch,z3)
+        version = subprocess.check_output(["sail","-version"],cwd=root,env=env)
+        check(version.startswith(b"Sail 0.19.0"),"Sail version")
+        failures = {}
+        for filename,data in variants.items():
+            (root/filename).write_bytes(data)
+            cmd = ["sail","--just-check","--no-warn","src/prelude.sail",filename]
+            output = subprocess.run(cmd,cwd=root,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+            msg = re.sub(r"\x1b\[[0-9;]+m","",output.stdout.decode())
+            if filename=="calls.sail":
+                check(output.returncode==0,"positive trial\n"+msg[-700:])
+            else:
+                check(output.returncode!=0,"accepted "+filename)
+                failures[filename] = int(run_checker("reconciliation/typed_calls",["diagnostic"],
+                    [filename.encode(),variants["calls.sail"],data,msg.encode()]))
+        return failures
+
+
+def check_arguments(a):
+    m = json.loads(read(a.replay/"report.json",1<<20,REPORT))
+    plain = read(a.replay/"direct.log",64<<20,m["files"]["direct.log"])
+    source,summary = typed_calls(a.packet,a.arm,plain)
+    variants = typed_variants(source)
+    if a.out:
+        check(a.switch and a.z3,"supply --switch and --z3")
+        failures = check_types(a.packet,a.switch,a.z3,variants)
+    else:
+        failures = json.loads(read(a.archive/"report.json",1<<20,ARGUMENT_REPORT))["rejected"]
+    summary.update(rejected=failures,inputs={k:digest(v) for k,v in variants.items()})
+    report = serialized(summary)
+    print(digest(report),summary["signatures"],"Sail declarations,",len(failures),"rejections",flush=True)
+    check(digest(report)==ARGUMENT_REPORT,"different execution signatures")
+    if a.out:
+        a.out.mkdir(parents=True,exist_ok=False)
+        (a.out/"report.json").write_bytes(report)
+        (a.out/"calls.sail").write_bytes(source)
+    else:
+        check(set(p.name for p in a.archive.iterdir())=={"calls.sail","report.json"}
+              and read(a.archive/"calls.sail",2<<20)==source,"changed calls")
+
+
+RAM = proof.HERE/"ram_trials"
+
+
+def ram_instrument(rts):
+    check(digest(rts)==policy.build.RUNTIME["rts.c"],"RAM source")
+    return run_checker("reconciliation/ram_trials",["instrument"],[rts,(RAM/"Observer.c.in").read_bytes()])
+
+
+def ram_serialize(rows):
+    return run_checker("reconciliation/ram_trials",["serialize"],[serialized(rows)])
+
+
+def ram_validate(data,targets=2090):
+    n,counts = json.loads(run_checker("reconciliation/ram_trials",["validate"],[data]))
+    check(n==targets*2,"RAM trace population")
+    return counts
+
+
+def ram_gather(inputs,plain,raw,targets=2090):
+    return run_checker("reconciliation/ram_trials",["gather"],[inputs,plain,raw,str(targets).encode()])
+
+
+def ram_capture(work,a,model,runtime,driver,inputs,plain,targets=2090):
+    """Link the unmodified policy object and driver, observing only rts.c RAM."""
+    check(digest(model)==policy.MODEL and
+          {k:digest(v) for k,v in runtime.items()}==policy.build.RUNTIME,"wrong RAM model")
+    obj = policy.verify_folder(a.build,model,runtime)
+    check(driver.count(b'out("%d %lld ",target,input[2]);\n        if(fflush(stream)) return 13;')==1,
+          "unrecognized child boundary")
+    with TemporaryDirectory(dir=work) as temp:
+        root = Path(temp)
+        for k,v in runtime.items():
+            (root/k).write_bytes(ram_instrument(v) if k=="rts.c" else v)
+        (root/"trial.c").write_bytes(driver)
+        (root/"armv9.o").write_bytes(obj)
+        gmp = a.gmp.resolve()
+        subprocess.run(["/usr/bin/clang","-Wl,-reproducible","-O0","-DHAVE_SETCONFIG",
+                        "-I",gmp/"include","trial.c",*policy.build.SOURCES,"armv9.o",
+                        "-L",gmp/"lib","-lgmp","-lz","-o","trial"],cwd=root,check=True)
+        run = subprocess.run(["./trial","memory.log"],cwd=root,input=inputs,capture_output=True,
+                             timeout=900,check=True)
+        check(not run.stderr,"RAM diagnostics "+repr(run.stderr[:200]))
+        check(read(root/"memory.log",64<<20)==plain,"RAM observer changed endpoint")
+        return ram_gather(inputs,plain,run.stdout,targets)
+
+
+def ram_executable(a,files,module,runner,inputs,bad):
+    if a.archive:
+        return read(a.archive/"execution.txt",4096)
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        lean = a.lean_bin.resolve()/"lean"
+        env = dict(os.environ,LEAN_PATH=folder,LEAN_NUM_THREADS="1")
+        def invoke(*args):
+            result = subprocess.run([lean,"-j1","-s131072","-DwarningAsError=true",*args],cwd=root,
+                                    env=env,capture_output=True,timeout=180)
+            check(not result.returncode and not result.stderr,
+                  "RAM interpreter "+(result.stdout+result.stderr)[-1500:].decode())
+            return result.stdout
+        for name,text in files.items():
+            (root/(name+".lean")).write_text(text)
+            invoke("-o",name+".olean",name+".lean")
+        (root/module).write_bytes(runner)
+        for name,raw in (inputs|bad).items():
+            (root/name).write_bytes(raw)
+        return invoke("--run",module,*inputs,*bad)
+
+
+def check_ram(a):
+    check(bool(a.lean_bin)==bool(a.out),"use --lean-bin with --out")
+    plan = json.loads((RAM/"proof.json").read_bytes())
+    data = read(a.memory,1<<20,plan["memory"])
+    generated = run_checker("reconciliation/ram_trials",["proof"],[data,(RAM/"Rows.lean.in").read_bytes()])
+    stats,spans,source = generated.split(b"\n",2)
+    info = json.loads(stats)
+    counts = info["counts"]
+    check(info["rows"]==4180 and counts==dict(accessed=513,written=166,R=3878,W=4788),"RAM coverage")
+    files = {name:(proof.HERE/(name+".lean")).read_text() for name in plan["files"]}
+    files["ConcreteRamRows"] = source.decode()
+    runner = (proof.HERE/"ConcreteRamRunner.lean").read_bytes()
+    bad = {k:run_checker("reconciliation/ram_trials",[k],[data]) for k in plan["edits"]}
+    check(len(set([data,*bad.values()]))==11,"ineffective control")
+    output = ram_executable(a,files,"ConcreteRamRunner.lean",runner,{"memory.txt":data},bad)
+    check(output==b"accepted\n"+b"rejected\n"*len(bad),"unexpected interpreter output")
+    info.update(memory=plan["memory"],rts=policy.build.RUNTIME["rts.c"],object=policy.OBJECT,
+                edits={k:digest(v) for k,v in bad.items()})
+    print(info["rows"],"rows,",info["spans"],"spans,",counts,flush=True)
+    proof.seal(a,plan["report"],files,{"spans":json.loads(spans)},info,plan["imports"],plan["false"],
+               {"ConcreteRamRunner.lean":runner,"execution.txt":output,"memory.txt":data})
+
+
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    for k in ("packet","arm","joint","effects","build","gmp","switch","z3","memo"):
-        p.add_argument("--"+k,type=Path,required=k in ("packet","arm","joint","effects"))
+    p = argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
+    stage = p.add_mutually_exclusive_group()
+    stage.add_argument("--run-arguments",action="store_true",help="typecheck recorded execution arguments")
+    stage.add_argument("--run-ram",action="store_true",help="replay the measured byte traces in Lean")
+    if "--run-ram" in sys.argv[1:]:
+        names = ("memory","lean-bin")
+    elif "--run-arguments" in sys.argv[1:]:
+        names = ("packet","arm","replay","switch","z3")
+    else:
+        names = ("packet","arm","joint","effects","build","gmp","switch","z3","memo")
+    for k in names:
+        p.add_argument("--"+k,type=Path,required=k in ("packet","arm","joint","effects","replay","memory"))
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--archive",type=Path)
     mode.add_argument("--out",type=Path)
     a = p.parse_args()
+    if a.run_ram:
+        return check_ram(a)
+    if a.run_arguments:
+        return check_arguments(a)
     model,runtime,raw,probes,helpers,requests,keys = generate(a)
     seed_driver,_ = initial.initial(raw,model[:model.index(b"unit zexecute_")].decode(),
                                     policy.source(a.packet)[1])
@@ -301,7 +473,7 @@ def main():
             plain,pairs = native(a,work,model,runtime,raw,probes,requests)
             (work/"seeds").mkdir()
             seeds = initial.capture(work/"seeds",a,model,runtime,seed_driver)
-            reference = memory.capture(work,a,model,runtime,raw,requests,plain)
+            reference = ram_capture(work,a,model,runtime,raw,requests,plain)
             sail,_ = suite(extract(keys,plain,pairs))
             bank = initial.suite(plain,requests)
             print("All native links agree. Running the Sail interpreter.",flush=True)

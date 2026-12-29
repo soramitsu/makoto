@@ -1,0 +1,845 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::decimal::digits;
+use std::hex::parse_uint;
+use std::json::item;
+use std::json::count;
+use std::byte_writer::put_json;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_string::encode_ascii;
+use std::signed_decimal::format_integer;
+use std::signed_decimal::parse_integer;
+
+struct State {
+    names: Pool,
+    values: Vec<usize>,
+    terms: Pool,
+    events: Vec<usize>,
+    cursor: usize,
+    visited: usize,
+    seen: Vec<usize>,
+    narrowed: Vec<usize>,
+    mode: u8,
+    head: usize,
+    back: usize,
+}
+
+fn push(v: &mut Vec<usize>, n: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut v,1);
+    if !room { return None; }
+    vec_push(&mut v,n);
+    Some(())
+}
+
+// Terms are compact JSON byte strings interned by structural identity.
+// ID zero is the uninitialized sentinel. It cannot be read as a term.
+fn node(m: &mut State, key: &[u8], args: &[usize]) -> Option<usize> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let op = encode_ascii(&key)?;
+    put(&mut out,&op);
+    for i in 0usize..args.len() {
+        let x = entry(&m.terms,args[i])?;
+        put(&mut out,b",");
+        put(&mut out,&x);
+    }
+    put(&mut out,b"]");
+    let raw = finish(out)?;
+    intern(&mut m.terms,&raw)
+}
+
+fn is(m: &State, id: usize, text: &[u8]) -> bool {
+    match locate(&m.terms,&text) {
+        Some(i) => i == id,
+        None => false,
+    }
+}
+
+fn part(m: &mut State, id: usize, i: usize) -> Option<usize> uses alloc {
+    let raw = entry(&m.terms,id)?;
+    let pos = item(&raw,0,i);
+    let end = end(&raw,pos);
+    if pos >= end || end > raw.len() { return None; }
+    intern(&mut m.terms,&raw[pos..end])
+}
+
+fn bind(m: &mut State, key: &[u8], value: usize) -> Option<()> uses alloc {
+    let i = intern(&mut m.names,&key)?;
+    if i == m.values.len() { return push(&mut m.values,value); }
+    if i >= m.values.len() { return None; }
+    m.values[i] = value;
+    Some(())
+}
+
+fn temporary(key: &[u8]) -> bool {
+    if !starts_with(&key,b"zghz3") || key.len() <= 5 { return false; }
+    for i in 5usize..key.len() {
+        if key[i] < 48 || key[i] > 57 { return false; }
+    }
+    true
+}
+
+fn pair(m: &mut State, a: usize, b: usize) -> Option<usize> uses alloc {
+    let mut out = writer();
+    let x = entry(&m.terms,a)?;
+    let y = entry(&m.terms,b)?;
+    put(&mut out,b"[");
+    put(&mut out,&x);
+    put(&mut out,b",");
+    put(&mut out,&y);
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    intern(&mut m.terms,&text)
+}
+
+fn store(m: &mut State, key: &[u8], value: usize) -> Option<()> uses alloc {
+    if starts_with(&key,b"zPSTATE.") {
+        let fields = [value];
+        let e = node(&mut m,&key,&fields)?;
+        return push(&mut m.events,e);
+    }
+    let dot = find(&key,b".ztup",0);
+    if dot < key.len() {
+        if key.len()-dot != 6 { return None; }
+        let k = locate(&m.names,&key[0..dot])?;
+        if k >= m.values.len() { return None; }
+        let base = m.values[k];
+        let mut a = 0usize;
+        let mut b = 0usize;
+        if base != 0 {
+            a = part(&mut m,base,0)?;
+            b = part(&mut m,base,1)?;
+        }
+        if key[dot+5] == 48 { a = value; }
+        else if key[dot+5] == 49 { b = value; }
+        else { return None; }
+        let tuple = pair(&mut m,a,b)?;
+        return bind(&mut m,&key[0..dot],tuple);
+    }
+    match locate(&m.names,&key) {
+        None => { if !temporary(&key) { return None; } },
+        Some(_) => (),
+    }
+    bind(&mut m,&key,value)
+}
+
+fn read(m: &mut State, key: &[u8]) -> Option<usize> uses alloc {
+    if m.mode >= 3 && equal(&key,b"false") { return None; }
+    if equal(&key,b"UNIT") || equal(&key,b"true") || equal(&key,b"false")
+       || equal(&key,b"UINT64_MAX") || equal(&key,b"have_exception") {
+        let raw = encode_ascii(&key)?;
+        return intern(&mut m.terms,&raw);
+    }
+    let dot = find(&key,b".ztup",0);
+    if dot > key.len() { return None; }
+    let i = locate(&m.names,&key[0..dot])?;
+    if i >= m.values.len() { return None; }
+    let mut value = m.values[i];
+    if dot < key.len() {
+        if key.len()-dot != 6 || key[dot+5] < 48 || key[dot+5] > 49 { return None; }
+        value = part(&mut m,value,(key[dot+5]-48) as usize)?;
+    }
+    if value == 0 { return None; }
+    Some(value)
+}
+
+fn literal(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if text.len() == 0 { return None; }
+    if starts_with(&text,b"0x") {
+        if text.len() <= 2 { return None; }
+        let n = parse_uint(&text[2..text.len()])?;
+        return format_integer(n as BigInt);
+    }
+    if starts_with(&text,b"0b") || starts_with(&text,b"0B") {
+        if text.len() <= 2 { return None; }
+        let mut n: BigInt = 0;
+        for i in 2usize..text.len() {
+            if text[i] != 48 && text[i] != 49 { return None; }
+            n = 2*n;
+            if text[i] == 49 { n += 1; }
+        }
+        return format_integer(n);
+    }
+    let number = parse_integer(&text)?;
+    if text[0] == 48 && number != 0 { return None; }
+    format_integer(number)
+}
+
+fn write_call(m: &mut State, k: &[u8], args: &[usize]) -> Option<usize> uses alloc {
+    let id = node(&mut m,&k,&args)?;
+    push(&mut m.events,id)?;
+    intern(&mut m.terms,b"\"UNIT\"")
+}
+
+// Pattern-count traces retain generated helper names. Register reads
+// are pure subterms in this family and flags are ordered writes.
+fn count_call(m: &mut State, k: &[u8], a: &[usize]) -> Option<usize> uses alloc {
+    if equal(&k,b"zCheckSVEEnabled") || equal(&k,b"zX_set")
+        || equal(&k,b"zZ_set") || equal(&k,b"zP_set") {
+        return write_call(&mut m,&k,&a);
+    }
+    if equal(&k,b"zSatQ") {
+        let x = node(&mut m,&k,&a)?;
+        let y = node(&mut m,b"saturated",&a)?;
+        return pair(&mut m,x,y);
+    }
+    if equal(&k,b"zX_read") || equal(&k,b"zZ_read") || equal(&k,b"zinteger_subrange")
+       || equal(&k,b"zDecodePredCount") || equal(&k,b"zExtend") || equal(&k,b"UNDEFINED:lbits")
+       || equal(&k,b"zElem_read") || equal(&k,b"zElem_set") || equal(&k,b"zPredTest")
+       || equal(&k,b"zasl_Int") || equal(&k,b"zero_extend") || equal(&k,b"add_int")
+       || equal(&k,b"sub_int") || equal(&k,b"lt") || equal(&k,b"ediv_int")
+       || equal(&k,b"mult_int") || equal(&k,b"add_bits_int") || equal(&k,b"sub_bits_int")
+       || equal(&k,b"safe_rshift") {
+        return node(&mut m,&k,&a);
+    }
+    None
+}
+
+fn call(m: &mut State, k: &[u8], a: &[usize]) -> Option<usize> uses alloc {
+    if m.mode == 1 || m.mode == 2 {
+        if equal(&k,b"COPY:lbits") {
+            if a.len() != 1 { return None; }
+            return Some(a[0]);
+        }
+        if equal(&k,b"sail_assert") {
+            if a.len() != 2 || !is(&m,a[1],b"\"location\"") { return None; }
+            return write_call(&mut m,b"assert",&a[0..1]);
+        }
+        if equal(&k,b"zSP_read") || equal(&k,b"zV_read") {
+            if k.len() < 1 { return None; }
+            let value = node(&mut m,&k[1..k.len()],&a)?;
+            push(&mut m.events,value)?;
+            return Some(value);
+        }
+        if equal(&k,b"zLastActiveElement") || equal(&k,b"zPredicateElement") || equal(&k,b"zBit")
+           || equal(&k,b"zROR") || equal(&k,b"zUnsignedRSqrtEstimate") || equal(&k,b"zUnsignedRecipEstimate") {
+            if k.len() < 1 { return None; }
+            return node(&mut m,&k[1..k.len()],&a);
+        }
+        if equal(&k,b"zElem_set") && a.len() == 3 {
+            if m.mode != 2 { return None; }
+            return node(&mut m,b"bitUpdate",&a);
+        }
+        if equal(&k,b"replicate_bits") || equal(&k,b"CONVERT_OF:fbits:sbits")
+           || equal(&k,b"CONVERT_OF:sbits:fbits") { return node(&mut m,&k,&a); }
+        if equal(&k,b"zP_set") || equal(&k,b"safe_rshift") || equal(&k,b"wireNot")
+           || equal(&k,b"wireXor") || equal(&k,b"zPredTest") || equal(&k,b"zneq_int")
+           || equal(&k,b"gt") || equal(&k,b"lteq") { return None; }
+    }
+    if equal(&k,b"INT64_C") || equal(&k,b"UINT64_C") || equal(&k,b"COPY:sail_int")
+       || equal(&k,b"z__id") || equal(&k,b"CONVERT_OF:mach_int:sail_int")
+       || equal(&k,b"CONVERT_OF:sail_int:mach_int") {
+        if a.len() != 1 { return None; }
+        if m.mode == 3 && equal(&k,b"CONVERT_OF:mach_int:sail_int") {
+            push(&mut m.narrowed,a[0])?;
+        }
+        return Some(a[0]);
+    }
+    if equal(&k,b"CONVERT_OF:lbits:sbits") || equal(&k,b"CONVERT_OF:sbits:lbits")
+       || equal(&k,b"CONVERT_OF:fbits:lbits")
+       || (m.mode == 4 && equal(&k,b"CONVERT_OF:fbits:sbits")) {
+        if a.len() != 2 || !is(&m,a[1],b"\"true\"") { return None; }
+        return Some(a[0]);
+    }
+    if m.mode == 4 {
+        if equal(&k,b"CONVERT_OF:lbits:fbits") || equal(&k,b"CONVERT_OF:sbits:fbits") {
+            if a.len() != 3 || !is(&m,a[2],b"\"true\"") { return None; }
+            let fields = [a[1],a[0]];
+            return node(&mut m,b"width",&fields);
+        }
+        return count_call(&mut m,&k,&a);
+    }
+    if m.mode == 3 && (equal(&k,b"zP_set") || equal(&k,b"safe_rshift") || equal(&k,b"wireNot")
+       || equal(&k,b"wireXor") || equal(&k,b"zPredTest") || equal(&k,b"zneq_int")
+       || equal(&k,b"zPredicateElement") || equal(&k,b"gt") || equal(&k,b"lteq")) { return None; }
+    if equal(&k,b"zCheckSVEEnabled") || equal(&k,b"zP_set") || equal(&k,b"zZ_set") {
+        return write_call(&mut m,&k,&a);
+    }
+    if equal(&k,b"zZ_read") || equal(&k,b"zP_read") || equal(&k,b"zX_read") {
+        if k.len() < 1 { return None; }
+        let id = node(&mut m,&k[1..k.len()],&a)?;
+        push(&mut m.events,id)?;
+        return Some(id);
+    }
+    if equal(&k,b"CONVERT_OF:lbits:fbits") {
+        if a.len() != 3 || !is(&m,a[2],b"\"true\"") { return None; }
+        if m.mode != 0 || !is(&m,a[1],b"1") {
+            let x = entry(&m.terms,a[0])?;
+            if is(&m,a[1],b"1") && is_value(&x,item(&x,0,0),b"\"IsZeroBit\"") { return Some(a[0]); }
+            if is_value(&x,item(&x,0,0),b"\"Elem_read\"") {
+                let width = part(&mut m,a[0],3)?;
+                if width == a[1] { return Some(a[0]); }
+            }
+        }
+        let fields = [a[1],a[0]];
+        return node(&mut m,b"width",&fields);
+    }
+    if equal(&k,b"zSatQ") {
+        let x = node(&mut m,b"SatQ",&a)?;
+        let y = node(&mut m,b"ignored",&a)?;
+        return pair(&mut m,x,y);
+    }
+    let op = operator(&k,m.mode == 0)?;
+    node(&mut m,&op,&a)
+}
+
+// Pure generated calls keep the symbolic operation and arguments.
+fn operator(k: &[u8], predicate: bool) -> Option<Vec<u8>> uses alloc {
+    if predicate && equal(&k,b"eq_int") { return copy(&k); }
+    if equal(&k,b"gt") { return copy(&k); }
+    if predicate && equal(&k,b"gteq") { return copy(&k); }
+    if predicate && equal(&k,b"lt") { return copy(&k); }
+    if equal(&k,b"lteq") { return copy(&k); }
+    if equal(&k,b"safe_rshift") { return copy(&k); }
+    if equal(&k,b"wireNot") { return copy(&k); }
+    if equal(&k,b"wireXor") { return copy(&k); }
+    if equal(&k,b"zPredTest") { return copy(&k); }
+    if equal(&k,b"zPredicateElement") { return copy(&k); }
+    if equal(&k,b"zneq_int") { return copy(&k); }
+    if equal(&k,b"UNDEFINED:lbits") { return copy(b"undefined"); }
+    if equal(&k,b"abs_int") { return copy(b"Abs"); }
+    if equal(&k,b"add_bits_int") { return copy(b"+"); }
+    if equal(&k,b"add_int") { return copy(b"+"); }
+    if equal(&k,b"add_sbits") { return copy(b"+"); }
+    if equal(&k,b"and_sbits") { return copy(b"&"); }
+    if equal(&k,b"arith_shiftr") { return copy(b"ASR"); }
+    if equal(&k,b"div_real") { return copy(b"/"); }
+    if equal(&k,b"ediv_int") { return copy(b"DIV"); }
+    if equal(&k,b"emod_int") { return copy(b"MOD"); }
+    if equal(&k,b"eq_int") { return copy(b"=="); }
+    if equal(&k,b"gteq") { return copy(b">="); }
+    if equal(&k,b"lt") { return copy(b"<"); }
+    if equal(&k,b"max_int") { return copy(b"Max"); }
+    if equal(&k,b"min_int") { return copy(b"Min"); }
+    if equal(&k,b"mult_int") { return copy(b"*"); }
+    if equal(&k,b"neg_int") { return copy(b"negate"); }
+    if equal(&k,b"not") { return copy(b"not_bool"); }
+    if equal(&k,b"not_bits") { return copy(b"not_vec"); }
+    if equal(&k,b"not_sbits") { return copy(b"not_vec"); }
+    if equal(&k,b"or_sbits") { return copy(b"|"); }
+    if equal(&k,b"sail_signed") { return copy(b"SInt"); }
+    if equal(&k,b"sail_unsigned") { return copy(b"UInt"); }
+    if equal(&k,b"shiftl") { return copy(b"LSL"); }
+    if equal(&k,b"shiftr") { return copy(b"LSR"); }
+    if equal(&k,b"shl_int") { return copy(b"<<"); }
+    if equal(&k,b"shr_int") { return copy(b">>"); }
+    if equal(&k,b"sub_bits_int") { return copy(b"-"); }
+    if equal(&k,b"sub_int") { return copy(b"-"); }
+    if equal(&k,b"sub_sbits") { return copy(b"-"); }
+    if equal(&k,b"to_real") { return copy(b"Real"); }
+    if equal(&k,b"vector_subrange_lbits") { return copy(b"slice"); }
+    if equal(&k,b"xor_sbits") { return copy(b"EOR"); }
+    if equal(&k,b"z_shl_int_general") { return copy(b"<<"); }
+    if equal(&k,b"z_shr_int_general") { return copy(b">>"); }
+    if equal(&k,b"zero_extend") { return copy(b"ZeroExtend"); }
+    if equal(&k,b"zinteger_subrange") { return copy(b"slice"); }
+    if equal(&k,b"zASR") { return copy(b"ASR"); }
+    if equal(&k,b"zAbs") { return copy(b"Abs"); }
+    if equal(&k,b"zActivePredicateElement") { return copy(b"ActivePredicateElement"); }
+    if equal(&k,b"zAnyActiveElement") { return copy(b"AnyActiveElement"); }
+    if equal(&k,b"zBitCount") { return copy(b"BitCount"); }
+    if equal(&k,b"zBitReverse") { return copy(b"BitReverse"); }
+    if equal(&k,b"zCountLeadingSignBits") { return copy(b"CountLeadingSignBits"); }
+    if equal(&k,b"zCountLeadingZeroBits") { return copy(b"CountLeadingZeroBits"); }
+    if equal(&k,b"zDIV") { return copy(b"DIV"); }
+    if equal(&k,b"zEOR") { return copy(b"EOR"); }
+    if equal(&k,b"zElem_read") { return copy(b"Elem_read"); }
+    if equal(&k,b"zElem_set") { return copy(b"Elem_set"); }
+    if equal(&k,b"zExtend") { return copy(b"Extend"); }
+    if equal(&k,b"zIsEven") { return copy(b"IsEven"); }
+    if equal(&k,b"zIsZeroBit") { return copy(b"IsZeroBit"); }
+    if equal(&k,b"zLSL") { return copy(b"LSL"); }
+    if equal(&k,b"zLSR") { return copy(b"LSR"); }
+    if equal(&k,b"zMOD") { return copy(b"MOD"); }
+    if equal(&k,b"zMax") { return copy(b"Max"); }
+    if equal(&k,b"zMin") { return copy(b"Min"); }
+    if equal(&k,b"zOnes") { return copy(b"Ones"); }
+    if equal(&k,b"zPolynomialMult") { return copy(b"PolynomialMult"); }
+    if equal(&k,b"zReal") { return copy(b"Real"); }
+    if equal(&k,b"zReverse") { return copy(b"Reverse"); }
+    if equal(&k,b"zRoundTowardsZero") { return copy(b"RoundTowardsZero"); }
+    if equal(&k,b"zSInt") { return copy(b"SInt"); }
+    if equal(&k,b"zSat") { return copy(b"Sat"); }
+    if equal(&k,b"zShiftSat") { return copy(b"ShiftSat"); }
+    if equal(&k,b"zSignedSat") { return copy(b"SignedSat"); }
+    if equal(&k,b"zUInt") { return copy(b"UInt"); }
+    if equal(&k,b"zUnsignedSat") { return copy(b"UnsignedSat"); }
+    if equal(&k,b"zZeroExtend") { return copy(b"ZeroExtend"); }
+    if equal(&k,b"zZeros") { return copy(b"Zeros"); }
+    if equal(&k,b"zasl_Int") { return copy(b"asl_Int"); }
+    if equal(&k,b"znegate") { return copy(b"negate"); }
+    if equal(&k,b"znot_bool") { return copy(b"not_bool"); }
+    if equal(&k,b"znot_vec") { return copy(b"not_vec"); }
+    None
+}
+
+fn tag(doc: &[u8], pos: usize, wanted: &[u8]) -> bool {
+    is_value(&doc,item(&doc,pos,0),&wanted)
+}
+
+fn location(text: &[u8]) -> bool {
+    if text.len() == 0 { return false; }
+    let start = if text[0] == 34 { 1usize } else { 0usize };
+    let end = if text[text.len()-1] == 34 { text.len()-1 } else { text.len() };
+    let prefix = b"src/instrs64_sve.sail:";
+    if start > end || !starts_with(&text[start..end],&prefix) { return false; }
+    if prefix.len() >= end-start { return false; }
+    for i in (start+prefix.len())..end {
+        if i >= text.len() { return false; }
+        let c = text[i];
+        if c != 45 && c != 46 && (c < 48 || c > 57) { return false; }
+    }
+    true
+}
+
+fn expression(m: &mut State, doc: &[u8], pos: usize, depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let row = array_offsets(&doc,pos)?;
+    if row.len() < 2 { return None; }
+    let op = string(&doc,row[0])?;
+    if equal(&op,b"var") {
+        let key = string(&doc,row[1])?;
+        return read(&mut m,&key);
+    }
+    if (m.mode == 1 || m.mode == 2) && equal(&op,b"string") {
+        let value = string(&doc,row[1])?;
+        if !location(&value) { return None; }
+        return intern(&mut m.terms,b"\"location\"");
+    }
+    if equal(&op,b"lit") {
+        let text = string(&doc,row[1])?;
+        let n = literal(&text)?;
+        return intern(&mut m.terms,&n);
+    }
+    if row.len() != 3 { return None; }
+    if m.mode == 0 && equal(&op,b"!=") {
+        if !tag(&doc,row[1],b"\"var\"") { return None; }
+        let key = string(&doc,item(&doc,row[1],1))?;
+        if key.len() <= 5 || !starts_with(&key,b"zCmp_") { return None; }
+        let tag_name = encode_ascii(&key[5..key.len()])?;
+        let x = intern(&mut m.terms,&tag_name)?;
+        let y = expression(&mut m,&doc,row[2],depth-1)?;
+        let fields = [x,y];
+        return node(&mut m,b"neq",&fields);
+    }
+    if equal(&op,b"+") || equal(&op,b"-") || equal(&op,b">") || equal(&op,b">>")
+       || equal(&op,b"&") || (m.mode == 0 && equal(&op,b"|"))
+       || ((m.mode == 1 || m.mode == 2) && (equal(&op,b"==") || equal(&op,b"<=") || equal(&op,b"<") || equal(&op,b"*"))) {
+        let x = expression(&mut m,&doc,row[1],depth-1)?;
+        let y = expression(&mut m,&doc,row[2],depth-1)?;
+        let fields = [x,y];
+        let id = node(&mut m,&op,&fields)?;
+        if m.mode == 3 && (equal(&op,b"+") || equal(&op,b"-")) {
+            push(&mut m.narrowed,id)?;
+        }
+        return Some(id);
+    }
+    if !equal(&op,b"call") { return None; }
+    let key = string(&doc,row[1])?;
+    let args = array_offsets(&doc,row[2])?;
+    let mut values: Vec<usize> = vec_new();
+    let mut dst: Vec<u8> = vec_new();
+    for i in 0usize..args.len() {
+        if i >= args.len() { return None; }
+        if i == 0 && tag(&doc,args[i],b"\"ref\"") {
+            dst = string(&doc,item(&doc,args[i],1))?;
+            if dst.len() == 0 { return None; }
+        } else {
+            let value = expression(&mut m,&doc,args[i],depth-1)?;
+            push(&mut values,value)?;
+        }
+    }
+    if starts_with(&key,b"CREATE:") || starts_with(&key,b"RECREATE:") || starts_with(&key,b"KILL:") {
+        if dst.len() == 0 || values.len() != 0 { return None; }
+        store(&mut m,&dst,0)?;
+        return intern(&mut m.terms,b"\"UNIT\"");
+    }
+    let value = call(&mut m,&key,&values)?;
+    if dst.len() == 0 { return Some(value); }
+    store(&mut m,&dst,value)?;
+    intern(&mut m.terms,b"\"UNIT\"")
+}
+
+fn new_state(doc: &[u8], formals: &[usize], ins: &[usize], named: bool) -> Option<State> uses alloc {
+    let mut m = State { names: pool(), terms: pool(), values: vec_new(), events: vec_new(),
+                        cursor: 0, visited: 0, seen: vec_new(), narrowed: vec_new(), mode: 0, head: ins.len(), back: ins.len() };
+    intern(&mut m.terms,b"null")?;
+    for i in 0usize..formals.len() {
+        let key = string(&doc,item(&doc,formals[i],1))?;
+        if named {
+            let spelling = encode_ascii(&key)?;
+            let term = intern(&mut m.terms,&spelling)?;
+            bind(&mut m,&key,term)?;
+        } else {
+            let index = digits(i as u64)?;
+            let number_id = intern(&mut m.terms,&index)?;
+            let fields = [number_id];
+            let arg = node(&mut m,b"arg",&fields)?;
+            bind(&mut m,&key,arg)?;
+        }
+    }
+    if m.values.len() != formals.len() { return None; }
+    for i in 0usize..ins.len() {
+        if tag(&doc,ins[i],b"\"jump\"") {
+            let dest = unsigned(&doc,item(&doc,ins[i],1))? as usize;
+            if dest < i {
+                if m.head != ins.len() { return None; }
+                m.head = dest;
+                m.back = i;
+            }
+        }
+    }
+    Some(m)
+}
+
+// Passes over the body deliberately include assignments on paths that
+// will not be taken. Those temporaries are uninitialized at the start of
+// the symbolic iteration and are unavailable after loop exit.
+struct Loop {
+    cell: Vec<u8>,
+    writes: Vec<Vec<u8>>,
+}
+
+fn loop_writes(doc: &[u8], ins: &[usize], start: usize, stop: usize, unique: bool)
+    -> Option<Loop> uses alloc
+{
+    let mut cell: Vec<u8> = vec_new();
+    let mut writes: Vec<Vec<u8>> = vec_new();
+    if start > stop { return None; }
+    for i in start..stop {
+        if i >= ins.len() { return None; }
+        let s = ins[i];
+        let x = item(&doc,s,1);
+        let mut dest: Vec<u8> = vec_new();
+        if tag(&doc,s,b"\"assign\"") || tag(&doc,s,b"\"declare\"") {
+            let key = string(&doc,x)?;
+            let dot = find(&key,b".",0);
+            dest = copy(&key[0..dot])?;
+        } else if tag(&doc,s,b"\"eval\"") && tag(&doc,x,b"\"call\"") {
+            let arg = item(&doc,item(&doc,x,2),0);
+            if tag(&doc,arg,b"\"ref\"") { dest = string(&doc,item(&doc,arg,1))?; }
+            if is_value(&doc,item(&doc,x,1),b"\"zElem_set\"") {
+                if dest.len() == 0 || (cell.len() != 0 && (unique || !equal(&cell,&dest))) { return None; }
+                cell = copy(&dest)?;
+            }
+        }
+        if dest.len() > 0 {
+            let room = vec_try_reserve(&mut writes,1);
+            if !room { return None; }
+            vec_push(&mut writes,dest);
+        }
+    }
+    if cell.len() == 0 { return None; }
+    Some(Loop { cell: cell, writes: writes })
+}
+
+fn erase(m: &mut State, l: &Loop) -> Option<()> uses alloc {
+    for i in 0usize..l.writes.len() {
+        bind(&mut m,&l.writes[i],0)?;
+    }
+    Some(())
+}
+
+fn jump(doc: &[u8], pos: usize, target: usize) -> Option<()> {
+    if !tag(&doc,pos,b"\"jump\"") || unsigned(&doc,item(&doc,pos,1))? != target as u64 {
+        return None;
+    }
+    Some(())
+}
+
+// Predicate and deferred traces supply every expected answer in order.
+// General vector transfers discover distinct symbolic tests on demand.
+// Repeated tests of the same term must follow the original decision.
+fn answer(m: &mut State, q: usize, answers: &[u8]) -> Option<u8> uses alloc {
+    if m.mode == 4 {
+        if answers.len() != 3 { return None; }
+        if is(&m,q,b"\"have_exception\"") { return Some(answers[0]); }
+        if is(&m,q,b"[\"lt\",\"index\",[\"zDecodePredCount\",\"zpat\",\"zesizze\"]]") {
+            return Some(answers[1]);
+        }
+        if is(&m,q,b"\"zsetflags\"") { return Some(answers[2]); }
+        return None;
+    }
+    if m.mode != 3 {
+        if m.cursor >= answers.len() { return Some(2); }
+        let flag = answers[m.cursor];
+        m.cursor += 1;
+        return Some(flag);
+    }
+    if answers.len() == 0 { return None; }
+    if is(&m,q,b"\"have_exception\"") { return Some(answers[0]); }
+    for i in 0usize..m.seen.len() {
+        if m.seen[i] == q {
+            if i+1 >= answers.len() { return None; }
+            return Some(answers[i+1]);
+        }
+    }
+    push(&mut m.seen,q)?;
+    if m.seen.len() >= answers.len() { return Some(2); }
+    Some(answers[m.seen.len()])
+}
+
+// Status 0 falls through, 1 returns UNIT, 2 runs out of supplied choices,
+// 3 reaches the unique loop header. Each ordinary edge advances the PC.
+fn segment(m: &mut State, doc: &[u8], ins: &[usize], answers: &[u8],
+           from: usize, to: usize) -> Option<u8> uses alloc
+{
+    let mut pc = from;
+    for n in 0usize..ins.len() {
+        if pc >= to { break; }
+        if pc == m.head { return Some(3); }
+        if pc >= ins.len() { return None; }
+        if m.visited == usize::MAX { return None; }
+        m.visited += 1;
+        let row = ins[pc];
+        let x = item(&doc,row,1);
+        let y = item(&doc,row,2);
+        pc += 1;
+        if tag(&doc,row,b"\"declare\"") {
+            let key = string(&doc,x)?;
+            bind(&mut m,&key,0)?;
+        } else if tag(&doc,row,b"\"assign\"") {
+            let key = string(&doc,x)?;
+            let value = expression(&mut m,&doc,y,256)?;
+            store(&mut m,&key,value)?;
+        } else if tag(&doc,row,b"\"eval\"") {
+            let value = expression(&mut m,&doc,x,256)?;
+            if !is(&m,value,b"\"UNIT\"") { return None; }
+        } else if tag(&doc,row,b"\"test\"") {
+            let q = expression(&mut m,&doc,x,256)?;
+            let fields = [q];
+            let event = node(&mut m,b"test",&fields)?;
+            push(&mut m.events,event)?;
+            let target = unsigned(&doc,y)? as usize;
+            if target < pc || target > to { return None; }
+            let flag = answer(&mut m,q,&answers)?;
+            if flag == 2 { return Some(2); }
+            if flag == 0 { pc = target; }
+        } else if tag(&doc,row,b"\"jump\"") {
+            let target = unsigned(&doc,x)? as usize;
+            if target < pc || target > to { return None; }
+            pc = target;
+        } else if tag(&doc,row,b"\"return\"") {
+            let value = expression(&mut m,&doc,x,256)?;
+            if to != ins.len() || !is(&m,value,b"\"UNIT\"") { return None; }
+            return Some(1);
+        } else { return None; }
+    }
+    if pc != to { return None; }
+    Some(0)
+}
+
+fn iterate(m: &mut State, doc: &[u8], ins: &[usize], answers: &[u8])
+    -> Option<u8> uses alloc
+{
+    let at = m.head;
+    let back = m.back;
+    if at >= back || back >= ins.len() || back-at < 3 { return None; }
+    let l = loop_writes(&doc,&ins,at+3,back,m.mode == 4)?;
+    let initial = read(&mut m,&l.cell)?;
+    let first = read(&mut m,b"ze")?;
+    if !is(&m,first,b"0") { return None; }
+    erase(&mut m,&l)?;
+    let mut lane = intern(&mut m.terms,b"[\"lane\"]")?;
+    let mut previous = intern(&mut m.terms,b"[\"previous\"]")?;
+    if m.mode == 4 {
+        lane = intern(&mut m.terms,b"\"index\"")?;
+        previous = intern(&mut m.terms,b"\"previous\"")?;
+    }
+    bind(&mut m,b"ze",lane)?;
+    bind(&mut m,&l.cell,previous)?;
+    let test = ins[at];
+    if !tag(&doc,test,b"\"test\"") || unsigned(&doc,item(&doc,test,2))? as usize != at+3 {
+        return None;
+    }
+    jump(&doc,ins[at+1],back+1)?;
+    jump(&doc,ins[at+2],at+3)?;
+    let q = expression(&mut m,&doc,item(&doc,test,1),256)?;
+    let gt = part(&mut m,q,0)?;
+    let index = part(&mut m,q,1)?;
+    let x = part(&mut m,q,2)?;
+    let sub = part(&mut m,x,0)?;
+    let bound = part(&mut m,x,1)?;
+    let one = part(&mut m,x,2)?;
+    if m.mode == 4 {
+        if !is(&m,q,b"[\">\",\"index\",[\"sub_int\",[\"ediv_int\",\"zVL\",\"zesizze\"],1]]") {
+            return None;
+        }
+    } else if !is(&m,gt,b"\">\"") || index != lane || !is(&m,sub,b"\"-\"") || !is(&m,one,b"1") {
+        return None;
+    }
+    let code = segment(&mut m,&doc,&ins,&answers,at+3,back)?;
+    if code == 2 { return Some(2); }
+    let advance = read(&mut m,b"ze")?;
+    if code != 0 { return None; }
+    if m.mode == 4 {
+        if !is(&m,advance,b"[\"+\",\"index\",1]") { return None; }
+    } else if !is(&m,advance,b"[\"+\",[\"lane\"],1]") { return None; }
+    let step = read(&mut m,&l.cell)?;
+    let fields = [initial,bound,step];
+    let fold = node(&mut m,b"fold",&fields)?;
+    erase(&mut m,&l)?;
+    bind(&mut m,&l.cell,fold)?;
+    segment(&mut m,&doc,&ins,&answers,back+1,ins.len())
+}
+
+pub fn matches(doc: &[u8], arguments: &[usize], instructions: &[usize],
+               answers: &[u8], events: &[Vec<u8>], mode: u8) -> Option<bool> {
+    if instructions.len() == 0 { return None; }
+    let mut m = new_state(&doc,&arguments,&instructions,false)?;
+    m.mode = mode;
+    let code = execute(&mut m,&doc,&instructions,&answers)?;
+    if code != 1 || m.events.len() != events.len() || m.cursor != answers.len() { return Some(false); }
+    for i in 0usize..events.len() {
+        if i >= m.events.len() { return None; }
+        let value = entry(&m.terms,m.events[i])?;
+        if !equal(&value,&events[i]) { return Some(false); }
+    }
+    Some(true)
+}
+
+fn execute(m: &mut State, doc: &[u8], ins: &[usize], answers: &[u8]) -> Option<u8> uses alloc {
+    let code = segment(&mut m,&doc,&ins,&answers,0,ins.len())?;
+    if code == 3 { return iterate(&mut m,&doc,&ins,&answers); }
+    Some(code)
+}
+
+fn access(m: &State) -> bool {
+    m.events.len() >= 2 && is(&m,m.events[0],b"[\"zCheckSVEEnabled\",\"UNIT\"]")
+        && is(&m,m.events[1],b"[\"test\",\"have_exception\"]")
+}
+
+struct Projection {
+    tree: Writer,
+    narrowed: Writer,
+    first: bool,
+    cost: usize,
+    paths: usize,
+}
+
+fn leaf(out: &mut Projection, m: &State) -> Option<()> uses alloc {
+    if m.events.len() < 3 || !access(&m) { return None; }
+    let last = m.events.len()-1;
+    let store = entry(&m.terms,m.events[last])?;
+    let fold = item(&store,0,3);
+    if count(&store,0)? != 4 || !tag(&store,0,b"\"zZ_set\"")
+        || count(&store,fold)? != 4 || !tag(&store,fold,b"\"fold\"") { return None; }
+    put(&mut out.tree,b"[\"done\",[[");
+    for i in 2usize..last {
+        if i >= m.events.len() { return None; }
+        let e = entry(&m.terms,m.events[i])?;
+        if i != 2 { put(&mut out.tree,b","); }
+        put(&mut out.tree,&e);
+    }
+    put(&mut out.tree,b"]");
+    for i in 1usize..4usize {
+        put(&mut out.tree,b",");
+        put_json(&mut out.tree,&store,item(&store,fold,i))?;
+    }
+    for i in 1usize..3usize {
+        put(&mut out.tree,b",");
+        put_json(&mut out.tree,&store,item(&store,0,i))?;
+    }
+    put(&mut out.tree,b"]]");
+    for i in 0usize..m.narrowed.len() {
+        let v = entry(&m.terms,m.narrowed[i])?;
+        if !out.first { put(&mut out.narrowed,b","); }
+        out.first = false;
+        put(&mut out.narrowed,&v);
+    }
+    if out.cost > usize::MAX-m.visited || out.paths == usize::MAX { return None; }
+    out.cost += m.visited;
+    out.paths += 1;
+    Some(())
+}
+
+fn explore(out: &mut Projection, doc: &[u8], args: &[usize], ins: &[usize],
+           choices: [u8;8], depth: usize) -> Option<()> uses alloc decreases depth
+{
+    if depth > 7 { return None; }
+    let used = 8usize-depth;
+    let mut m = new_state(&doc,&args,&ins,false)?;
+    m.mode = 3;
+    let code = execute(&mut m,&doc,&ins,&choices[0..used])?;
+    if code == 1 { return leaf(&mut out,&m); }
+    if code != 2 || depth == 0 || m.seen.len() == 0 { return None; }
+    let key = entry(&m.terms,m.seen[m.seen.len()-1])?;
+    put(&mut out.tree,b"[\"if\",");
+    put(&mut out.tree,&key);
+    put(&mut out.tree,b",");
+    let mut branch = choices;
+    branch[used] = 1;
+    explore(&mut out,&doc,&args,&ins,branch,depth-1)?;
+    put(&mut out.tree,b",");
+    branch[used] = 0;
+    explore(&mut out,&doc,&args,&ins,branch,depth-1)?;
+    put(&mut out.tree,b"]");
+    Some(())
+}
+
+pub fn vector(doc: &[u8], arguments: &[usize], instructions: &[usize]) -> Option<Vec<u8>> {
+    if instructions.len() == 0 { return None; }
+    let mut trap = new_state(&doc,&arguments,&instructions,false)?;
+    trap.mode = 3;
+    let failure = [1u8];
+    let verdict = execute(&mut trap,&doc,&instructions,&failure)?;
+    if verdict != 1 || trap.events.len() != 2 || !access(&trap) { return None; }
+    let mut out = Projection { tree: writer(), narrowed: writer(), first: true, paths: 0, cost: trap.visited };
+    put(&mut out.tree,b"[");
+    explore(&mut out,&doc,&arguments,&instructions,[0u8;8],7)?;
+    put(&mut out.tree,b",[");
+    number(&mut out.tree,instructions.len() as u64);
+    put(&mut out.tree,b",");
+    number(&mut out.tree,out.cost as u64);
+    put(&mut out.tree,b",");
+    number(&mut out.tree,out.paths as u64);
+    put(&mut out.tree,b"],[");
+    let conversions = take(&mut out.narrowed)?;
+    put(&mut out.tree,&conversions);
+    put(&mut out.tree,b"]]");
+    take(&mut out.tree)
+}
+
+fn serialized_events(m: &State) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..m.events.len() {
+        if i >= m.events.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let e = entry(&m.terms,m.events[i])?;
+        put(&mut out,&e);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn count_run(doc: &[u8], arguments: &[usize], instructions: &[usize],
+                 answers: &[u8]) -> Option<CountTrace> {
+    if instructions.len() == 0 || answers.len() != 3 { return None; }
+    let mut m = new_state(&doc,&arguments,&instructions,true)?;
+    m.mode = 4;
+    let code = execute(&mut m,&doc,&instructions,&answers)?;
+    let n = m.visited;
+    if code != 1 || n == 0 { return None; }
+    let events = serialized_events(&m)?;
+    Some(CountTrace { visits: n, events: events })
+}

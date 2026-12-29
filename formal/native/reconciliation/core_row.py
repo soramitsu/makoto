@@ -9,6 +9,10 @@ caller must independently verify the package, signatures, types and Core pin.
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core_binding import encoded, run_checker
 
 if __package__:
     from . import source
@@ -313,6 +317,34 @@ class Translation:
         return parts
 
 
+def translation_controls(translation, original):
+    """Keep translation independent of the mutation plan and Lean renderer."""
+    checker = "reconciliation/baseline_checks"
+    doc = source.canonical(translation.program)
+    ids = [translation.add, translation.row, translation.batch]
+    plan = json.loads(run_checker(checker, ["translate"], [doc, encoded(ids)]))
+    rejected, trees = [], {}
+    for name, target, start, stop, value in plan:
+        changed = Translation(json.loads(doc[:start] + value.encode() + doc[stop:]))
+        if target in original:
+            altered = changed.translate()[target]
+            require(altered != original[target], "unchanged interpretation")
+            trees[name] = altered
+        else:
+            try:
+                changed.translate()
+            except ValueError as exc:
+                if target not in str(exc):
+                    raise
+                rejected.append(name)
+            else:
+                raise ValueError("accepted changed Core " + name)
+    require(len(rejected) == 5 and len(trees) == 8, "incomplete translation controls")
+    header = Path(__file__).with_name("CoreControls.lean.in").read_bytes()
+    code = run_checker(checker, ["examples"], [encoded(trees), header]).decode()
+    return code, {"structural": rejected, "semantic": list(trees)}
+
+
 def generate(package: Path, controls: bool):
     raw = (package / "target" / "release" / source.PACKAGE).read_bytes()
     program = json.loads(raw)
@@ -328,11 +360,7 @@ def generate(package: Path, controls: bool):
     }
     parts["CONTROLS"] = ""
     if controls:
-        if __package__:
-            from . import core_tests
-        else:
-            import core_tests
-        parts["CONTROLS"], report["controls"] = core_tests.module(translation, parts)
+        parts["CONTROLS"], report["controls"] = translation_controls(translation, parts)
     code = Path(__file__).with_name("CoreRow.lean.in").read_text(encoding="utf-8")
     for key, value in parts.items():
         token = "@" + key + "@"

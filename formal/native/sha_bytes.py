@@ -1,8 +1,7 @@
 """Bit labels and disjoint address spaces for lifted SHA wrapper instructions."""
 
 from dataclasses import dataclass
-from flow import signed, words
-from macho import require
+from macho import require, signed, words
 
 
 @dataclass(frozen=True)

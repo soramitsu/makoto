@@ -22,18 +22,17 @@ cp -R "$src" "$old"
 patch -d "$old" -p1 < crossing/previous.patch
 
 # Keep the historical data and the target timing bridge beside the audit.
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner/"
 cp -R fourlate ninth "$runner/"
 mkdir "$runner/crossing"
 cp crossing/*.patch "$runner/crossing/"
-mkdir "$runner/plateau"
-cp plateau/target.rs "$runner/plateau/"
 cd "$runner"
 
 run_pair() {
     local name="$1"
     shift
-    python paired.py --previous "$old" --out "$work/$name.csv" "$@"
+    ./paired.sh --previous "$old" --out "$work/$name.csv" "$@"
 }
 
 # Different sign cycles can tie at the first target yet diverge afterwards.
@@ -48,17 +47,15 @@ done
     run_pair loose --workers 2 --scaled --dimensions 640 --functions 16 --instances 472 572 2554)
 
 # Include every match from the preceding 10,000-instance screen.
-ids=$(python -S -c 'import screen_corner
-from pathlib import Path
-print(*screen_corner.selected(Path("ninth/screen.csv.gz")))')
+ids=$(./screen_corner.sh --selected ninth/screen.csv.gz)
 run_pair follow --workers 3 --scaled --dimensions 640 --functions 16 --instances $ids
 run_pair independent --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 20001 20100)
 
 run_pair unseen --workers 4 --scaled --dimensions 320 640 --functions 16 --instances $(seq 20101 20200)
 
-python benchmark.py --workers 4 --out "$work/fixed.csv"
-python benchmark.py --workers 4 --scaled --out "$work/scaled.csv"
-python benchmark.py --workers 1 --instances 10 --out "$work/serial.csv"
+./benchmark.sh --workers 4 --out "$work/fixed.csv"
+./benchmark.sh --workers 4 --scaled --out "$work/scaled.csv"
+./benchmark.sh --workers 1 --instances 10 --out "$work/serial.csv"
 run_pair main --workers 4 --repeats 4
 run_pair multimodal --workers 4 --repeats 4 --dimensions 320 640 --functions $(seq 15 24) --instances 11 12 13 14 15
 run_pair family --workers 3 --scaled --dimensions 320 640 --functions 19 24 --instances $(seq 66 85)
@@ -76,7 +73,7 @@ run_pair other-new --workers 3 --scaled --dimensions 640 --functions $(seq 1 15)
 run_pair replay640 --workers 1 --repeats 16 --dimensions 640 --functions 16 --instances 2506 2527 2550 2554
 for suffix in "" "-repeat"
 do
-    python target_time.py --study crossing --pairs 16 --previous "$old" --current "$src" --out "$work/target$suffix.csv"
+    sh target_time.sh --study crossing --pairs 16 --previous "$old" --current "$src" --out "$work/target$suffix.csv"
     run_pair "short$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 16 --instances $(seq 2601 2650)
     run_pair "sphere$suffix" --workers 1 --repeats 12 --budget 128 --dimensions 320 640 --functions 1 --instances $(seq 2601 2650)
 done
@@ -94,17 +91,17 @@ do
     fi
     for suffix in "" "-repeat" "-3" "-4" "-5" "-6"
     do
-        python overhead.py --previous "$old" --short-batches $flag --out "$work/overhead$layout$suffix.csv"
+        ./overhead.sh --previous "$old" --short-batches $flag --out "$work/overhead$layout$suffix.csv"
     done
     for suffix in "" "-repeat" "-3"
     do
-        python overhead.py --previous "$old" --short-batches $flag --vary-dimensions --out "$work/vary$layout$suffix.csv"
-        python overhead.py --previous "$old" --short-batches $flag --collide-dimensions --out "$work/cold$layout$suffix.csv"
-        python overhead.py --previous "$old" --short-batches $flag --evict-dimensions --out "$work/pressure$layout$suffix.csv"
-        python overhead.py --previous "$old" --short-batches $flag --overflow-dimensions --out "$work/overflow$layout$suffix.csv"
+        ./overhead.sh --previous "$old" --short-batches $flag --vary-dimensions --out "$work/vary$layout$suffix.csv"
+        ./overhead.sh --previous "$old" --short-batches $flag --collide-dimensions --out "$work/cold$layout$suffix.csv"
+        ./overhead.sh --previous "$old" --short-batches $flag --evict-dimensions --out "$work/pressure$layout$suffix.csv"
+        ./overhead.sh --previous "$old" --short-batches $flag --overflow-dimensions --out "$work/overflow$layout$suffix.csv"
         (cd "$work/initial/examples/learn-minimize/scaling" &&
-            python overhead.py --previous "$old" --short-batches $flag --evict-dimensions --out "$work/initial-pressure$layout$suffix.csv")
+            ./overhead.sh --previous "$old" --short-batches $flag --evict-dimensions --out "$work/initial-pressure$layout$suffix.csv")
     done
 done
-python overhead.py --previous "$old" --check-inputs
-python crossing.py "$work" --replay "$old"
+./overhead.sh --previous "$old" --check-inputs
+./study.sh crossing "$work" --replay "$old"

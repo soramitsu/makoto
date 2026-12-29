@@ -7,9 +7,8 @@ import os
 from pathlib import Path
 import subprocess
 
-from flow import linkage
-from macho import Image, require
-from sha_bytes import Machine, OtherLength, bits, pack, plus, scalar, shift
+from macho import Image, linkage, require
+from sha_bytes import Machine, OtherLength, Ptr, bits, pack, plus, scalar, shift
 
 FORMAL = Path(__file__).resolve().parents[1] / "lean"
 MASK = (1 << 64) - 1
@@ -73,8 +72,9 @@ class Final(Machine):
             return super().special(w, pc, r)
 
 
-def case(img, imports, addr, code, callee, width, tag, residue, valid):
-    s = Final(img, imports)
+def case(img, imports, addr, code, callee, width, tag, residue, valid, *, machine=Final):
+    """Run the full memory model, optionally recording the progress proof's instruction trace."""
+    s = machine(img, imports)
     s.width = width
     s.compressor = callee
     wide = width == 128
@@ -123,6 +123,79 @@ def case(img, imports, addr, code, callee, width, tag, residue, valid):
     result = sum((hashbytes[i : i + word][::-1] for i in range(0, len(hashbytes), word)), [])[:result_size]
     require(not wide or s.reg[0] == 1, "success returned false")
     return s.seen, (s.compressions, outputs), (expected, result)
+
+
+class GuardOverlap(ValueError):
+    """A store or callee write overlaps the live stack guard."""
+
+
+class GuardWrites:
+    """Observe writes strictly between saving and reloading a caller's guard."""
+
+    def __init__(self, image, imports, site, depth, events):
+        super().__init__(image, imports)
+        self.guard = site
+        self.slot = site["fp_offset"] - site["frameDepth"]
+        self.depth = depth
+        self.saved = self.loaded = False
+        self.events = events
+        self.abstract = None
+
+    def record(self, pc, p, size, kind):
+        require(isinstance(p, Ptr) and p.region in ("stack", "out"), "unbound SHA write")
+        end = p.offset + size
+        if p.region == "stack":
+            require(self.sp <= p.offset <= end <= 0, "unowned stack write")
+            if size and p.offset < self.slot + 8 and self.slot < end:
+                guard = f"guard [{self.slot},{self.slot+8})"
+                if kind == "bzero":
+                    raise GuardOverlap(f"{kind} at {pc:#x}: [{p.offset},{end}) intersects {guard}")
+                raise GuardOverlap(f"{kind} at {pc:#x} overlaps {guard}")
+        else:
+            require(0 <= p.offset <= end <= self.regions["out"], "unowned output write")
+        self.events.add((pc, kind, p.region, p.offset, size))
+
+    def io(self, p, n, value=None):
+        if value is not None and self.pc == self.guard["save"] + 12:
+            require(value == Ptr("guard-value") and p == Ptr("stack", self.slot) and n == 8, "wrong saved canary")
+            self.saved = True
+        elif value is not None and self.saved and not self.loaded:
+            if self.abstract is None:
+                self.record(self.pc, p, n, "store")
+            else:
+                self.abstract.append((p, n))
+        if value is None and self.pc == self.guard["checkAt"] + 12*self.guard["reversed_loads"]:
+            require(self.saved and p == Ptr("stack", self.slot) and n == 8, "wrong checked canary")
+            self.loaded = True
+        return super().io(p, n, value)
+
+
+class GuardedFinal(GuardWrites, Final):
+    def cut(self, addr, code, pc):
+        self.pc = addr + 4*pc
+        return super().cut(addr, code, pc)
+
+    def call(self, target):
+        require(self.saved and not self.loaded, "callee outside protected interval")
+        if self.imports.get(target) == "_bzero":
+            self.record(self.pc, self.reg[0], scalar(self.reg[1]), "bzero")
+        else:
+            require(target == self.compressor, "unmodeled finalizer call")
+            self.record(self.pc, self.reg[0], self.width // 2, "compress")
+        self.abstract = []
+        try:
+            super().call(target)
+        finally:
+            self.abstract = None
+
+
+def guarded_case(img, imports, site, raw, compressor, width, tag, residue, valid, events):
+    """Run the full output check and collect the independent write trace."""
+    machine = GuardedFinal(img, imports, site, None, events)
+    seen, actual, expected = case(img, imports, site["start"], raw, compressor, width, tag, residue, valid,
+                                 machine=lambda *_: machine)
+    require(machine.saved and machine.loaded and actual == expected, "incomplete finalizer or changed output")
+    return seen
 
 
 def run(img, core, out):

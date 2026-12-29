@@ -1,0 +1,233 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_object::Index;
+use std::json_object::get;
+use std::json_array::index_by_string;
+use std::json_diff::changed_keys;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json::field;
+use std::json_string::encode;
+use std::sha256::hex;
+
+// Keep the exact decoded ID for sorting and the complete statement
+// for comparison. Evidence bytes belong to a specific release.
+struct Column {
+    ids: Writer,
+    total: usize,
+    wide: usize,
+    one: usize,
+    batch: usize,
+    room: usize,
+    has_room: usize,
+    add_room: usize,
+    merge_room: usize,
+}
+
+fn column() -> Column uses alloc {
+    Column { ids:writer(), total:0, wide:0, one:0, batch:0, room:0,
+             has_room:0, add_room:0, merge_room:0 }
+}
+
+fn increment(n: usize) -> Option<usize> {
+    if n == usize::MAX { return None; }
+    Some(n+1)
+}
+
+fn record(c: &mut Column, id: &[u8]) -> Option<()> uses alloc {
+    if c.total != 0 { put(&mut c.ids,b","); }
+    let key = encode(&id)?;
+    put(&mut c.ids,&key);
+    c.total = increment(c.total)?;
+    if starts_with(&id,b"reconciliation::add_wide#") { c.wide = increment(c.wide)?; }
+    if starts_with(&id,b"reconciliation::record_one#") { c.one = increment(c.one)?; }
+    if starts_with(&id,b"reconciliation::record_batch#") { c.batch = increment(c.batch)?; }
+    if starts_with(&id,b"reconciliation::record_room#") { c.room = increment(c.room)?; }
+    if starts_with(&id,b"reconciliation::has_room#") { c.has_room = increment(c.has_room)?; }
+    if starts_with(&id,b"reconciliation::add_room#") { c.add_room = increment(c.add_room)?; }
+    if starts_with(&id,b"reconciliation::merge_room#") { c.merge_room = increment(c.merge_room)?; }
+    Some(())
+}
+
+fn expected(family: &[u8], same: &Column, changed: &Column, lost: &Column, added: &Column) -> bool {
+    if equal(&family,b"carry") {
+        return same.total == 826 && same.wide == 1 && changed.total == 0
+            && lost.total == 18 && lost.wide == 18 && added.total == 13 && added.wide == 13;
+    }
+    if equal(&family,b"payment") {
+        return same.total == 399 && changed.total == 315
+            && lost.total == 130 && added.total == 448
+            && (lost.wide as u128)+(lost.one as u128)+(lost.batch as u128) == 130
+            && (added.wide as u128)+(added.one as u128)+(added.batch as u128) == 448;
+    }
+    if equal(&family,b"room") {
+        return same.total == 0 && changed.total == 1052
+            && lost.total == 110 && lost.batch == 110 && added.total == 583
+            && added.batch == 271 && added.has_room == 10 && added.add_room == 14 && added.room == 288;
+    }
+    if equal(&family,b"grouped") {
+        return same.total == 857 && changed.total == 58 && changed.one == 34 && changed.room == 24
+            && lost.total == 720 && lost.one == 467 && lost.room == 253
+            && added.total == 718 && added.one == 466 && added.room == 252;
+    }
+    if equal(&family,b"count") {
+        return same.total == 1250 && changed.total == 231 && changed.room == 124 && changed.batch == 107
+            && lost.total == 152 && lost.room == 152 && added.total == 152 && added.room == 152;
+    }
+    equal(&family,b"delta") && same.total == 1059
+        && changed.total == 208 && changed.batch == 2 && changed.room == 199 && changed.has_room == 7
+        && lost.total == 366 && lost.batch == 313 && lost.room == 53
+        && added.total == 529 && added.batch == 362 && added.room == 139
+        && added.has_room == 24 && added.merge_room == 4
+}
+
+fn matches_field(a: &[u8], i: usize, b: &[u8], j: usize, name: &[u8]) -> Option<bool> {
+    let x = field(&a,i,&name);
+    let y = field(&b,j,&name);
+    if x >= a.len() || y >= b.len() { return None; }
+    Some(same_encoded(&a,x,&b,y))
+}
+
+pub fn difference(family: &[u8], a: &[u8], i: usize, b: &[u8], j: usize) -> Option<bool> {
+    if i >= a.len() || j >= b.len() { return None; }
+    if equal(&family,b"carry") || equal(&family,b"payment") || equal(&family,b"room") {
+        let goal = matches_field(&a,i,&b,j,b"goal")?;
+        let class = matches_field(&a,i,&b,j,b"class")?;
+        let deps = matches_field(&a,i,&b,j,b"depends_on")?;
+        if !equal(&family,b"room") { return Some(!(goal && class && deps)); }
+        if goal || !class || !deps || matches_field(&a,i,&b,j,b"evidence")?
+            || !matches_field(&a,i,&b,j,b"status")? || !matches_field(&a,i,&b,j,b"axioms")? {
+            return None;
+        }
+        return Some(true);
+    }
+    if !equal(&family,b"count") && !equal(&family,b"grouped") && !equal(&family,b"delta") {
+        return None;
+    }
+    let keys = changed_keys(&a,i,&b,j)?;
+    let delta = equal(&family,b"delta");
+    let mut goal = false;
+    let mut evidence = false;
+    for k in 0usize..keys.len() {
+        if k >= keys.len() { return None; }
+        if equal(&keys[k],b"goal") { goal = true; }
+        else if equal(&keys[k],b"evidence") { evidence = true; }
+        else if !delta || !equal(&keys[k],b"span") { return None; }
+    }
+    if !delta && !evidence { return None; }
+    Some(goal)
+}
+
+fn compare_shared(family: &[u8], a: &[u8], prior: &Index, b: &[u8], next: &Index,
+                  same: &mut Column, changed: &mut Column, lost: &mut Column) -> Option<()> uses alloc,io {
+    for k in 0usize..prior.keys.len() {
+        if k >= prior.keys.len() { return None; }
+        let start = prior.keys[k].start;
+        let end = prior.keys[k].end;
+        if start > end || end > prior.names.len() { return None; }
+        match get(&next,&prior.names[start..end]) {
+            None => { record(&mut lost,&prior.names[start..end])?; },
+            Some(j) => {
+                let diff = difference(&family,&a,prior.keys[k].value,&b,j)?;
+                if diff && equal(&family,b"carry") {
+                    eprint_bytes(b"reconciliation ");
+                    eprint_bytes(&prior.names[start..end]);
+                    eprint_bytes(b" changed\n");
+                    return None;
+                }
+                if diff { record(&mut changed,&prior.names[start..end])?; }
+                else { record(&mut same,&prior.names[start..end])?; }
+            },
+        }
+    }
+    Some(())
+}
+
+fn additions(prior: &Index, next: &Index, added: &mut Column) -> Option<()> uses alloc {
+    for k in 0usize..next.keys.len() {
+        if k >= next.keys.len() { return None; }
+        let start = next.keys[k].start;
+        let end = next.keys[k].end;
+        if start > end || end > next.names.len() { return None; }
+        if get(&prior,&next.names[start..end]) == None { record(&mut added,&next.names[start..end])?; }
+    }
+    Some(())
+}
+
+fn emit(out: &mut Writer, c: &mut Column) -> Option<()> uses alloc {
+    let ids = std::byte_writer::take(&mut c.ids)?;
+    put(&mut out,b"[");
+    put(&mut out,&ids);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn pinned(catalog: &[u8], row: usize, doc: &[u8]) -> Option<()> uses alloc,io {
+    let digest = hex(&doc);
+    let pin = string(&catalog,field(&catalog,row,b"receipt"))?;
+    if !equal(&digest,&pin) {
+        let release = string(&catalog,field(&catalog,row,b"name"))?;
+        eprint_bytes(b"reconciliation ");
+        eprint_bytes(&release);
+        eprint_bytes(b" receipt changed\n");
+        return None;
+    }
+    Some(())
+}
+
+pub fn compare(family: &[u8], catalog: &[u8], before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
+    if before.len() == 0 || after.len() == 0 { return None; }
+    let current = field(&catalog,0,&family);
+    let parent = string(&catalog,field(&catalog,current,b"previous"))?;
+    let earlier = field(&catalog,0,&parent);
+    let carry = equal(&family,b"carry");
+    let baseline = carry || equal(&family,b"payment");
+    // The baseline mutation suite checks changed statements before pins.
+    if !baseline {
+        pinned(&catalog,earlier,&before)?;
+        pinned(&catalog,current,&after)?;
+    }
+    let prior = index_by_string(&before,field(&before,0,b"obligations"),b"id")?;
+    let next = index_by_string(&after,field(&after,0,b"obligations"),b"id")?;
+    let mut same = column();
+    let mut changed = column();
+    let mut lost = column();
+    let mut added = column();
+    compare_shared(&family,&before,&prior,&after,&next,&mut same,&mut changed,&mut lost)?;
+    additions(&prior,&next,&mut added)?;
+    if !expected(&family,&same,&changed,&lost,&added) {
+        eprint_bytes(b"reconciliation goal counts changed\n");
+        return None;
+    }
+    if baseline {
+        pinned(&catalog,earlier,&before)?;
+        pinned(&catalog,current,&after)?;
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"unchanged\":");
+    if baseline || equal(&family,b"room") { number(&mut out,same.total as u64); }
+    else { emit(&mut out,&mut same)?; }
+    if carry {
+        if same.wide > same.total { return None; }
+        put(&mut out,b",\"unchanged_outside_helper\":");
+        number(&mut out,(same.total-same.wide) as u64);
+    } else {
+        put(&mut out,b",\"changed\":");
+        emit(&mut out,&mut changed)?;
+    }
+    if !baseline {
+        put(&mut out,b",\"before_sha256\":");
+        std::byte_writer::put_json(&mut out,&catalog,field(&catalog,earlier,b"receipt"))?;
+    }
+    put(&mut out,b",\"removed\":");
+    emit(&mut out,&mut lost)?;
+    put(&mut out,b",\"added\":");
+    emit(&mut out,&mut added)?;
+    put(&mut out,b"}");
+    finish(out)
+}

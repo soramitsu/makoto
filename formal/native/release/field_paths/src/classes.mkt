@@ -1,0 +1,429 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+struct Case {
+    layout: u64,
+    width: u64,
+    region: u64,
+}
+
+const BEYOND: u64 = 0;
+const ORDER: u64 = 1;
+const RESERVATION: u64 = 2;
+const FIT: u64 = 3;
+const CAPACITY: u64 = 4;
+
+// Fixed has four cases. Compact and Dense each add a fit and a
+// capacity failure for every width from two through ten.
+fn classification(i: usize) -> Option<Case> {
+    if i >= 48 { return None; }
+    let layout = if i < 4 { 0u64 } else if i < 26 { 1u64 } else { 2u64 };
+    let r = if i < 4 { i } else if i < 26 { i-4 } else { i-26 };
+    if r < 4 { return Some(Case { layout: layout, width: 1, region: r as u64 }); }
+    let region = if r % 2 == 0 { FIT } else { CAPACITY };
+    Some(Case { layout: layout, width: (r/2) as u64, region: region })
+}
+
+fn kind(out: &mut Writer, r: u64) uses alloc {
+    if r == BEYOND { put(&mut out, b"beyond"); }
+    else if r == ORDER { put(&mut out, b"order"); }
+    else if r == RESERVATION { put(&mut out, b"reservation"); }
+    else if r == FIT { put(&mut out, b"fit"); }
+    else { put(&mut out, b"capacity"); }
+}
+
+fn label(c: &Case) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"layout");
+    number(&mut out, c.layout);
+    put(&mut out, b"_width");
+    number(&mut out, c.width);
+    put(&mut out, b"_");
+    kind(&mut out, c.region);
+    finish(out)
+}
+
+fn assumptions(out: &mut Writer, c: &Case) -> Option<()> uses alloc {
+    if c.width == 0 || c.width > 10 || c.layout > 2 { return None; }
+    let wide = c.region == FIT || c.region == CAPACITY;
+    let r = if c.layout == 0 { 8u64 } else { 1u64 };
+    let extra = if c.layout == 0 { 0u64 } else { c.width - 1 };
+    put(&mut out, b" (base pos child lim");
+    if wide { put(&mut out, b" v"); }
+    put(&mut out, b" : Int) (_hp : 0 ≤ pos ∧ pos < 18446744073709551616)");
+    put(&mut out, b" (_hc : 0 ≤ child ∧ child < 18446744073709551616)");
+    put(&mut out, b" (_hl : 0 ≤ lim ∧ lim < 18446744073709551616)");
+    put(&mut out, b" (_address : 0 ≤ base ∧ base + lim < 18446744073709551616)");
+    if wide {
+        let lo = if c.width == 1 { 0u128 } else { 1u128 <<% (((c.width-1)*7) as u32) };
+        let hi = if c.layout == 0 || c.width == 10 { 1u128 << 64 } else { 1u128 <<% ((c.width*7) as u32) };
+        put(&mut out, b" (_size : v = child - (pos + ");
+        number(&mut out, r);
+        put(&mut out, b")) (_class : ");
+        number128(&mut out, lo);
+        put(&mut out, b" ≤ v ∧ v < ");
+        number128(&mut out, hi);
+        put(&mut out, b")");
+    }
+    put(&mut out, b" (_region : ");
+    if c.region == BEYOND { put(&mut out, b"lim < child"); }
+    else if c.region == ORDER { put(&mut out, b"child ≤ lim ∧ child < pos"); }
+    else if c.region == RESERVATION {
+        put(&mut out, b"child ≤ lim ∧ pos ≤ child ∧ child < pos + ");
+        number(&mut out, r);
+    } else {
+        if c.region == CAPACITY { put(&mut out, b"child ≤ lim ∧ "); }
+        put(&mut out, b"pos + ");
+        number(&mut out, r);
+        put(&mut out, b" ≤ child ∧ ");
+        if c.region == CAPACITY { put(&mut out, b"lim < "); }
+        put(&mut out, b"child + ");
+        number(&mut out, extra);
+        if c.region == FIT { put(&mut out, b" ≤ lim"); }
+    }
+    put(&mut out, b")");
+    Some(())
+}
+
+fn truth(out: &mut Writer, value: bool) uses alloc {
+    if value { put(&mut out, b"true"); }
+    else { put(&mut out, b"false"); }
+}
+
+struct Walk {
+    concrete: Vec<u8>,
+    symbolic: Vec<u8>,
+    lemmas: Vec<u8>,
+}
+
+// Repeated comparisons at different PCs stay in the proof statement.
+// Only the local omega lemmas for identical predicates are shared.
+fn walk(d: &[u8], row: usize, pc: u64, end: u64, total: bool) -> Option<Walk> uses alloc {
+    let guards = array_offsets(&d, item(&d, row, 4))?;
+    if guards.len() == 0 || guards.len() > 256 { return None; }
+    let mut seen = pool();
+    let mut choices = writer();
+    let mut symbolic = writer();
+    let mut lemmas = writer();
+    for i in 0usize..guards.len() {
+        if i >= guards.len() { return None; }
+        let pos = guards[i];
+        if count(&d, pos)? != 3 { return None; }
+        let address = unsigned(&d, item(&d, pos, 0))?;
+        if address < pc || address >= end || address % 4 != 0 { return None; }
+        let term = string(&d, item(&d, pos, 1))?;
+        if term.len() == 0 || term.len() > 8192 { return None; }
+        let taken = boolean(&d, item(&d, pos, 2))?;
+        if i > 0 {
+            put(&mut choices, b",");
+            put(&mut symbolic, b",");
+        }
+        put(&mut choices, b"(");
+        number(&mut choices, address);
+        put(&mut choices, b",");
+        truth(&mut choices, taken);
+        put(&mut choices, b")");
+        put(&mut symbolic, b"(");
+        number(&mut symbolic, address);
+        put(&mut symbolic, b",");
+        if total { put(&mut symbolic, b" "); }
+        put(&mut symbolic, b"decide (");
+        put(&mut symbolic, &term);
+        put(&mut symbolic, b"))");
+        let before = size(&seen);
+        let id = intern(&mut seen, &term)?;
+        if id == before && !total {
+            put(&mut lemmas, b"  have h");
+            number(&mut lemmas, id as u64);
+            put(&mut lemmas, b" : decide (");
+            put(&mut lemmas, &term);
+            put(&mut lemmas, b") = ");
+            truth(&mut lemmas, taken);
+            put(&mut lemmas, b" := by apply decide_eq_");
+            truth(&mut lemmas, taken);
+            put(&mut lemmas, b"; omega\n");
+        }
+    }
+    if !total {
+        put(&mut lemmas, b"  simp only [");
+        for k in 0usize..size(&seen) {
+            if k > 0 { put(&mut lemmas, b", "); }
+            put(&mut lemmas, b"h");
+            number(&mut lemmas, k as u64);
+        }
+        put(&mut lemmas, b"]\n  exact path");
+    }
+    Some(Walk { concrete: finish(choices)?, symbolic: finish(symbolic)?, lemmas: finish(lemmas)? })
+}
+
+fn statement(out: &mut Writer, cost: u64, steps: &[u8]) uses alloc {
+    put(&mut out, b"walk raw ");
+    number(&mut out, cost);
+    put(&mut out, b" entryPC [");
+    put(&mut out, &steps);
+    put(&mut out, b"] = some ");
+    number(&mut out, cost);
+}
+
+fn emit(out: &mut Writer, paths: &mut Pool, c: &Case, name: &[u8],
+        w: &Walk, cost: u64, total: bool) -> Option<()> uses alloc {
+    if total {
+        put(&mut out, b"  | ");
+        put(&mut out, &name);
+        assumptions(&mut out, &c)?;
+        put(&mut out, b" (trace : ");
+        statement(&mut out, cost, &w.symbolic);
+        put(&mut out, b") : NativeReturn ");
+        number(&mut out, c.layout);
+        put(&mut out, b" base pos child lim ");
+        number(&mut out, cost);
+    } else {
+        let mut key = writer();
+        statement(&mut key, cost, &w.concrete);
+        let text = finish(key)?;
+        let before = size(&paths);
+        let id = intern(&mut paths, &text)?;
+        if before == id {
+            put(&mut out, b"theorem path");
+            number(&mut out, id as u64);
+            put(&mut out, b" : ");
+            put(&mut out, &text);
+            put(&mut out, b" := by decide +kernel\n");
+        }
+        put(&mut out, b"theorem ");
+        put(&mut out, &name);
+        assumptions(&mut out, &c)?;
+        put(&mut out, b" : ");
+        statement(&mut out, cost, &w.symbolic);
+        put(&mut out, b" := by\n");
+        put(&mut out, &w.lemmas);
+        number(&mut out, id as u64);
+    }
+    put(&mut out, b"\n");
+    Some(())
+}
+
+fn domain(out: &mut Writer) uses alloc {
+    put(&mut out, b" (base pos child lim : Int) (hp : 0 ≤ pos ∧ pos < 18446744073709551616)");
+    put(&mut out, b" (hc : 0 ≤ child ∧ child < 18446744073709551616) (hl : 0 ≤ lim ∧ lim < 18446744073709551616)");
+    put(&mut out, b" (address : 0 ≤ base ∧ base + lim < 18446744073709551616)");
+}
+
+fn conclude(out: &mut Writer, c: &Case, n: u64) -> Option<()> uses alloc {
+    let name = label(&c)?;
+    let mut arg = writer();
+    put(&mut arg, &name);
+    put(&mut arg, b" base pos child lim");
+    let wide = c.region == FIT || c.region == CAPACITY;
+    if wide { put(&mut arg, b" v"); }
+    put(&mut arg, b" hp hc hl address");
+    if wide { put(&mut arg, b" rfl span"); }
+    put(&mut arg, b" (by omega)");
+    let facts = finish(arg)?;
+    if c.width > 1 { put(&mut out, b"    · "); }
+    else if c.layout == 0 && c.region == FIT { put(&mut out, b"  "); }
+    else { put(&mut out, b"  · "); }
+    put(&mut out, b"exact ⟨");
+    number(&mut out, n);
+    put(&mut out, b", .");
+    put(&mut out, &facts);
+    put(&mut out, b" (");
+    put(&mut out, &facts);
+    put(&mut out, b"), by decide⟩\n");
+    Some(())
+}
+
+// Split on the three cursor failures first. For variable widths, split
+// each class above width one again by the available growth capacity.
+fn cover(out: &mut Writer, costs: &[u64;48], cap: u64) -> Option<()> uses alloc {
+    for i in 0usize..48 {
+        let c = classification(i)?;
+        if c.region == BEYOND {
+            put(&mut out, b"theorem returns");
+            number(&mut out, c.layout);
+            domain(&mut out);
+            put(&mut out, b" : ∃ n, NativeReturn ");
+            number(&mut out, c.layout);
+            put(&mut out, b" base pos child lim n ∧ n ≤ ");
+            number(&mut out, cap);
+            put(&mut out, b" := by\n  by_cases h_beyond : lim < child\n");
+        } else if c.region == ORDER {
+            put(&mut out, b"  by_cases h_order : child < pos\n");
+        } else if c.region == RESERVATION {
+            put(&mut out, b"  by_cases h_reservation : child < pos + ");
+            number(&mut out, if c.layout == 0 { 8 } else { 1 });
+            put(&mut out, b"\n");
+        } else if c.width == 1 {
+            put(&mut out, b"  let v := child - (pos + ");
+            number(&mut out, if c.layout == 0 { 8 } else { 1 });
+            put(&mut out, b")\n  have bounded : 0 ≤ v ∧ v < 18446744073709551616 := by dsimp [v]; omega\n");
+            if c.layout == 0 { put(&mut out, b"  have span := bounded\n"); }
+            else {
+                put(&mut out, b"  rcases widths_total v bounded with span");
+                for k in 1usize..10 { put(&mut out, b" | span"); }
+                put(&mut out, b"\n");
+            }
+        } else if c.region == FIT {
+            if c.width < 2 || i >= 47 { return None; }
+            put(&mut out, b"  · by_cases overflow : lim < child + ");
+            number(&mut out, c.width-1);
+            put(&mut out, b"\n");
+            let failure = classification(i+1)?;
+            conclude(&mut out, &failure, costs[i+1])?;
+        }
+        if c.region != CAPACITY { conclude(&mut out, &c, costs[i])?; }
+    }
+    put(&mut out, b"theorem nativeReturns (layout : Fin 3)");
+    domain(&mut out);
+    put(&mut out, b" :\n    ∃ n, NativeReturn layout.val base pos child lim n ∧ n ≤ ");
+    number(&mut out, cap);
+    put(&mut out, b" := by\n  have cases : layout.val = 0 ∨ layout.val = 1 ∨ layout.val = 2 := by omega\n");
+    put(&mut out, b"  rcases cases with h | h | h <;> rw [h]\n");
+    for layout in 0u64..3 {
+        put(&mut out, b"  exact returns");
+        number(&mut out, layout);
+        put(&mut out, b" base pos child lim hp hc hl address\n");
+    }
+    put(&mut out, b"end FieldProgress\n#print axioms FieldProgress.nativeReturns\n");
+    Some(())
+}
+
+pub fn generate(d: &[u8], pc: u64, end: u64, previous: &[u8], checked: usize) -> Option<Cases> {
+    if end <= pc || pc % 4 != 0 { return None; }
+    let rows = array_offsets(&d, field(&d, 0, b"rows"))?;
+    if rows.len() != 48 { return None; }
+    let total = previous.len() > 0;
+    let mut out = writer();
+    let mut counts = writer();
+    let mut costs = [0u64;48];
+    let mut paths = pool();
+    let mut cap = 0u64;
+    if total {
+        put(&mut out, b"import FieldProgress\nnamespace FieldProgress\nset_option maxRecDepth 65536\n");
+        put(&mut out, b"set_option linter.unusedVariables false\nset_option maxHeartbeats 0\n");
+        put(&mut out, b"inductive NativeReturn : Nat → Int → Int → Int → Int → Nat → Prop where\n");
+    }
+    for i in 0usize..48 {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let c = checked_case(&d, i, row, 5)?;
+        let cost = unsigned(&d, item(&d, row, 3))?;
+        if cost == 0 || cost > 4096 { return None; }
+        let name = label(&c)?;
+        if total && unsigned(&previous, field(&previous, checked, &name))? != cost { return None; }
+        costs[i] = cost;
+        if cost > cap { cap = cost; }
+        if i > 0 { put(&mut counts, b","); }
+        put(&mut counts, b"\"");
+        put(&mut counts, &name);
+        put(&mut counts, b"\":");
+        number(&mut counts, cost);
+        let w = walk(&d, row, pc, end, total)?;
+        emit(&mut out, &mut paths, &c, &name, &w, cost, total)?;
+    }
+    if cap == 0 || cap > 4096 { return None; }
+    if total { cover(&mut out, &costs, cap)?; }
+    else {
+        put(&mut out, b"theorem frozenEntry : walk (raw.set! 0 0x14000000) ");
+        number(&mut out, cap);
+        put(&mut out, b" entryPC [] = none := by decide +kernel\n");
+        put(&mut out, b"end FieldProgress\n#print axioms FieldProgress.layout1_width10_fit\n");
+    }
+    Some(Cases { source: finish(out)?, counts: finish(counts)?, paths: size(&paths), cap: cap })
+}
+
+fn checked_case(d: &[u8], i: usize, row: usize, columns: usize) -> Option<Case> uses alloc {
+    let c = classification(i)?;
+    if count(&d, row)? != columns || unsigned(&d, item(&d, row, 0))? != c.layout
+        || unsigned(&d, item(&d, row, 1))? != c.width { return None; }
+    let region = string(&d, item(&d, row, 2))?;
+    let mut key = writer();
+    kind(&mut key, c.region);
+    let wanted = finish(key)?;
+    if !equal(&region, &wanted) { return None; }
+    Some(c)
+}
+
+pub fn catalog(start: usize, end: usize) -> Option<Vec<u8>> {
+    if start > end || end > 48 { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in start..end {
+        let c = classification(i)?;
+        if i > start { put(&mut out, b","); }
+        put(&mut out, b"[");
+        number(&mut out, c.layout);
+        put(&mut out, b",");
+        number(&mut out, c.width);
+        put(&mut out, b",\"");
+        kind(&mut out, c.region);
+        put(&mut out, b"\",");
+        let mut params = writer();
+        assumptions(&mut params, &c)?;
+        let binders = finish(params)?;
+        if binders.len() == 0 { return None; }
+        let text = std::json_string::encode(&binders[1..binders.len()])?;
+        put(&mut out, &text);
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+pub fn guards(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let rows = array_offsets(&doc, 0)?;
+    if rows.len() != 48 { return None; }
+    let mut out = writer();
+    let mut paths = pool();
+    put(&mut out, b"[");
+    for i in 0usize..48 {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let c = checked_case(&doc, i, row, 4)?;
+        let pos = item(&doc, row, 3);
+        let mut body = writer();
+        assumptions(&mut body, &c)?;
+        put(&mut body, b" :\n    ");
+        let terms = count(&doc, pos)?;
+        if terms == 0 || terms > 2048 { return None; }
+        let conditions = std::json_array::join_strings(&doc, pos, b" ∧\n    ")?;
+        put(&mut body, &conditions);
+        put(&mut body, b" := by\n  repeat' constructor\n  all_goals omega\n");
+        let statement = finish(body)?;
+        let before = size(&paths);
+        let id = intern(&mut paths, &statement)?;
+        if before == id {
+            let mut theorem_text = writer();
+            put(&mut theorem_text, b"theorem field_");
+            number(&mut theorem_text, c.layout);
+            put(&mut theorem_text, b"_");
+            number(&mut theorem_text, c.width);
+            put(&mut theorem_text, b"_");
+            kind(&mut theorem_text, c.region);
+            put(&mut theorem_text, &statement);
+            let source = finish(theorem_text)?;
+            let encoded = std::json_string::encode(&source)?;
+            if id > 0 { put(&mut out, b","); }
+            put(&mut out, &encoded);
+        }
+    }
+    put(&mut out, b"]");
+    finish(out)
+}

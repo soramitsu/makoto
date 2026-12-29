@@ -1,0 +1,468 @@
+mod bulk;
+mod callers;
+mod clauses;
+mod machine;
+mod prefix;
+use callers::callers;
+use clauses::changed;
+use machine::audit;
+use machine::inspect;
+
+// Recover prefix-byte proofs from observed digit lanes and path guards.
+// The admitted range includes 2^64 as an exclusive limit, so write this
+// one boundary as a decimal numeral without wrapping a machine word.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::element;
+use std::json::end;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::source_text::replace_unique;
+use std::file_args::read_argument;
+
+fn add(out: &mut Writer, n: usize)
+    uses alloc
+{
+    number(&mut out, n as u64);
+}
+
+fn bool_text(out: &mut Writer, b: bool)
+    uses alloc
+{
+    if b { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+}
+
+fn upper(out: &mut Writer, k: usize, text: bool)
+    uses alloc
+{
+    let powers = [128u64,16384u64,2097152u64,268435456u64,34359738368u64,
+        4398046511104u64,562949953421312u64,72057594037927936u64,9223372036854775808u64];
+    if text && k == 3 { put(&mut out, b"65536"); }
+    else if k == 0 || k > 9 { put(&mut out, b"18446744073709551616"); }
+    else { number(&mut out, powers[k-1]); }
+}
+
+fn lower(out: &mut Writer, k: usize)
+    uses alloc
+{
+    if k <= 1 { put(&mut out, b"0"); }
+    else { upper(&mut out, k-1, false); }
+}
+
+fn width(k: usize) -> usize {
+    if k == 0 { 8 } else { k }
+}
+
+fn join(out: &mut Writer, d: &[u8], list: usize, separator: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let n = count(&d, list)?;
+    if n == 0 || list >= d.len() || d[list] != 91 { return None; }
+    let mut p = list+1;
+    for i in 0usize..n {
+        let row = element(&d, p)?;
+        let clause = string(&d, row.start)?;
+        if clause.len() == 0 { return None; }
+        if i != 0 { put(&mut out, &separator); }
+        put(&mut out, &clause);
+        p = row.next;
+    }
+    Some(true)
+}
+
+fn lanes(out: &mut Writer, d: &[u8], list: usize, k: usize) -> Option<bool>
+    uses alloc
+{
+    let n = count(&d, list)?;
+    if n != width(k) || n > 10 { return None; }
+    put(&mut out, b"[");
+    for j in 0usize..n {
+        let row = item(&d, list, j);
+        let bits = unsigned(&d, item(&d, row, 0))?;
+        let more = boolean(&d, item(&d, row, 1))?;
+        if j >= 10 || count(&d, row)? != 2 { return None; }
+        let step = if k == 0 { 8u64 } else { 7u64 };
+        if step > 8 || bits != step*(j as u64) || more != (k != 0 && j+1 < n) { return None; }
+        if j != 0 { put(&mut out, b","); }
+        put(&mut out, b"(");
+        number(&mut out, bits);
+        put(&mut out, b",");
+        bool_text(&mut out, more);
+        put(&mut out, b")");
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn guarded(out: &mut Writer, d: &[u8], guards: usize, k: usize, text: bool, container: bool) -> Option<bool>
+    uses alloc
+{
+    if container {
+        if text { put(&mut out, b"theorem text_1_"); }
+        else if k == 0 { put(&mut out, b"theorem payload_0_"); }
+        else { put(&mut out, b"theorem payload_1_"); }
+        add(&mut out, if k == 0 { 1 } else { k });
+    } else {
+        if text { put(&mut out, b"theorem text"); }
+        else { put(&mut out, b"theorem path"); }
+        add(&mut out, k);
+    }
+    put(&mut out, b" (v pos lim : Int) (_hv : ");
+    lower(&mut out, k);
+    put(&mut out, b" ≤ v ∧ v < ");
+    upper(&mut out, k, text);
+    put(&mut out, b") (_hp : 0 ≤ pos ∧ pos < 18446744073709551616) (_hl : 0 ≤ lim ∧ lim < 18446744073709551616) (_space : pos + ");
+    add(&mut out, width(k));
+    put(&mut out, b" ≤ lim) :\n    ");
+    join(&mut out, &d, guards, b" ∧\n      ")?;
+    put(&mut out, b" := by\n  repeat' constructor\n  all_goals omega\n");
+    Some(true)
+}
+
+fn condition(out: &mut Writer, d: &[u8], guards: usize, k: usize, text: bool) -> Option<bool>
+    uses alloc
+{
+    if text { put(&mut out, b"def cond"); }
+    else { put(&mut out, b"def prefix"); }
+    add(&mut out, k);
+    put(&mut out, b" (v pos lim : Int) : Prop :=");
+    if text {
+        put(&mut out, b" ");
+        join(&mut out, &d, guards, b" ∧ ")
+    } else {
+        put(&mut out, b"\n  ");
+        join(&mut out, &d, guards, b" ∧\n  ")
+    }
+}
+
+fn copy(out: &mut Writer, d: &[u8], path: usize, text: bool, positive: bool, declare: bool) -> Option<bool>
+    uses alloc
+{
+    if declare {
+        if text {
+            if positive { put(&mut out, b"def positiveCopy"); }
+            else { put(&mut out, b"def zeroCopy"); }
+        } else {
+            if positive { put(&mut out, b"def copy1"); } else { put(&mut out, b"def copy0"); }
+        }
+        put(&mut out, b" (out outLen atByte src srcLen n : Nat) : Prop :=\n");
+    } else {
+        if text { put(&mut out, b"theorem bulk_1_"); } else { put(&mut out, b"theorem bulk_0_"); }
+        if positive { put(&mut out, b"1"); } else { put(&mut out, b"0"); }
+        put(&mut out, b" (out outLen atByte src srcLen n : Nat)\n");
+        put(&mut out, b"    (validOut : out + outLen < W) (validSrc : src + srcLen < W)\n");
+        put(&mut out, b"    (within : atByte ≤ outLen) (fits : n ≤ outLen-atByte) (reads : n ≤ srcLen)\n");
+        put(&mut out, b"    (disjoint : src+n ≤ out+atByte ∨ out+atByte+n ≤ src)\n    (count : ");
+        if positive { put(&mut out, b"0 < n"); } else { put(&mut out, b"n = 0"); }
+        put(&mut out, b") :\n");
+    }
+    join(&mut out, &d, field(&d, path, b"decls"), b"\n")?;
+    put(&mut out, b"\n  ");
+    join(&mut out, &d, field(&d, path, b"goals"), b" ∧ ")?;
+    if !declare { put(&mut out, b" := by\n  dsimp [wadd,wsub,W] at *\n  repeat' first | omega | split"); }
+    Some(true)
+}
+
+fn digits(d: &[u8], prefix: usize, text: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let n = count(&d, prefix)?;
+    if n != (if text { 3usize } else { 11usize }) { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..n {
+        if i >= 11 { return None; }
+        if i > 0 { put(&mut out, b","); }
+        let k = if text { i+1 } else { i };
+        lanes(&mut out, &d, field(&d, item(&d, prefix, i), b"digits"), k)?;
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn text_table(d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let prefix = field(&d, 0, b"prefix");
+    let copies = field(&d, 0, b"copies");
+    let rows = digits(&d, prefix, true)?;
+    if count(&d, copies)? != 2 { return None; }
+    let mut out = writer();
+    for i in 0usize..3 {
+        let guards = field(&d, item(&d, prefix, i), b"guards");
+        guarded(&mut out, &d, guards, i+1, true, false)?;
+        put(&mut out, b"\n");
+        condition(&mut out, &d, guards, i+1, true)?;
+        put(&mut out, b"\n");
+    }
+    put(&mut out, b"def digits : List (List (Nat × Bool)) := ");
+    put(&mut out, &rows);
+    put(&mut out, b"\ndef prefixTable : List (Int → Int → Int → Prop) := [cond1,cond2,cond3]");
+    for i in 0usize..2 {
+        let path = item(&d, copies, i);
+        put(&mut out, b"\n");
+        copy(&mut out, &d, path, true, i == 1, false)?;
+        put(&mut out, b"\n");
+        copy(&mut out, &d, path, true, i == 1, true)?;
+    }
+    finish(out)
+}
+
+fn range_proof(out: &mut Writer, k: usize, lo: bool)
+    uses alloc
+{
+    put(&mut out, b"SpanPrefix.groups_range n ");
+    add(&mut out, k);
+    put(&mut out, b" (by decide) (by ");
+    if k == 1 { put(&mut out, b"left; rfl"); }
+    else if lo { put(&mut out, b"right; exact lo"); }
+    else { put(&mut out, b"right; omega"); }
+    put(&mut out, b") (by omega)\n");
+}
+
+fn each_width() -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    for k in 0usize..11 {
+        if k > 0 { put(&mut out, b"\n"); }
+        let n = width(k);
+        put(&mut out, b"theorem bytes");
+        add(&mut out, k);
+        put(&mut out, b" (n j : Nat) (lo : ");
+        lower(&mut out, k);
+        put(&mut out, b" ≤ n) (hi : n < ");
+        upper(&mut out, k, false);
+        put(&mut out, b") (lt : j < ");
+        add(&mut out, n);
+        put(&mut out, b") :\n    (byte ");
+        bool_text(&mut out, k != 0);
+        put(&mut out, b" n j).toNat = SpanPrefix.digit ");
+        bool_text(&mut out, k != 0);
+        put(&mut out, b" n j := by\n");
+        if k != 0 {
+            put(&mut out, b"  have h : SpanPrefix.groups n = ");
+            add(&mut out, k);
+            put(&mut out, b" := ");
+            range_proof(&mut out, k, true);
+        }
+        put(&mut out, b"  rcases (show ");
+        for j in 0usize..n {
+            if j > 0 { put(&mut out, b" ∨ "); }
+            put(&mut out, b"j=");
+            add(&mut out, j);
+        }
+        put(&mut out, b" by omega) with ");
+        for j in 0usize..n {
+            if j > 0 { put(&mut out, b" | "); }
+            put(&mut out, b"hidx");
+        }
+        put(&mut out, b"\n  all_goals subst j; simp [byte,width,SpanPrefix.width,lanes,octet,SpanPrefix.digit");
+        if k != 0 { put(&mut out, b",h"); }
+        put(&mut out, b"] <;> omega");
+    }
+    finish(out)
+}
+
+fn indent(out: &mut Writer, path: bool, more: bool)
+    uses alloc
+{
+    put(&mut out, b"    ");
+    if path { put(&mut out, b"  "); }
+    if more { put(&mut out, b"  "); }
+}
+
+fn by_width(path: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    for k in 1usize..11 {
+        if k > 1 { put(&mut out, b"\n"); }
+        if k < 10 {
+            indent(&mut out, path, false);
+            if path { put(&mut out, b"by_cases b"); } else { put(&mut out, b"by_cases hi"); }
+            add(&mut out, k);
+            put(&mut out, b" : n < ");
+            upper(&mut out, k, false);
+            put(&mut out, b"\n");
+        }
+        indent(&mut out, path, false);
+        if k < 10 { put(&mut out, b"· "); }
+        if path { put(&mut out, b"have g := "); } else { put(&mut out, b"have h := "); }
+        range_proof(&mut out, k, false);
+        indent(&mut out, path, k < 10);
+        if path {
+            put(&mut out, b"rw [g]\n");
+            indent(&mut out, true, k < 10);
+            put(&mut out, b"exact path");
+            add(&mut out, k);
+            put(&mut out, b" n pos lim (by omega) (by omega) (by omega) (by omega)");
+        } else {
+            put(&mut out, b"exact bytes");
+            add(&mut out, k);
+            put(&mut out, b" n j (by omega) (by omega) (by omega)");
+        }
+    }
+    finish(out)
+}
+
+fn span(d: &[u8], templates: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let prefix = field(&d, 0, b"prefix");
+    let copies = field(&d, 0, b"copies");
+    let rows = digits(&d, prefix, false)?;
+    if count(&d, copies)? != 2 { return None; }
+    let mut proofs = writer();
+    let mut conditions = writer();
+    for k in 0usize..11 {
+        let guards = field(&d, item(&d, prefix, k), b"guards");
+        guarded(&mut proofs, &d, guards, k, false, false)?;
+        put(&mut proofs, b"\n");
+        condition(&mut conditions, &d, guards, k, false)?;
+        put(&mut conditions, b"\n");
+    }
+    for i in 0usize..2 {
+        if i > 0 {
+            put(&mut proofs, b"\n");
+            put(&mut conditions, b"\n");
+        }
+        let path = item(&d, copies, i);
+        copy(&mut proofs, &d, path, false, i == 1, false)?;
+        copy(&mut conditions, &d, path, false, i == 1, true)?;
+    }
+    let length = string(&templates, field(&templates, 0, b"length"))?;
+    let guards_text = finish(proofs)?;
+    let conds = finish(conditions)?;
+    let bytes = each_width()?;
+    let exact = by_width(false)?;
+    let split = by_width(true)?;
+    let row_src = string(&templates, field(&templates, 0, b"rows"))?;
+    let path_src = string(&templates, field(&templates, 0, b"path"))?;
+    let a = replace_unique(&row_src, b"LENGTH_MODEL", &length)?;
+    let b = replace_unique(&a, b"PREFIX_PROOFS", &guards_text)?;
+    let c = replace_unique(&b, b"DIGITS", &rows)?;
+    let e = replace_unique(&c, b"EACH_WIDTH", &bytes)?;
+    let f = replace_unique(&e, b"BY_WIDTH", &exact)?;
+    let g = replace_unique(&path_src, b"CONDITIONS", &conds)?;
+    let h = replace_unique(&g, b"BY_WIDTH", &split)?;
+    let lhs = encode(&f)?;
+    let rhs = encode(&h)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &lhs);
+    put(&mut out, b",");
+    put(&mut out, &rhs);
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn project(d: &[u8], text: bool) -> Option<Vec<u8>> uses alloc, io {
+    let observations = audit(&d, text)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..2 {
+        let pos = if i == 0 { field(&observations, 0, b"seen") }
+                  else { field(&observations, 0, b"controls") };
+        let limit = end(&observations, pos);
+        if pos >= limit || limit > observations.len() { return None; }
+        put(&mut out, &observations[pos..limit]);
+        put(&mut out, b",");
+    }
+    if text {
+        let body = text_table(&observations)?;
+        let source = string(&d, field(&d, 0, b"rows"))?;
+        let filled = replace_unique(&source, b"MACHINE_TABLE", &body)?;
+        let quoted = encode(&filled)?;
+        put(&mut out, &quoted);
+    } else {
+        let pair = span(&observations, &d)?;
+        put(&mut out, &pair);
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn container_rows(d: &[u8], text: bool) -> Option<Vec<u8>> uses alloc {
+    let seen = field(&d, 0, b"seen");
+    let stop = end(&d, seen);
+    let prefix = field(&d, 0, b"prefix");
+    let n = count(&d, prefix)?;
+    if n != (if text { 3usize } else { 11usize }) || seen >= stop || stop > d.len() { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &d[seen..stop]);
+    put(&mut out, b",[");
+    for i in 0usize..n {
+        if i >= 11 { return None; }
+        let k = if text { i+1 } else { i };
+        let guards = field(&d, item(&d, prefix, i), b"guards");
+        let mut theorem = writer();
+        guarded(&mut theorem, &d, guards, k, text, true)?;
+        let src = finish(theorem)?;
+        let quoted = encode(&src)?;
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, &quoted);
+    }
+    put(&mut out, b"]]");
+    finish(out)
+}
+
+fn run(error: &mut Writer) -> Option<Vec<u8>> uses env, fs, alloc, io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1, &mut mode);
+    let mut extra = [0u8;1];
+    let more = os_arg(3, &mut extra);
+    if n <= 0 || more != -2 { return None; }
+    let raw = read_argument(2, 4*1024*1024)?;
+    let d = compact(&raw)?;
+    if equal(&mode[0..n as usize], b"changed") { return changed(&d); }
+    if equal(&mode[0..n as usize], b"callers") { return callers(&d); }
+    if equal(&mode[0..n as usize], b"audit-span") { return audit(&d, false); }
+    if equal(&mode[0..n as usize], b"audit-text") { return audit(&d, true); }
+    if equal(&mode[0..n as usize], b"span") { return project(&d, false); }
+    if equal(&mode[0..n as usize], b"text") { return project(&d, true); }
+    let text = equal(&mode[0..n as usize], b"bulk-text") ||
+               equal(&mode[0..n as usize], b"preflight-text") || equal(&mode[0..n as usize], b"tail-text");
+    let mut phase = 0usize;
+    if equal(&mode[0..n as usize], b"preflight-text") || equal(&mode[0..n as usize], b"preflight-span") { phase = 1; }
+    else if equal(&mode[0..n as usize], b"tail-text") || equal(&mode[0..n as usize], b"tail-span") { phase = 2; }
+    else if !text && !equal(&mode[0..n as usize], b"bulk-span") { return None; }
+    let report = inspect(&d, text, phase)?;
+    if !report.accepted {
+        put(&mut error, &report.data);
+        return None;
+    }
+    if phase == 0 { return container_rows(&report.data, text); }
+    let mut out = writer();
+    put(&mut out, &report.data);
+    finish(out)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut error = writer();
+    let data = run(&mut error);
+    match data {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(error) {
+                Some(message) => {
+                    if message.len() > 0 { eprint_bytes(&message); }
+                    else { eprint_bytes(b"invalid span writer observation\n"); }
+                },
+                None => eprint_bytes(b"invalid span writer observation\n"),
+            }
+            1
+        },
+    }
+}

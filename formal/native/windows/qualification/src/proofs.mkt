@@ -1,0 +1,101 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::member_offsets;
+use std::json_members::select_fields;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+
+fn cases(d: &[u8], pos: usize, entries: bool, writes: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = member_offsets(&d,pos)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&d,rows[i].key)?;
+        let p = rows[i].value;
+        if entries {
+            let steps = encoded(&d,field(&d,p,b"steps"))?;
+            let names = std::json_members::sorted_keys(&steps)?;
+            add(&mut out,&name,&names,false)?;
+        } else {
+            let selected = if writes {
+                select_fields(&d,p,b"[\"theorem\",\"mixed_theorem\",\"success_theorem\"]")?
+            } else {
+                select_fields(&d,p,b"[\"theorem\"]")?
+            };
+            add(&mut out,&name,&selected,false)?;
+        }
+    }
+    object(&out)
+}
+
+fn conclusions(d: &[u8], pos: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let entries = equal(&name,b"entries");
+    let writes = equal(&name,b"writes");
+    if !entries && !writes && !equal(&name,b"diagnostics") { return None; }
+    // Remove the exact fixed fields, then require exactly the theorem maps.
+    let available = if entries {
+        std::json_members::omit_fields(&d,pos,b"[\"architecture\",\"entries\",\"source_sha256\",\"mutations\",\"provenance\"]")?
+    } else {
+        std::json_members::omit_fields(&d,pos,b"[\"architecture\",\"entries\",\"source_sha256\",\"report_sha256\"]")?
+    };
+    let maps = if entries {
+        select_fields(&available,0,b"[\"read_theorems\",\"stream_theorems\"]")?
+    } else if writes {
+        select_fields(&available,0,b"[\"core_theorems\",\"release_theorems\",\"contract_theorems\"]")?
+    } else {
+        select_fields(&available,0,b"[\"core_theorems\",\"release_theorems\",\"contract_theorems\",\"controls\"]")?
+    };
+    if !equal(&available,&maps) { return None; }
+    let observed = cases(&d,field(&d,pos,b"entries"),entries,writes)?;
+    std::json_edit::set_member(&maps,0,b"cases",&observed)
+}
+
+pub fn inventory(request: &[u8]) -> Option<Vec<u8>> {
+    if request.len() == 0 { return None; }
+    let rows = member_offsets(&request,0)?;
+    if rows.len() != 3 { return None; }
+    let mut hashes: Vec<u8> = vec_new();
+    let mut theorems: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&request,rows[i].key)?;
+        let pair = rows[i].value;
+        if count(&request,pair)? != 2 { return None; }
+        let summary = conclusions(&request,item(&request,pair,0),&name)?;
+        add(&mut theorems,&name,&summary,false)?;
+        add_value(&mut hashes,&name,&request,item(&request,pair,1))?;
+    }
+    let ids = object(&hashes)?;
+    let claims = object(&theorems)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"reports_sha256",&ids,false)?;
+    add(&mut out,b"theorems",&claims,false)?;
+    object(&out)
+}
+
+pub fn regression(request: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+    if left.len() != right.len() || !equal(&left,&right) { return None; }
+    let a = field(&request,0,b"x86_64");
+    let b = field(&request,0,b"aarch64");
+    let goals = encoded(&request,item(&request,a,0))?;
+    let other = encoded(&request,item(&request,b,0))?;
+    if !equal(&goals,&other) { return None; }
+    let mut hashes: Vec<u8> = vec_new();
+    add_value(&mut hashes,b"x86_64",&request,item(&request,a,1))?;
+    add_value(&mut hashes,b"aarch64",&request,item(&request,b,1))?;
+    let ids = object(&hashes)?;
+    let core = std::makoto_digest::v1(b"core",&left)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"reports_sha256",&ids,false)?;
+    add(&mut out,b"core",&core,true)?;
+    add(&mut out,b"goals",&goals,false)?;
+    add(&mut out,b"reviewed",b"false",false)?;
+    add(&mut out,b"theorem",b"translation",true)?;
+    add(&mut out,b"bound",b"2",false)?;
+    object(&out)
+}

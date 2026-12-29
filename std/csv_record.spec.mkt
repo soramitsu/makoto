@@ -1,0 +1,49 @@
+/// A decoded CSV record and the input byte offset after its terminator.
+/// Quoted line breaks belong to the field, including CRLF pairs.
+pub struct Record {
+    pub fields: Vec<Vec<u8>>,
+    pub next: usize,
+}
+
+/// Decode one record starting at a record boundary. A blank line has
+/// one empty field. Preserve trailing empty fields, including a comma
+/// at EOF. Return None at EOF, on malformed input or allocation failure.
+pub fn record(data: &[u8], start: usize) -> Option<Record>
+    uses alloc
+    ensures match result {
+        Some(row) => start < row.next && row.next <= data.len() && row.fields.len() > 0,
+        None => true,
+    };
+
+example record(b"a,\r\nb",0) admits Some(Record { fields:[[97],[]], next:4 });
+example record(b"a,\r\nb",4) admits Some(Record { fields:[[98]], next:5 });
+example record(b"\n",0) admits Some(Record { fields:[[]], next:1 });
+example record(b",",0) admits Some(Record { fields:[[],[]], next:1 });
+example record(b"\"a,b\",\"x\n\"\"z\"\r",0)
+    admits Some(Record { fields:[[97,44,98],[120,10,34,122]], next:14 });
+example record(b"\"a",0) admits None;
+example record(b"ab\"c",0) admits None;
+example record(b"a",1) admits None;
+example record(b"",0) forbids Some(Record { fields:[], next:0 });
+
+/// Find the last column with this name. Duplicate names follow the
+/// convention of a mapping built from left to right.
+pub fn position(header: &Record, name: &[u8]) -> Option<usize>
+    ensures match result { Some(i) => i < header.fields.len(), None => true, };
+
+example position(Record { fields:[[97],[98],[97]], next:6 },b"a") == Some(2);
+example position(Record { fields:[[97],[98]], next:4 },b"x") == None;
+example position(Record { fields:[], next:0 },b"x") != Some(0);
+
+/// Write one nonempty array of fields with LF termination. Quote an
+/// isolated empty field to distinguish it from an empty physical line.
+pub fn line(fields: &[Vec<u8>]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(v) => fields.len() > 0 && v.len() > 0, None => true, };
+
+example line([[97],[98]]) admits Some([97,44,98,10]);
+example line([[]]) admits Some([34,34,10]);
+example line([[],[]]) admits Some([44,10]);
+example line([[44],[34],[10]]) admits Some([34,44,34,44,34,34,34,34,44,34,10,34,10]);
+example line([]) admits None;
+example line([]) forbids Some([10]);

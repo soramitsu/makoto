@@ -1,0 +1,35 @@
+/// Read a regular file with a size limit and reject changes observed
+/// during the read. The final path component cannot be a link. Compare
+/// the host snapshots of the open file before and after reading to EOF
+/// and again on reopening the path. Equal metadata cannot authenticate
+/// content. Check the expected digest separately when required.
+/// Errors include -27 for excess input, -12 for allocation failure and
+/// -5 for a short read, trailing bytes or changed metadata.
+pub fn read(path: &[u8], limit: usize) -> Result<Vec<u8>, i64>
+    uses fs, alloc
+    ensures match result {
+        Ok(data) => path.len() > 0 && data.len() <= limit,
+        Err(e) => -4095 <= e && e < 0,
+    };
+
+example read(b"", 12) admits Err(-22);
+example read(b"", 0) forbids Ok([]);
+
+pub struct Digest {
+    pub size: u64,
+    pub hash: [u8; 64],
+}
+
+/// SHA-256 and size of a stable regular file, using a 32 KiB buffer.
+/// Apply the same open, size and identity checks as read. Return -27 for
+/// files beyond the limit or beyond the SHA-256 message length bound.
+/// Return -12 if the streaming buffer cannot be allocated.
+pub fn digest(path: &[u8], limit: u64) -> Result<Digest,i64>
+    uses fs, alloc
+    ensures match result {
+        Ok(d) => path.len() > 0 && d.size <= limit && d.size <= 0x1fffffffffffffff,
+        Err(e) => -4095 <= e && e < 0,
+    };
+
+example digest(b"", 0) admits Err(-22);
+example digest(b"", 0) forbids Ok(Digest { size:1, hash:[0;64] });

@@ -1,0 +1,285 @@
+// Compare the interpreter and fresh C processes. The shell only stages
+// files and invokes the compiler and harness. Check all observations and
+// the three changed C programs against exactly the same evidence here.
+mod records;
+mod evidence;
+use evidence::render_module;
+use records::commands;
+use records::validate;
+use records::retained;
+use records::compare;
+use std::bytes::copy;
+use std::bytes::append;
+use std::bytes::equal;
+use std::byte_fields::line;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::json_text::compact;
+use std::json_text::from_lines;
+use std::json_order::sorted_ascii;
+use std::json_edit::replace_value;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+use std::utf8::valid;
+use std::source_text::words;
+use std::sha256::hex;
+
+fn arg(which: usize, name: &[u8]) -> bool uses env {
+    let mut buf = [0u8;32];
+    let n = os_arg(which,&mut buf);
+    n > 0 && n <= 32 && equal(&buf[0..n as usize],&name)
+}
+
+fn token(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let q = end(&d,p);
+    if p >= q || q > d.len() { return None; }
+    copy(&d[p..q])
+}
+
+fn data(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let text = read_argument(i,1048576)?;
+    sorted_ascii(&text)
+}
+
+fn reject(err: &mut Vec<u8>, reason: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let ok = append(&mut err,&reason);
+    None
+}
+
+fn source(i: usize, err: &mut Vec<u8>) -> Option<Vec<u8>> uses env,fs,alloc {
+    let code = read_argument(i,1048576)?;
+    let digest = hex(&code);
+    if !equal(&digest,b"0b1d661903f9b920cd7ada510ecce5d59b502ffa397a91c71dd834b232a49dbc") {
+        return reject(&mut err,b"review changed process C before allocator replay");
+    }
+    Some(code)
+}
+
+fn changed(err: &mut Vec<u8>) -> Option<Vec<u8>> uses env,fs,alloc {
+    let code = source(3,&mut err)?;
+    if arg(2,b"1") { return replace_unique(&code,b"mk_drop_mk_box_mk_s0(&(v42));",b"(void)v42;"); }
+    if arg(2,b"59") { return replace_unique(&code,b"(*v0).f1 = v15;",b"(*v0).f1 = NULL;"); }
+    if arg(2,b"2") { return replace_unique(&code,b"mk_drop_mk_box_mk_s0(&(v7));",b"(void)v7;"); }
+    None
+}
+
+fn check_line(harness: &[u8]) -> Option<usize> uses alloc {
+    let mut at = 0usize;
+    let mut index = 0usize;
+    let mut found = 0usize;
+    while at < harness.len()
+        invariant index <= at
+        decreases harness.len()-at
+    {
+        let row = line(&harness,at)?;
+        if row.start > row.end || row.end > harness.len() || row.next <= at || row.next > harness.len() { return None; }
+        let text = words(&harness[row.start..row.end])?;
+        index += 1;
+        if equal(&text,b"CHECK(owners.count == live);") {
+            if found != 0 { return None; }
+            found = index;
+        }
+        at = row.next;
+    }
+    if found == 0 { return None; }
+    Some(found)
+}
+
+fn refusal() -> Option<Vec<u8>> uses env,fs,alloc {
+    let n = if arg(2,b"1") { 1usize } else if arg(2,b"59") { 59usize }
+            else if arg(2,b"2") { 2usize } else { return None; };
+    let harness = read_argument(3,1048576)?;
+    let normal = read_argument(4,1048576)?;
+    let altered = read_argument(5,1048576)?;
+    let error = read_argument(6,1048576)?;
+    if !arg(7,b"1") { return None; }
+    let number_at = check_line(&harness)?;
+    let mut msg = writer();
+    put(&mut msg,b"retry row ");
+    number(&mut msg,n as u64);
+    put(&mut msg,b" line ");
+    number(&mut msg,number_at as u64);
+    put(&mut msg,b": owners.count == live\n");
+    let expected = finish(msg)?;
+    if !equal(&expected,&error) { return None; }
+    let mut a = 0usize;
+    let mut b = 0usize;
+    for i in 0usize..n {
+        let left = line(&normal,a)?;
+        let right = line(&altered,b)?;
+        if left.start > left.end || left.end > normal.len() || right.start > right.end || right.end > altered.len() {
+            return None;
+        }
+        if !equal(&normal[left.start..left.end],&altered[right.start..right.end]) { return None; }
+        a = left.next;
+        b = right.next;
+    }
+    copy(b"")
+}
+
+fn observations(d: &[u8], actual: &[u8], expected: &[u8], path: usize) -> Option<()> uses env,fs,alloc {
+    let raw = read_argument(path,65536)?;
+    let digest = hex(&raw);
+    if !equal(&digest,b"a22a2d007031153b380d456bda1b2456ba4c0f20c6c26f01031ad56d637821ec") { return None; }
+    let controls = compact(&raw)?;
+    let clean = expected.len() > 0;
+    let which = if clean { 1usize } else { 0usize };
+    let cases = array_offsets(&controls,item(&controls,0,which))?;
+    if cases.len() != (if clean { 9usize } else { 10usize }) { return None; }
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let case = cases[i];
+        let index = unsigned(&controls,item(&controls,case,0))? as usize;
+        let key = string(&controls,item(&controls,case,1))?;
+        let replacement = item(&controls,case,2);
+        let reason = string(&controls,item(&controls,case,3))?;
+        let target = field(&actual,item(&actual,0,index),&key);
+        if same_encoded(&actual,target,&controls,replacement) { return None; }
+        let value = token(&controls,replacement)?;
+        let bad = replace_value(&actual,target,&value)?;
+        let mut error: Vec<u8> = vec_new();
+        let answer = compare(&d,&bad,&expected,&mut error);
+        match answer { Some(_) => { return None; }, None => {}, }
+        if !equal(&error,&reason) { return None; }
+    }
+    Some(())
+}
+
+fn collect(d: &[u8], expected: &[u8], path: usize, err: &mut Vec<u8>) -> Option<Vec<u8>> uses env,fs,alloc {
+    if path > 5 { return None; }
+    let raw = read_argument(path,1048576)?;
+    let assembled = from_lines(&raw)?;
+    let actual = sorted_ascii(&assembled)?;
+    let mut events = compare(&d,&actual,&expected,&mut err)?;
+    observations(&d,&actual,&expected,path+1)?;
+    let ok = append(&mut events,b"\n");
+    if !ok { return None; }
+    Some(events)
+}
+
+fn run(err: &mut Vec<u8>) -> Option<Vec<u8>> uses env,fs,alloc {
+    if arg(1,b"schedule") { return schedule(); }
+    if arg(1,b"coverage") { return coverage(&mut err); }
+    if arg(1,b"lean-source") { return lean_source(); }
+    if arg(1,b"change") { return changed(&mut err); }
+    if arg(1,b"refusal") { return refusal(); }
+    if arg(1,b"source") { return source(2,&mut err); }
+    let rows = data(2)?;
+    if arg(1,b"input") { return commands(&rows,false,&mut err); }
+    if arg(1,b"compare") {
+        commands(&rows,false,&mut err)?;
+        return collect(&rows,b"",3,&mut err);
+    }
+    validate(&rows,&mut err)?;
+    if arg(1,b"validate") {
+        commands(&rows,false,&mut err)?;
+        return copy(b"");
+    }
+    let events = data(3)?;
+    let successes = retained(&rows,&events,&mut err)?;
+    if arg(1,b"retained") { return Some(successes); }
+    let clean = data(4)?;
+    if !same_encoded(&clean,0,&successes,item(&successes,0,0)) {
+        return reject(&mut err,b"clean Core calls differ from successful retries");
+    }
+    if arg(1,b"clean-input") { return commands(&clean,true,&mut err); }
+    let expected = token(&successes,item(&successes,0,1))?;
+    if arg(1,b"clean-compare") {
+        commands(&clean,true,&mut err)?;
+        return collect(&clean,&expected,5,&mut err);
+    }
+    let observed = data(5)?;
+    let sorted = sorted_ascii(&expected)?;
+    if !equal(&sorted,&observed) { return reject(&mut err,b"different successful allocation events"); }
+    if arg(1,b"match") { return copy(b""); }
+    let mode = if arg(1,b"ObservedHistory") { 0usize } else if arg(1,b"ObservedOwnership") { 1usize }
+               else if arg(1,b"HistoryReplay") { 2usize } else if arg(1,b"CleanReplay") { 3usize }
+               else { return None; };
+    let template = read_argument(6,1048576)?;
+    render_module(&rows,&events,&clean,&observed,mode,&template,&mut err)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err: Vec<u8> = vec_new();
+    let answer = run(&mut err);
+    match answer {
+        Some(v) => { print_bytes(&v); 0 },
+        None => {
+            if err.len() == 0 { eprint_bytes(b"invalid retry evidence"); }
+            else { eprint_bytes(&err); }
+            eprint_bytes(b"\n");
+            1
+        },
+    }
+}
+
+// Emit only closed action and module names. The host invokes the named
+// tools in this order and prints each notice after the action succeeds.
+fn schedule() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"coverage|history\n");
+    put(&mut out,b"coverage|edits|Rejected 599 invalid edit projections and detected 115 instruction omissions.\n");
+    put(&mut out,b"observe|retry|Rejected 24 changed history paths. Checked 23 public operations, 60 refusals and the maximum-depth controls in Core.\n");
+    put(&mut out,b"compare|allocations|Compared 83 retry and 23 clean calls in generated C and Core, including allocation identities.\n");
+    put(&mut out,b"static|HistoryTable\nstatic|HistoryRun\nstatic|HistorySequences\nstatic|HistoryFailure\n");
+    put(&mut out,b"static|HistoryOwnership\nstatic|HistoryCapacity\nstatic|HistoryReads\n");
+    put(&mut out,b"ledger|ObservedHistory\nledger|ObservedOwnership\n");
+    put(&mut out,b"project|RestoreCore|restore_into Core execution and six changed instruction outcomes replayed\n");
+    put(&mut out,b"static|RestoreCost\nstatic|RestoreClone\nstatic|RestoreCopy\nstatic|RestoreExecution\n");
+    put(&mut out,b"project|UndoCore|Replayed undo Core execution and four changed instruction outcomes. Rejected a mismatched swap specialization.\n");
+    put(&mut out,b"project|EditHelpers|Projected next_depth and push_node, including four changed paths.\n");
+    put(&mut out,b"project|EditCore|Replayed put and delete Core and six changed instruction outcomes. Rejected ten malformed projections.\n");
+    put(&mut out,b"static|EditCost\nstatic|EditExecution\nstatic|ProjectedHistory\n");
+    put(&mut out,b"ledger|HistoryReplay\nledger|CleanReplay\n");
+    put(&mut out,b"static|EditLibrary\nstatic|HistoryGranted\nstatic|HistoryRenaming\n");
+    put(&mut out,b"static|HistoryAgreement|Matched both projected library calls, reset the retained failure indices and checked the node correspondence, including the six discarded identities.\n");
+    put(&mut out,b"project|CloneCore|String::try_clone and try_from Core reserve, copy and ownership paths plus six controls replayed\n");
+    put(&mut out,b"project|ByteLoop|Replayed copy_bytes and push_byte with seven changed-program controls\n");
+    put(&mut out,b"coverage|table|Rejected 443 invalid table cases and detected all 68 instruction omissions.\n");
+    put(&mut out,b"project|FreshCore|Executed the table and store constructors and checked seven changed paths.\n");
+    put(&mut out,b"project|AppendCore|Replayed append_entry and append_selected and seven changed instruction paths.\n");
+    put(&mut out,b"project|SelectedCore|Replayed set_value, replace_selected and erase_selected, with six changed instruction paths.\n");
+    put(&mut out,b"project|MutationCore|Replayed try_insert, remove and eight changed HashMap instruction paths.\n");
+    put(&mut out,b"static|MutationExecution\nstatic|StoreCalls\n");
+    put(&mut out,b"static|StoreReplay|Replayed both histories from the projected constructor with string conversion, cloning, indexed byte copies and public table mutations.\n");
+    put(&mut out,b"done|retry|Lean and leanchecker checked reads, projected put, delete, undo and restore, rollback, both histories, ordered requests, 17 and 11 node lifetimes and four altered snapshots.\n");
+    finish(out)
+}
+
+fn coverage(err: &mut Vec<u8>) -> Option<Vec<u8>> uses env,fs,alloc {
+    let report = data(3)?;
+    if arg(2,b"edits") {
+        if !equal(&report,b"{\"cases\":714,\"changed\":115,\"rejected\":599}") {
+            return reject(&mut err,b"changed edit control coverage");
+        }
+    } else if arg(2,b"table") {
+        if !equal(&report,b"{\"cases\":511,\"changed\":68,\"rejected\":443}") {
+            return reject(&mut err,b"changed table projection coverage");
+        }
+    } else if arg(2,b"history") {
+        if !equal(&report,b"24") { return reject(&mut err,b"changed history control coverage"); }
+    } else { return None; }
+    copy(b"")
+}
+
+// The 35 modules all use the same imports as the linked source audit.
+fn lean_source() -> Option<Vec<u8>> uses env,fs,alloc {
+    let body = read_argument(2,1048576)?;
+    if !valid(&body) { return None; }
+    let lf = replace_all(&body,b"\r\n",b"\n")?;
+    let normalized = replace_all(&lf,b"\r",b"\n")?;
+    let mut out = writer();
+    put(&mut out,b"import Makoto.V2\nimport Makoto.Proof.Seq\nimport audit.NativeProof.AxiomCheck\n\n");
+    put(&mut out,&normalized);
+    finish(out)
+}

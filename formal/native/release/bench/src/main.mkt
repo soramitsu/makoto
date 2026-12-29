@@ -1,0 +1,204 @@
+// The machine and timing verifiers produce independent JSON reports. Bind
+// them to the bytes staged for publication and preserve their exact tokens.
+use std::fs::read;
+use std::json_text::compact;
+use std::sha256::hex;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::decimal::parse_u64;
+
+fn same(data: &[u8], a: usize, b: usize) -> bool {
+    let stop = end(&data, a);
+    if stop <= a || stop > data.len() {
+        return false;
+    }
+    is_value(&data, b, &data[a..stop])
+}
+
+fn image(data: &[u8], part: usize) -> bool {
+    same(&data, field(&data, 0, b"image"), field(&data, part, b"image_sha256"))
+}
+
+fn count(data: &[u8], object: usize, key: &[u8]) -> u64 {
+    let p = field(&data, object, &key);
+    let stop = end(&data, p);
+    if stop <= p || stop > data.len() {
+        return 0;
+    }
+    match parse_u64(&data[p..stop]) {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+fn timings(data: &[u8], part: usize, log: usize, short: bool) -> bool {
+    if !image(&data, part) || !same(&data, log, field(&data, part, b"log_sha256")) {
+        return false;
+    }
+    let sweep = field(&data, part, b"sweep");
+    let cases = count(&data, part, b"cases");
+    if short {
+        if !is_value(&data, sweep, b"\"short\"") || cases != 18 {
+            return false;
+        }
+    } else {
+        if !is_value(&data, sweep, b"\"standard\"") || cases != 26 {
+            return false;
+        }
+    }
+    let samples = count(&data, part, b"samples_per_case");
+    let processes = count(&data, part, b"processes");
+    let total = count(&data, part, b"paired_samples_per_clock");
+    if samples == 0 || processes == 0 || total == 0 || total % cases != 0 {
+        return false;
+    }
+    if total / cases % processes != 0 || total / cases / processes != samples {
+        return false;
+    }
+    let wins = field(&data, part, b"paired_wins");
+    if count(&data, wins, b"thread") > total || count(&data, wins, b"elapsed") > total {
+        return false;
+    }
+    is_value(&data, field(&data, 0, b"record_all"), b"true")
+        || is_value(&data, field(&data, part, b"medians_tied_or_faster_in_rust"), b"[]")
+}
+
+fn qualify(data: &[u8], evidence: usize) -> bool {
+    if !same(&data, field(&data, 0, b"core"), field(&data, evidence, b"core_json_sha256")) {
+        return false;
+    }
+    let progress = field(&data, evidence, b"crc64_progress");
+    let completion = field(&data, evidence, b"completion");
+    if !image(&data, field(&data, evidence, b"preflight"))
+        || !image(&data, field(&data, evidence, b"crc64"))
+        || !image(&data, progress)
+        || !image(&data, completion)
+        || !image(&data, field(&data, evidence, b"complete_frame"))
+        || !same(
+            &data,
+            field(&data, progress, b"obligation_sha256"),
+            field(&data, completion, b"checksum_termination_proof"),
+        ) {
+        return false;
+    }
+    let log = field(&data, 0, b"log");
+    let other = field(&data, 0, b"short_log");
+    let short = is_value(&data, field(&data, 0, b"sweep"), b"\"short\"");
+    if !timings(&data, field(&data, 0, b"timings"), log, short) {
+        return false;
+    }
+    let supplemental = field(&data, 0, b"short_timings");
+    if other < data.len() {
+        if short || !timings(&data, supplemental, other, true) {
+            return false;
+        }
+    } else if supplemental < data.len() {
+        return false;
+    }
+
+    let programs = field(&data, 0, b"benchmark_program");
+    if programs < data.len() {
+        let mut primary = false;
+        let mut secondary = false;
+        for i in 0usize..2 {
+            let entry = item(&data, programs, i);
+            if entry < data.len() {
+                if !image(&data, entry) {
+                    return false;
+                }
+                let source = field(&data, entry, b"build_log_sha256");
+                if !primary && same(&data, log, source) {
+                    primary = true;
+                } else if !secondary && other < data.len() && same(&data, other, source) {
+                    secondary = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+        if (!primary && !secondary) || item(&data, programs, 2) < data.len() {
+            return false;
+        }
+    }
+    true
+}
+
+fn emit(data: &[u8], key: &[u8]) -> bool
+    uses io
+{
+    let pos = field(&data, 0, &key);
+    let stop = end(&data, pos);
+    if stop <= pos || stop > data.len() {
+        return false;
+    }
+    print_str(",\"");
+    print_bytes(&key);
+    print_str("\":");
+    print_bytes(&data[pos..stop]);
+    true
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(1, &mut path);
+    if n <= 0 {
+        return 2;
+    }
+    let raw = match read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return 2;
+        },
+    };
+    let mut flag = [0u8; 8];
+    let size = os_arg(2, &mut flag);
+    if size == 8 && flag == b"--digest" {
+        let encoded = hex(&raw);
+        print_str("\"");
+        print_bytes(&encoded);
+        print_str("\"");
+        return 0;
+    }
+    if size != -2 { return 2; }
+    let data = match compact(&raw) {
+        Some(bytes) => bytes,
+        None => {
+            eprint_bytes(b"Invalid qualification document.\n");
+            return 1;
+        },
+    };
+    let evidence = field(&data, 0, b"proof");
+    if !qualify(&data, evidence) {
+        eprint_bytes(b"Image, evidence or timing identities and counts disagree.\n");
+        return 1;
+    }
+    let stop = end(&data, evidence);
+    if stop <= evidence || stop > data.len() {
+        return 1;
+    }
+    print_bytes(&data[evidence..stop - 1]);
+    let a = emit(&data, b"proof_directory");
+    let b = emit(&data, b"timings");
+    if !a || !b {
+        return 1;
+    }
+    if field(&data, 0, b"short_timings") < data.len() {
+        let ok = emit(&data, b"short_timings");
+        if !ok {
+            return 1;
+        }
+    }
+    if field(&data, 0, b"benchmark_program") < data.len() {
+        let ok = emit(&data, b"benchmark_program");
+        if !ok {
+            return 1;
+        }
+    }
+    print_str("}");
+    println();
+    0
+}

@@ -1,0 +1,85 @@
+mod source;
+mod rules;
+mod spelling;
+mod printer;
+
+use std::bytes::concat;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::source_text::replace_unique;
+
+fn save(index: usize, bytes: &[u8]) -> Option<()> uses fs,alloc {
+    let id = std::decimal::digits(index as u64)?;
+    let path = concat(&id,b".lean")?;
+    match std::fs::write_new(&path,&bytes) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn refused_discard(term: &[u8]) -> Option<()> uses alloc {
+    let changed = replace_unique(&term,b"self.term(t)?;\n            self.out.push(')');",
+        b"let _ = self.term(t);\n            self.out.push(')');")?;
+    match rules::generate(&changed) {
+        Some(_) => None,
+        None => Some(()),
+    }
+}
+
+fn changes(text: bool, term: &[u8], names: &[u8], original: &[u8], edits: &[u8]) -> Option<()> uses alloc,fs,io {
+    let rows = array_offsets(&edits,0)?;
+    if rows.len() != (if text { 11usize } else { 8usize }) { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&edits,rows[i])?;
+        if row.len() != 3 { return None; }
+        let spelling = boolean(&edits,row[0])?;
+        if spelling != (text && i >= 7) { return None; }
+        let before = string(&edits,row[1])?;
+        let after = string(&edits,row[2])?;
+        let generated = if spelling {
+            let changed = replace_unique(&names,&before,&after)?;
+            printer::generate(&term,&changed)?
+        } else {
+            let changed = replace_unique(&term,&before,&after)?;
+            if text { printer::generate(&changed,&names)? } else { rules::generate(&changed)? }
+        };
+        if equal(&original,&generated) { return None; }
+        save(i+1,&generated)?;
+        if text { print_bytes(b"Mutation rejected by StatementOperandText: "); }
+        else { print_bytes(b"Mutation rejected by StatementOperandRules: "); }
+        print_bytes(&before);
+        print_bytes(b" -> ");
+        print_bytes(&after);
+        print_bytes(b"\n");
+    }
+    if !text { refused_discard(&term)?; }
+    Some(())
+}
+
+fn run() -> Option<()> uses env,alloc,fs,io {
+    let raw = read_argument(1,16777216)?;
+    let mode = path_argument(2)?;
+    let text = equal(&mode,b"text");
+    if !text && !equal(&mode,b"rules") { return None; }
+    let term = if text { raw } else { std::byte_fields::normalize_newlines(&raw)? };
+    if !std::utf8::valid(&term) { return None; }
+    let names = if text { read_argument(3,16777216)? } else { std::bytes::copy(b"")? };
+    let original = if text { printer::generate(&term,&names)? } else { rules::generate(&term)? };
+    let action = path_argument(4)?;
+    if equal(&action,b"check") { print_bytes(&original); }
+    else if equal(&action,b"mutations") {
+        let changes_file = read_argument(5,1048576)?;
+        let edits = std::json_text::compact(&changes_file)?;
+        changes(text,&term,&names,&original,&edits)?;
+    } else { return None; }
+    Some(())
+}
+
+fn main() -> u8 uses env,alloc,fs,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"Invalid Rust operand source or mutation site\n"); 1 },
+    }
+}

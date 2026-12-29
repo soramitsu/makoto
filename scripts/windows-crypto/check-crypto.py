@@ -11,7 +11,7 @@ import tempfile
 
 from build import msvc_environment
 from fixture import build, require
-from formal.native.windows import bls_scalar
+from formal.native.core_binding import run_checker
 from stage import SRC, WINDOWS
 
 
@@ -54,7 +54,9 @@ def reference_program():
                     lines.append("0xd7};")
                     args.append(f"(bytes){{{name}, {len(data)}}}")
             lines.append(f"vector = {index}; {group}({', '.join(args)});")
-    order = ",".join(map(str, bls_scalar.ORDER.to_bytes(32, "little")))
+    modulus = run_checker("windows/provider_cases", ["order"], [])
+    require(len(modulus) == 32, "expected the four-limb BLS order")
+    order = ",".join(map(str, modulus))
     lines += [f"uint8_t order[32] = {{{order}}};",
               "bls_boundary(order);",
               'printf("%u independent vectors, %u Windows crypto checks passed\\n", vector, checks);',
@@ -116,6 +118,7 @@ if __name__ == "__main__":
     parser.add_argument("--architecture", choices=("x86_64", "aarch64"), required=True)
     parser.add_argument("--lld-link", type=Path, default=Path("C:/Program Files/LLVM/bin/lld-link.exe"))
     args = parser.parse_args()
+    os.environ["KAMOTSU"] = str(args.kamotsu.resolve())
     prefix = Path(os.environ.get("MAKOTO_WINDOWS_CRYPTO", ""))
     if not prefix.is_absolute():
         parser.error("set MAKOTO_WINDOWS_CRYPTO to the absolute path of the provisioned provider")
@@ -123,6 +126,7 @@ if __name__ == "__main__":
         directory = Path(tmp)
         binary = build(args.kamotsu.resolve(), directory, args.architecture, "crypto", args.export)
         check_output(binary)
-        predicate, order = bls_scalar.check_release(args.architecture, binary.read_bytes())
+        predicate, order = json.loads(run_checker(
+            "windows/provider_cases", ["release", args.architecture], [binary.read_bytes()]))
         print(f"Verified release contains blst scalar check at RVA {predicate:#x} with order at {order:#x}")
         check_abi(directory, args.architecture, prefix, args.lld_link.resolve())

@@ -1,0 +1,253 @@
+// Audit every Core file, including files outside the ledger's selected
+// source regions. A new declaration can introduce a previously unseen
+// statement child without changing any existing item's bytes.
+use rust_source::tokens;
+use std::fs::read;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::append;
+use std::source_text::unique;
+
+fn input(path: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc
+{
+    match read(&path, 16777216) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn core(path: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc
+{
+    if path.len() == 0 || path[0] == 47 || find(&path, b"..", 0) < path.len() {
+        return None;
+    }
+    let mut file: Vec<u8> = vec_new();
+    let root = append(&mut file, b"crates/makoto-core/src/");
+    let name = append(&mut file, &path);
+    if !root || !name {
+        return None;
+    }
+    input(&file)
+}
+
+// A function and a lemma are sources. Other entries partition, copy or
+// borrow their bodies. Their complete fields are pinned by the listing.
+fn known(path: &[u8], name: &[u8]) -> usize {
+    if equal(&path, b"exec.rs") {
+        if equal(&name, b"Func") {
+            return 0;
+        }
+        if equal(&name, b"Stmt") {
+            return 1;
+        }
+        if equal(&name, b"StmtKind") {
+            return 2;
+        }
+        if equal(&name, b"SwitchArm") {
+            return 3;
+        }
+        if equal(&name, b"GhostStmt") {
+            return 4;
+        }
+        if equal(&name, b"GhostKind") {
+            return 5;
+        }
+        if equal(&name, b"GhostArm") {
+            return 6;
+        }
+        if equal(&name, b"Block") {
+            return 7;
+        }
+    }
+    if equal(&path, b"lib.rs") && equal(&name, b"Lemma") {
+        return 8;
+    }
+    if equal(&path, b"contract_model.rs") && equal(&name, b"Function") {
+        return 9;
+    }
+    if equal(&path, b"contract_model/control.rs") && equal(&name, b"ControlRegion") {
+        return 10;
+    }
+    if equal(&path, b"contract_model/loops.rs") && equal(&name, b"Piece") {
+        return 11;
+    }
+    if equal(&path, b"equivalence/semantic/frame.rs") && equal(&name, b"Frame") {
+        return 12;
+    }
+    if equal(&path, b"equivalence/semantic/loops.rs") && equal(&name, b"Loop") {
+        return 13;
+    }
+    14
+}
+
+fn body_type(s: &[u8]) -> bool {
+    equal(&s, b"StmtKind")
+        || equal(&s, b"Stmt")
+        || equal(&s, b"Block")
+        || equal(&s, b"GhostKind")
+        || equal(&s, b"GhostStmt")
+        || equal(&s, b"GhostArm")
+        || equal(&s, b"SwitchArm")
+}
+
+fn body(s: &[u8], start: usize) -> Option<bool> {
+    let mut p = start;
+    let mut active = false;
+    let mut depth = 0usize;
+    let mut found = false;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let e = find(&s, b" ", p);
+        if e <= p || e >= s.len() {
+            return None;
+        }
+        if depth == 0 && equal(&s[p..e], b";") {
+            return Some(found);
+        }
+        if equal(&s[p..e], b"{") {
+            if depth == usize::MAX {
+                return None;
+            }
+            active = true;
+            depth += 1;
+        } else if equal(&s[p..e], b"}") {
+            if depth == 0 {
+                return None;
+            }
+            depth -= 1;
+            if depth == 0 {
+                return Some(found);
+            }
+        } else if !active {
+            if equal(&s[p..e], b"(") || equal(&s[p..e], b"=") {
+                active = true;
+            }
+        } else if body_type(&s[p..e]) {
+            found = true;
+        }
+        p = e + 1;
+    }
+    None
+}
+
+fn scan(path: &[u8], source: &[u8], seen: &mut [bool; 14]) -> Option<bool>
+    uses alloc
+{
+    let s = tokens(&source)?;
+    let mut p = 0usize;
+    while p < s.len()
+        decreases s.len() - p
+    {
+        let end = find(&s, b" ", p);
+        if end < p || end >= s.len() {
+            return None;
+        }
+        if equal(&s[p..end], b"struct")
+            || equal(&s[p..end], b"enum")
+            || equal(&s[p..end], b"type") {
+            let a = end + 1;
+            let stop = find(&s, b" ", a);
+            if stop <= a || stop >= s.len() {
+                return None;
+            }
+            if body(&s, stop + 1)? {
+                let index = known(&path, &s[a..stop]);
+                if index >= 14 {
+                    return Some(false);
+                }
+                if seen[index] {
+                    return None;
+                }
+                seen[index] = true;
+            }
+        }
+        p = end + 1;
+    }
+    Some(true)
+}
+
+fn refused(path: &[u8], src: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let mut seen = [false; 14];
+    let observed = scan(&path, &src, &mut seen);
+    if observed? {
+        return None;
+    }
+    Some(true)
+}
+
+fn binding() -> Option<bool>
+    uses alloc, fs
+{
+    let validator = input(b"crates/makoto-validate/src/validate.rs")?;
+    if !unique(
+        &validator,
+        b"impl<'p> V<'p> {\n    fn new(p: &'p Program) -> Self {\n        Self { p, diags: Vec::new(), scratch_effect: None }\n    }",
+    ) {
+        return None;
+    }
+    let exec = core(b"exec.rs")?;
+    if !unique(&exec, b"pub type Block = Vec<Stmt>;") {
+        return None;
+    }
+    let marker = find(&exec, b")]\npub struct Func {", 0);
+    if marker >= exec.len() {
+        return None;
+    }
+    let mut start = marker;
+    while start > 0
+        decreases start
+    {
+        if start > exec.len() {
+            return None;
+        }
+        if exec[start - 1] == 10 {
+            break;
+        }
+        start -= 1;
+    }
+    if marker >= exec.len() || start >= marker || find(&exec[start..marker], b"#[derive(", 0) != 0 {
+        return None;
+    }
+    let derives = tokens(&exec[start..marker])?;
+    if find(&derives, b" PartialEq ", 0) >= derives.len() {
+        return None;
+    }
+    Some(true)
+}
+
+pub fn carriers(paths: &[u8]) -> Option<bool> {
+    if paths.len() == 0 {
+        return None;
+    }
+    binding()?;
+    let mut seen = [false; 14];
+    let mut p = 0usize;
+    while p < paths.len()
+        decreases paths.len() - p
+    {
+        let end = find(&paths, b"\x00", p);
+        if end <= p || end >= paths.len() || end - p <= 2 || !equal(&paths[p..p + 2], b"./") {
+            return None;
+        }
+        let data = core(&paths[p + 2..end])?;
+        let ok = scan(&paths[p + 2..end], &data, &mut seen);
+        if !ok? {
+            return None;
+        }
+        p = end + 1;
+    }
+    for i in 0usize..14 {
+        if !seen[i] {
+            return None;
+        }
+    }
+    refused(b"other/control.rs", b"pub struct ControlRegion { pub body: Block }")?;
+    refused(b"contract_model/loops.rs", b"struct More { proof: Vec<GhostStmt> }")?;
+    refused(b"equivalence/semantic/frame.rs", b"pub(super) struct Borrow<'a>(&'a [Stmt]);")?;
+    Some(true)
+}

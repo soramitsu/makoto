@@ -1,0 +1,107 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_fields::line;
+use std::byte_fields::digit_run;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::source_text::replace_span;
+use std::template::render_one;
+use std::template::render_two;
+
+struct Case {
+    name: Vec<u8>,
+    before: Vec<u8>,
+    after: Vec<u8>,
+    arguments: Vec<u8>,
+    last: bool,
+}
+
+fn mutation(label: &[u8]) -> Option<Case> uses alloc {
+    if equal(&label,b"multiplier") {
+        return Some(Case { name:copy(b"mix_round")?, before:copy(b"13787848793156543929")?,
+            after:copy(b"13787848793156543927")?, arguments:copy(b"3")?, last:false });
+    }
+    if equal(&label,b"one_round") {
+        return Some(Case { name:copy(b"mix_word")?, before:copy(b"MakotoPkg.m_main.sf_mix_round (")?,
+            after:copy(b"(")?, arguments:copy(b"3 5")?, last:false });
+    }
+    if equal(&label,b"guard") {
+        return Some(Case { name:copy(b"guarded")?, before:copy(b"(11 : Int)")?,
+            after:copy(b"(12 : Int)")?, arguments:copy(b"3 11")?, last:false });
+    }
+    if equal(&label,b"default") {
+        return Some(Case { name:copy(b"guarded")?, before:copy(b"(0 : Int)")?,
+            after:copy(b"(1 : Int)")?, arguments:copy(b"3 20")?, last:true });
+    }
+    None
+}
+
+pub fn witness(label: &[u8]) -> Option<Vec<u8>> {
+    if label.len() == 0 { return None; }
+    let test = mutation(&label)?;
+    let params = std::source_text::replace_all(&test.arguments,b" ",b", ")?;
+    render_one(b"[@0@]",&params)
+}
+
+pub fn change(label: &[u8], defs: &[u8]) -> Option<Vec<u8>> {
+    if defs.len() == 0 { return None; }
+    let test = mutation(&label)?;
+    let prefix = render_one(b"def m_main.sf_@0@ ",&test.name)?;
+    let start = find(&defs,&prefix,0);
+    let end = find(&defs,b"\n\n",start);
+    if start >= end || end >= defs.len() { return None; }
+    let index = if test.last {
+        std::source_text::find_last(&defs[start..end],&test.before)
+    } else { find(&defs[start..end],&test.before,0) };
+    if index >= end-start || test.before.len() > end-start-index { return None; }
+    replace_span(&defs,start+index,start+index+test.before.len(),&test.after)
+}
+
+pub fn counter(label: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    let test = mutation(&label)?;
+    let start = find(&source,b"def observed_",0);
+    if start >= source.len() || source.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,&source[0..start]);
+    let mut pos = start;
+    while pos < source.len()
+        decreases source.len()-pos
+    {
+        let row = line(&source,pos)?;
+        if starts_with(&source[pos..row.end],b"def observed_") || starts_with(&source[pos..row.end],b"def value_") {
+            put(&mut out,&source[pos..row.end]);
+            put(&mut out,b"\n");
+        }
+        pos = row.next;
+    }
+    let claim = render_two(b"theorem inequality : value_@0@ @1@ \xe2\x89\xa0 .number (MakotoPkg.m_main.sf_@0@ @1@) := by decide +kernel\n",&test.name,&test.arguments)?;
+    put(&mut out,&claim);
+    put(&mut out,b"run_cmd checkMapAxioms \x60MapPublication.inequality\nend MapPublication\n");
+    finish(out)
+}
+
+fn error_at(row: &[u8]) -> Option<()> {
+    let marker = b"Publication.lean:";
+    let start = find(&row,&marker,0);
+    if start >= row.len() || marker.len() > row.len()-start { return None; }
+    let n = digit_run(&row,start+marker.len(),10)?;
+    if n.end >= row.len() || row[n.end] != 58 { return None; }
+    let col = digit_run(&row,n.end+1,10)?;
+    if !starts_with(&row[col.end..row.len()],b": error") { return None; }
+    Some(())
+}
+
+pub fn rejected(log: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < log.len()
+        decreases log.len()-pos
+    {
+        let row = match line(&log,pos) { Some(s) => s, None => { return false; }, };
+        match error_at(&log[pos..row.end]) { Some(_) => { return true; }, None => {}, }
+        pos = row.next;
+    }
+    false
+}

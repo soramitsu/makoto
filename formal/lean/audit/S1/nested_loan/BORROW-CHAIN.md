@@ -7,9 +7,11 @@ They leave the production verifier, translation and proof profiles unchanged.
 
 ## Reproduce
 
-Use a frozen checkout, Python 3.12, the locked offline Cargo dependencies,
+Use a frozen checkout, Bash, jq, the locked offline Cargo dependencies,
 Lean 4.30.0 and the matching `leanchecker`. Point `tool` at one immutable
-release build of `kamotsu`. From the repository root run
+release build of `kamotsu`. Build the [Makoto observer](observer/src/main.mkt)
+with a current `kamotsu` and `makotoc` on the tool path. The observer is
+separate from the executable under test. From the repository root run
 
 ```sh
 set -eu
@@ -17,17 +19,30 @@ here=formal/lean/audit/S1/nested_loan
 out="$(mktemp -d)"
 mkdir "$out/s1"
 export CARGO_TARGET_DIR="$out/observer-target"
-python3.12 -OB "$here/borrow_chain.py" --jobs 4 --kamotsu "$tool" \
+export ELAN_TOOLCHAIN="$(cat formal/lean/lean-toolchain)"
+mkdir "$out/observer"
+sh "$here/observer/build.sh" "$out/observer"
+export S1_LOAN_OBSERVER="$out/observer/target/debug/s1_loans"
+export S1_PRODUCTION_DRIVER="$(sh "$here/../service_build.sh" s1_production "$out/driver")"
+bash "$here/borrow_chain.sh" --jobs 4 --kamotsu "$tool" \
   --save "$out/s1/nested" --report "$out/borrow-chain.json"
-python3.12 -OB "$here/borrow_sequence.py" --jobs 4 --kamotsu "$tool" \
+bash "$here/borrow_chain.sh" --audit sequence --jobs 4 --kamotsu "$tool" \
   --save "$out/sequence" --report "$out/borrow-sequence.json"
 cp "$out/sequence"/* "$out/s1/nested/"
-python3.12 -OB "$here/borrow_gate.py" --jobs 4 --bundle "$out" \
+bash "$here/borrow_chain.sh" --audit gate --jobs 4 --bundle "$out" \
   --kamotsu "$tool" --report "$out/borrow-gate.json"
-python3.12 -OB "$here/borrow_indices.py" --kamotsu "$tool" \
+bash "$here/borrow_chain.sh" --audit indices --kamotsu "$tool" \
   --save "$out/s1/nested-indices" --report "$out/borrow-indices.json"
 ```
 
+The Makoto observer reads [the reviewed Core and inventory
+hashes](observer/pins.json) and reconstructs each edited source, statement
+digest, Lean tree and indexed Core projection. The [Makoto production
+driver](../../../../native/s1_production/src/borrow.mkt) assembles the
+modules, hashes the sources, checks the [proof inventory](observer/proofs.json)
+and orders the reports by numeric index. The shell adapter invokes Rust,
+Kamotsu, Lean and leanchecker. Each Makoto tool can also be built on
+demand from this checkout in a private directory.
 The commands without `--bundle` build the Rust observer in a private
 temporary directory. The first three commands check the Core and ordered
 obligation inventories, compile Lean in a clean directory and replay
@@ -42,30 +57,38 @@ in `$bundle/s1/nested` and `$bundle/s1/nested-indices`. To reproduce from
 these files run
 
 ```sh
-python3.12 -OB "$here/borrow_chain.py" --jobs 4 --bundle "$bundle" \
+bash "$here/borrow_chain.sh" --jobs 4 --bundle "$bundle" \
   --kamotsu "$tool" --report "$out/replayed-chain.json"
-python3.12 -OB "$here/borrow_sequence.py" --jobs 4 --bundle "$bundle" \
+bash "$here/borrow_chain.sh" --audit sequence --jobs 4 --bundle "$bundle" \
   --kamotsu "$tool" --report "$out/replayed-sequence.json"
-python3.12 -OB "$here/borrow_gate.py" --jobs 4 --bundle "$bundle" \
+bash "$here/borrow_chain.sh" --audit gate --jobs 4 --bundle "$bundle" \
   --kamotsu "$tool" --report "$out/replayed-gate.json"
-python3.12 -OB "$here/borrow_indices.py" --bundle "$bundle" \
+bash "$here/borrow_chain.sh" --audit indices --bundle "$bundle" \
   --kamotsu "$tool" --report "$out/replayed-indices.json"
 ```
 
 For a quick offline check of the published archive, use the same frozen
-proof sources. This command needs no compiler build, Lean or network.
+proof sources. With both prebuilt Makoto tools from above, the following
+commands need no compiler build, Lean or network. The second command
+uses `jq` and `shasum` to exercise refusal controls on disposable inputs.
 
 ```sh
-python3.12 -OB "$here/borrow_archive.py" --bundle "$bundle"
+bash "$here/borrow_chain.sh" --audit archive --bundle "$bundle"
+sh "$here/observer/check.sh" "$bundle"
 ```
 
-[The offline checker](borrow_archive.py) regenerates the observed Lean
+[The offline checker](observer/src/archive.mkt) regenerates the observed Lean
 modules, the statement template and the complete list of conclusions.
 It checks every source hash against the recorded manifest, recomputes
 the inventory matches and checks the archived native verdicts and logs.
 It checks consistency only. Replaying Lean or native proof bytes still
 requires the corresponding commands above. The default compiler digest
-is the archived one. Use `--compiler-sha256` for a different frozen build.
+is the archived one. Use `--compiler-sha256` for a different frozen build
+of the same reporting format. The historical checker requires the full
+open reason on the six failing index selectors. A compiler reporting just
+`no bounded linear refutation` produces a different report. Use
+`--audit indices` for a fresh measurement. Keep both outcomes separate
+when comparing current coverage to a historical packet.
 
 | Report | Lean modules including dependencies | General conclusions | Example conclusions |
 | --- | ---: | ---: | ---: |
@@ -73,10 +96,10 @@ is the archived one. Use `--compiler-sha256` for a different frozen build.
 | `borrow-sequence.json` | 62 | 18 | 13 |
 | `borrow-gate.json` | 69 | 5 | 14 |
 
-`borrow_chain.py` can read a five-case archive by adding
+`borrow_chain.sh` can read a five-case archive by adding
 `--dispatch "$other/s1/nested"` for the two new triples. Omitting
 `--kamotsu` skips the native release tests on the three Lean audits.
-`borrow_indices.py` measures native coverage and requires the executable.
+`--audit indices` measures native coverage and requires the executable.
 The audits import overlapping dependencies. Their module counts should
 be kept separate.
 
@@ -136,7 +159,7 @@ derives a return with the required type and ownership facts, and checks
 the rest of the block on that frame. A failed forecast cannot make the
 continuation hold vacuously in a covered program.
 
-[borrow_gate.py](borrow_gate.py) checks the two pinned Core and inventory
+The [gate audit](observer/src/main.mkt) checks the two pinned Core and inventory
 pairs from Series and Late and the declaration bytes. It recomputes the
 rules-2 digests and compares all 16 statements. Only two differ. The
 destination literal occurs in the conclusion of `main::relay#s7.bounds.1`
@@ -158,7 +181,7 @@ linked to the observed canonical Core bytes. The proof covers the
 parameterized graph and statement template. The compiler's source parser,
 Ukehi generator and native witness checker are outside this theorem.
 
-[borrow_indices.py](borrow_indices.py) tests 12 actual programs at indices
+The [index audit](observer/src/main.mkt) tests 12 actual programs at indices
 0 through 7, 10, 255, 65536 and 18446744073709551615. It reconstructs the
 exact expected Core bytes, including shifted source spans. It compares
 the raw binders, carriers, hypotheses, conclusions, classes, statement

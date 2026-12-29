@@ -1,0 +1,47 @@
+import Source
+import Matched
+import audit.NativeProof.EvidenceRoundtrip
+open NativeProof NativeProof.EvidenceReplay ObservedSource
+set_option maxRecDepth 131072
+set_option maxHeartbeats 8000000
+private def k : DirectAffineGoal.Kernel := @PROGRAM@
+private def identity : Expected := @IDENTITY@
+private def cert : Cert := ⟨identity,.direct,[],[],[],@WEIGHTS@,false⟩
+private def bytes : Bytes := @BYTES@
+private theorem decoded : EvidenceRead.read bytes = some cert :=
+  EvidenceRoundtrip.read_canonical cert bytes rfl rfl (by decide +kernel)
+private def replay (g : RawGround.Raw) (b : Bytes) :=
+  MixedReceipt.replayPrepared (prepared g) k 2048 EvidenceRead.read identity b
+theorem replayed : replay claim bytes = some () := by
+  unfold replay MixedReceipt.replayPrepared
+  rw [EvidenceRead.replay_eq _ _ _ _ _ _ decoded,regenerated]
+  decide +kernel
+theorem released_claim (rho : Nat → BinderRead.Source α) (typed : MixedDeclarations.Typed ds rho)
+    (holds : ∀ p ∈ ps, DirectFormula.original 32 p (MixedGoal.sourceEnv ds rho) = some (.p true)) :
+    DirectFormula.original 32 claim (MixedGoal.sourceEnv ds rho) = some (.p true) :=
+  @CHECKER@ ds claim ps 32 hints 256 k 2048 EvidenceRead.read identity bytes replayed rho typed holds
+theorem changed_bytes : replay claim (bytes ++ [32]) = none := by
+  exact EvidenceRoundtrip.trailing_rejected _ _ _ _ _ _ _ (by decide)
+private def model (@VARIABLE@ : Nat) : BinderRead.Source Unit := @MODEL@
+theorem changed_source : replay changed bytes = none := by
+  cases h : replay changed bytes with
+  | none => rfl
+  | some result =>
+    cases result
+    have typed : MixedDeclarations.Typed ds model := by
+      intro p id t atPos _
+      match p with
+@CASES@
+      | n+@COUNT@ => simp [ds] at atPos
+    have impossible := @CHECKER@ ds changed ps 32 hints 256 k 2048 EvidenceRead.read identity bytes h model typed (by
+      intro p hp
+      simp only [ps,List.mem_cons,List.not_mem_nil,or_false] at hp
+      rcases hp with @PREMISES@ <;> decide +kernel)
+    have falseClaim : DirectFormula.original 32 changed (MixedGoal.sourceEnv ds model) = some (.p false) := by decide +kernel
+    rw [falseClaim] at impossible
+    contradiction
+run_cmd checkNativeProofAxioms `released_claim
+run_cmd checkNativeProofAxioms `ObservedSource.regenerated
+run_cmd checkNativeProofAxioms `replayed
+run_cmd checkNativeProofAxioms `changed_bytes
+run_cmd checkNativeProofAxioms `changed_source

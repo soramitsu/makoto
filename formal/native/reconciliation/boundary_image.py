@@ -15,7 +15,7 @@ else:
     import boundary_storage as storage
     import capture_code as code
 
-driver, arm, require = code.driver, code.driver.arm, code.require
+arm, require = code.arm, code.require
 _add, _pair, _mem = code._add, code._pair, code._memory
 _mov, _imm = storage._mov, storage._imm
 BASE = 0x100000cb8
@@ -112,7 +112,7 @@ def _bounded(words):
     for i, a, b in ((0,10,9), (2,12,11), (4,14,13), (8,8,15), (6,16,17), (10,0,1)):
         r.need(_pair(a, b, 20, i*8))
         fields[i:i+2] = regs[a], regs[b]
-    require(fields == driver.RESULT, "wrong return tuple")
+    require(fields == arm.RESULT, "wrong return tuple")
     r.need(_add(31, 31, 672))
     for i in range(5, 0, -1):
         r.need(_pair(*code.SAVES[i], 31, 16*i, load=True))

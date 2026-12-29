@@ -1,0 +1,261 @@
+use std::bytes::find;
+use std::byte_fields::digit_run;
+use std::byte_fields::identifier;
+use std::bit_fields::column_bytes;
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::repeat;
+use std::bytes::starts_with;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_integer;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::little_endian::store32;
+use std::sha256::hex;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+struct Clause {
+    key: usize,
+    after_key: usize,
+    actions: usize,
+    label: usize,
+    next: usize,
+}
+
+// Accept a generated encoding guard only when the goto and the next
+// case label carry the same decimal spelling.
+fn clause(body: &[u8], at: usize) -> Option<Clause> uses alloc {
+    let prefix = b"if ((z__";
+    if at >= body.len() || !starts_with(&body[at..body.len()],&prefix) ||
+       prefix.len() > body.len()-at { return None; }
+    let begin = at+prefix.len();
+    let key = identifier(&body,begin)?;
+    let tail = b" != zenc)) goto case_";
+    if key.start != begin || key.end > body.len() || tail.len() > body.len()-key.end ||
+       !starts_with(&body[key.end..body.len()],&tail) { return None; }
+    let start = key.end+tail.len();
+    let digits = digit_run(&body,start,10)?;
+    if digits.start != start || digits.end < start || digits.end >= body.len() || body[digits.end] != 59 {
+        return None;
+    }
+    let mut label = writer();
+    put(&mut label,b"\n  case_");
+    put(&mut label,&body[start..digits.end]);
+    put(&mut label,b": ;");
+    let needle = finish(label)?;
+    let actions = digits.end+1;
+    let pos = find(&body,&needle,actions);
+    if pos >= body.len() || needle.len() > body.len()-pos { return None; }
+    Some(Clause { key:begin, after_key:key.end, actions:actions, label:pos, next:pos+needle.len() })
+}
+
+fn expected(key: &[u8], i: usize, target: bool) -> bool {
+    if target {
+        return (i == 0 && equal(&key,b"zExecuteA64")) || (i == 1 && equal(&key,b"zExecuteA32")) ||
+               (i == 2 && equal(&key,b"zExecuteT16")) || (i == 3 && equal(&key,b"zExecuteT32__1"));
+    }
+    (i == 0 && equal(&key,b"A64")) || (i == 1 && equal(&key,b"A32")) ||
+    (i == 2 && equal(&key,b"T16")) || (i == 3 && equal(&key,b"T32"))
+}
+
+fn called(actions: &[u8], i: usize) -> bool {
+    let mut seen = false;
+    for j in 0usize..actions.len() {
+        if actions[j] != 61 || actions.len()-j < 12 ||
+           !starts_with(&actions[j..actions.len()],b"= zExecute") { continue; }
+        let key = match identifier(&actions,j+2) { Some(span) => span, None => { return false; }, };
+        if key.start != j+2 || key.end <= j+10 || key.end >= actions.len() || actions[key.end] != 40 { continue; }
+        if seen || !expected(&actions[j+2..key.end],i,true) { return false; }
+        seen = true;
+    }
+    seen
+}
+
+fn modes(body: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let mut count = 0usize;
+    let mut cursor = 0usize;
+    let mut correct = true;
+    for at in 0usize..body.len() {
+        if at < cursor || body[at] != 105 { continue; }
+        let row = match clause(&body,at) { Some(c) => c, None => { continue; }, };
+        if row.key > row.after_key || row.after_key > body.len() ||
+           row.actions > row.label || row.label > body.len() { return None; }
+        if count >= 4 || !expected(&body[row.key..row.after_key],count,false) {
+            return fail(b"different encoding guards");
+        }
+        if !called(&body[row.actions..row.label],count) { correct = false; }
+        count += 1;
+        cursor = row.next;
+    }
+    if count != 4 { return fail(b"different encoding guards"); }
+    if !correct { return fail(b"encoding dispatched to another implementation"); }
+    copy(b"[\"zExecuteA32\",\"zExecuteT16\",\"zExecuteT32__1\"]")
+}
+
+fn mode_edge(i: usize) -> bool {
+    i >= 2747 && i <= 2749
+}
+
+fn literal(d: &[u8], pos: usize) -> Option<[u32;2]> uses alloc {
+    let fields = array_offsets(&d,pos)?;
+    if fields.len() != 3 { return None; }
+    let mask = unsigned(&d,fields[0])?;
+    let value = unsigned(&d,fields[1])?;
+    if mask > 0xffffffff || value > 0xffffffff || (value & mask) != value { return None; }
+    Some([mask as u32,value as u32])
+}
+
+fn columns(raw: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let d = compact(&raw)?;
+    let clauses = array_offsets(&d,0)?;
+    if clauses.len() != 2815 { return fail(b"wrong number of clauses"); }
+    // Each little-endian row is the pair (mask, required value). The
+    // three mode edges retain their own indices but contribute no bits.
+    let mut rows = repeat(0,22520)?;
+    for i in 0usize..clauses.len() {
+        if i >= clauses.len() || i >= 2815 { return None; }
+        let pos = clauses[i];
+        if pos >= d.len() { return None; }
+        if starts_with(&d[pos..d.len()],b"null") != mode_edge(i) {
+            return fail(b"different mode dispatch");
+        }
+        if mode_edge(i) { continue; }
+        let pair = match literal(&d,pos) {
+            Some(v) => v, None => { return fail(b"invalid decoder test"); },
+        };
+        let mask = store32(&mut rows,8*i,pair[0]);
+        let value = store32(&mut rows,8*i+4,pair[1]);
+        if !mask || !value { return None; }
+    }
+    // Interleave mask and value columns. Each plane has 2,815 bits
+    // followed by one zero high bit to round out its 352nd byte.
+    let mut planes: Vec<u8> = vec_new();
+    for bit in 0usize..32 {
+        for bank in 0usize..2 {
+            let bytes = column_bytes(&rows,8,bit+bank*32)?;
+            if bytes.len() != 352 { return None; }
+            let ok = append(&mut planes,&bytes);
+            if !ok { return None; }
+        }
+    }
+    Some(planes)
+}
+
+fn render(planes: &[u8], selection: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let d = compact(&selection)?;
+    let selected = array_offsets(&d,0)?;
+    if selected.len() != 65 { return fail(b"wrong retained edge indices"); }
+    let mut out = writer();
+    put(&mut out,b"import HiddenClosure\n\nnamespace NiuePay.HiddenDispatchData\n\n");
+    put(&mut out,b"def modeEdges : List Nat := [2747, 2748, 2749]\n");
+    put(&mut out,b"def retainedEdges : List Nat := [");
+    let mut previous = 0u64;
+    for i in 0usize..selected.len() {
+        if i >= selected.len() { return None; }
+        let index = match unsigned(&d,selected[i]) { Some(n) => n, None => 96909u64, };
+        if index >= 96909 || (i > 0 && index <= previous) { return fail(b"wrong retained edge indices"); }
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,index);
+        previous = index;
+    }
+    put(&mut out,b"]\ndef planes : List (Nat \xc3\x97 Nat) :=\n  [");
+    if planes.len() != 22528 { return None; }
+    for i in 0usize..32 {
+        let pos = 704*i;
+        if i > 0 { put(&mut out,b",\n   "); }
+        put(&mut out,b"(0x");
+        hex_integer(&mut out,&planes[pos..pos+352],true);
+        put(&mut out,b", 0x");
+        hex_integer(&mut out,&planes[pos+352..pos+704],true);
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]\n\nend NiuePay.HiddenDispatchData\n");
+    finish(out)
+}
+
+fn generated(i: usize) -> [u32;2] {
+    if mode_edge(i) { return [0,0]; }
+    let j = i as% u32;
+    let mask = (j +% 1) *% 0x9e3779b1;
+    [mask,(j *% 0x7f4a7c15) & mask]
+}
+
+fn fixture(rows: bool) -> Option<Vec<u8>> uses alloc {
+    let n = if rows { 2815usize } else { 65usize };
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..n {
+        if i != 0 { put(&mut out,b","); }
+        if !rows { number(&mut out,i as u64); continue; }
+        if mode_edge(i) { put(&mut out,b"null"); continue; }
+        let row = generated(i);
+        put(&mut out,b"[");
+        number(&mut out,row[0] as u64);
+        put(&mut out,b",");
+        number(&mut out,row[1] as u64);
+        put(&mut out,b",");
+        number(&mut out,i as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Reconstruct every original row, reading bits directly from the
+// transposed bytes independently of the library column operation.
+fn roundtrip(planes: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if planes.len() != 22528 { return fail(b"wrong plane length"); }
+    for i in 0usize..2816 {
+        let row = if i == 2815 { [0u32,0u32] } else { generated(i) };
+        for bank in 0usize..2 {
+            let mut value = 0u32;
+            for bit in 0usize..32 {
+                let byte = 704*bit + 352*bank + i/8;
+                if byte >= planes.len() { return None; }
+                let b = (planes[byte] >> ((i%8) as u32)) & 1;
+                value = value | ((b as u32) <<% (bit as u32));
+            }
+            if value != row[bank] { return fail(b"changed decoder bit"); }
+        }
+    }
+    copy(b"2815")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"fixture") { return fixture(true); }
+    if equal(&mode,b"indices") { return fixture(false); }
+    let data = read_argument(2,4194304)?;
+    if equal(&mode,b"modes") { return modes(&data); }
+    if equal(&mode,b"roundtrip") { return roundtrip(&data); }
+    let planes = columns(&data)?;
+    if equal(&mode,b"columns") { return Some(planes); }
+    if !equal(&mode,b"render") && !equal(&mode,b"source") { return None; }
+    let selected = read_argument(3,65536)?;
+    let lean = render(&planes,&selected)?;
+    if equal(&mode,b"source") {
+        let digest = hex(&lean);
+        if !equal(&digest,b"9cd411411343024440ed90e7a68ca8340e38518b82bdff254d0ce19a6347f335") {
+            return fail(b"different C dispatch projection");
+        }
+    }
+    Some(lean)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

@@ -1,0 +1,68 @@
+use std::bit_fields::sign_extend;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::little_endian::load32;
+use std::template::render_three;
+
+// Both addressing modes are single stores. A postindexed byte store
+// updates the base only after the old address and source have been used.
+pub fn decode(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 || data.len() % 4 != 0 { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    for pc in 0usize..data.len()/4 {
+        if pc > usize::MAX / 4 { return None; }
+        if pc > 0 { put(&mut out, b","); }
+        let w = load32(&data, 4*pc);
+        let src = w & 31;
+        let base = (w >> 5) & 31;
+        if w & 0xffe00c00 == 0x38000400 {
+            if base == 31 || base == src {
+                put(&mut out, b"[[\"reject\",\"unpredictable postindexed store\"]]");
+                continue;
+            }
+            let offset = sign_extend(((w >> 12) & 511) as u64, 9)?;
+            let mut tmp = writer();
+            integer(&mut tmp, offset);
+            let delta = finish(tmp)?;
+            let s = digits(src as u64)?;
+            let n = digits(base as u64)?;
+            let row = render_three(
+                b"[[\"write\",[\"get\",@1@],1,[\"resize\",[\"get\",@0@],8]],[\"put\",@1@,[\"+\",[\"get\",@1@],@2@]]]",
+                &s, &n, &delta)?;
+            put(&mut out, &row);
+        } else if w & 0xffe0fc00 == 0xf8206800 {
+            let s = digits(src as u64)?;
+            let n = digits(base as u64)?;
+            let m = digits(((w >> 16) & 31) as u64)?;
+            let row = render_three(
+                b"[[\"write\",[\"+\",[\"get\",@1@,true],[\"get\",@2@]],8,[\"get\",@0@]]]",
+                &s, &n, &m)?;
+            put(&mut out, &row);
+        } else { put(&mut out, b"null"); }
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+// The preflight proof establishes the initial failed bit on the direct
+// edge. Offsets below are relative to the already allocated frame.
+pub fn refusal(direct: bool) -> Option<Vec<u8>> {
+    let mut out = writer();
+    if direct { put(&mut out, b"[112,"); }
+    else { put(&mut out, b"[110,"); }
+    put(&mut out, b"[[\"set\",\"sp\",[\"stack\",-128]]");
+    put(&mut out, b",[\"put\",19,[\"opaque\",19]],[\"put\",20,[\"opaque\",20]]");
+    put(&mut out, b",[\"put\",29,[\"stack\",112]],[\"put\",30,[\"opaque\",30]]");
+    put(&mut out, b",[\"write\",[\"stack\",96],8,[\"saved\",20]],[\"write\",[\"stack\",104],8,[\"saved\",19]]");
+    put(&mut out, b",[\"write\",[\"stack\",112],8,[\"saved\",29]],[\"write\",[\"stack\",120],8,[\"saved\",30]]");
+    put(&mut out, b",[\"write\",[\"stack\",16],8,0]");
+    if direct { put(&mut out, b",[\"write\",[\"stack\",48],1,1]"); }
+    put(&mut out, b"]]");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}

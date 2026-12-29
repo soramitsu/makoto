@@ -1,0 +1,281 @@
+use replay::check;
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::float_parse::parse;
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+use std::sha256::hex;
+use std::source_text::replace_span;
+use std::source_text::replace_first;
+use std::source_text::replace_all;
+
+// Refresh both hashes for every changed trial or transcript. Otherwise
+// even a checker that skipped the entire measurement could pass the tests.
+fn manifest(csv: &[u8], log: &[u8], samples: u64, cpu: bool, faster: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"format\":1,\"samples\":");
+    number(&mut out,samples);
+    put(&mut out,b",\"thread_cpu\":");
+    if cpu { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",\"exit\":");
+    number(&mut out,if faster { 0 } else { 2 });
+    put(&mut out,b",\"files\":{\"trials.csv\":\"");
+    let raw = hex(&csv);
+    let text = hex(&log);
+    put(&mut out,&raw);
+    put(&mut out,b"\",\"measurement.log\":\"");
+    put(&mut out,&text);
+    put(&mut out,b"\"}}");
+    finish(out)
+}
+
+fn refused(meta: &[u8], csv: &[u8], log: &[u8], reason: &[u8]) -> Option<()> uses alloc {
+    let mut message: Vec<u8> = vec_new();
+    let ok = check(&mut message,&meta,&csv,&log);
+    if ok || find(&message,&reason,0) == message.len() { return None; }
+    Some(())
+}
+
+fn attribute(meta: &[u8], csv: &[u8], log: &[u8], name: &[u8], value: &[u8], reason: &[u8]) -> Option<()> uses alloc {
+    let i = field(&meta,0,&name);
+    let changed = replace_span(&meta,i,end(&meta,i),&value)?;
+    refused(&changed,&csv,&log,&reason)
+}
+
+struct Trial {
+    samples: u64,
+    cpu: bool,
+    faster: bool,
+}
+
+fn metadata(t: &Trial, csv: &[u8], log: &[u8]) -> Option<()> uses alloc {
+    let meta = manifest(&csv,&log,t.samples,t.cpu,t.faster)?;
+    attribute(&meta,&csv,&log,b"files",b"{}",b"digest")?;
+    attribute(&meta,&csv,&log,b"format",b"true",b"format")?;
+    attribute(&meta,&csv,&log,b"samples",b"0",b"samples")?;
+    attribute(&meta,&csv,&log,b"samples",b"7",b"samples")?;
+    let mut real = writer();
+    number(&mut real,t.samples);
+    put(&mut real,b".0");
+    let as_real = finish(real)?;
+    attribute(&meta,&csv,&log,b"samples",&as_real,b"samples")?;
+    if t.samples > u64::MAX - 6 { return None; }
+    let longer = manifest(&csv,&log,t.samples+6,t.cpu,t.faster)?;
+    refused(&longer,&csv,&log,b"sample count")?;
+    attribute(&meta,&csv,&log,b"thread_cpu",b"1",b"thread_cpu")?;
+    let switched = manifest(&csv,&log,t.samples,!t.cpu,t.faster)?;
+    refused(&switched,&csv,&log,b"clock columns")?;
+    attribute(&meta,&csv,&log,b"exit",b"false",b"manifest exit")?;
+    let reversed = manifest(&csv,&log,t.samples,t.cpu,!t.faster)?;
+    refused(&reversed,&csv,&log,b"manifest exit")
+}
+
+fn reject(t: &Trial, csv: &[u8], log: &[u8], reason: &[u8]) -> Option<()> uses alloc {
+    let meta = manifest(&csv,&log,t.samples,t.cpu,t.faster)?;
+    refused(&meta,&csv,&log,&reason)
+}
+
+fn cell(t: &Trial, csv: &[u8], log: &[u8], col: usize, value: &[u8], reason: &[u8]) -> Option<()> uses alloc {
+    let header = line(&csv,0)?;
+    let row = line(&csv,header.next)?;
+    let field_span = column(&csv[row.start..row.end],col,44)?;
+    let changed = replace_span(&csv,row.start+field_span.start,row.start+field_span.end,&value)?;
+    reject(&t,&changed,&log,&reason)
+}
+
+fn change_times(csv: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let header = line(&csv,0)?;
+    let mut pos = header.next;
+    let mut out = writer();
+    put(&mut out,&csv[0..pos]);
+    while pos < csv.len()
+        decreases csv.len()-pos
+    {
+        let row = line(&csv,pos)?;
+        let time = column(&csv[row.start..row.end],3,44)?;
+        put(&mut out,&csv[pos..row.start+time.start]);
+        put(&mut out,b"1000000000000");
+        put(&mut out,&csv[row.start+time.end..row.next]);
+        pos = row.next;
+    }
+    finish(out)
+}
+
+fn table(t: &Trial, csv: &[u8], log: &[u8]) -> Option<()> uses alloc {
+    if csv.len() == 0 { return None; }
+    reject(&t,&csv[0..csv.len()-1],&log,b"sample count")?;
+    let header = line(&csv,0)?;
+    let first = line(&csv,header.next)?;
+    let second = line(&csv,first.next)?;
+    let duplicate = replace_span(&csv,second.start,second.next,&csv[first.start..first.next])?;
+    reject(&t,&duplicate,&log,b"number")?;
+    let renamed = replace_first(&csv,b"makoto_ns",b"rust_columns_ns")?;
+    reject(&t,&renamed,&log,b"clock columns")?;
+    cell(&t,&csv,&log,0,b"01",b"number")?;
+    cell(&t,&csv,&log,1,b"MRC",b"order")?;
+    cell(&t,&csv,&log,2,b"100001",b"receipt")?;
+    cell(&t,&csv,&log,3,b"0",b"nanoseconds")?;
+    cell(&t,&csv,&log,4,b"-12",b"nanoseconds")?;
+    cell(&t,&csv,&log,5,b"7.0",b"nanoseconds")?;
+    cell(&t,&csv,&log,3,b"1e9",b"nanoseconds")?;
+    cell(&t,&csv,&log,4,b"9007199254740993",b"nanoseconds")?;
+    cell(&t,&csv,&log,5,b"01",b"nanoseconds")?;
+    cell(&t,&csv,&log,3,b"1,1",b"column count")?;
+    if t.cpu { cell(&t,&csv,&log,8,b"0",b"nanoseconds")?; }
+    let changed = change_times(&csv)?;
+    reject(&t,&changed,&log,b"line 13")
+}
+
+pub fn mutations(meta: &[u8], csv: &[u8], log: &[u8]) -> Option<Vec<u8>> {
+    let n = field(&meta,0,b"samples");
+    let stop = end(&meta,n);
+    if n >= stop || stop > meta.len() { return None; }
+    let t = Trial { samples: parse_u64(&meta[n..stop])?,
+                    cpu: is_value(&meta,field(&meta,0,b"thread_cpu"),b"true"),
+                    faster: is_value(&meta,field(&meta,0,b"exit"),b"0") };
+    metadata(&t,&csv,&log)?;
+    table(&t,&csv,&log)?;
+    let mut pre: Vec<u8> = vec_new();
+    let lines = transcript(&t,&csv,&log,&mut pre)?;
+    comparisons(&pre)?;
+    // Ten metadata edits, fourteen CSV edits plus the optional CPU
+    // column, two log edits, each summary line and two inverted exits.
+    let other = if t.cpu { 29u64 } else { 28u64 };
+    if lines > u64::MAX-other { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"synthetic_runs\":2,\"timing_mutations\":");
+    number(&mut out,lines+other);
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+// Keep the ten-line preflight and the independently checked total.
+// Only the number of samples and the summary change in the two comparisons.
+fn transcript(t: &Trial, csv: &[u8], log: &[u8], pre: &mut Vec<u8>) -> Option<u64> uses alloc {
+    let extra = replace_span(&log,log.len(),log.len(),b"\n")?;
+    reject(&t,&csv,&extra,b"line count")?;
+    let mismatch = replace_all(&log,b"0 mismatches",b"1 mismatches")?;
+    reject(&t,&csv,&mismatch,b"self-check")?;
+    let mut pos = 0usize;
+    for i in 0usize..10 {
+        let row = line(&log,pos)?;
+        pos = row.next;
+    }
+    if pos > log.len() { return None; }
+    let samples = line(&log,pos)?;
+    let totals = line(&log,samples.next)?;
+    let mut prefix = writer();
+    put(&mut prefix,&log[0..pos]);
+    put(&mut prefix,b"6 samples x 1000000 receipts, 65535 rows per full chunk\n");
+    put(&mut prefix,&log[totals.start..totals.next]);
+    let bytes = finish(prefix)?;
+    let added = append(&mut pre,&bytes);
+    if !added { return None; }
+
+    let mut count = 0u64;
+    while pos < log.len()
+        decreases log.len()-pos
+    {
+        let row = line(&log,pos)?;
+        let col = find(&log,b" ",pos);
+        if col >= row.end || count > u64::MAX-11 { return None; }
+        let changed = replace_span(&log,col,col+1,b"_")?;
+        let mut location = writer();
+        put(&mut location,b"line ");
+        number(&mut location,count+11);
+        put(&mut location,b" ");
+        let reason = finish(location)?;
+        reject(&t,&csv,&changed,&reason)?;
+        pos = row.next;
+        count += 1;
+    }
+    Some(count)
+}
+
+fn comparison(prefix: &[u8], csv: &[u8], summary: &[u8], cpu: bool) -> Option<()> uses alloc {
+    let log = replace_span(&prefix,prefix.len(),prefix.len(),&summary)?;
+    // Only the second fixture has a majority of wins over Rust columns.
+    let meta = manifest(&csv,&log,6,cpu,cpu)?;
+    let mut data: Vec<u8> = vec_new();
+    let ok = check(&mut data,&meta,&csv,&log);
+    if !ok { return None; }
+    let won = field(&data,0,b"faster");
+    let clock = field(&data,0,b"thread_cpu");
+    if cpu {
+        if !is_value(&data,won,b"true") || clock == data.len() { return None; }
+        let wall = field(&data,0,b"wall");
+        let arm = field(&data,wall,b"rust_columns");
+        let ratio = field(&data,arm,b"median_paired_speedup");
+        let stop = end(&data,ratio);
+        if ratio >= stop || stop > data.len() { return None; }
+        // The six-place transcript says 1.000000x. The raw ratio exceeds one.
+        if parse(&data[ratio..stop])? <= 0x3ff0000000000000u64 { return None; }
+    } else {
+        if !is_value(&data,won,b"false") || clock != data.len() { return None; }
+    }
+    let opposite = manifest(&csv,&log,6,cpu,!cpu)?;
+    refused(&opposite,&csv,&log,b"manifest exit")
+}
+
+fn comparisons(prefix: &[u8]) -> Option<()> uses alloc {
+    // Hand-calculated paired medians and balanced cycles independent
+    // of the report builder. Only three of the first six trials win.
+    let mut wall = writer();
+    put(&mut wall,b"trial,order,receipts,makoto_ns,rust_columns_ns,rust_receipts_ns\n");
+    put(&mut wall,b"1,MCR,1000000,2000000,1000000,4000000\n");
+    put(&mut wall,b"2,CRM,1000000,1000000,1000000,4000000\n");
+    put(&mut wall,b"3,RMC,1000000,1000000,1000000,4000000\n");
+    put(&mut wall,b"4,MRC,1000000,2000000,4000000,4000000\n");
+    put(&mut wall,b"5,RCM,1000000,2000000,4000000,4000000\n");
+    put(&mut wall,b"6,CMR,1000000,1000000,3000000,4000000\n");
+    let wall_data = finish(wall)?;
+    let mut tied = writer();
+    put(&mut tied,b"Makoto: median 1.500 wall ns/receipt\n");
+    put(&mut tied,b"Rust columns: median 2.000 wall ns/receipt\n");
+    put(&mut tied,b"Rust receipts: median 4.000 wall ns/receipt\n");
+    put(&mut tied,b"Makoto vs Rust columns: median paired speedup 1.500000x, faster 3/6\n");
+    put(&mut tied,b"  median above 1.0 in 1/1 balanced cycles\n");
+    put(&mut tied,b"Makoto vs Rust receipts: median paired speedup 3.000000x, faster 6/6\n");
+    put(&mut tied,b"  median above 1.0 in 1/1 balanced cycles\n");
+    let tied_data = finish(tied)?;
+    comparison(&prefix,&wall_data,&tied_data,false)?;
+
+    // All wall wins here are by one nanosecond. CPU and receipts lose.
+    let mut dual = writer();
+    put(&mut dual,b"trial,order,receipts,makoto_ns,rust_columns_ns,rust_receipts_ns,makoto_cpu_ns,rust_columns_cpu_ns,rust_receipts_cpu_ns\n");
+    put(&mut dual,b"1,MCR,1000000,3000000,3000001,1500000,2000000,1000000,2000000\n");
+    put(&mut dual,b"2,CRM,1000000,3000000,3000001,1500000,2000000,1000000,2000000\n");
+    put(&mut dual,b"3,RMC,1000000,3000000,3000001,1500000,2000000,1000000,2000000\n");
+    put(&mut dual,b"4,MRC,1000000,3000000,3000001,1500000,2000000,1000000,2000000\n");
+    put(&mut dual,b"5,RCM,1000000,3000000,3000001,1500000,2000000,1000000,2000000\n");
+    put(&mut dual,b"6,CMR,1000000,3000000,3000001,1500000,2000000,1000000,2000000\n");
+    let dual_data = finish(dual)?;
+    let mut rounded = writer();
+    put(&mut rounded,b"Makoto: median 3.000 wall ns/receipt\n");
+    put(&mut rounded,b"Rust columns: median 3.000 wall ns/receipt\n");
+    put(&mut rounded,b"Rust receipts: median 1.500 wall ns/receipt\n");
+    put(&mut rounded,b"Makoto vs Rust columns: median paired speedup 1.000000x, faster 6/6\n");
+    put(&mut rounded,b"  median above 1.0 in 1/1 balanced cycles\n");
+    put(&mut rounded,b"Makoto vs Rust receipts: median paired speedup 0.500000x, faster 0/6\n");
+    put(&mut rounded,b"  median above 1.0 in 0/1 balanced cycles\n");
+    put(&mut rounded,b"Thread CPU time (diagnostic only)\n");
+    put(&mut rounded,b"Makoto: median 2.000 thread CPU ns/receipt\n");
+    put(&mut rounded,b"Rust columns: median 1.000 thread CPU ns/receipt\n");
+    put(&mut rounded,b"Rust receipts: median 2.000 thread CPU ns/receipt\n");
+    put(&mut rounded,b"Makoto vs Rust columns: median paired speedup 0.500000x, faster 0/6\n");
+    put(&mut rounded,b"  median above 1.0 in 0/1 balanced cycles\n");
+    put(&mut rounded,b"Makoto vs Rust receipts: median paired speedup 1.000000x, faster 0/6\n");
+    put(&mut rounded,b"  median above 1.0 in 0/1 balanced cycles\n");
+    let rounded_data = finish(rounded)?;
+    comparison(&prefix,&dual_data,&rounded_data,true)
+}

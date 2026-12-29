@@ -1,0 +1,128 @@
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+pub fn rust(before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
+    if before.len() != 4404 || after.len() != 4404 { eprint_bytes(b"different Rust instructions\n"); return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut valid = true;
+    for i in 0usize..1101usize {
+        let a = load32(&before,4*i);
+        let b = load32(&after,4*i);
+        let call = i >= 1051 && (i-1051)%7 == 0;
+        if (a != b) != call { eprint_bytes(b"different Rust instructions\n"); return None; }
+        if call {
+            if a >> 26 != 0x25 || b >> 26 != 0x25 || a < b || a-b != 19 { valid = false; }
+            if i > 1051 { put(&mut out,b","); }
+            number(&mut out,i as u64);
+        }
+    }
+    if !valid { eprint_bytes(b"unexpected Rust call relocation\n"); return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct WordEdit {
+    pc: usize,
+    initial: u32,
+    changed: u32,
+}
+
+fn change(pc: usize, initial: u32, changed: u32) -> WordEdit {
+    WordEdit { pc:pc, initial:initial, changed:changed }
+}
+
+// Leading swaps the count and kind loads. Collected schedules the two
+// fee loads in the opposite order and changes the dependent registers.
+fn scheduled(leading: bool, i: usize) -> Option<WordEdit> {
+    if leading {
+        return match i {
+            0 => Some(change(761,0xf8687aeb,0x386869a3)),
+            1 => Some(change(762,0x386869a3,0xf8687aeb)),
+            _ => None,
+        };
+    }
+    match i {
+        0 => Some(change(762,0xf8687aeb,0xf8687aa1)),
+        1 => Some(change(764,0xf8687aa1,0xf8687aeb)),
+        2 => Some(change(784,0xf8687b01,0xf8687b03)),
+        3 => Some(change(785,0xf86878a3,0xf86878a4)),
+        4 => Some(change(787,0xeb0b003f,0xeb0b007f)),
+        5 => Some(change(788,0xfa440060,0xfa410080)),
+        6 => Some(change(796,0xab0c008c,0xab0c002c)),
+        7 => Some(change(805,0xf8687a8b,0xf8687aa4)),
+        8 => Some(change(806,0xf8687aa4,0xf8687a8b)),
+        9 => Some(change(894,0xaa0403e1,0xaa0103e4)),
+        _ => None,
+    }
+}
+
+fn count(before: &[u8], after: &[u8]) -> Option<usize> {
+    if before.len() != after.len() { return None; }
+    let mut n = 0usize;
+    for i in 0usize..before.len() invariant n <= i {
+        if before[i] != after[i] { n += 1; }
+    }
+    Some(n)
+}
+
+pub fn compare(kind: &[u8], before: &[u8], after: &[u8], offset: usize) -> Option<Vec<u8>> {
+    let residual = equal(&kind,b"residual");
+    let leading = equal(&kind,b"leading");
+    if !residual && !leading && !equal(&kind,b"collected") { return None; }
+    if offset > before.len() || before.len()-offset < 3956 || offset%4 != 0
+        || (residual && before.len() != after.len()) {
+        eprint_bytes(b"unexpected batch extent\n"); return None;
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"batch_words\":[");
+    if residual {
+        // Word positions are constrained here. The release pins the
+        // concrete scheduling within these seven words.
+        let start = offset+4*837;
+        let stop = offset+4*844;
+        if before.len() != after.len() || stop > after.len() { return None; }
+        if !equal(&before[0..start],&after[0..start])
+            || !equal(&before[stop..before.len()],&after[stop..after.len()]) {
+            eprint_bytes(b"unexpected linked text edits\n"); return None;
+        }
+        for pc in 837usize..844usize {
+            if offset > usize::MAX-4*pc { return None; }
+            let pos = offset+4*pc;
+            if load32(&before,pos) == load32(&after,pos) {
+                eprint_bytes(b"unexpected linked text edits\n"); return None;
+            }
+            if pc != 837 { put(&mut out,b","); }
+            number(&mut out,pc as u64);
+        }
+    } else {
+        let mut expected = copy(&before)?;
+        let total = if leading { 2usize } else { 10usize };
+        for i in 0usize..total {
+            let edit = scheduled(leading,i)?;
+            if edit.pc >= 989 || offset > usize::MAX-4*edit.pc { return None; }
+            let pos = offset+4*edit.pc;
+            if load32(&before,pos) != edit.initial {
+                if leading { eprint_bytes(b"unexpected original loads\n"); return None; }
+                eprint_bytes(b"unexpected original instruction\n"); return None;
+            }
+            let ok = store32(&mut expected,pos,edit.changed);
+            if !ok { return None; }
+            if i != 0 { put(&mut out,b","); }
+            number(&mut out,edit.pc as u64);
+        }
+        if !equal(&expected,&after) { eprint_bytes(b"unexpected linked text edits\n"); return None; }
+    }
+    if before.len() != after.len() { return None; }
+    let changed = count(&before,&after)?;
+    put(&mut out,b"],\"changed_bytes\":");
+    number(&mut out,changed as u64);
+    put(&mut out,b"}");
+    finish(out)
+}

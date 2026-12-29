@@ -1,0 +1,151 @@
+mod checks;
+mod inputs;
+use checks::checked;
+use checks::observations;
+use checks::verify;
+use inputs::prepare;
+use inputs::load;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::file_args::path_argument;
+use std::sha256::hex;
+use std::json::field;
+use std::json_value::unsigned;
+
+// Counter displays the families in descending order of frequency,
+// keeping the first observed order for ties in this packet.
+fn summary(counts: &[u8], label: &[u8], report: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let keys = b"shapklr";
+    let mut total = 0u64;
+    let mut entries = writer();
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let n = unsigned(&counts,field(&counts,0,&keys[i..i+1]))?;
+        if n > u64::MAX-total { return None; }
+        total += n;
+        if i > 0 { put(&mut entries,b", "); }
+        put(&mut entries,b"'");
+        put(&mut entries,&keys[i..i+1]);
+        put(&mut entries,b"': ");
+        number(&mut entries,n);
+    }
+    let body = finish(entries)?;
+    let mut out = writer();
+    number(&mut out,total);
+    put(&mut out,&label);
+    put(&mut out,b" Counter({");
+    put(&mut out,&body);
+    put(&mut out,b"})");
+    if report.len() > 0 {
+        let digest = hex(&report);
+        put(&mut out,b" ");
+        put(&mut out,&digest);
+    }
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn display(report: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = field(&report,0,b"counts");
+    if start >= report.len() { return None; }
+    summary(&report[start..report.len()],b" observations",&report)
+}
+
+fn measure(out: &mut Writer, label: &[u8], data: &[u8]) uses alloc {
+    let sum = hex(&data);
+    put(&mut out,&label);
+    number(&mut out,data.len() as u64);
+    put(&mut out,b" ");
+    put(&mut out,&sum);
+    put(&mut out,b"\n");
+}
+
+fn same(folder: &[u8], stage: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let actual = load(&stage,b"rust/observed")?;
+    let expected = load(&folder,b"lean.txt")?;
+    let core = load(&stage,b"rust/tasks.json")?;
+    let original = load(&folder,b"tasks.json")?;
+    if !equal(&core,&original) { return None; }
+    let counts = observations(&actual,&expected)?;
+    let message = summary(&counts,b"",b"")?;
+    let mut out = writer();
+    measure(&mut out,b"Core ",&core);
+    measure(&mut out,b"Rust ",&actual);
+    measure(&mut out,b"Lean ",&expected);
+    put(&mut out,b"Matched ");
+    put(&mut out,&message);
+    finish(out)
+}
+
+fn last(n: usize) -> bool uses env requires n < usize::MAX {
+    let mut text = [0u8;1];
+    let value = os_arg(n+1,&mut text);
+    value == -2
+}
+
+fn run() -> Option<Vec<u8>> uses fs,env,alloc {
+    let op = path_argument(1)?;
+    if equal(&op,b"transcripts") && last(3) {
+        let folder = path_argument(2)?;
+        let other = path_argument(3)?;
+        let rust = load(&folder,b"rust.txt")?;
+        let lean = load(&other,b"lean.txt")?;
+        let counts = observations(&rust,&lean)?;
+        return summary(&counts,b" observations",b"");
+    }
+    let root = path_argument(2)?;
+    let assets = path_argument(3)?;
+    let source = path_argument(4)?;
+    let mut archive = writer();
+    if equal(&op,b"archive") && last(4) {
+        let inputs = prepare(&root,&assets,&source,b"",b"")?;
+        let report = verify(&source,&inputs,b"")?;
+        return display(&report);
+    } else if (equal(&op,b"stage") || equal(&op,b"finish")) && last(5) {
+        let stage = path_argument(5)?;
+        let mut snapshot = source;
+        if equal(&snapshot,b"-") { snapshot = vec_new(); }
+        if equal(&op,b"stage") {
+            prepare(&root,&assets,&snapshot,&stage,b"")?;
+            return copy(b"Prepared the frozen interpreter and 19 Lean modules.\n");
+        }
+        let inputs = prepare(&root,&assets,&snapshot,b"",b"")?;
+        let proof_dir = concat(&stage,b"/proof")?;
+        let packet = concat(&stage,b"/packet")?;
+        let evidence = checked(&proof_dir)?;
+        let report = verify(&packet,&inputs,&evidence)?;
+        let message = display(&report)?;
+        put(&mut archive,b"Audited 460 theorem declarations. Rejected 8 false claims.\n");
+        put(&mut archive,&message);
+    } else if (equal(&op,b"repair") || equal(&op,b"compare")) && last(6) {
+        let stage = path_argument(5)?;
+        let fixed = path_argument(6)?;
+        let inputs = prepare(&root,&assets,&source,b"",b"")?;
+        let report = verify(&source,&inputs,b"")?;
+        if equal(&op,b"compare") {
+            prepare(&root,&assets,&source,b"",&fixed)?;
+            return same(&source,&stage);
+        }
+        prepare(&root,&assets,&source,&stage,&fixed)?;
+        let digest = hex(&report);
+        put(&mut archive,b"Prior packet ");
+        put(&mut archive,&digest);
+        put(&mut archive,b"\n");
+        put(&mut archive,b"Only changed input crates/makoto-interp/src/exec.rs 8b0eb1ec684cc92ac6aff237bb866868cda8acd2726b6bc778f444e5553f0c9f -> e6aec21976ab4f86d6f1aa51eb85985c2856815228e45d50148e5a596e0193a5\n");
+        return finish(archive);
+    } else { return None; }
+    finish(archive)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(result_bytes) => { print_bytes(&result_bytes); 0 },
+        None => { eprint_bytes(b"Invalid cooperative source inventory, packet, repair or observer result\n"); 1 },
+    }
+}

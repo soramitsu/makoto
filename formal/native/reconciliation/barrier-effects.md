@@ -8,7 +8,7 @@ aliases whose emulator implementations return unit.
 
 ## What was checked
 
-The [driver](barrier_effects.py) starts at the [one-retry decode
+The [driver](barrier_group/src/cases.mkt) starts at the [one-retry decode
 wrapper](DecodeRetry.lean) with `SEE = -1` and condition 14. It follows
 all 100 concrete words below through the projected dispatch, records
 the called names and arguments, then selects a body from the last
@@ -27,7 +27,7 @@ reach their handler immediately.
 | A32 | DSB | 2901 | `0xf57ff040` | 16 | 1 |
 | T32 | DSB | 2902 | `0xf3bf8f40` | 16 | 1 |
 
-The [source check](barrier_source.py) matches 15 complete Sail
+The [source check](barrier_group/src/source.mkt) matches 15 complete Sail
 definitions, including the option lists and the two alias bodies. It
 checks the C leaves for enum initialization and comparison, two field
 reads, building the barrier value and the emulator outcome. It also
@@ -36,7 +36,7 @@ shifts. The compiler control retains two calls which the optimizer
 reduced to unit. The check reads their complete C definitions before
 making that reduction.
 
-The [C reader](barrier_project.py) lowers 962 flattened instructions
+The [C reader](barrier_group/src/project.mkt) lowers 962 flattened instructions
 in 181 blocks for seven decoders and four execution bodies. It uses
 typed block arguments, forward edges and return continuations.
 [The Sail equations](Barrier.lean) use the domain and access tables,
@@ -81,18 +81,40 @@ Use `packet` for the preceding Sail qualification, `arm` for the
 dispatch qualification's `arm64` directory and `root` for the new
 qualification. All three paths should be absolute. See the
 [compiler guide](runtime-reads.md) for the two object builds. The
-saved check uses Python 3.12 and does not start Lean or an emulator.
-The second command needs the matching objects, Lean tools, Apple
+saved check uses the checkout's Kamotsu and Makotoc. The Python
+3.12 launcher runs the shared C parser, stages inputs, and starts the
+requested processes. Makoto checks the [C definitions](barrier_group/src/parts.mkt),
+[projection](barrier_group/src/emission.mkt), [observations](barrier_group/src/reset.mkt)
+and [report](barrier_group/src/claims.mkt). Offline replay does not
+start Lean or an emulator. The fresh run needs the matching objects, Lean tools, Apple
 Clang and GMP. Use an empty destination path.
 
 ```sh
 d=formal/native/reconciliation
-python3.12 -OBS "$d/barrier_effects.py" --packet "$packet" --arm "$arm" \
+sh "$d/barrier_group/test.sh"
+python3.12 -OBS "$d/terminal_boot.py" --barriers --packet "$packet" --arm "$arm" \
   --archive "$root/barrier"
-python3.12 -OBS "$d/barrier_effects.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/terminal_boot.py" --barriers --packet "$packet" --arm "$arm" \
   --objects "$fixed_object" "$nofold_object" --lean-bin "$leanbin" \
   --gmp "$gmp" --jobs 2 --out "$work/barrier"
 ```
+
+## Port comparison
+
+The original and Makoto drivers accepted each other's controlled
+archives and rejected changes to projected code, controls, diagnostics,
+observations and build records. Lean and `leanchecker` checked the four
+new modules over 89 previously checked imports. Seven edited cases
+failed their intended equalities. Both drivers observed identical
+traces in all 2,120 processes. The separately linked executables had
+different hashes, recorded in their respective build and summary files.
+
+The comparison used private derivatives of the available historical
+C emission with corrected source locations, branch behavior and
+constructor spellings, and restored alias calls for the no-fold control.
+The exact archived builds were unavailable. Both drivers refused
+these substitutes under the published pins. The saved packet identity
+and reproduction requirements are unchanged.
 
 ## Limits
 

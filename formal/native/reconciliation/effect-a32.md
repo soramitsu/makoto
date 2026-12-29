@@ -19,22 +19,25 @@ static sites. Reaching a site still requires its inner decoder path.
 
 ## Scope of the theorem
 
-[The symbolic reader](effect_a32_reader.py) parses each body twice,
-once from each language. It follows forward C jumps and both outcomes
+[The symbolic reader](a32_reader/src/main.mkt) checks the Sail and
+C instruction streams independently. The shared Sail helper reader
+and [C parser](helper_syntax/src/main.mkt) supply the syntax.
+The Makoto evaluator follows forward C jumps and both outcomes
 of every unresolved test. It substitutes local assignments, records
 register and carry reads before writes, and checks register writes,
 NZCV order, shift and addition requests, PC transfers, exceptional
 exits and return values. It visits 856 source and 4,881 C statements
-across these paths. It checks bounds for 308 signed machine-integer
+across these paths. It checks [bounds](a32_reader/src/bounds.mkt) for 308 signed machine-integer
 conversions. The source tests `d == 15` in three immediate shifts
 whose declared destination is at most 7. The C compiler eliminates
 these branches. The comparison uses the finite signature bound to
 eliminate them on the source side too.
 
-[The helper reader](effect_a32_helpers.py) follows all eight zero,
+The same evaluator follows all eight zero,
 carry and overflow branches of `AddWithCarry` and compares the value
-and four flag positions. For each of the five shift kinds and every
-byte amount, it evaluates source and C helper bodies with distinct
+and four flag positions with a separately constructed arithmetic tree.
+For each of the five shift kinds and every byte amount, the
+[shift reader](effect_a32_helpers.py) evaluates both bodies with distinct
 symbols for the 32 input bits and carry. The 1,025 defined wirings
 include zero shifts and register shifts past 32. RRX requires an
 amount of one. Both projections reject the other 255 amounts.
@@ -53,7 +56,7 @@ input PC plus 8 or 4 modulo 2^32. PC writes and exception returns are
 separate requests. The optional pending bit at an exception-return
 request is an input to this projection.
 
-The [generated module](effect_a32_lean.py) `EffectA32Rows.lean` contains
+The [generated module](wire_tables/src/main.mkt) `EffectA32Rows.lean` contains
 the two independently extracted trees for each target. In namespace
 `NiuePay.EffectA32`, `selected_call` proves the decoder label, execution
 target, local ordinal, condition and operand program at each ticket's
@@ -91,7 +94,7 @@ count of sign-fill iterations. With a negative 32-bit word and amount
 above 32, its first destination bit index lies outside the word.
 The baseline run isolates one such trial in a child, disables core
 dumps and checks the observed SIGFPE. It excludes the other 7,360
-affected trials. The [separate repair](effect_a32_runtime.py) caps the
+affected trials. The [separate repair](a32_runtime/src/main.mkt) caps the
 amount at the width before the logical shift and fill, and writes
 `width - remaining` for positive remaining counts. `fill_index`,
 `filled` and `clamped` prove the destination range, coverage and the
@@ -121,15 +124,49 @@ remains blocked on both links.
 | Isolated ASR regression | 1 | 0 |
 | Other excluded ASR inputs | 7,360 | 0 |
 
-[The trials](effect_a32_trials.py) call each execution symbol directly
+[The trials](a32_trials/src/main.mkt) call each execution symbol directly
 from an initialized EL0 User-mode state. They compare all 15 visible
 registers, PC, NZCV and Thumb state and check sentinels in the other
 registers and unchanged PSTATE fields. The MOV tests include eight
 boundary words and both carry inputs at every defined immediate shift
 and every byte register shift for LSL, LSR, ASR and ROR. They exercise
 the execution function inputs independently of instruction encoding.
-The expected arithmetic uses Python signed sums, shifts and masks,
-independently of the symbolic shift table.
+The [word operations](a32_trials/src/words.mkt) use arbitrary-precision
+signed sums, shifts and masks independently of the symbolic shift table.
+The native driver compiles the projected source once per target, writes
+requests separately from the expected register images and reports the
+first mismatched byte with the original target, input index and route.
+
+### Fixture check
+
+Run `sh a32_reader/test.sh` from this directory with Kamotsu from this
+checkout and `jq` on the path. It compares 16 synthetic paired traces
+and all eight addition leaves with digests from the original symbolic
+reader. The 25 negative controls cover malformed signatures, changed
+flags, narrowing, mask widths, return paths and arithmetic tests.
+Run `sh helper_syntax/test.sh` to exercise the shared C grammar.
+
+For the migration comparison, the [pinned new sources](sail-preflight.md)
+and the [historical C snapshot](grouped-arm64.md#sail-execution)
+were also read directly. Both readers produced identical traces for
+all 68 selected definitions and rejected all 357 controls with the
+pinned Sail 0.19 library. That C snapshot was generated with 0.17.1.
+Replaying the complete theorem and linked trials below requires the
+separate regenerated model, object and execution-site evidence.
+
+For the runtime check, set `MAKOTO_SAIL019` to the
+[pinned source release](sail-preflight.md#local-replay) and run
+`sh a32_runtime/test.sh`. The check reads `lib/sail.c` from that
+archive and verifies both source hashes, the exact 599-byte unified
+patch and six negative controls. It does not run the downloaded code.
+The [link driver](terminal_boot.py) stages the authenticated files
+when the object is supplied for a full run.
+
+With Kamotsu from this checkout, run `sh a32_trials/test.sh` from this
+directory. Six synthetic projections exercise both runtime variants and
+all five shift kinds. The recorded fixture digests cover each request,
+expected reply and byte offset. This focused test does not require the
+Arm object. The linked trial counts above refer to the full packet run.
 
 ## Reproduction
 

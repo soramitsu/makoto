@@ -1,0 +1,92 @@
+use std::byte_index::Key;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::makoto_digest::v1;
+
+fn quoted(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let value = encode(&text)?;
+    put(&mut out,&value);
+    Some(())
+}
+
+// Keys in each object are in Unicode scalar order. The array of goals
+// is always emitted in source order, even when names sort differently.
+pub fn payload(version: u64, prelude: &[u8], definitions: &[u8], source: &[u8], goals: &[Entry])
+    -> Option<Vec<u8>> {
+    if version > 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"definitions\":");
+    quoted(&mut out,&definitions)?;
+    if version == 0 {
+        put(&mut out,b",\"goals\":[");
+        for i in 0usize..goals.len() {
+            if i >= goals.len() { return None; }
+            if i > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            quoted(&mut out,&goals[i].name)?;
+            put(&mut out,b",");
+            quoted(&mut out,&goals[i].digest)?;
+            put(&mut out,b"]");
+        }
+        put(&mut out,b"],\"kernel\":");
+        quoted(&mut out,&source)?;
+    }
+    put(&mut out,b",\"prelude\":");
+    quoted(&mut out,&prelude)?;
+    if version == 0 {
+        put(&mut out,b",\"support\":[]}");
+    } else {
+        put(&mut out,b",\"rules\":");
+        number(&mut out,version);
+        put(&mut out,b",\"statement\":");
+        quoted(&mut out,&source)?;
+        put(&mut out,b"}");
+    }
+    let bytes = finish(out)?;
+    if bytes.len() == 0 { return None; }
+    Some(bytes)
+}
+
+pub fn derive(prelude_source: &[u8], inventory: &[u8], kernel: &[u8], rules: u64) -> Option<Domain> {
+    if inventory.len() == 0 || (rules != 1 && rules != 2) { return None; }
+    let d = string(&inventory,field(&inventory,0,b"definitions"))?;
+    let definitions = v1(b"definitions",&d)?;
+    let prelude = v1(b"prelude",&prelude_source)?;
+    let ordered = array_offsets(&inventory,field(&inventory,0,b"statements"))?;
+    let mut names: Vec<u8> = vec_new();
+    let mut keys: Vec<Key> = vec_new();
+    let mut goals: Vec<Entry> = vec_new();
+    for i in 0usize..ordered.len() {
+        if i >= ordered.len() { return None; }
+        let row = ordered[i];
+        if std::json::count(&inventory,row)? != 2 { return None; }
+        let name = string(&inventory,item(&inventory,row,0))?;
+        let statement = string(&inventory,item(&inventory,row,1))?;
+        let input = payload(rules,&prelude,&definitions,&statement,&goals)?;
+        let digest = v1(b"goal",&input)?;
+        let start = names.len();
+        let ok = append(&mut names,&name);
+        if !ok { return None; }
+        let k = Key { start:start, end:names.len(), value:i };
+        let room = vec_try_reserve(&mut keys,1);
+        if !room { return None; }
+        vec_push(&mut keys,k);
+        let slot = vec_try_reserve(&mut goals,1);
+        if !slot { return None; }
+        vec_push(&mut goals,Entry { name:name, digest:digest });
+    }
+    let distinct = std::byte_index::sort_unique(&names,&mut keys);
+    if !distinct { return None; }
+    let frame = payload(0,&prelude,&definitions,&kernel,&goals)?;
+    let base = v1(b"base",&frame)?;
+    Some(Domain { prelude:prelude, definitions:definitions, goals:goals, base:base })
+}

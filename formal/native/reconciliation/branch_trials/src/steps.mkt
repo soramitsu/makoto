@@ -1,0 +1,124 @@
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+
+pub fn condition(code: u64, flags: u64) -> Option<bool> {
+    if flags >= 16 || (code >= 4 && code != 8 && code != 9) { return None; }
+    let zero = (flags & 4) != 0;
+    let carry = (flags & 2) != 0;
+    let base = if code < 2 { zero } else if code < 4 { carry } else { carry && !zero };
+    Some(base != (code%2 == 1))
+}
+
+fn experiment(pc: u64, word: u64, tag: u64, doc: &[u8], args: &[usize], i: u64)
+    -> Option<[u64;10]>
+{
+    let link = 0x340000000u64;
+    let mut reg = 0u64;
+    let mut flags = 0u64;
+    let mut value = 0u64;
+    let mut kind = 128u64;
+    let mut taken = true;
+    let mut target = link;
+    if tag == 1 {
+        if args.len() != 4 { return None; }
+        let width = unsigned(&doc,args[0])?;
+        if width != 32 && width != 64 { return None; }
+        if i != 0 { value = if width == 32 { 0xffffffffu64 } else { u64::MAX }; }
+        taken = (value == 0) == (unsigned(&doc,args[1])? != 0);
+        target = pc +% (signed(&doc,args[2])? as% u64);
+        reg = unsigned(&doc,args[3])?;
+    } else if tag == 2 {
+        if args.len() != 2 { return None; }
+        flags = i;
+        taken = condition(unsigned(&doc,args[0])?,flags)?;
+        target = pc +% (signed(&doc,args[1])? as% u64);
+    } else if tag == 3 {
+        if args.len() != 5 || unsigned(&doc,args[1])? != 1 || unsigned(&doc,args[2])? != 32 {
+            return None;
+        }
+        let bit = unsigned(&doc,args[0])?;
+        if bit >= 32 { return None; }
+        value = i <<% (bit as u32);
+        taken = i != 0;
+        target = pc +% (signed(&doc,args[3])? as% u64);
+        reg = unsigned(&doc,args[4])?;
+    } else if tag == 4 {
+        if args.len() != 2 { return None; }
+        kind = unsigned(&doc,args[0])?;
+        if kind != 128 && kind != 129 { return None; }
+        target = pc +% (signed(&doc,args[1])? as% u64);
+    } else {
+        let ret = [130u64,0,30,0,0,1];
+        if tag != 5 || args.len() != 6 { return None; }
+        for k in 0usize..6 {
+            if k >= args.len() || unsigned(&doc,args[k])? != ret[k] { return None; }
+        }
+        kind = 130;
+    }
+    if !taken { target = pc +% 4; }
+    if reg >= 30 || (kind == 129 && pc > u64::MAX-4) { return None; }
+    let written = if kind == 129 { pc+4 } else { link };
+    let jumped = if taken { 1u64 } else { 0u64 };
+    if kind < 128 { return None; }
+    Some([pc,word,flags,reg,value,link,target,written,kind-128,jumped])
+}
+
+fn display(out: &mut Writer, row: &[u64]) uses alloc {
+    put(&mut out,b"[");
+    for j in 0usize..row.len() {
+        if j != 0 { put(&mut out,b","); }
+        number(&mut out,row[j]);
+    }
+    put(&mut out,b"]");
+}
+
+pub fn scenarios(doc: &[u8], prefix: &[u8], packed: bool) -> Option<Vec<u8>> {
+    let requests = array_offsets(&doc,0)?;
+    let mut out = writer();
+    if packed {
+        if prefix.len() != 5352 { return None; }
+        put(&mut out,&prefix);
+    } else { put(&mut out,b"["); }
+    let mut sites: Vec<u64> = vec_new();
+    let mut count = 0usize;
+    let mut jumps = 0usize;
+    for j in 0usize..requests.len() {
+        if j >= requests.len() { return None; }
+        let req = array_offsets(&doc,requests[j])?;
+        if req.len() != 6 { return None; }
+        let tag = unsigned(&doc,req[4])?;
+        if tag < 1 || tag > 5 { continue; }
+        let pc = unsigned(&doc,req[0])?;
+        let word = unsigned(&doc,req[1])?;
+        let args = array_offsets(&doc,req[5])?;
+        let tests = if tag == 2 { 16usize } else if tag == 1 || tag == 3 { 2usize } else { 1usize };
+        let room = vec_try_reserve(&mut sites,1);
+        if !room { return None; }
+        vec_push(&mut sites,pc);
+        for i in 0usize..tests {
+            let row = experiment(pc,word,tag,&doc,&args,i as u64)?;
+            if packed { words64_le(&mut out,&row); }
+            else {
+                if count != 0 { put(&mut out,b","); }
+                display(&mut out,&row);
+            }
+            if count >= 1308 || jumps >= 1308 { return None; }
+            count += 1;
+            if row[9] == 1 { jumps += 1; }
+        }
+    }
+    if packed {
+        let unique = std::u64_set::normalize(&mut sites);
+        if unique != 116 || count != 1308 || jumps != 633 { return None; }
+    } else { put(&mut out,b"]"); }
+    let bytes = finish(out)?;
+    if bytes.len() < 2 { return None; }
+    Some(bytes)
+}

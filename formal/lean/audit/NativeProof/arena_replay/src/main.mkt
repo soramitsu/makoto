@@ -1,0 +1,502 @@
+// Reconstruct the live owner map from the exported row and owner ledgers.
+// Cleanup at each prefix belongs to a separate run. A release must name
+// that exact owner, including when a later grant reuses the same address.
+mod edits;
+use edits::changed;
+use edits::release;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::take;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::json::field;
+use std::json::count;
+use std::json::end;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::little_endian::load64;
+
+struct Heap { base: [u64;81], size: [u64;81], slab: u64 }
+struct Plan { ids: [u64;83], widths: [u64;83], grants: usize, n: usize }
+
+fn blank() -> Plan {
+    Plan { ids: [0u64;83], widths: [0u64;83], grants: 0, n: 0 }
+}
+
+fn num(d: &[u8], p: usize, index: usize) -> Option<u64> {
+    unsigned(&d,item(&d,p,index))
+}
+
+fn maybe(d: &[u8], p: usize) -> Option<u64> {
+    if is_value(&d,p,b"null") { return Some(0); }
+    unsigned(&d,p)
+}
+
+fn size(d: &[u8], p: usize) -> Option<u64> {
+    if is_value(&d,p,b"null") { return Some(0); }
+    Some(count(&d,p)? as u64)
+}
+
+fn grant(plan: &mut Plan, id: u64, width: u64) -> Option<()> {
+    if id == 0 { return Some(()); }
+    if plan.n >= 3 || id > 80 { return None; }
+    plan.ids[plan.n] = id;
+    plan.widths[plan.n] = width;
+    plan.n += 1;
+    plan.grants = plan.n;
+    Some(())
+}
+
+fn drops(plan: &mut Plan, o: &[u8], releases: usize) -> Option<()> {
+    let n = count(&o,releases)?;
+    for i in 0usize..n {
+        if plan.n >= 83 { return None; }
+        plan.ids[plan.n] = num(&o,releases,i)?;
+        plan.n += 1;
+    }
+    Some(())
+}
+
+fn planned(rows: &[u8], row: usize, o: &[u8], call: usize) -> Option<Plan> {
+    let mut plan = blank();
+    grant(&mut plan,maybe(&o,field(&o,call,b"key"))?,size(&rows,field(&rows,row,b"key"))?)?;
+    grant(&mut plan,maybe(&o,field(&o,call,b"value"))?,size(&rows,field(&rows,row,b"value"))?)?;
+    grant(&mut plan,unsigned(&o,field(&o,call,b"grant"))?,unsigned(&o,field(&o,call,b"request"))?)?;
+    drops(&mut plan,&o,field(&o,call,b"retired"))?;
+    drops(&mut plan,&o,field(&o,call,b"inside"))?;
+    drops(&mut plan,&o,field(&o,call,b"caller"))?;
+    Some(plan)
+}
+
+fn free_at(heap: &Heap, base: u64, width: u64) -> bool {
+    for id in 1usize..81 {
+        let other = heap.base[id];
+        if other == 0 { continue; }
+        if base <= other {
+            if width > other-base { return false; }
+        } else if heap.size[id] > base-other { return false; }
+    }
+    true
+}
+
+// Grant the first unoccupied slot of the shared 80 by 384 byte slab.
+// System allocation uses zero as the absence of a slab.
+fn first_slot(heap: &Heap) -> Option<u64> {
+    if heap.slab == 0 || heap.slab > u64::MAX-30719 { return None; }
+    for i in 0u64..80 {
+        let addr = heap.slab+i*384;
+        let mut occupied = false;
+        for j in 1usize..81 {
+            if heap.base[j] == addr { occupied = true; break; }
+        }
+        if !occupied { return Some(addr); }
+    }
+    None
+}
+
+fn event(heap: &mut Heap, d: &[u8], p: usize, id: u64, allocate: bool, width: u64,
+         err: &mut Writer) -> Option<()> uses alloc
+{
+    if count(&d,p) != Some(4) || p >= d.len() || d[p] != 91 ||
+       num(&d,p,1) == None || num(&d,p,2) == None || num(&d,p,3) == None {
+        put(&mut err,b"bad arena event"); return None;
+    }
+    let tag = item(&d,p,0);
+    if (allocate && !is_value(&d,tag,b"\"A\"")) || (!allocate && !is_value(&d,tag,b"\"F\"")) ||
+       id == 0 || id > 80 || num(&d,p,1)? != id {
+        put(&mut err,b"wrong arena event or serial"); return None;
+    }
+    let owner = id as usize;
+    if owner > 80 { return None; }
+    let addr = num(&d,p,2)?;
+    let length = num(&d,p,3)?;
+    if addr == 0 || addr%8 != 0 || length == 0 || length-1 > u64::MAX-addr {
+        put(&mut err,b"bad aligned arena range"); return None;
+    }
+    if !allocate {
+        if heap.base[owner] != addr || heap.size[owner] != length {
+            put(&mut err,b"wrong live range on release"); return None;
+        }
+        heap.base[owner] = 0;
+        heap.size[owner] = 0;
+        return Some(());
+    }
+    if heap.base[owner] != 0 || length != width { put(&mut err,b"wrong arena grant"); return None; }
+    if !free_at(&heap,addr,length) { put(&mut err,b"overlapping live allocations"); return None; }
+    if heap.slab != 0 && (first_slot(&heap) != Some(addr) || length > 384) {
+        put(&mut err,b"wrong arena slot"); return None;
+    }
+    heap.base[owner] = addr;
+    heap.size[owner] = length;
+    Some(())
+}
+
+fn segment(heap: &mut Heap, d: &[u8], p: usize, plan: &Plan, err: &mut Writer) -> Option<()> uses alloc {
+    if p >= d.len() || d[p] != 91 || count(&d,p) != Some(plan.n) {
+        put(&mut err,b"wrong arena event count"); return None;
+    }
+    let events = array_offsets(&d,p)?;
+    for i in 0usize..plan.n {
+        if i >= 83 || i >= events.len() { return None; }
+        event(&mut heap,&d,events[i],plan.ids[i],i < plan.grants,plan.widths[i],&mut err)?;
+    }
+    Some(())
+}
+
+fn cleanup(heap: &Heap, o: &[u8], releases: usize, d: &[u8], group: usize, err: &mut Writer) -> Option<()> uses alloc {
+    let mut plan = blank();
+    drops(&mut plan,&o,releases)?;
+    let mut remaining = Heap { base: heap.base, size: heap.size, slab: heap.slab };
+    segment(&mut remaining,&d,group,&plan,&mut err)?;
+    for i in 1usize..81 {
+        if remaining.base[i] != 0 {
+            put(&mut err,b"arena cleanup leaked an allocation"); return None;
+        }
+    }
+    Some(())
+}
+
+fn descriptor(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    if p >= d.len() || d[p] != 91 || count(&d,p)? != 2 { return None; }
+    let cell = num(&d,p,0)?;
+    let text = string(&d,item(&d,p,1))?;
+    if text.len() != 48 { return None; }
+    for i in 0usize..48 {
+        if i >= text.len() || text[i] >= 65 && text[i] <= 70 { return None; }
+    }
+    decode(&text)
+}
+
+fn entry(heap: &Heap, id: u64, length: u64, d: &[u8], p: usize, cell: u64, err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let bytes = match descriptor(&d,p) {
+        Some(b) => b,
+        None => { put(&mut err,b"bad arena field"); return None; },
+    };
+    if num(&d,p,0)? != cell { put(&mut err,b"wrong arena field position"); return None; }
+    let ptr = load64(&bytes,0);
+    let n = load64(&bytes,8);
+    let cap = load64(&bytes,16);
+    let owner = id as usize;
+    if owner > 80 || (owner != 0 && heap.base[owner] == 0) ||
+       ptr != heap.base[owner] || cap != heap.size[owner] || n != cap || n != length {
+        put(&mut err,b"arena field does not match its live payload"); return None;
+    }
+    Some(())
+}
+
+fn fields(heap: &Heap, rows: &[u8], row: usize, o: &[u8], call: usize, d: &[u8], p: usize, err: &mut Writer)
+    -> Option<usize> uses alloc
+{
+    let members = field(&o,call,b"buckets");
+    let mut expected = 0usize;
+    for i in 0usize..4 {
+        let n = count(&o,item(&o,members,i))?;
+        if n > 80 || expected > 640 { return None; }
+        expected += 2*n;
+    }
+    if p >= d.len() || d[p] != 91 || count(&d,p) != Some(expected) {
+        put(&mut err,b"wrong arena field count"); return None;
+    }
+    let list = array_offsets(&d,p)?;
+    let mut cursor = 0usize;
+    for slot in 0usize..4 {
+        let owner = num(&o,field(&o,call,b"storage"),slot)? as usize;
+        let cap = num(&rows,field(&rows,row,b"capacity"),slot)?;
+        let chain = item(&o,members,slot);
+        let payloads = item(&rows,field(&rows,row,b"buckets"),slot);
+        let n = count(&o,chain)?;
+        if owner == 0 {
+            if cap > 0 || n > 0 { put(&mut err,b"missing live arena bucket"); return None; }
+            continue;
+        }
+        if owner > 80 || heap.base[owner] == 0 || cap > u64::MAX/48 ||
+           n as u64 > cap || heap.size[owner] != cap*48 {
+            put(&mut err,b"wrong live arena bucket extent"); return None;
+        }
+        if count(&rows,payloads)? != n { return None; }
+        let mut offset = 0u64;
+        for j in 0usize..n {
+            let pair = item(&o,chain,j);
+            let contents = item(&rows,payloads,j);
+            for k in 0usize..2 {
+                let id = num(&o,pair,k)?;
+                let length = count(&rows,item(&rows,contents,k))? as u64;
+                if cursor >= list.len() || owner > 80 || offset > 30720 || heap.base[owner] > u64::MAX-offset {
+                    return None;
+                }
+                entry(&heap,id,length,&d,list[cursor],heap.base[owner]+offset,&mut err)?;
+                cursor += 1;
+                offset += 24;
+            }
+        }
+    }
+    if cursor != expected { return None; }
+    Some(cursor)
+}
+
+// In a portable ledger every prefix has a cleanup. In a live run only
+// the last prefix is present. An empty list is used by field controls.
+struct Groups { calls: usize, stops: [usize;36], slab: u64, cells: usize }
+
+fn portable(d: &[u8], err: &mut Writer) -> Option<Groups> uses alloc {
+    let calls = field(&d,0,b"calls");
+    let cleanups = field(&d,0,b"cleanup");
+    if count(&d,0) != Some(2) || calls >= d.len() || cleanups >= d.len() {
+        put(&mut err,b"wrong arena trace fields"); return None;
+    }
+    if d[calls] != 91 || d[cleanups] != 91 || count(&d,calls) != Some(35) || count(&d,cleanups) != Some(36) {
+        put(&mut err,b"wrong arena prefix count"); return None;
+    }
+    let mut stops = [d.len();36];
+    let groups = array_offsets(&d,cleanups)?;
+    for i in 0usize..36 {
+        if i >= groups.len() { return None; }
+        stops[i] = groups[i];
+    }
+    Some(Groups { calls: calls, stops: stops, slab: 384, cells: d.len() })
+}
+
+fn recording(d: &[u8], err: &mut Writer) -> Option<Groups> uses alloc {
+    if count(&d,0)? != 4 { return None; }
+    let calls = item(&d,0,0);
+    let n = count(&d,calls)?;
+    if n > 35 { return None; }
+    let groups = array_offsets(&d,item(&d,0,1))?;
+    let mut stops = [d.len();36];
+    for j in 0usize..groups.len() {
+        if j >= groups.len() { return None; }
+        let i = num(&d,groups[j],0)? as usize;
+        if i > n || i > 35 || stops[i] != d.len() { return None; }
+        stops[i] = item(&d,groups[j],1);
+    }
+    let base = maybe(&d,item(&d,0,2))?;
+    let mut cells = item(&d,0,3);
+    if is_value(&d,cells,b"null") { cells = d.len(); }
+    else if cells >= d.len() || d[cells] != 91 || count(&d,cells) != Some(n) {
+        put(&mut err,b"wrong arena field groups"); return None;
+    }
+    Some(Groups { calls: calls, stops: stops, slab: base, cells: cells })
+}
+
+fn replay(rows: &[u8], o: &[u8], d: &[u8], g: &Groups, err: &mut Writer) -> Option<usize> uses alloc {
+    let mut heap = Heap { base: [0u64;81], size: [0u64;81], slab: g.slab };
+    let cases = array_offsets(&rows,0)?;
+    let owners = array_offsets(&o,field(&o,0,b"calls"))?;
+    let cleanups = array_offsets(&o,field(&o,0,b"cleanup"))?;
+    let groups = array_offsets(&d,g.calls)?;
+    if cases.len() != 35 || owners.len() != 35 || cleanups.len() != 36 || groups.len() > 35 { return None; }
+    let mut checked = 0usize;
+    if g.stops[0] < d.len() { cleanup(&heap,&o,cleanups[0],&d,g.stops[0],&mut err)?; }
+    for i in 0usize..groups.len() {
+        if i >= groups.len() || i >= 35 || i >= cases.len() || i >= owners.len() || i+1 >= cleanups.len() {
+            return None;
+        }
+        let plan = planned(&rows,cases[i],&o,owners[i])?;
+        segment(&mut heap,&d,groups[i],&plan,&mut err)?;
+        if g.cells < d.len() {
+            let p = item(&d,g.cells,i);
+            let n = fields(&heap,&rows,cases[i],&o,owners[i],&d,p,&mut err)?;
+            if checked > 65536 || n > 640 { return None; }
+            checked += n;
+        }
+        if g.stops[i+1] < d.len() { cleanup(&heap,&o,cleanups[i+1],&d,g.stops[i+1],&mut err)?; }
+    }
+    Some(checked)
+}
+
+fn reason(msg: &[u8], i: usize) -> bool {
+    if i == 0 || i == 2 || i == 13 { return equal(&msg,b"wrong arena event or serial"); }
+    if i == 1 { return equal(&msg,b"bad arena event"); }
+    if i <= 5 { return equal(&msg,b"bad aligned arena range"); }
+    if i == 6 { return equal(&msg,b"overlapping live allocations"); }
+    if i == 7 { return equal(&msg,b"wrong arena slot"); }
+    if i == 8 { return equal(&msg,b"wrong arena grant"); }
+    if i <= 10 { return equal(&msg,b"wrong live range on release"); }
+    if i < 13 { return equal(&msg,b"wrong arena event count"); }
+    if i == 14 { return equal(&msg,b"wrong arena field count"); }
+    if i == 15 { return equal(&msg,b"bad arena field"); }
+    if i == 16 { return equal(&msg,b"wrong arena field position"); }
+    equal(&msg,b"arena field does not match its live payload")
+}
+
+fn controls(rows: &[u8], o: &[u8], d: &[u8], addresses: bool, err: &mut Writer) -> Option<usize> uses alloc {
+    let mut total = 0usize;
+    for i in 0usize..20 {
+        if (i < 14) != addresses { continue; }
+        let bad = changed(&d,i)?;
+        let mut log = writer();
+        let g = if addresses { portable(&bad,&mut log)? } else { recording(&bad,&mut log)? };
+        let checked = replay(&rows,&o,&bad,&g,&mut log);
+        match checked {
+            Some(_) => { put(&mut err,b"accepted changed arena trace"); return None; },
+            None => {
+                let msg = finish(log)?;
+                if !reason(&msg,i) { put(&mut err,&msg); return None; }
+            },
+        }
+        if total >= 20 { return None; }
+        total += 1;
+    }
+    Some(total)
+}
+
+fn comma(out: &mut Writer, i: usize) uses alloc {
+    if i != 0 { put(&mut out,b","); }
+}
+
+fn relocate(out: &mut Writer, d: &[u8], group: usize, base: u64) -> Option<()> uses alloc {
+    let events = array_offsets(&d,group)?;
+    put(&mut out,b"[");
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        let p = events[i];
+        let addr = num(&d,p,2)?;
+        if addr < base || addr-base >= 30720 { return None; }
+        comma(&mut out,i);
+        put(&mut out,b"[");
+        put_json(&mut out,&d,item(&d,p,0))?;
+        put(&mut out,b",");
+        number(&mut out,num(&d,p,1)?);
+        put(&mut out,b",");
+        number(&mut out,addr-base+384);
+        put(&mut out,b",");
+        number(&mut out,num(&d,p,3)?);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Compare the entire relocated schedule against the previous prefix.
+// Only the final group from each execution is new.
+fn collect(d: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let runs = array_offsets(&d,0)?;
+    if runs.len() != 36 { return None; }
+    let mut body = writer();
+    let mut stops = writer();
+    for i in 0usize..36 {
+        if i >= runs.len() { return None; }
+        let run = runs[i];
+        let base = num(&d,run,0)?;
+        let calls = array_offsets(&d,item(&d,run,1))?;
+        if calls.len() != i { return None; }
+        let mut earlier = writer();
+        if i != 0 {
+            for j in 0usize..i-1 {
+                if j >= calls.len() { return None; }
+                comma(&mut earlier,j);
+                relocate(&mut earlier,&d,calls[j],base)?;
+            }
+            let text = finish(earlier)?;
+            let previous = take(&mut body)?;
+            if !equal(&previous,&text) {
+                put(&mut err,b"changed address schedule at prefix ");
+                number(&mut err,i as u64);
+                return None;
+            }
+            if i > calls.len() { return None; }
+            put(&mut body,&text);
+            comma(&mut body,i-1);
+            relocate(&mut body,&d,calls[i-1],base)?;
+        }
+        comma(&mut stops,i);
+        relocate(&mut stops,&d,item(&d,run,2),base)?;
+    }
+    let calls = finish(body)?;
+    let cleanups = finish(stops)?;
+    let mut out = writer();
+    put(&mut out,b"{\"calls\":[");
+    put(&mut out,&calls);
+    put(&mut out,b"],\"cleanup\":[");
+    put(&mut out,&cleanups);
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn prefix(edit: u64) -> u64 {
+    if edit == 0 { return 1; }
+    if edit == 3 { return 10; }
+    3
+}
+
+fn control(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let index = read_argument(2,32)?;
+    let i = unsigned(&index,0)?;
+    if i >= 4 { return None; }
+    let data = read_argument(3,33554432)?;
+    let mut w = writer();
+    if arg(b"release") {
+        let code = match release(&data,i) {
+            Some(v) => v,
+            None => { put(&mut err,b"ambiguous arena release control"); return None; },
+        };
+        number(&mut w,prefix(i));
+        put(&mut w,b"\n");
+        put(&mut w,&code);
+    } else {
+        let rc = read_argument(4,32)?;
+        let found = if i == 2 { find(&data,b": alignment ==",0) } else { find(&data,b": extent ==",0) };
+        if !equal(&rc,b"1") || found >= data.len() {
+            if i == 2 { put(&mut err,b"missing alignment"); }
+            else { put(&mut err,b"missing extent"); }
+            put(&mut err,b" failure on release control at prefix ");
+            number(&mut err,prefix(i));
+            return None;
+        }
+    }
+    finish(w)
+}
+
+fn arg(mode: &[u8]) -> bool uses env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    n > 0 && n <= 32 && equal(&name[0..n as usize],&mode)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    if arg(b"release") || arg(b"response") { return control(&mut err); }
+    let rows = read_argument(2,33554432)?;
+    let owners = read_argument(3,33554432)?;
+    let d = read_argument(4,33554432)?;
+    if arg(b"collect") {
+        let ledger = collect(&d,&mut err)?;
+        let groups = portable(&ledger,&mut err)?;
+        replay(&rows,&owners,&ledger,&groups,&mut err)?;
+        return Some(ledger);
+    }
+    let addresses = arg(b"addresses");
+    let edits = addresses || arg(b"fields");
+    if !edits && !arg(b"portable") && !arg(b"replay") { return None; }
+    let groups = if arg(b"portable") || addresses { portable(&d,&mut err)? } else { recording(&d,&mut err)? };
+    let mut n = replay(&rows,&owners,&d,&groups,&mut err)?;
+    if edits { n = controls(&rows,&owners,&d,addresses,&mut err)?; }
+    let mut w = writer();
+    number(&mut w,n as u64);
+    finish(w)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

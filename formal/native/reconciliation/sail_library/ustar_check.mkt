@@ -1,0 +1,58 @@
+// One byte of payload and two end blocks. Neither the checksum nor
+// its spelling is derived by the reader under test.
+use std::bytes::equal;
+use std::bytes::repeat;
+use std::ustar::entry;
+use std::ustar::finished;
+
+fn fill(data: &mut [u8], at: usize, part: &[u8])
+    requires at <= data.len() && part.len() <= data.len()-at
+{
+    for i in 0usize..part.len() { data[at+i] = part[i]; }
+}
+
+fn accepts(data: &[u8]) -> bool uses alloc {
+    let item = match entry(&data,0) {
+        Some(e) => e,
+        None => { return false; },
+    };
+    equal(&item.name,b"f.c") && !item.directory && item.start == 512 &&
+        item.end == 513 && item.next == 1024 && finished(&data,item.next)
+}
+
+fn check(data: &mut [u8]) -> bool uses alloc requires data.len() == 2048 {
+    fill(&mut data,0,b"f.c");
+    fill(&mut data,124,b"00000000001\0");
+    fill(&mut data,148,b"00003307");
+    data[156] = 48;
+    fill(&mut data,257,b"ustar\x0000");
+    data[512] = 97;
+    if !accepts(&data) || finished(&data,0) || accepts(&data[0..2047]) { return false; }
+    fill(&mut data,148,b"003307\0 ");
+    if !accepts(&data) { return false; }
+    data[513] = 1;
+    if accepts(&data) { return false; }
+    data[513] = 0;
+    data[2047] = 1;
+    if accepts(&data) { return false; }
+    data[2047] = 0;
+    data[148] = 49;
+    if accepts(&data) { return false; }
+    // Both edited headers have valid checksums. Neither is extractable.
+    data[156] = 50;
+    fill(&mut data,148,b"00003311");
+    if accepts(&data) { return false; }
+    data[156] = 48;
+    data[0] = 47;
+    fill(&mut data,148,b"00003220");
+    match entry(&data,0) { Some(_) => false, None => true, }
+}
+
+fn main() -> u8 uses alloc {
+    let mut data = match repeat(0,2048) {
+        Some(bytes) => bytes,
+        None => { return 1; },
+    };
+    let ok = check(&mut data);
+    if ok { 0 } else { 1 }
+}

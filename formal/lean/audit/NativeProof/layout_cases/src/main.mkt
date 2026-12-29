@@ -1,0 +1,330 @@
+mod corpus;
+mod representation;
+mod inventory;
+mod layout_graph;
+use corpus::corpus;
+use inventory::catalog;
+use inventory::Catalog;
+use layout_graph::graph;
+use layout_graph::graph_controls;
+use std::byte_fields::line;
+use std::byte_fields::identifier;
+use std::byte_fields::word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::fs::write_new;
+use std::json::field;
+use std::json::count;
+use std::json::item;
+use std::json::end;
+use std::json_text::compact;
+use std::json_text::spaced;
+use std::json_text::indented;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+use std::template::render;
+
+fn mode(name: &[u8]) -> bool uses env {
+    let mut input = [0u8;32];
+    let n = os_arg(1,&mut input);
+    n > 0 && n <= 32 && equal(&input[0..n as usize],&name)
+}
+
+fn load(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    match read(&path,33554432) { Ok(data) => Some(data), Err(_) => None }
+}
+
+fn document(path: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let raw = load(&path)?;
+    compact(&raw)
+}
+
+fn save(path: &[u8], data: &[u8]) -> Option<()> uses fs {
+    match write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None }
+}
+
+fn deliver(path: &[u8], data: &[u8], replay: bool) -> Option<()> uses fs,alloc {
+    if !replay { return save(&path,&data); }
+    let actual = load(&path)?;
+    if !equal(&actual,&data) { return None; }
+    Some(())
+}
+
+fn filename(prefix: &[u8], n: usize, suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,&prefix);
+    number(&mut w,n as u64);
+    put(&mut w,&suffix);
+    finish(w)
+}
+
+fn elements(c: &Catalog, path: &[u8], replay: bool) -> Option<()> uses fs,alloc {
+    let start = field(&c.data,0,b"elements");
+    let stop = end(&c.data,start);
+    if start >= stop || stop > c.data.len() { return None; }
+    let text = spaced(&c.data[start..stop])?;
+    deliver(&path,&text,replay)
+}
+
+// Include the exact translation under a renamed main. Only the printf
+// calls below run, so the measured program never allocates its vectors.
+fn probe(c: &Catalog, file: &[u8], id: usize, only: usize, replay: bool) -> Option<()> uses alloc,fs {
+    let mut w = writer();
+    put(&mut w,b"#include <stdio.h>\n#define main layout_entry\n#include \"");
+    put(&mut w,&file);
+    put(&mut w,b"\"\n#undef main\nint main(void) {\n");
+    for i in 0usize..c.names.len() {
+        if i >= c.names.len() { return None; }
+        if only != c.names.len() && only != i { continue; }
+        let token = identifier(&c.names[i],0)?;
+        if token.start != 0 || token.end != c.names[i].len() { return None; }
+        put(&mut w,b"    printf(\"%zu %zu\\n\", sizeof(");
+        put(&mut w,&c.names[i]);
+        put(&mut w,b"), _Alignof(");
+        put(&mut w,&c.names[i]);
+        put(&mut w,b"));\n");
+    }
+    put(&mut w,b"    return 0;\n}\n");
+    let code = finish(w)?;
+    let name = filename(b"probe",id,b".c")?;
+    deliver(&name,&code,replay)
+}
+
+fn edited(source: &[u8], id: usize) -> Option<Vec<u8>> uses alloc {
+    if id == 3 { return replace_unique(&source,b"mk_vec_uint8_t f0; mk_vec_uint8_t f1; } mk_s2;",
+        b"mk_vec_uint8_t f0; mk_vec_uint8_t f1; uint8_t extra; } mk_s2;"); }
+    if id == 4 { return replace_unique(&source,b"mk_u128 f0; } v2; } u; } mk_e5;",b"uint64_t f0; } v2; } u; } mk_e5;"); }
+    if id == 5 { return replace_unique(&source,b"mk_a1_uint8_t f0; uint64_t f1; uint8_t f2;",
+        b"mk_a1_uint8_t f0; uint8_t f2; uint64_t f1;"); }
+    if id == 6 { return replace_unique(&source,b"uint8_t tag; mk_box_mk_s3 value;",
+        b"uint8_t tag; mk_box_mk_s3 value; uint8_t extra;"); }
+    if id == 7 { return replace_unique(&source,b"uint8_t f0; mk_big f1; mk_big f2;",
+        b"uint8_t f0; mk_big f1; mk_big f2; uint8_t extra;"); }
+    None
+}
+
+fn target(c: &Catalog, id: usize) -> Option<usize> {
+    for i in 0usize..c.labels.len() {
+        if i >= c.labels.len() { return None; }
+        if (id == 3 && equal(&c.labels[i],b"Entry"))
+            || (id == 4 && equal(&c.labels[i],b"Mixed"))
+            || (id == 5 && equal(&c.labels[i],b"Pad64x1"))
+            || (id == 6 && equal(&c.labels[i],b"Option<Option<Box<Node>>>"))
+            || (id == 7 && equal(&c.labels[i],b"Total")) { return Some(i); }
+    }
+    None
+}
+
+fn prepare(store: &Catalog, generated: &Catalog, release: &[u8], replay: bool) -> Option<()> uses fs,alloc {
+    elements(&store,b"store.elements",replay)?;
+    elements(&generated,b"generated.elements",replay)?;
+    probe(&store,b"process.c",0,store.names.len(),replay)?;
+    probe(&generated,b"checked.c",1,generated.names.len(),replay)?;
+    probe(&generated,b"release.c",2,generated.names.len(),replay)?;
+    for i in 3usize..8 {
+        let path = filename(b"changed",i,b".c")?;
+        let code = edited(&release,i)?;
+        deliver(&path,&code,replay)?;
+        let index = target(&generated,i)?;
+        probe(&generated,b"changed.c",i,index,replay)?;
+    }
+    Some(())
+}
+
+fn measured(row: &[u8]) -> Option<[u64;2]> {
+    let a = word(&row,0)?;
+    let b = word(&row,a.end)?;
+    if a.start >= a.end || a.end > row.len() || b.start >= b.end || b.end > row.len() { return None; }
+    match word(&row,b.end) { Some(_) => { return None; }, None => {}, }
+    let size = parse_u64(&row[a.start..a.end])?;
+    let align = parse_u64(&row[b.start..b.end])?;
+    Some([size,align])
+}
+
+fn sizes(d: &[u8], p: usize) -> Option<[u64;2]> {
+    if count(&d,p)? != 2 { return None; }
+    let size = unsigned(&d,item(&d,p,0))?;
+    let align = unsigned(&d,item(&d,p,1))?;
+    Some([size,align])
+}
+
+fn compare(c: &Catalog, d: &[u8], id: usize) -> Option<()> uses fs,alloc {
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != c.offsets.len() { return None; }
+    let path = filename(b"measured",id,b".txt")?;
+    let text = load(&path)?;
+    let mut at = 0usize;
+    let mut index = 0usize;
+    let mut limit = rows.len();
+    if id >= 3 {
+        index = target(&c,id)?;
+        if index >= rows.len() { return None; }
+        limit = index+1;
+    }
+    for i in index..limit {
+        if i >= rows.len() { return None; }
+        let row = line(&text,at)?;
+        if row.end < at || row.end > text.len() || row.next <= at || row.next > text.len() { return None; }
+        let c_layout = measured(&text[at..row.end])?;
+        let rust = sizes(&d,rows[i])?;
+        let matches = c_layout[0] == rust[0] && c_layout[1] == rust[1];
+        if matches != (id < 3) { return None; }
+        at = row.next;
+    }
+    if at != text.len() { return None; }
+    Some(())
+}
+
+fn arg(values: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut values,1);
+    if !room { return None; }
+    vec_push(&mut values,value);
+    Some(())
+}
+
+fn declaration(c: &Catalog, i: usize, values: [u64;2], linked: bool, layout: &[u8], reserve: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    if i >= c.offsets.len() || i >= c.labels.len() { return None; }
+    let g = graph(&c.data,c.offsets[i])?;
+    let mut name = filename(b"case1_",i,b"")?;
+    if linked { name = filename(b"case0_",i,b"")?; }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,copy(&c.labels[i])?)?;
+    arg(&mut args,copy(&name)?)?;
+    arg(&mut args,digits(g.count as u64)?)?;
+    arg(&mut args,copy(&g.expression)?)?;
+    arg(&mut args,digits(values[0])?)?;
+    arg(&mut args,digits(values[1])?)?;
+    let theorem = render(&layout,&args)?;
+    if !linked || i < 14 { return Some(theorem); }
+    let mut more: Vec<Vec<u8>> = vec_new();
+    arg(&mut more,name)?;
+    arg(&mut more,digits(values[0])?)?;
+    let extra = render(&reserve,&more)?;
+    concat(&theorem,&extra)
+}
+
+fn batch(c: &Catalog, observed: &[u8], linked: bool, layout: &[u8], reserve: &[u8], lean: &mut Writer, json: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let rows = array_offsets(&observed,0)?;
+    if rows.len() != c.offsets.len() || rows.len() != c.labels.len() { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= c.labels.len() || i >= c.offsets.len() { return None; }
+        let values = sizes(&observed,rows[i])?;
+        let code = declaration(&c,i,values,linked,&layout,&reserve)?;
+        put(&mut lean,&code);
+        if !linked || i != 0 { put(&mut json,b","); }
+        put(&mut json,b"{\"label\":\"");
+        put(&mut json,&c.labels[i]);
+        put(&mut json,b"\",\"element\":");
+        put_json(&mut json,&c.data,c.offsets[i])?;
+        put(&mut json,b",\"size\":");
+        number(&mut json,values[0]);
+        put(&mut json,b",\"alignment\":");
+        number(&mut json,values[1]);
+        put(&mut json,b"}");
+    }
+    Some(())
+}
+
+fn evidence(store: &Catalog, generated: &Catalog) -> Option<()> uses fs,alloc,io {
+    let linked = document(b"store.sizes")?;
+    let observations = document(b"generated.sizes")?;
+    for i in 0usize..8 {
+        let measured = if i == 0 { compare(&store,&linked,i) } else { compare(&generated,&observations,i) };
+        match measured {
+            Some(_) => {},
+            None => {
+                let file = filename(b"measured",i,b".txt")?;
+                eprint_bytes(b"unexpected layout measurement in ");
+                eprint_bytes(&file);
+                eprint_bytes(b"\n");
+                return None;
+            },
+        }
+    }
+    if !same(&observations,item(&observations,0,0),item(&observations,0,1)) { return None; }
+    let layout = load(b"ObservedLayout.lean.in")?;
+    let reserve = load(b"ObservedReserve.lean.in")?;
+    let a = hex(&layout);
+    let b = hex(&reserve);
+    if !equal(&a,b"6b4e6a4155fb2ecf02193d5c0b15d1d943d6dbd7b5710068c19c28e3425d7eef")
+        || !equal(&b,b"6c11fa39caeff996801871b7f242d4c7e89ec3a1f0d5c9266b53e95e698e1bc2") { return None; }
+    let mut lean = writer();
+    let mut json = writer();
+    put(&mut lean,b"import audit.NativeProof.LayoutCache\nnamespace NativeProof.ObservedLayouts\nopen ElementLayout\n");
+    put(&mut lean,b"open ByteReserve (Word)\nopen WideReserve (nativePlan interpPlan)\n");
+    put(&mut json,b"[");
+    batch(&store,&linked,true,&layout,&reserve,&mut lean,&mut json)?;
+    batch(&generated,&observations,false,&layout,&reserve,&mut lean,&mut json)?;
+    put(&mut lean,b"end NativeProof.ObservedLayouts\n");
+    put(&mut json,b"]");
+    let module = finish(lean)?;
+    let data = finish(json)?;
+    let pretty = indented(&data,2)?;
+    let report = concat(&pretty,b"\n")?;
+    save(b"ObservedLayouts.lean",&module)?;
+    save(b"layouts.json",&report)
+}
+
+fn run() -> Option<()> uses env,fs,alloc,io {
+    if mode(b"corpus") {
+        let lengths = [0u64,1,3,7,9,17];
+        let cases = corpus(&lengths)?;
+        print_bytes(&cases.source);
+        return Some(());
+    }
+    let replay = mode(b"replay");
+    if !replay && !mode(b"prepare") { return None; }
+    let store_core = document(b"store.json")?;
+    let process = load(b"process.c")?;
+    let store = match catalog(&store_core,&process,true,true) {
+        Some(c) => c,
+        None => { eprint_bytes(b"changed store type inventory or growth sites\n"); return None; },
+    };
+    let core = document(b"core.json")?;
+    let checked = load(b"checked.c")?;
+    let release = load(b"release.c")?;
+    let debug = match catalog(&core,&checked,false,false) {
+        Some(c) => c,
+        None => { eprint_bytes(b"changed source element or checked C growth site\n"); return None; },
+    };
+    let generated = match catalog(&core,&release,false,true) {
+        Some(c) => c,
+        None => { eprint_bytes(b"changed release C growth site or type swap control\n"); return None; },
+    };
+    if !equal(&debug.data,&generated.data) || !graph_controls(&generated.data) {
+        eprint_bytes(b"changed layout graph or dependency control\n");
+        return None;
+    }
+    // Regenerate each probe when consuming its results, including every
+    // changed C layout. The shell only compiles and runs the selected files.
+    prepare(&store,&generated,&release,replay)?;
+    if replay {
+        evidence(&store,&generated)?;
+        print_bytes(b"Detected five changed C layouts, two changed growth sites, three equal-size type swaps and a by-value cycle.\n");
+    }
+    Some(())
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"invalid layout, growth site or measurement\n"); 1 },
+    }
+}

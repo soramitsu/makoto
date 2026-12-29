@@ -1,0 +1,345 @@
+use std::byte_writer::take;
+use modes::environment;
+use modes::Environment;
+use modes::member;
+use std::bit_fields::relative;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::graph::Step;
+use std::graph::weighted_costs;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_string::encode;
+use std::little_endian::load32;
+use std::template::render;
+
+struct Body { start:u64, end:u64, offset:usize, name:Vec<u8> }
+struct Domain { pc:u64, target:u64, public:bool, caller:Vec<u8> }
+struct Calls {
+    env:Environment, bodies:Vec<Body>, sites:Vec<Domain>,
+    roots:Vec<usize>, prefix:u64, utf:u64, other:u64,
+}
+
+fn qualified(d: &[u8]) -> Option<Vec<Domain>> uses alloc {
+    let mut sites: Vec<Domain> = vec_new();
+    let rows = array_offsets(&d,field(&d,0,b"sites"))?;
+    let count = unsigned(&d,field(&d,0,b"public"))?;
+    if count > rows.len() as u64 || rows.len() > 4096 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let pc = unsigned(&d,field(&d,row,b"address"))?;
+        let target = unsigned(&d,field(&d,row,b"target"))?;
+        let caller = string(&d,field(&d,row,b"caller"))?;
+        for j in 0usize..sites.len() {
+            if j >= sites.len() || pc == sites[j].pc { return None; }
+        }
+        let ok = vec_try_reserve(&mut sites,1);
+        if !ok { return None; }
+        vec_push(&mut sites,Domain {pc:pc,target:target,public:(i as u64)<count,caller:caller});
+    }
+    Some(sites)
+}
+
+fn calls(d: &[u8], size: usize) -> Option<Calls> uses alloc {
+    let env = environment(&d)?;
+    let sites = qualified(&d)?;
+    let prefix = unsigned(&d,field(&d,0,b"prefix"))?;
+    let utf = unsigned(&d,field(&d,0,b"utf"))?;
+    let other = unsigned(&d,field(&d,0,b"other"))?;
+    if !member(&env.starts,prefix) || !member(&env.starts,utf) || !member(&env.starts,other) { return None; }
+    let rows = array_offsets(&d,field(&d,0,b"functions"))?;
+    if rows.len() != 18 { return None; }
+    let mut bodies: Vec<Body> = vec_new();
+    let mut roots: Vec<usize> = vec_new();
+    let mut previous = 0u64;
+    let mut at = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let start = unsigned(&d,item(&d,row,0))?;
+        let n = unsigned(&d,item(&d,row,1))?;
+        let name = string(&d,item(&d,row,2))?;
+        if n == 0 || n%4 != 0 || n > 67108864 || start > 0xffffffff || start < previous { return None; }
+        if !member(&env.starts,start) || at > size || n as usize > size-at { return None; }
+        let room = vec_try_reserve(&mut roots,1);
+        let space = vec_try_reserve(&mut bodies,1);
+        if !room || !space { return None; }
+        vec_push(&mut roots,at/4);
+        vec_push(&mut bodies,Body {start:start,end:start+n,offset:at/4,name:name});
+        previous = start+n;
+        at = at+(n as usize);
+    }
+    if at != size { return None; }
+    Some(Calls {env:env,bodies:bodies,sites:sites,roots:roots,prefix:prefix,utf:utf,other:other})
+}
+
+fn vertex(c: &Calls, pc: u64) -> Option<usize> {
+    for i in 0usize..c.bodies.len() {
+        if i >= c.bodies.len() { return None; }
+        let start = c.bodies[i].start;
+        if pc >= start && pc < c.bodies[i].end {
+            if pc-start > 67108864 || c.bodies[i].offset > 16777216 { return None; }
+            return Some(c.bodies[i].offset + ((pc-start)/4) as usize);
+        }
+    }
+    None
+}
+
+struct Flow { first:usize, second:usize, serial:bool, weight:u128, site:usize }
+
+fn handoff(c: &Calls, b: &Body, pc: u64, q: u64, resume: bool, absent: usize) -> Option<Flow> {
+    if pc > 0xffffffff { return None; }
+    for i in 0usize..c.sites.len() {
+        if i >= c.sites.len() { return None; }
+        if c.sites[i].pc == pc {
+            if c.sites[i].target != q || !equal(&b.name,&c.sites[i].caller) { return None; }
+            let mut a = absent;
+            let mut z = absent;
+            let mut weight = 1u128;
+            if resume { z = vertex(&c,pc+4)?; }
+            if q == c.prefix { weight = 143; }
+            else if q == c.utf { weight = 88u128*18446744073709551615u128 + 405; }
+            else { a = vertex(&c,q)?; }
+            return Some(Flow {first:a,second:z,serial:resume,weight:weight,site:i});
+        }
+    }
+    None
+}
+
+// Charge both a nested call and its continuation. An already proved leaf
+// pays its full bound directly, without introducing its loop into the DAG.
+fn decode(c: &Calls, b: &Body, pc: u64, w: u64, absent: usize) -> Option<Flow> {
+    if pc > 0xffffffff || member(&c.env.probes,pc) { return None; }
+    let mut f = Flow {first:absent,second:absent,serial:false,weight:1,site:c.sites.len()};
+    if w == 0xd65f03c0 { return Some(f); }
+    if (w & 0x7c000000) == 0x14000000 {
+        let q = relative(pc,w & 0x3ffffff,26,2)?;
+        if w >> 31 == 1 {
+            if member(&c.env.imports,q) {
+                if member(&c.env.stops,q) { return None; }
+                f.first = vertex(&c,pc+4)?;
+                return Some(f);
+            }
+            if !member(&c.env.starts,q) { return None; }
+            return handoff(&c,&b,pc,q,true,absent);
+        }
+        if q < b.start || q >= b.end { return handoff(&c,&b,pc,q,false,absent); }
+        f.first = vertex(&c,q)?;
+        return Some(f);
+    }
+    f.first = vertex(&c,pc+4)?;
+    let op = w & 0x7e000000;
+    if op == 0x36000000 {
+        f.second = vertex(&c,relative(pc,(w >> 5)&0x3fff,14,2)?)?;
+    } else if op == 0x34000000 || (w & 0xff000010) == 0x54000000 {
+        f.second = vertex(&c,relative(pc,(w >> 5)&0x7ffff,19,2)?)?;
+    }
+    Some(f)
+}
+
+struct Word { pc:u64, raw:u64, start:u64, end:u64, site:usize, call:bool }
+struct Graph { words:Vec<Word>, steps:Vec<Step>, weights:Vec<u128> }
+
+fn observe(c: &Calls, code: &[u8]) -> Option<Graph> uses alloc {
+    let mut g = Graph {words:vec_new(),steps:vec_new(),weights:vec_new()};
+    let n = code.len()/4;
+    let mut at = 0usize;
+    for i in 0usize..c.bodies.len() {
+        if i >= c.bodies.len() { return None; }
+        let start = c.bodies[i].start;
+        let end = c.bodies[i].end;
+        if start > 0xffffffff || end < start || end-start > 67108864 { return None; }
+        for j in 0usize..(((end-start)/4) as usize) {
+            if j > 16777216 || at > 67108864 || at+4 > code.len() || i >= c.bodies.len() { return None; }
+            let pc = start+4*(j as u64);
+            let raw = load32(&code,at) as u64;
+            let f = match decode(&c,&c.bodies[i],pc,raw,n) {
+                Some(x) => x,
+                None => Flow {first:n,second:n,serial:false,weight:0,site:c.sites.len()},
+            };
+            let a = vec_try_reserve(&mut g.words,1);
+            let b = vec_try_reserve(&mut g.steps,1);
+            let z = vec_try_reserve(&mut g.weights,1);
+            if !a || !b || !z { return None; }
+            vec_push(&mut g.words,Word {pc:pc,raw:raw,start:start,end:end,site:f.site,call:f.serial});
+            vec_push(&mut g.steps,Step {first:f.first,second:f.second,serial:f.serial});
+            vec_push(&mut g.weights,f.weight);
+            at = at+4;
+        }
+    }
+    if at != code.len() { return None; }
+    Some(g)
+}
+
+fn table(out: &mut Writer, words: &[Word], costs: &[u128], rows: &[usize], fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if rows.len() == 0 { put(&mut out,b".nil"); return Some(()); }
+    let mid = rows.len()/2;
+    if fuel == 0 || mid >= rows.len() { return None; }
+    let i = rows[mid];
+    if i >= words.len() || i >= costs.len() { return None; }
+    put(&mut out,b"(.node ");
+    number(&mut out,words[i].pc);
+    put(&mut out,b" ⟨0x");
+    hexadecimal(&mut out,words[i].raw,0);
+    put(&mut out,b",");
+    number128(&mut out,costs[i]);
+    put(&mut out,b",");
+    number(&mut out,words[i].start);
+    put(&mut out,b",");
+    number(&mut out,words[i].end);
+    put(&mut out,b"⟩ ");
+    table(&mut out,&words,&costs,&rows[0..mid],fuel-1)?;
+    put(&mut out,b" ");
+    table(&mut out,&words,&costs,&rows[mid+1..rows.len()],fuel-1)?;
+    put(&mut out,b")");
+    Some(())
+}
+
+struct Index {
+    limits: Writer, extras: Writer, calls: Writer, any:bool, rows:Vec<usize>,
+    count:usize, normal:usize, extra:usize, tail:u64, original:u64, nested:u64,
+}
+
+fn include(s: &mut Index, c: &Calls, w: &Word) -> Option<()> uses alloc {
+    let k = w.site;
+    if k >= c.sites.len() { return Some(()); }
+    let target = c.sites[k].target;
+    if equal(&c.sites[k].caller,b"payload::read_length") && s.tail == 0 {
+        s.tail = w.pc;
+        s.original = w.raw;
+    }
+    if equal(&c.sites[k].caller,b"collections::map_entry_boundaries") && s.nested == 0 { s.nested = w.pc; }
+    if s.any { put(&mut s.calls,b","); }
+    s.any = true;
+    put(&mut s.calls,b"[");
+    number(&mut s.calls,w.pc);
+    if w.call { put(&mut s.calls,b",\"BL\"]"); }
+    else { put(&mut s.calls,b",\"B\"]"); }
+    if target == c.utf || target == c.prefix {
+        if s.count >= 21 { return None; }
+        s.count = s.count+1;
+        if s.count > 1 { put(&mut s.limits,b","); }
+        put(&mut s.limits,b"(");
+        number(&mut s.limits,w.pc);
+        put(&mut s.limits,b",");
+        number(&mut s.limits,target);
+        if target == c.prefix { put(&mut s.limits,b",142)"); }
+        else { put(&mut s.limits,b",1623313478486440542524)"); }
+        if c.sites[k].public || equal(&c.sites[k].caller,b"collections::empty_and_multi_element_sequences") {
+            if s.normal >= 19 { return None; }
+            s.normal = s.normal+1;
+        } else {
+            if target != c.utf || s.extra >= 2 { return None; }
+            if s.extra > 0 { put(&mut s.extras,b", "); }
+            number(&mut s.extras,w.pc);
+            s.extra = s.extra+1;
+        }
+    }
+    Some(())
+}
+
+fn collect(c: &Calls, g: &Graph, costs: &[u128]) -> Option<Index> uses alloc {
+    let mut s = Index {limits:writer(),extras:writer(),calls:writer(),any:false,rows:vec_new(),
+                       count:0,normal:0,extra:0,tail:0,original:0,nested:0};
+    for i in 0usize..costs.len() {
+        if i >= g.words.len() || i >= costs.len() { return None; }
+        if costs[i] > 0 {
+            include(&mut s,&c,&g.words[i])?;
+            let room = vec_try_reserve(&mut s.rows,1);
+            if !room { return None; }
+            vec_push(&mut s.rows,i);
+        }
+    }
+    if s.normal != 19 || s.extra != 2 || s.nested == 0 || s.tail == 0 { return None; }
+    Some(s)
+}
+
+fn legal(c: &Calls) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer(); let mut any = false;
+    for i in 0usize..c.env.starts.len() {
+        if i >= c.env.starts.len() { return None; }
+        let p = c.env.starts[i];
+        let mut keep = p == c.prefix || p == c.utf;
+        for j in 0usize..c.bodies.len() {
+            if j >= c.bodies.len() { return None; }
+            if c.bodies[j].start == p { keep = true; }
+        }
+        if keep {
+            if any { put(&mut out,b","); } any = true;
+            number(&mut out,p);
+        }
+    }
+    finish(out)
+}
+
+fn budgets(c: &Calls, costs: &[u128], lean: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..c.bodies.len() {
+        if i >= c.bodies.len() { return None; }
+        let k = c.bodies[i].offset;
+        if k >= costs.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        if lean { put(&mut out,b"("); } else { put(&mut out,b"["); }
+        number(&mut out,c.bodies[i].start);
+        put(&mut out,b",");
+        number128(&mut out,costs[k]);
+        if lean { put(&mut out,b")"); } else { put(&mut out,b"]"); }
+    }
+    finish(out)
+}
+
+fn hexword(v: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    hexadecimal(&mut out,v,0);
+    finish(out)
+}
+
+pub fn compose(d: &[u8], code: &[u8], model: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len() > 67108864 { return None; }
+    let c = calls(&d,code.len())?;
+    let g = observe(&c,&code)?;
+    let costs = weighted_costs(&g.steps,&g.weights,&c.roots)?;
+    let mut s = collect(&c,&g,&costs)?;
+    let mut tree = writer();
+    table(&mut tree,&g.words,&costs,&s.rows,32)?;
+    if s.tail > 0xffffffff || c.other > 0xffffffff { return None; }
+    let branch = 0x14000000u64 | (((0x100000000u64+c.other-s.tail)/4)&0x3ffffff);
+    let limits = take(&mut s.limits)?;
+    let extras = take(&mut s.extras)?;
+    let args = [legal(&c)?,finish(tree)?,limits,budgets(&c,&costs,true)?,extras,
+                digits(s.tail)?,hexword(branch)?,hexword(s.original)?,digits(s.nested)?];
+    let source = render(&model,&args)?;
+    let text = encode(&source)?;
+    let entries = budgets(&c,&costs,false)?;
+    let linked = take(&mut s.calls)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&text);
+    put(&mut out,b",[");
+    put(&mut out,&entries);
+    put(&mut out,b"],[");
+    put(&mut out,&linked);
+    put(&mut out,b"],");
+    number(&mut out,s.rows.len() as u64);
+    put(&mut out,b",");
+    number(&mut out,s.count as u64);
+    put(&mut out,b",");
+    number(&mut out,s.tail);
+    put(&mut out,b",");
+    number(&mut out,s.nested);
+    put(&mut out,b"]");
+    finish(out)
+}

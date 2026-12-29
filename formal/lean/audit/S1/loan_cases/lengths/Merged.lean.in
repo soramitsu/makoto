@@ -1,0 +1,78 @@
+import LoanRebaseBound
+import LoanLengthsResidual
+
+namespace Makoto.S1.Loans.Nested.Borrow.Lengths.Merged
+open NativeProof CoreJson EvidenceReplay Windows Sequence.Certificates
+set_option maxHeartbeats 100000000
+set_option maxRecDepth 131072
+
+open Sequence.Demo Sequence.Certificates.Link Calls
+
+def json : J := @tree@
+def p : Schema.Program := (Schema.decode json).getD ⟨"",[],[],[],[],[],[],[],none⟩
+def carve (q : Schema.Program) : Schema.Program :=
+  {q with fns := q.fns.take 9 ++ q.fns.drop 11, entry := some 9}
+def graph (q : Schema.Program) : Option Sequence.Graph := do
+  guard (q.entry == some 11 && q.fns.length == 12)
+  Sequence.graph (carve q)
+
+theorem encoded : CoreBytes.encode 128 json = some Combined.packedCore := by decide +kernel
+theorem projected : CoreBytes.Projected Combined.packedCore Schema.decode p :=
+  ⟨128,json,encoded,by core_refl⟩
+theorem received : graph p = some (series 1) := by core_refl
+@tickets@
+def batch : Batch := ⟨ticket4,ticket5,ticket7,ticket11,ticket12,ticket13,ticket14⟩
+
+def test (b : Batch) (i : Nat) : Bool :=
+  (good.lookup i).all fun f => ((carve p).fns[i]?).any fun fn =>
+    sites good.types f (oracle b i) (scope fn) (good.code i)
+
+theorem shape6 : (fun b => test b 6) =
+    (fun b => (((b.g4.check @args4@ layout4 limit4).isSome && ((b.g5.check @args5@ layout5 limit5).isSome && ((b.g7.check @args7@ layout7 limit7).isSome && true))) && true)) := by core_refl
+theorem passes6 : test batch 6 = true := by
+  have h : test batch 6 = (((ticket4.check @args4@ layout4 limit4).isSome && ((ticket5.check @args5@ layout5 limit5).isSome && ((ticket7.check @args7@ layout7 limit7).isSome && true))) && true) := congrFun shape6 batch
+  rw [h,grant4,grant5,grant7]
+  rfl
+
+theorem shape7 : (fun b => test b 7) =
+    (fun b => (true && ((true && (true && ((b.g11.check @args11@ layout11 limit11).isSome && (true && (true && true))))) && ((b.g12.check @args12@ layout12 limit12).isSome && ((b.g13.check @args13@ layout13 limit13).isSome && (true && (true && true))))))) := by core_refl
+theorem passes7 : test batch 7 = true := by
+  have h : test batch 7 = (true && ((true && (true && ((ticket11.check @args11@ layout11 limit11).isSome && (true && (true && true))))) && ((ticket12.check @args12@ layout12 limit12).isSome && ((ticket13.check @args13@ layout13 limit13).isSome && (true && (true && true)))))) := congrFun shape7 batch
+  rw [h,grant11,grant12,grant13]
+  rfl
+
+theorem shape8 : (fun b => test b 8) =
+    (fun b => (((b.g14.check @args14@ layout14 limit14).isSome && (true && true)) && true)) := by core_refl
+theorem passes8 : test batch 8 = true := by
+  have h : test batch 8 = (((ticket14.check @args14@ layout14 limit14).isSome && (true && true)) && true) := congrFun shape8 batch
+  rw [h,grant14]
+  rfl
+
+theorem allSites : Calls.Certified (carve p) good (oracle batch) := by
+  intro i f lookup
+  have ok : test batch i = true := by
+    match i with
+    | 6 => exact passes6
+    | 7 => exact passes7
+    | 8 => exact passes8
+    | 0 | 1 | 2 | 3 | 4 | 5 | 9 | _+10 => rfl
+  rw [test,lookup] at ok
+  cases seen : (carve p).fns[i]? with
+  | none => rw [seen] at ok; contradiction
+  | some fn =>
+    rw [seen] at ok
+    exact ⟨_,rfl,ok⟩
+
+theorem total : Sequence.Entire good :=
+  Calls.entire allSites (remaining batch)
+
+theorem linked : Combined.Bound16 ∧
+    ∀ q, CoreBytes.Projected Combined.packedCore Schema.decode q →
+      graph q = some (series 1) ∧ Calls.Certified (carve q) good (oracle batch) ∧
+      Sequence.Entire good := by
+  refine ⟨Combined.bound,?_⟩
+  intro q read
+  cases projected.unique read
+  exact ⟨received,allSites,total⟩
+
+end Makoto.S1.Loans.Nested.Borrow.Lengths.Merged

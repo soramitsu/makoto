@@ -3,7 +3,7 @@ import Std
 ChaCha20 block computation for every 16-word input. The specification uses
 parallel quarter rounds and the diagonal-to-column rotation from RFC 8439.
 The implementation model follows the in-place schedule of the pinned
-OpenSSL portable C core, checked separately by chacha.py.
+OpenSSL portable C core, checked separately by provider_cases/src/source.mkt.
 -/
 
 namespace Windows.ChaCha

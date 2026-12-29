@@ -32,25 +32,25 @@ do
         patch -d "$work/$variant" -F0 -p1 < range14/no-groups.patch
     fi
 done
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner/"
 cp -R crossing reconsider "$runner/"
-cp plateau/target.rs "$runner/plateau/"
 cd "$runner"
-python reconsider_paths.py --study range14 --previous "$old" --out "$work/paths.csv"
-python reconsider_trials.py --study range14 --previous "$old" --out "$work" --workers 7
-python target_time.py --study range14 --pairs 16 --previous "$old" --out "$work/target.csv"
-python paired.py --previous "$old" --workers 3 --budget 128 --repeats 12 --functions 16 \
+./reconsider_paths.sh --study range14 --previous "$old" --out "$work/paths.csv"
+./reconsider_trials.sh --study range14 --previous "$old" --out "$work" --workers 7
+sh target_time.sh --study range14 --pairs 16 --previous "$old" --out "$work/target.csv"
+./paired.sh --previous "$old" --workers 3 --budget 128 --repeats 12 --functions 16 \
     --dimensions 320 640 --instances $(seq 2801 2850) --out "$work/short-repeat.csv"
-python paired.py --previous "$prior" --workers 3 --budget 256 --repeats 24 --functions 16 \
+./paired.sh --previous "$prior" --workers 3 --budget 256 --repeats 24 --functions 16 \
     --dimensions 640 --instances $(seq 2801 2850) --out "$work/prior-live256.csv"
 for label in repeat256 prior-repeat256
 do
     source=$old
     if [ "$label" = prior-repeat256 ]; then source=$prior; fi
-    python paired.py --previous "$source" --workers 4 --budget 256 --repeats 24 --functions 16 \
+    ./paired.sh --previous "$source" --workers 4 --budget 256 --repeats 24 --functions 16 \
         --dimensions 640 --instances $(seq 2701 2750) --out "$work/$label.csv"
 done
-python overhead.py --previous "$old" --check-inputs
+./overhead.sh --previous "$old" --check-inputs
 for layout in normal swap
 do
     flag=""
@@ -73,9 +73,9 @@ do
         esac
         for i in $(seq 1 "$count")
         do
-            python overhead.py --previous "$source" --short-batches $flag $extra \
+            ./overhead.sh --previous "$source" --short-batches $flag $extra \
                 --out "$work/$kind-$layout-$i.csv"
         done
     done
 done
-python range14.py "$work" --replay "$old"
+./study.sh range14 "$work" --replay "$old"

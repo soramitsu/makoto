@@ -1,0 +1,167 @@
+// Finite IEEE 754 binary64 carried as bits. Arithmetic uses at most 109
+// significant bits. Round once at the end, including gradual underflow.
+const SIGN: u64 = 0x8000000000000000;
+const MASK: u64 = 0x7fffffffffffffff;
+const INF: u64 = 0x7ff0000000000000;
+const UNIT: u128 = 4503599627370496;
+
+fn exponent(bits: u64) -> i32 {
+    let e = ((bits & MASK) >> 52) as% i32;
+    if e == 0 { 1 } else { e }
+}
+
+fn significand(bits: u64) -> u128 {
+    let n = (bits & 0xfffffffffffff) as u128;
+    if (bits & MASK) < 4503599627370496 { n } else { n | UNIT }
+}
+
+// Value is (-1)^sign * n * 2^(e - 1023 - 52). The guard bit is the
+// last discarded bit and sticky records any nonzero bits below that.
+fn rounded(sign: u64, n: u128, e: i32) -> Option<u64> {
+    if n == 0 || e < -127 {
+        return Some(sign);
+    }
+    let mut m = n;
+    let mut k = e;
+    let mut guard = false;
+    let mut sticky = false;
+    for i in 0usize..128 {
+        if m < 9007199254740992 && k >= 1 {
+            break;
+        }
+        sticky = sticky || guard;
+        guard = m % 2 == 1;
+        m = m >> 1;
+        k = k +% 1;
+    }
+    for i in 0usize..52 {
+        if m >= UNIT || k <= 1 {
+            break;
+        }
+        m = m <<% 1;
+        k = k -% 1;
+    }
+    if guard && (sticky || m % 2 == 1) {
+        m = m +% 1;
+    }
+    if k >= 2047 {
+        return None;
+    }
+    // This addition carries through the exponent on a rounded power of two.
+    let mag = (((k -% 1) as% u64) <<% 52) +% (m as% u64);
+    if mag >= INF {
+        return None;
+    }
+    Some(sign | mag)
+}
+
+pub fn from_u64(value: u64) -> u64 {
+    if value == 0 {
+        return 0;
+    }
+    match rounded(0, value as u128, 1075) {
+        Some(x) => x,
+        None => 0,
+    }
+}
+
+fn combine(a: u64, b: u64) -> Option<u64> {
+    let swap = (a & MASK) < (b & MASK);
+    let x = if swap { b } else { a };
+    let y = if swap { a } else { b };
+    if (x & MASK) >= INF {
+        return None;
+    }
+    let distance = exponent(x) -% exponent(y);
+    // Even at a binade boundary y is now less than half an ulp.
+    if distance < 0 || distance > 54 {
+        return Some(x);
+    }
+    let left = significand(x) <<% (distance as u32);
+    let right = significand(y);
+    if (x & SIGN) == (y & SIGN) {
+        return rounded(x & SIGN, left +% right, exponent(y));
+    }
+    if left == right {
+        return Some(0);
+    }
+    rounded(x & SIGN, left -% right, exponent(y))
+}
+
+pub fn add(a: u64, b: u64) -> Option<u64> {
+    finite(combine(a, b))
+}
+
+pub fn sub(a: u64, b: u64) -> Option<u64> {
+    finite(combine(a, b ^ SIGN))
+}
+
+fn multiply(a: u64, b: u64) -> Option<u64> {
+    if (a & MASK) >= INF || (b & MASK) >= INF {
+        return None;
+    }
+    let product = significand(a) *% significand(b);
+    rounded((a ^ b) & SIGN, product, exponent(a) +% exponent(b) -% 1075)
+}
+
+fn divide(a: u64, b: u64) -> Option<u64> {
+    if (a & MASK) >= INF || (b & MASK) >= INF || (b & MASK) == 0 {
+        return None;
+    }
+    let sign = (a ^ b) & SIGN;
+    if (a & MASK) == 0 {
+        return Some(sign);
+    }
+    let mut x = significand(a);
+    let mut y = significand(b);
+    let mut e = exponent(a) -% exponent(b) +% 1019;
+    // Normalize subnormals so the quotient has at least three spare bits.
+    for i in 0usize..52 {
+        if x >= UNIT {
+            break;
+        }
+        x = x <<% 1;
+        e = e -% 1;
+    }
+    for i in 0usize..52 {
+        if y >= UNIT {
+            break;
+        }
+        y = y <<% 1;
+        e = e +% 1;
+    }
+    if y == 0 {
+        return None;
+    }
+    let wide = x <<% 56;
+    let mut q = wide / y;
+    if wide % y != 0 {
+        q = q | 1;
+    }
+    rounded(sign, q, e)
+}
+
+fn finite(value: Option<u64>) -> Option<u64>
+    ensures match result {
+        Some(x) => x < 0x7ff0000000000000 || (x >= SIGN && x < 0xfff0000000000000),
+        None => true,
+    }
+{
+    match value {
+        Some(x) => {
+            if x < INF || (x >= SIGN && x < 0xfff0000000000000) {
+                return Some(x);
+            }
+            None
+        },
+        None => None,
+    }
+}
+
+pub fn mul(a: u64, b: u64) -> Option<u64> {
+    finite(multiply(a, b))
+}
+
+pub fn div(a: u64, b: u64) -> Option<u64> {
+    finite(divide(a, b))
+}

@@ -1,0 +1,316 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::find;
+use std::source_text::section;
+use std::source_text::replace_first;
+use std::source_text::replace_all;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_string::encode;
+
+// Different substitutions can produce the same file name, e.g. the
+// predicates "< 128" and ">= 128". Keep the latest distinct text for
+// that name. Replacing it makes its old text eligible for future names.
+struct Cases {
+    names: Pool,
+    texts: Pool,
+    current: Vec<usize>,
+    active: Vec<bool>,
+}
+
+fn add(c: &mut Cases, name: &[u8], text: &[u8]) -> Option<bool> uses alloc {
+    let id = intern(&mut c.texts, &text)?;
+    if id == c.active.len() {
+        let ok = vec_try_reserve(&mut c.active, 1);
+        if !ok || c.active.len() >= vec_capacity(&c.active) { return None; }
+        vec_push(&mut c.active, false);
+    }
+    if id >= c.active.len() { return None; }
+    if c.active[id] { return Some(false); }
+    c.active[id] = true;
+    let key = intern(&mut c.names, &name)?;
+    if key == c.current.len() {
+        let ok = vec_try_reserve(&mut c.current, 1);
+        if !ok || c.current.len() >= vec_capacity(&c.current) { return None; }
+        vec_push(&mut c.current, id);
+    } else {
+        if key >= c.current.len() { return None; }
+        let previous = c.current[key];
+        if previous >= c.active.len() { return None; }
+        c.active[previous] = false;
+        c.current[key] = id;
+    }
+    Some(true)
+}
+
+fn results(c: &Cases) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..c.current.len() {
+        if i >= c.current.len() { return None; }
+        let name = entry(&c.names, i)?;
+        let text = entry(&c.texts, c.current[i])?;
+        let x = encode(&name)?;
+        let y = encode(&text)?;
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        put(&mut out, &x);
+        put(&mut out, b",");
+        put(&mut out, &y);
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn join(a: &[u8], sep: &[u8], b: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, &a);
+    put(&mut out, &sep);
+    put(&mut out, &b);
+    finish(out)
+}
+
+fn before(src: &[u8], marker: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let stop = find(&src, &marker, 0);
+    if stop >= src.len() { return None; }
+    let mut out = writer();
+    put(&mut out, &src[0..stop]);
+    finish(out)
+}
+
+fn load(d: &[u8], pos: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&d, field(&d, pos, &name))
+}
+
+fn crc_source(d: &[u8], libs: usize) -> Option<Vec<u8>> uses alloc {
+    let spec_data = load(&d, libs, b"frame.spec")?;
+    let src = load(&d, libs, b"frame")?;
+    let constants = section(&spec_data, b"const CRC_NIBBLE", b"// The frame model")?;
+    let body = section(&src, b"fn crc64_xz", b"fn write_word(")?;
+    join(&constants, b"\n", &body)
+}
+
+fn library_cases(c: &mut Cases, d: &[u8], libs: usize, crc: &[u8]) -> Option<bool> uses alloc {
+    add(&mut c, b"crc64", &crc)?;
+    let literal_spec = load(&d, libs, b"literal.spec")?;
+    let bits = section(&literal_spec, b"spec fn bits", b"spec fn hex_digit")?;
+    let literal_src = load(&d, libs, b"literal")?;
+    let common = before(&literal_src, b"pub fn checksum(")?;
+    let combined = join(&bits, b"", &common)?;
+    let crc16 = replace_all(&combined, b"literal::crc(", b"main::crc(")?;
+    add(&mut c, b"crc16", &crc16)?;
+
+    let utf8 = load(&d, libs, b"simdutf8")?;
+    let words = section(&utf8, b"const UTF8_HIGH:", b"pub fn valid_utf8(")?;
+    let all = section(&utf8, b"pub fn valid_utf8(", b"#[test]")?;
+    let whole = replace_first(&all, b"pub fn", b"fn")?;
+    let utf8_spec = load(&d, libs, b"simdutf8.spec")?;
+    let models = before(&utf8_spec, b"/// The validator's exact decision")?;
+    let short = join(&words, b"\n", &models)?;
+    let combined_utf8 = join(&words, b"\n", &whole)?;
+    let long = join(&combined_utf8, b"\n", &models)?;
+    add(&mut c, b"utf8-words", &short)?;
+    add(&mut c, b"utf8-all", &long)?;
+    let plain = load(&d, libs, b"scalar-text")?;
+    add(&mut c, b"utf8-plain", &plain)?;
+
+    let block = load(&d, libs, b"block")?;
+    let pair = load(&d, libs, b"word_pair")?;
+    let start = load(&d, libs, b"prefix")?;
+    let two = join(&block, b"\n", &pair)?;
+    let three = join(&two, b"\n", &start)?;
+    let direct = join(&block, b"\n", &start)?;
+    add(&mut c, b"sha256-block", &block)?;
+    add(&mut c, b"sha256-pair", &two)?;
+    add(&mut c, b"sha256-prefix", &three)?;
+    add(&mut c, b"sha256-direct", &direct)?;
+    Some(true)
+}
+
+fn word(x: u8) -> bool {
+    x == 95 || (x >= 48 && x <= 57) || (x >= 65 && x <= 90) || (x >= 97 && x <= 122)
+}
+
+fn has_function(text: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < text.len()
+        invariant at <= text.len()
+        decreases text.len() - at
+    {
+        let start = find(&text, b"fn ", at);
+        if start < at || start >= text.len() || text.len()-start <= 3 { return false; }
+        if (start == 0 || !word(text[start-1])) && word(text[start+3]) { return true; }
+        at = start+3;
+    }
+    false
+}
+
+// Replace whole template words only, so WORD does not affect LONG_WORD.
+fn substitute(text: &[u8], key: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if key.len() == 0 { return None; }
+    let mut out = writer();
+    let mut at = 0usize;
+    let mut copied = 0usize;
+    while at < text.len()
+        invariant copied <= at && at <= text.len()
+        decreases text.len() - at
+    {
+        let start = find(&text, &key, at);
+        if start == text.len() { break; }
+        if start < at || start >= text.len() || key.len() > text.len()-start { return None; }
+        at = start + key.len();
+        if (start == 0 || !word(text[start-1])) && (at == text.len() || !word(text[at])) {
+            if copied > start { return None; }
+            put(&mut out, &text[copied..start]);
+            put(&mut out, &value);
+            copied = at;
+        }
+    }
+    if copied > text.len() { return None; }
+    put(&mut out, &text[copied..text.len()]);
+    finish(out)
+}
+
+fn variant(name: &[u8], value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, &name);
+    put(&mut out, b"-");
+    let mut underscore = false;
+    for i in 0usize..value.len() {
+        if i >= value.len() { return None; }
+        let x = value[i];
+        if (x >= 97 && x <= 122) || (x >= 48 && x <= 57) {
+            put(&mut out, &value[i..i+1]);
+            underscore = false;
+        } else if !underscore {
+            put(&mut out, b"_");
+            underscore = true;
+        }
+    }
+    finish(out)
+}
+
+fn templates(c: &mut Cases, d: &[u8], vars: &[usize], name: &[u8], text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut current = join(&text, b"", b"")?;
+    for j in 0usize..vars.len() {
+        if j >= vars.len() { return None; }
+        let key = string(&d, item(&d, vars[j], 0))?;
+        if find(&current, &key, 0) == current.len() { continue; }
+        let values = array_offsets(&d, item(&d, vars[j], 1))?;
+        if values.len() == 0 { return None; }
+        let first = string(&d, values[0])?;
+        let initial = substitute(&current, &key, &first)?;
+        if equal(&current, &initial) { continue; }
+        for i in 0usize..values.len() {
+            if i >= values.len() { return None; }
+            let value = string(&d, values[i])?;
+            let label = variant(&name, &value)?;
+            let program = substitute(&current, &key, &value)?;
+            add(&mut c, &label, &program)?;
+        }
+        current = initial;
+    }
+    Some(current)
+}
+
+fn numbered(stem: &[u8], index: usize) -> Option<Vec<u8>> uses alloc {
+    let mut name = writer();
+    put(&mut name, &stem);
+    put(&mut name, b"-");
+    if index < 10 { put(&mut name, b"0"); }
+    number(&mut name, index as u64);
+    finish(name)
+}
+
+fn crc_cases(c: &mut Cases, name: &[u8], crc: &[u8], first: &[u8], text: &[u8]) -> Option<bool> uses alloc {
+    let full = join(&name, b"-full", b"")?;
+    let current = join(&crc, b"\n", &text)?;
+    add(&mut c, &full, &current)?;
+    if first.len() > 0 {
+        let all = join(&name, b"-all", b"")?;
+        let both = join(&first, b"\n", &text)?;
+        let combined = join(&crc, b"\n", &both)?;
+        add(&mut c, &all, &combined)?;
+    }
+    Some(true)
+}
+
+// The back-end tests use Rust raw strings with one or more hashes.
+// Consume the closing quote only when it has the same hash count.
+fn rust(c: &mut Cases, d: &[u8], vars: &[usize], crc: &[u8], row: usize) -> Option<bool> uses alloc {
+    let stem = string(&d, item(&d, row, 0))?;
+    let src = string(&d, item(&d, row, 1))?;
+    let checksum = equal(&stem, b"crc_loop") || equal(&stem, b"crc") || equal(&stem, b"copy_crc");
+    let mut first: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    let mut index = 0usize;
+    // Each raw string consumes at least its opening "r#".
+    for candidate in 0usize..src.len() {
+        if at >= src.len() { break; }
+        let start = find(&src, b"r#", at);
+        if start == src.len() { break; }
+        if start < at || start >= src.len() || src.len()-start < 2 { return None; }
+        at = start+2;
+        let mut opening = at;
+        while opening < src.len() && src[opening] == 35
+            invariant at <= opening && opening <= src.len()
+            decreases src.len() - opening
+        {
+            opening += 1;
+        }
+        if opening >= src.len() || src[opening] != 34 { continue; }
+        if opening <= start+1 { return None; }
+        let marker = join(b"\"", b"", &src[start+1..opening])?;
+        let begin = opening+1;
+        let stop = find(&src, &marker, begin);
+        if stop == src.len() { continue; }
+        if stop < begin || stop >= src.len() || marker.len() > src.len()-stop { return None; }
+        at = stop+marker.len();
+        if !has_function(&src[begin..stop]) || find(&src[begin..stop], b"{{", 0) < stop-begin
+            || find(&src[begin..stop], b"#include", 0) < stop-begin || find(&src[begin..stop], b"impl ", 0) < stop-begin { continue; }
+        if index >= src.len() { return None; }
+        index += 1;
+        let name = numbered(&stem, index)?;
+        let program = templates(&mut c, &d, &vars, &name, &src[begin..stop])?;
+        if checksum {
+            crc_cases(&mut c, &name, &crc, &first, &program)?;
+            if first.len() == 0 { first = program; }
+        } else {
+            add(&mut c, &name, &program)?;
+        }
+    }
+    Some(true)
+}
+
+pub fn expand(doc: &[u8]) -> Option<Vec<u8>> {
+    let libs = field(&doc, 0, b"libraries");
+    let crc = crc_source(&doc, libs)?;
+    let source = array_offsets(&doc, field(&doc, 0, b"rust"))?;
+    let vars = array_offsets(&doc, field(&doc, 0, b"templates"))?;
+    let samples = array_offsets(&doc, field(&doc, 0, b"samples"))?;
+    let mut c = Cases { names: pool(), texts: pool(), current: vec_new(), active: vec_new() };
+    for j in 0usize..source.len() {
+        if j >= source.len() { return None; }
+        rust(&mut c, &doc, &vars, &crc, source[j])?;
+    }
+    library_cases(&mut c, &doc, libs, &crc)?;
+    for i in 0usize..samples.len() {
+        if i >= samples.len() { return None; }
+        let name = string(&doc, item(&doc, samples[i], 0))?;
+        let text = string(&doc, item(&doc, samples[i], 1))?;
+        add(&mut c, &name, &text)?;
+    }
+    let out = results(&c)?;
+    if out.len() < 2 { return None; }
+    Some(out)
+}

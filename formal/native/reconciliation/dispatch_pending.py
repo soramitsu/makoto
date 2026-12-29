@@ -4,10 +4,17 @@ from collections import Counter
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 import dispatch_audit as audit
 import regenerate_sail as gen
 import thumb_reset as reset
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core_binding import encoded, run_checker
+sys.path.pop(0)
+
+CHECKER = "reconciliation/pending_faults"
 
 check,digest,read=audit.check,audit.digest,audit.pin.read
 HERE=Path(__file__).resolve().parent
@@ -26,23 +33,20 @@ TRAP=b"""
 
 
 def marked(raw):
-    check(raw.count(SITE+COPY)==1,"wrong unmatched exit site")
-    label=b"\n  post_exception_handlers_154092: ;"
-    point=raw.index(SITE)+SITE.index(label)
-    check(raw[point-len(b"have_exception = true;"):point]==b"have_exception = true;","wrong exit")
-    return raw[:point]+TRAP+raw[point:]
+    anchors = encoded([s.decode() for s in (SITE, COPY, TRAP)])
+    return run_checker(CHECKER, ["mark"], [raw, anchors])
 
 
 def inputs(packet):
-    src=audit.dispatch_source.read(packet/"inputs/new/arm-v9.4-a")
-    req,res,_=audit.dispatch_probe.expected(src,set())
+    src=audit.read_source(packet/"inputs/new/arm-v9.4-a")
+    req,res,_=audit.probe_streams(src,set())
     observations={}
     for q,r in zip(req.splitlines(),res.splitlines(),strict=True):
         entry,word,see,injected=map(int,q.split())
         if see!=-1 or not r.startswith(b"C "):
             continue
         kind,location,tag=r.decode().split()
-        isa=audit.dispatch_probe.ENTRIES[entry]
+        isa=audit.dispatch_c.ENTRIES[entry]
         check(isa in ("A32","T32") and not injected and kind=="C","unexpected issuer")
         thumb=int(isa=="T32")
         lo,hi=word&65535,word>>16
@@ -123,56 +127,31 @@ def repaired(packet,work,gmp,clang,model,obj):
 
 
 def cases_module(rows):
-    lines=["import DispatchPending","import TopComposition","","namespace NiuePay.TopControl.Pending",
-           "set_option autoImplicit false","set_option maxRecDepth 131072",
-           "set_option maxHeartbeats 160000000","", """theorem restored (t : Bool) (a b : Nat) :
-    issued patched true t a b = issued sail false t a b := by
-  unfold issued
-  simp only [Relation.common]""","#print axioms restored"]
-    for i,(_,v) in enumerate(sorted(rows.items()),1):
-        _,thumb,a,b=v["ram"]
-        t="true" if thumb else "false"
-        lines.append(f"""
-theorem fault{i} :
-    Witness {t} {a} {b} {v["word"]} {v["tag"]} "{v["location"]}" ∧
-    issued patched true {t} {a} {b} = .fault 4096 {3 if thumb else 1} {v["word"]} {v["tag"]} ⟨5,0⟩ := by
-  have h : Witness {t} {a} {b} {v["word"]} {v["tag"]} "{v["location"]}" :=
-    ⟨by rfl',by rfl',by rfl'⟩
-  exact ⟨h,(restored _ _ _).trans h.2.1⟩
-#print axioms fault{i}""")
-    return "\n".join([*lines,"end NiuePay.TopControl.Pending",""])
+    return run_checker(CHECKER, ["render"], [encoded(rows)]).decode()
 
 
-def row(line):
-    return dict(zip(reset.FIELDS,map(int,line.split()),strict=True))
-
-
-def compare(before,after,cases,reference):
-    old=json.loads((before/"traces.json").read_bytes())
-    check(old.keys()==cases.keys(),"different stopped program set")
-    exits=json.loads((after/"exits.json").read_bytes()) if after else {}
+def traces(mode, before, after, cases, reference):
+    stopped = (before/"traces.json").read_bytes()
+    exits = (after/"exits.json").read_bytes() if after else b"null"
+    # null on the wire is reserved for a stopped-only comparison.
     if after:
-        check(exits.keys()==cases.keys(),"wrong exit set")
-    for key,v in cases.items():
-        item=old[key].copy()
-        lines=item.pop("stdout").splitlines()
-        check(item==v and len(lines)==13,"wrong reset instructions")
-        thumb=v["isa"]=="T32"
-        history=list(map(row,lines[:12]))
-        baseline=reference["nop_w" if thumb else "arm_mov"][:12]
-        check(history==baseline and history[-1]["pc"]==4096 and history[-1]["nRW"]==1 and
-              history[-1]["T"]==thumb and not any(s["exception"] for s in history),
-              "wrong pre-fault history")
-        encounter=f'constrained 4096 {3 if thumb else 1} {v["word"]} {v["tag"]}'
-        check(lines[-1]=="unmatched "+encounter,"different throw at stop")
-        if after:
-            target=exits[key].splitlines()
-            check(len(target)==14 and lines[:12]==target[:12] and target[-1]=="escaped "+encounter,
-                  "different throw after repair")
-            last=row(target[-2])
-            check(last["exception"]==1 and last["pc"]==4096 and last["opcode"]==v["word"] and
-                  last["enc"]==(3 if thumb else 1) and last["see"]==v["tag"],"wrong fault state")
-    return len(old)
+        check(exits.strip() != b"null", "wrong exit set")
+    return run_checker(CHECKER, [mode], [encoded(cases), stopped, exits, encoded(reference)])
+
+
+def compare(before, after, cases, reference):
+    return int(traces("compare", before, after, cases, reference))
+
+
+def controls():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--controls", action="store_true", required=True)
+    for key in ("packet", "reference", "archive"):
+        parser.add_argument("--"+key, type=Path, required=True)
+    args = parser.parse_args()
+    reference = json.loads((args.reference/"original.json").read_bytes())
+    result = traces("challenge", args.archive, args.archive, inputs(args.packet), reference)
+    print(result.decode(), end="")
 
 
 PIN = "e5d44c80ef33e94c9c7ca73eb166d5ae7c173b6cf514695f829638f325570743"
@@ -241,4 +220,4 @@ def publish(out,before,after,report,body):
 
 
 if __name__=="__main__":
-    main()
+    controls() if "--controls" in sys.argv else main()

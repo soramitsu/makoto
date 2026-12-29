@@ -1,0 +1,396 @@
+use std::byte_writer::finish;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::hex_integer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::equal;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::file_buffer::refill;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json::field;
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::sha256::hex;
+
+fn fail(message: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn size(tags: u8, data: u8, changes: u8) -> usize
+    ensures result >= 16 && result <= 4861
+{
+    16+(tags as usize)+9*((data as usize)+(changes as usize))
+}
+
+// Intervening pieces supply only framing. The independent execution
+// replay checks their events. Do not use recorded file offsets.
+fn scan(handle: i64, sizes: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let fields = array_offsets(&sizes,0)?;
+    if fields.len() != 33 { return fail(b"wrong PC extent"); }
+    let mut out = writer();
+    let mut bytes = writer();
+    let mut buffer = [0u8;32768];
+    let mut start = 0usize;
+    let mut end = 0usize;
+    let mut eof = false;
+    let mut index = 0usize;
+    put(&mut out,b"[");
+    for piece in 0usize..33 {
+        if piece >= fields.len() || index > 20069979 { return None; }
+        let n = unsigned(&sizes,fields[piece])?;
+        if n == 0 || n%4 != 0 || n > 4*((20069979-index) as u64) { return fail(b"wrong PC extent"); }
+        let steps = (n/4) as usize;
+        let mut count = 0usize;
+        for i in 0usize..steps {
+            if start > end || end > 32768 { return None; }
+            if !eof && end-start < 4861 {
+                let read = refill(handle,&mut buffer,start,end);
+                end = match read { Ok(len) => len, Err(_) => { return None; }, };
+                eof = end < 32768;
+                start = 0;
+            }
+            if start > end || end > 32768 || end-start < 16 { return fail(b"truncated packet stream"); }
+            let len = size(buffer[start+12],buffer[start+13],buffer[start+15]);
+            if len > end-start {
+                if i+1 == steps { return fail(b"packet past end of recording"); }
+                return fail(b"truncated packet stream");
+            }
+            if count > 20069979*4861 { return None; }
+            count += len;
+            if piece%2 == 0 && steps <= 96 && count <= 131072 {
+                put(&mut bytes,&buffer[start..start+len]);
+            }
+            start += len;
+        }
+        if piece%2 == 0 {
+            if steps > 96 || count > 131072 { return fail(b"oversized caller piece"); }
+            if piece > 0 { put(&mut out,b","); }
+            put(&mut out,b"[");
+            number(&mut out,piece as u64);
+            put(&mut out,b",");
+            number(&mut out,index as u64);
+            put(&mut out,b",");
+            number(&mut out,count as u64);
+            put(&mut out,b"]");
+        }
+        if steps > 20069979 || index > 20069979-steps { return None; }
+        index += steps;
+    }
+    if !eof && start == end {
+        let mut probe = [0u8;1];
+        let n = os_read(handle,&mut probe,0,1); eof = n == 0;
+    }
+    if start != end || !eof || index != 20069979 { return fail(b"incorrect stream coverage"); }
+    let payload = finish(bytes)?;
+    put(&mut out,b"]\n");
+    put(&mut out,&payload);
+    finish(out)
+}
+
+fn slices(sizes: &[u8], path: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    let handle = os_open(&path,path.len(),0);
+    if handle < 0 { return fail(b"cannot read recording"); }
+    let data = scan(handle,&sizes);
+    let closed = os_close(handle);
+    if closed < 0 { return None; }
+    data
+}
+
+fn integer(out: &mut Writer, bytes: &[u8]) -> () uses alloc {
+    put(&mut out,b"0x");
+    hex_integer(&mut out,&bytes,true);
+}
+
+// The independent execution reader consumes packet contents. Here the
+// full little-endian packet is a literal, including all trailing zeros.
+fn records(raw: &[u8], steps: usize, first: bool, json: bool, totals: &mut [u64;3])
+    -> Option<Vec<u8>> uses alloc,io
+{
+    if first && raw.len() != 8260 { return fail(b"bad entry stream length"); }
+    if steps == 0 || steps > 96 { return fail(b"wrong checkpoint length"); }
+    let mut out = writer();
+    if json { put(&mut out,b"["); }
+    let mut p = 0usize;
+    for i in 0usize..steps {
+        if p > raw.len() || raw.len()-p < 16 { return fail(b"truncated entry header"); }
+        let events = raw[p+12];
+        let count = raw[p+13];
+        let direction = raw[p+14] as usize;
+        let changes = raw[p+15];
+        let n = size(events,count,changes);
+        if n > raw.len()-p || events < 12 || count > 32 || direction > 1 || changes > 97 {
+            return fail(b"bad entry packet bounds");
+        }
+        if i != 0 {
+            if json { put(&mut out,b","); } else { put(&mut out,b",\n  "); }
+        }
+        if json { put(&mut out,b"["); } else { put(&mut out,b"("); }
+        number(&mut out,n as u64);
+        if json { put(&mut out,b",\""); } else { put(&mut out,b","); }
+        integer(&mut out,&raw[p..p+n]);
+        if json { put(&mut out,b"\"]"); } else { put(&mut out,b")"); }
+        if totals[direction] > 96*32 || totals[2] > 96*97 { return None; }
+        totals[direction] += count as u64;
+        totals[2] += changes as u64;
+        p += n;
+    }
+    if p != raw.len() { return fail(b"wrong entry record coverage"); }
+    if json { put(&mut out,b"]"); }
+    finish(out)
+}
+
+fn boot_image(boot: &[u8]) -> bool {
+    if boot.len() != 5416 || load64(&boot,24) != 13 { return false; }
+    let expected = [0x30ffff000u64,4096,0x330000fa0,96,0x320000000,8,0x320002000,192];
+    for i in 0usize..8 {
+        if load64(&boot,816+8*i) != expected[i] { return false; }
+    }
+    true
+}
+
+fn initial(boot: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if boot.len() != 5416 { return None; }
+    let mut out = writer();
+    put(&mut out,&boot[0..8]);
+    put(&mut out,&boot[40..816]);
+    put(&mut out,&boot[1024..5216]);
+    finish(out)
+}
+
+fn label(out: &mut Writer, piece: u64) -> () uses alloc {
+    put(&mut out,b"SailPiece");
+    if piece < 10 { put(&mut out,b"0"); }
+    number(&mut out,piece);
+}
+
+fn metric(out: &mut Writer, key: &[u8], value: u64) -> () uses alloc {
+    put(&mut out,b",\"");
+    put(&mut out,&key);
+    put(&mut out,b"\":");
+    number(&mut out,value);
+}
+
+fn measurement(out: &mut Writer, piece: u64, index: u64, steps: u64,
+               counts: &[u64;3], raw: &[u8]) -> () uses alloc {
+    put(&mut out,b"{\"piece\":");
+    number(&mut out,piece);
+    metric(&mut out,b"index",index);
+    metric(&mut out,b"steps",steps);
+    metric(&mut out,b"data_reads",counts[0]);
+    metric(&mut out,b"data_writes",counts[1]);
+    metric(&mut out,b"register_changes",counts[2]);
+    metric(&mut out,b"bytes",raw.len() as u64);
+    let mut controls = 2u64;
+    if piece == 0 { controls = 4; }
+    if piece == 32 { controls = 3; }
+    metric(&mut out,b"controls",controls);
+    put(&mut out,b",\"sha256\":\"");
+    let hash = hex(&raw);
+    put(&mut out,&hash);
+    put(&mut out,b"\"}\n");
+}
+
+// In the opening state each vector is a single 128-bit slot and the
+// flag nibble occupies bits 28..31. The closing state exposes 97 words.
+fn registers(out: &mut Writer, state: &[u8], opening: bool) -> Option<()> uses alloc {
+    if state.len() != 4976 { return None; }
+    put(&mut out,b"[");
+    let mut p = 8usize;
+    while p < 784 decreases 784-p {
+        if p != 8 { put(&mut out,b", "); }
+        if opening && p == 264 {
+            put(&mut out,b"0x");
+            hexadecimal(&mut out,load64(&state,264) >> 28,0);
+            p += 8;
+        } else {
+            let width = if opening && p >= 272 { 16usize } else { 8usize };
+            integer(&mut out,&state[p..p+width]);
+            p += width;
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn schedule(out: &mut Writer, pcs: &[u8], piece: u64, index: u64) -> Option<()> uses alloc {
+    put(&mut out,b"theorem schedule : path = [");
+    for i in 0usize..pcs.len()/4 {
+        if i >= pcs.len()/4 { return None; }
+        let p = i*4;
+        if p > pcs.len() || pcs.len()-p < 4 { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        put(&mut out,b"0x");
+        hexadecimal(&mut out,0x100174000+(load32(&pcs,p) as u64),0);
+    }
+    let steps = (pcs.len()/4) as u64;
+    put(&mut out,b"] \xe2\x88\xa7\n    path.length = ");
+    number(&mut out,steps);
+    put(&mut out,b" \xe2\x88\xa7 SegmentRetail.offset ");
+    number(&mut out,piece);
+    put(&mut out,b" = ");
+    number(&mut out,index);
+    put(&mut out,b" \xe2\x88\xa7\n    SegmentRetail.duration ");
+    number(&mut out,piece);
+    put(&mut out,b" = ");
+    number(&mut out,steps);
+    put(&mut out,b" := by decide +kernel\n\n");
+    Some(())
+}
+
+fn theorems(out: &mut Writer, piece: u64, steps: u64) -> () uses alloc {
+    put(&mut out,b"theorem observed : (run path pointer header initial records).map result = some checkpoint := by\n");
+    put(&mut out,b"  decide +kernel\n\ntheorem unobserved : (advance pointer header ");
+    number(&mut out,steps);
+    put(&mut out,b" initial).map result = some checkpoint := by\n");
+    put(&mut out,b"  rw [\xe2\x86\x90 schedule.2.1]\n  exact independent observed\n\n");
+    put(&mut out,b"theorem controls :\n    run path pointer header initial records.tail = none \xe2\x88\xa7\n");
+    put(&mut out,b"    run path pointer header initial ((37,0) :: records.tail) = none");
+    if piece == 0 {
+        put(&mut out,b" \xe2\x88\xa7\n    run path 0 header initial records = none");
+        put(&mut out,b" \xe2\x88\xa7\n    run path pointer 0 initial records = none");
+    }
+    if piece == 32 {
+        put(&mut out,b" \xe2\x88\xa7\n    run path pointer header { initial with index := 0 } records = none");
+    }
+    put(&mut out,b" := by decide +kernel\n\n#print axioms schedule\n#print axioms observed\n");
+    put(&mut out,b"#print axioms unobserved\n#print axioms controls\nend NiuePay.");
+    label(&mut out,piece);
+    put(&mut out,b"\n");
+}
+
+fn generate(boot: &[u8], opening: &[u8], closing: &[u8], pcs: &[u8],
+            raw: &[u8], piece: u64, index: u64) -> Option<Vec<u8>> uses alloc,io {
+    if !boot_image(&boot) || boot.len() != 5416 { return fail(b"wrong boot image"); }
+    let steps = pcs.len()/4;
+    if piece > 32 || piece%2 != 0 || index > 20069979 || steps == 0 || steps > 96 ||
+       opening.len() != 4976 || closing.len() != 4976 { return fail(b"wrong checkpoint length"); }
+    if (load64(&opening,264) & 0xffffffff0fffffff) != 0 { return fail(b"bad checkpoint flags"); }
+    let mut counts = [0u64;3];
+    let packets = records(&raw,steps,piece == 0,false,&mut counts)?;
+    if pcs.len()%4 != 0 { return fail(b"truncated checkpoint field"); }
+    let mut out = writer();
+    measurement(&mut out,piece,index,steps as u64,&counts,&raw);
+    put(&mut out,b"import SailEntry\nnamespace NiuePay.");
+    label(&mut out,piece);
+    put(&mut out,b"\nopen SailEntry\nset_option autoImplicit false\nset_option maxRecDepth 32768\n");
+    put(&mut out,b"set_option synthInstance.maxSize 1024\nset_option maxHeartbeats 60000000\n");
+    put(&mut out,b"def initial : State := \xe2\x9f\xa8");
+    integer(&mut out,&opening[0..8]);
+    put(&mut out,b", fun i => ");
+    registers(&mut out,&opening,true)?;
+    put(&mut out,b"[i]?.getD 0,\n  ");
+    integer(&mut out,&opening[784..4880]);
+    put(&mut out,b", ");
+    integer(&mut out,&opening[4880..4976]);
+    put(&mut out,b", ");
+    number(&mut out,index);
+    put(&mut out,b", 0, 0\xe2\x9f\xa9\ndef pointer : Nat := ");
+    integer(&mut out,&boot[5216..5224]);
+    put(&mut out,b"\ndef header : Nat := ");
+    integer(&mut out,&boot[5224..5416]);
+    put(&mut out,b"\ndef records : List Buffer := [\n  ");
+    put(&mut out,&packets);
+    put(&mut out,b"]\ndef checkpoint : Nat \xc3\x97 List Nat \xc3\x97 Nat \xc3\x97 Nat \xc3\x97 Nat \xc3\x97 Nat \xc3\x97 Nat :=\n  (");
+    integer(&mut out,&closing[0..8]);
+    put(&mut out,b", ");
+    registers(&mut out,&closing,false)?;
+    put(&mut out,b", ");
+    integer(&mut out,&closing[784..4880]);
+    put(&mut out,b",\n    ");
+    integer(&mut out,&closing[4880..4976]);
+    put(&mut out,b", ");
+    number(&mut out,index+(steps as u64));
+    put(&mut out,b", ");
+    number(&mut out,counts[0]);
+    put(&mut out,b", ");
+    number(&mut out,counts[1]);
+    put(&mut out,b")\ndef path := piece ");
+    number(&mut out,piece);
+    put(&mut out,b"\n\n");
+    schedule(&mut out,&pcs,piece,index)?;
+    theorems(&mut out,piece,steps as u64);
+    finish(out)
+}
+
+fn total(doc: &[u8], rows: &[usize], key: &[u8]) -> Option<u64> uses alloc {
+    let mut sum = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let count = unsigned(&doc,field(&doc,rows[i],&key))?;
+        if sum > u64::MAX-count { return None; }
+        sum += count;
+    }
+    Some(sum)
+}
+
+fn summary(doc: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 17 { return fail(b"unexpected caller coverage"); }
+    for i in 0usize..17 {
+        if i >= rows.len() { return None; }
+        let pos = field(&doc,rows[i],b"piece");
+        if unsigned(&doc,pos)? != (i*2) as u64 { return fail(b"unexpected caller order"); }
+    }
+    let steps = total(&doc,&rows,b"steps")?;
+    let reads = total(&doc,&rows,b"data_reads")?;
+    let writes = total(&doc,&rows,b"data_writes")?;
+    let changes = total(&doc,&rows,b"register_changes")?;
+    let bytes = total(&doc,&rows,b"bytes")?;
+    let controls = total(&doc,&rows,b"controls")?;
+    if steps != 1472 || reads != 2488 || writes != 2992 || changes != 826 ||
+        bytes != 107714 || controls != 37 { return fail(b"unexpected caller coverage"); }
+    let mut out = writer();
+    put(&mut out,b"{\"steps\":");
+    number(&mut out,steps);
+    metric(&mut out,b"data_reads",reads);
+    metric(&mut out,b"data_writes",writes);
+    metric(&mut out,b"register_changes",changes);
+    metric(&mut out,b"bytes",bytes);
+    metric(&mut out,b"controls",controls);
+    put(&mut out,b",\"pieces\":");
+    put(&mut out,&doc);
+    put(&mut out,b",\"slots\":97,\"stack_bytes\":4096,\"output_bytes\":96}");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses fs,alloc,env,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"summary") {
+        let doc = read_argument(2,65536)?;
+        return summary(&doc);
+    }
+    if equal(&mode,b"buffers") {
+        let raw = read_argument(2,131072)?;
+        let mut counts = [0u64;3];
+        return records(&raw,96,true,true,&mut counts);
+    }
+    if equal(&mode,b"piece") {
+        let piece = argument(2,32)?;
+        let index = argument(3,20069979)?;
+        let boot = read_argument(4,65536)?;
+        let closing = read_argument(5,65536)?;
+        let pcs = read_argument(6,65536)?;
+        let raw = read_argument(7,131072)?;
+        let opening = if piece == 0 { initial(&boot)? } else { read_argument(8,65536)? };
+        return generate(&boot,&opening,&closing,&pcs,&raw,piece,index);
+    }
+    if equal(&mode,b"slices") {
+        let sizes = read_argument(2,4096)?;
+        let path = path_argument(3)?;
+        return slices(&sizes,&path);
+    }
+    None
+}
+
+fn main() -> u8 uses fs,alloc,env,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

@@ -1,0 +1,140 @@
+
+// Appended to the producer's focus module. Class branches are generated
+// from the subgoal without a selector stream or any proposed weights.
+pub fn control_class_source(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &[u64], plan: &mut Vec<u8>) -> bool {
+    if g.len() != 1026 || plan.len() != 0 { return false; }
+    let built = class_branches(&s, &mut m, &mut ctx, &g, &mut plan, 1, false, false);
+    return built && plan.len() > 0;
+}
+
+// Build class matrices directly from the original claim. The verifier
+// derives its own plan and checks each row against the serialized weights.
+fn single_class_plan(s: &[u8], plan: &mut Vec<u8>) -> bool uses alloc {
+    let mut cells: [u64; 65535] = [0; 65535];
+    let mut dims: [u64; 3] = [0; 3];
+    if !class_source(&s, &mut cells, &mut dims) { return false; }
+    if dims[2] == 1 {
+        let mut impossible: [u64; 65535] = [0; 65535];
+        impossible[0] = 1;
+        impossible[1] = 1;
+        if !split_append(&mut plan, &impossible, 1, 1) { return false; }
+    }
+    return split_append(&mut plan, &cells, dims[0] as usize, dims[1] as usize);
+}
+
+pub fn propose_classes(s: &[u8], choice: usize, plan: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || s.len() > 262143 || plan.len() != 0 { return false; }
+    let mut built = false;
+    if choice == 1 { built = single_class_plan(&s, &mut plan); }
+    else if choice == 2 { built = split_plan(&s, &mut plan); }
+    else if choice == 3 { built = prepared_plan(&s, &mut plan); }
+    else if choice == 4 { built = component_plan(&s, &mut plan); }
+    return built && plan.len() > 0;
+}
+
+
+pub fn introduction_source(s: &[u8], mixed: bool, plan: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || plan.len() != 0 { return false; }
+    let made = intro_class_plan(&s, mixed, &mut plan);
+    return made && plan.len() > 0;
+}
+
+// Producer extension for focus. Cases use a single unsplit class matrix.
+// The checker independently reconstructs it in case_relation.
+pub fn propose_case_relation(s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &[u64],
+    kind: usize, plan: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || g.len() != 1026 || kind < 2 || kind > 4 || plan.len() != 0 { return false; }
+    let mut state: [u64; 65535] = [0; 65535];
+    state[10] = 1;
+    if !class_start(&mut m, &mut ctx, &g, &mut state) { return false; }
+    if !class_lists(&s, &m, &mut state) { return false; }
+    if !split_literals(&s, &mut m, &mut ctx, &mut state) { return false; }
+    if kind == 4 {
+        let mut cells: [u64; 65535] = [0; 65535];
+        if class_settle(&m, &mut state) != 1 || !class_matrix(&m, &mut state, &mut cells) { return false; }
+        return split_append(&mut plan, &cells, state[5] as usize, state[6] as usize);
+    }
+    state[8] = 0;
+    if kind == 3 { state[8] = 12000000; }
+    return leaf_refute(&m, &mut state, 8);
+}
+
+// The left conjunct can be proved by splitting an existing premise.
+// Reconstruct both leaves at its source ordinal and retain the untouched
+// context for the right conjunct.
+pub fn split_intro_source(s: &[u8], index: usize, plan: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || index >= 1024 || plan.len() != 0 { return false; }
+    let made = premise_plan(&s, index, false, &mut plan);
+    return made && plan.len() > 0;
+}
+
+// The implication contributes exactly one new premise. Keep it whole for
+// the left conjunct, then split it at its generated ordinal on the right.
+pub fn guard_intro_source(s: &[u8], slot: &mut [u64; 1], plan: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || plan.len() != 0 { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    let parsed = focus_source(&s, &mut m, &mut ctx, &mut g);
+    if !parsed || g[0] >= 1024 || g[1] < 4 || g[1] > 65531 { return false; }
+    if m[g[1] as usize] != 24 { return false; }
+    slot[0] = g[0];
+    let made = premise_plan(&s, g[0] as usize, true, &mut plan);
+    return made && plan.len() > 0;
+}
+
+// Producer only. Rebuild the goal with the production term budget and
+// ordinary split order. Both children share one propagation allowance.
+// Serialized replay still checks congruence_only or integer_only.
+pub fn singleton_class(s: &[u8], ordered: bool) -> bool {
+    if s.len() == 0 || s.len() > 262143 { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    let parsed = candidate_source(ordered, &s, &mut m, &mut ctx, &mut g);
+    if !parsed { return false; }
+    return candidate_refutation(ordered, &s, &mut m, &mut ctx, &g);
+}
+
+// Both an original goal and a component after contextual evaluation
+// must fit the same class and propagation limits.
+pub fn candidate_refutation(ordered: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &[u64]) -> bool {
+    if s.len() == 0 || g.len() != 1026 { return false; }
+    return proposal_refutation(ordered, false, &s, &mut m, &mut ctx, &g);
+}
+
+// A local contradiction may be visible during a merge, whereas
+// another traversal can need the next canonicalization to see it.
+// Check whether we have room for one more pass per terminal branch.
+pub fn stable_congruence(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 262143 { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !candidate_source(false, &s, &mut m, &mut ctx, &mut g) { return false; }
+    return proposal_refutation(false, true, &s, &mut m, &mut ctx, &g);
+}
+
+fn proposal_refutation(ordered: bool, reserve: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &[u64]) -> bool {
+    if s.len() == 0 || g.len() != 1026 { return false; }
+    let mut state: [u64; 65535] = [0; 65535];
+    state[10] = 1;
+    state[11] = 1;
+    state[12] = 1;
+    let started = class_start(&mut m, &mut ctx, &g, &mut state);
+    if !started { return false; }
+    let lists = class_lists(&s, &m, &mut state);
+    if !lists { return false; }
+    let literals = split_literals(&s, &mut m, &mut ctx, &mut state);
+    if !literals { return false; }
+    state[1] = 250000;
+    state[8] = 0;
+    if ordered { state[8] = 6000000; }
+    let closed = leaf_refute(&m, &mut state, 8);
+    if !closed || !reserve { return closed; }
+    // A complete binary split with L leaves has 2L-1 nodes and each
+    // node costs at least one pass. Therefore 2 * remaining covers
+    // one pass per leaf if it covers spent plus the cost of one pass.
+    if state[0] > 4096 || state[1] > 250000 { return false; }
+    return 2 * state[1] >= 250000 - state[1] + state[0];
+}

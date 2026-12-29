@@ -1,0 +1,120 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_fields::line;
+use std::byte_fields::separated;
+use std::decimal::parse_u64;
+use std::bytes::equal;
+use std::json_string::encode;
+use std::hex::decode;
+use std::signed_decimal::from_le_bytes;
+
+fn decimal(text: &[u8], i: usize, end: usize) -> Option<u64> {
+    if i >= end || end > text.len() || (text[i] == 48 && end-i != 1) { return None; }
+    parse_u64(&text[i..end])
+}
+
+fn observation(out: &mut Writer, fields: &[u8], tick: u64, ordinal: u64) -> Option<()> uses alloc {
+    let a = separated(&fields, 0, 32)?;
+    let b = separated(&fields, a.next, 32)?;
+    let c = separated(&fields, b.next, 32)?;
+    let site = decimal(&fields,0,a.end)?;
+    let address = decimal(&fields,a.next,b.end)?;
+    let width = decimal(&fields,b.next,c.end)?;
+    if site == 0 || site > 41 || address == 0 || (width != 24 && width != 48) ||
+       c.next > fields.len() || fields.len()-c.next != 2*(width as usize) { return None; }
+    for i in c.next..fields.len() {
+        let ch = fields[i];
+        if !(ch >= 48 && ch <= 57) && !(ch >= 97 && ch <= 102) { return None; }
+    }
+    let data = decode(&fields[c.next..fields.len()])?;
+    if data.len() != 24 && data.len() != 48 { return None; }
+    let left = from_le_bytes(&data[0..24])?;
+    put(&mut out, b"[");
+    number(&mut out, site);
+    put(&mut out, b",");
+    number(&mut out, tick);
+    put(&mut out, b",");
+    number(&mut out, ordinal);
+    put(&mut out, b",");
+    number(&mut out, address);
+    put(&mut out, b",[");
+    put(&mut out, &left);
+    if data.len() == 48 {
+        let right = from_le_bytes(&data[24..48])?;
+        put(&mut out, b",");
+        put(&mut out, &right);
+    }
+    put(&mut out, b"]]");
+    Some(())
+}
+
+pub fn split(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    let mut groups = writer();
+    let mut other = false;
+    let mut sample = false;
+    let mut row = 0u64;
+    let mut clock = 0u128;
+    let mut ordinal = 0u64;
+    let mut pos = 0usize;
+    put(&mut out, b"[[");
+    put(&mut groups, b"[");
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let r = line(&raw, pos)?;
+        if r.end <= pos || r.end >= raw.len() || r.next <= r.end || raw[r.end] != 10 { return None; }
+        let tag = separated(&raw, pos, 32)?;
+        let index = separated(&raw, tag.next, 32)?;
+        if index.next < pos || index.next > r.end { return None; }
+        let time = separated(&raw[pos..r.end], index.next-pos, 32)?;
+        if tag.end < pos || tag.end > r.end || time.end > r.end-pos || time.next > r.end-pos { return None; }
+        let n = decimal(&raw,tag.next,index.end)?;
+        let tick = decimal(&raw,index.next,pos+time.end)?;
+        let release = equal(&raw[pos..tag.end], b"F");
+        if row != n {
+            if row >= 36 || row+1 != n || (n <= 35 && !equal(&raw[pos..tag.end],b"B")) ||
+               (n == 36 && !release) { return None; }
+            if n >= 2 && n <= 35 { put(&mut groups, b"],["); }
+            sample = false;
+            clock = 0;
+            ordinal = 0;
+            row = n;
+        }
+        if tick as u128 < clock { return None; }
+        clock = tick as u128;
+        if release { clock += 1; }
+        if equal(&raw[pos..tag.end],b"L") {
+            if n == 0 || n > 35 { return None; }
+            if sample { put(&mut groups, b","); }
+            sample = true;
+            observation(&mut groups, &raw[pos+time.next..r.end], tick, ordinal)?;
+        } else {
+            if other { put(&mut out, b","); }
+            other = true;
+            let text = encode(&raw[pos..r.end])?;
+            put(&mut out, &text);
+            if ordinal == 18446744073709551615 { return None; }
+            ordinal += 1;
+        }
+        pos = r.next;
+    }
+    let mut complete = if row == 0 { 1u64 } else { row };
+    while complete < 35
+        decreases 35-complete
+    {
+        put(&mut groups, b"],[");
+        complete += 1;
+    }
+    put(&mut groups, b"]");
+    let body = finish(groups)?;
+    put(&mut out, b"],[");
+    put(&mut out, &body);
+    put(&mut out, b"]]");
+    let bytes = finish(out)?;
+    if bytes.len() < 110 { return None; }
+    Some(bytes)
+}

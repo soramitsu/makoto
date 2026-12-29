@@ -85,17 +85,20 @@ graphs.
 
 ## Benchmark unseen workloads
 
+The [Makoto workload](../learn-graph/bench/src/main.mkt) generates the input graphs and
+reference outputs. The launcher requires a POSIX shell, Clang and `jq`.
+
 ```sh
-python3 -B examples/learn-features/benchmark.py \
+examples/learn-features/benchmark.sh \
   --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
   --report "$out/features.json"
 ```
 
-The [benchmark](benchmark.py) checks that one hop fails the zero-error
+The [benchmark](benchmark.sh) checks that one hop fails the zero-error
 budget, then fits two hops and recomputes selection from the raw native
 timings. It checks all eight native examples, including the five stated
 preview predictions, and 12 malformed or oversized inputs. For each of eight
-workloads, a Python implementation predicts 32 new graphs with different
+workloads, a Makoto implementation predicts 32 new graphs with different
 values, degrees and clipping behavior. Every warm-up and measured batch
 of both implementations must match all 32 results. The [C driver](bench.c)
 runs the checked release code, with compilation and result comparisons

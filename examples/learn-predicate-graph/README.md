@@ -13,7 +13,7 @@ memory available to store the returned `Vec<u8>`.
 
 ## Train and replay
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and jq.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -70,14 +70,14 @@ This proof only covers the enumerated cases.
 ## Native benchmarks
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph.json"
-python3 -B "$pkg/benchmark.py" --all-success --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --all-success --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph-success.json"
 ```
 
-The [shared checks](predicate.py) evaluate the reported decision tree for
-all 256 possible bytes and replay the proof. The [native driver](benchmark.py)
+The [shared checks](../learn-sequence-graph/bench/src/coverage.mkt) evaluate the reported decision tree for
+all 256 possible bytes and replay the proof. The [native driver](benchmark.sh)
 checks 65,536 pairs of senders and eight malformed or oversized inputs.
 It computes each expected output by picking the highest reachable marker
 and constructing a descending range, with zero padding below three.

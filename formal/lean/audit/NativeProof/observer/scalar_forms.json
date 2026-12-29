@@ -1,0 +1,32 @@
+[
+  {
+    "start": "fn prop(",
+    "stop": "fn sequence(",
+    "expected": "fn prop(self) -> Result<Id> { match self { Self::Prop(id) => Ok(id), _ => Err(TYPE.into()), } } fn has_carrier(&self, carrier: &Carrier) -> bool { matches!( (self, carrier), (Self::Int(_), Carrier::Int) | (Self::Bool(_), Carrier::Bool) | (Self::Prop(_), Carrier::Prop) ) || matches!((self, carrier), (Self::Sequence { element, .. }, Carrier::List(t)) if element == t.as_ref()) }"
+  },
+  {
+    "start": "fn constant(",
+    "stop": "fn variable(",
+    "expected": "fn constant(&self, n: i128) -> Row { let mut row = vec![0; self.width]; row[0] = n; row } fn nonnegative(&mut self, mut row: Row) -> Id { if row[1..].iter().all(|&n| n == 0) { self.insert(Formula::Constant(row[0] >= 0)) } else { reduce_integer_row(&mut row); self.insert(Formula::Nonnegative(row)) } }"
+  },
+  {
+    "start": "if let Some(local)",
+    "stop": "Sort::List(element)",
+    "expected": "if let Some(local) = self.locals.get(&id) { return Ok(local.clone()); } let &(position, sort) = self .bound .get(&id) .ok_or(\"unbound variable in native proof goal\")?; if let Sort::Other(reason) = sort { return unsupported(reason); } if let Some((_, value)) = self.columns.get(&position) { return Ok(value.clone()); } if self.columns.len() >= MAX_VARS { return Err(\"native proof limit: referenced variables\".into()); } let column = self.columns.len() + 1; let mut row = self.constant(0); row[column] = 1; let value = match sort { Sort::Int => Value::Int(row), Sort::Bool => Value::Bool(self.nonnegative(row)), Sort::Prop => Value::Prop(self.nonnegative(row)),"
+  },
+  {
+    "start": "self.columns.insert(",
+    "stop": "fn visit(",
+    "expected": "self.columns.insert(position, (column, value.clone())); Ok(value) }"
+  },
+  {
+    "start": "self.visit(depth)?;",
+    "stop": "Term::App(f, args)",
+    "expected": "self.visit(depth)?; let child = depth + 1; match t { Term::Var(id) => self.variable(*id), Term::Int(n) => Ok(Value::Int( self.constant(i128::try_from(n).map_err(|_| OVERFLOW)?), )), Term::True | Term::False => Ok(Value::Prop( self.insert(Formula::Constant(matches!(t, Term::True))), )), Term::BTrue | Term::BFalse => Ok(Value::Bool( self.insert(Formula::Constant(matches!(t, Term::BTrue))), )), Term::Not(a) => { let id = self.term(a, child)?.prop()?; Ok(Value::Prop(self.insert(Formula::Not(id)))) } Term::BNot(a) => match self.term(a, child)? { Value::Bool(id) => Ok(Value::Bool(self.insert(Formula::Not(id)))), _ => Err(TYPE.into()), }, Term::Neg(a) => match self.term(a, child)? { Value::Int(a) => Ok(Value::Int(scale(a, -1)?)), _ => Err(TYPE.into()), }, Term::Infix(op, left, right) => { let a = self.term(left, child)?; let b = self.term(right, child)?; self.binary(*op, a, b) } Term::App(f, args) if matches!(f.as_ref(), Term::Const(\"decide\" | \"Makoto.toBool\")) && args.len() == 1 => { Ok(Value::Bool(self.term(&args[0], child)?.prop()?)) }"
+  },
+  {
+    "start": "Term::Let(binder, carrier, value, body) => {",
+    "stop": "Term::Forall(",
+    "expected": "Term::Let(binder, carrier, value, body) => { let value = self.term(value, child)?; if !value.has_carrier(carrier) || self.locals.contains_key(&binder.id) || self.bound.contains_key(&binder.id) { return Err(TYPE.into()); } self.locals.insert(binder.id, value); let result = self.term(body, child); self.locals.remove(&binder.id); result }"
+  }
+]

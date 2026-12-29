@@ -1,0 +1,326 @@
+// The host runs the frontend and Lean. Reconstruct the two-read archive
+// from the verified release, checkout model and freshly rendered input.
+// Discovery results and archived object files are never used as sources.
+mod plan;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_order::sorted_ascii;
+use std::makoto_digest::v1;
+
+fn model() -> Option<Vec<u8>> uses alloc {
+    copy(b"[\"Windows\",\"Arm64\",\"X86\",\"Raw\",\"PE\",\"Prefix\",\"Entries\",\"CoreJson\",\"CoreBytes\",\"DecodeCommon\",\"CoreSource\",\"DecodeSource\",\"CoreRefinement\",\"SourceRefinement\",\"Reader\"]")
+}
+
+fn push(items: &mut Vec<Vec<u8>>, data: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut items,1);
+    if !room { return None; }
+    vec_push(&mut items,data);
+    Some(())
+}
+
+fn inventory(root: &[u8], names: &Vec<Vec<u8>>) -> Option<()> uses fs,alloc,io {
+    if !std::file_tree::exact(&root,&names) {
+        eprint_bytes(b"unexpected reader archive inventory\n");
+        return None;
+    }
+    Some(())
+}
+
+fn inputs(root: &[u8], signed: bool) -> Option<Vec<u8>> uses fs,alloc,io {
+    let mut names: Vec<Vec<u8>> = vec_new();
+    push(&mut names,copy(b"escape.exe")?)?;
+    push(&mut names,copy(b"escape.ofuda")?)?;
+    push(&mut names,copy(b"escape.json")?)?;
+    if signed { push(&mut names,copy(b"provenance.json")?)?; }
+    inventory(&root,&names)?;
+    copy(b"true")
+}
+
+// Keep obligation order from the exact Ofuda already checked by
+// receipt_checks. The reader regression is never an operator approval.
+fn binding(d: &[u8], ofuda: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&ofuda,field(&ofuda,0,b"obligations"))?;
+    if rows.len() != 5 { return None; }
+    let mut list = writer();
+    put(&mut list,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut list,b","); }
+        put(&mut list,b"[");
+        put_json(&mut list,&ofuda,field(&ofuda,rows[i],b"id"))?;
+        put(&mut list,b",");
+        put_json(&mut list,&ofuda,field(&ofuda,rows[i],b"goal"))?;
+        put(&mut list,b"]");
+    }
+    put(&mut list,b"]");
+    let goals = finish(list)?;
+    let mut fields: Vec<u8> = vec_new();
+    add_value(&mut fields,b"core",&d,field(&d,0,b"core"))?;
+    add_value(&mut fields,b"toolchain",&d,field(&d,0,b"toolchain"))?;
+    let verdict = field(&d,0,b"verdict");
+    add_value(&mut fields,b"artifact",&d,field(&d,verdict,b"artifact"))?;
+    add_value(&mut fields,b"ofuda",&d,field(&d,verdict,b"ofuda"))?;
+    add(&mut fields,b"goals",&goals,false)?;
+    add(&mut fields,b"reviewed",b"false",false)?;
+    object(&fields)
+}
+
+fn join(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) {
+        Ok(path) => Some(path),
+        Err(_) => None,
+    }
+}
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let path = join(&root,&name)?;
+    match std::file_snapshot::read(&path,usize::MAX) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+struct Archive {
+    names: Vec<Vec<u8>>,
+    contents: Vec<Vec<u8>>,
+    hashes: Vec<u8>,
+}
+
+fn insert(files: &mut Archive, name: &[u8], data: Vec<u8>, source: bool) -> Option<()> uses alloc {
+    if !std::path::is_normal_relative(&name) || std::bytes::find(&name,b"/",0) < name.len() ||
+        std::bytes::find(&name,b"\\",0) < name.len() { return None; }
+    if source {
+        let hash = std::sha256::hex(&data);
+        add(&mut files.hashes,&name,&hash,true)?;
+    }
+    push(&mut files.names,copy(&name)?)?;
+    push(&mut files.contents,data)?;
+    Some(())
+}
+
+fn sources(files: &mut Archive, checkout: &[u8], input: Vec<u8>) -> Option<()> uses alloc,fs,io {
+    let list = model()?;
+    let rows = array_offsets(&list,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let module = string(&list,rows[i])?;
+        let name = concat(&module,b".lean")?;
+        let path = if equal(&module,b"CoreJson") {
+            copy(b"../../lean/audit/NativeProof/CoreJson.lean")?
+        } else { copy(&name)? };
+        let data = read(&checkout,&path)?;
+        insert(&mut files,&name,data,true)?;
+    }
+    let plan = plan::generate(b"{\"bound\":2,\"paths\":[[],[125]]}")?;
+    let parts = member_offsets(&plan,field(&plan,0,b"parts"))?;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let mut name = string(&plan,parts[i].key)?;
+        if name.len() == 0 || name[0] != 98 { return None; }
+        name[0] = 66;
+        let file = concat(&name,b".lean")?;
+        let data = string(&plan,parts[i].value)?;
+        insert(&mut files,&file,data,true)?;
+    }
+    insert(&mut files,b"ReaderInput.lean",input,true)?;
+    let controls = read(&checkout,b"reader_plans/ReaderControls.lean.in")?;
+    insert(&mut files,b"ReaderControls.lean",controls,true)?;
+    let conclusion = string(&plan,field(&plan,0,b"proof"))?;
+    insert(&mut files,b"ReaderProof.lean",conclusion,true)?;
+    let pin = read(&checkout,b"../../lean/lean-toolchain")?;
+    insert(&mut files,b"lean-toolchain",pin,false)
+}
+
+fn report(d: &[u8], hashes: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut members: Vec<u8> = vec_new();
+    add_value(&mut members,b"architecture",&d,field(&d,0,b"arch"))?;
+    add_value(&mut members,b"provenance",&d,field(&d,0,b"origin"))?;
+    add_value(&mut members,b"entry",&d,field(&d,0,b"entry"))?;
+    add(&mut members,b"theorem",b"translation",true)?;
+    add(&mut members,b"bound",b"2",false)?;
+    let map = object(&hashes)?;
+    add(&mut members,b"source_sha256",&map,false)?;
+    object(&members)
+}
+
+fn compare(root: &[u8], files: &Archive, publishing: bool) -> Option<()> uses alloc,fs,io {
+    if !publishing { inventory(&root,&files.names)?; }
+    for i in 0usize..files.names.len() {
+        if i >= files.names.len() || i >= files.contents.len() { return None; }
+        let actual = read(&root,&files.names[i]);
+        let same = match actual {
+            Some(data) => equal(&data,&files.contents[i]),
+            None => false,
+        };
+        if !same {
+            if publishing { eprint_bytes(b"checked reader proof differs from expected "); }
+            else { eprint_bytes(b"incorrect reader proof archive file "); }
+            eprint_bytes(&files.names[i]);
+            eprint_bytes(b"\n");
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn publish(destination: &[u8], files: &Archive) -> Option<()> uses alloc,fs {
+    match std::fs::create_dir_new(&destination) {
+        Ok(_) => {},
+        Err(_) => { return None; },
+    }
+    for i in 0usize..files.names.len() {
+        if i >= files.names.len() || i >= files.contents.len() { return None; }
+        let path = join(&destination,&files.names[i])?;
+        match std::fs::write_new(&path,&files.contents[i]) {
+            Ok(_) => {},
+            Err(_) => { return None; },
+        }
+    }
+    Some(())
+}
+
+fn check_core(d: &[u8], raw: &[u8]) -> Option<()> uses alloc,io {
+    let pin = string(&d,field(&d,field(&d,0,b"entry"),b"core"))?;
+    let observed = v1(b"core",&raw)?;
+    if !equal(&pin,&observed) {
+        eprint_bytes(b"reader Core differs from the verified release\n");
+        return None;
+    }
+    Some(())
+}
+
+fn archive(d: &[u8], publishing: bool) -> Option<Vec<u8>> uses env,alloc,fs,io {
+    let entry = field(&d,0,b"entry");
+    if !publishing {
+        let expected = string(&d,field(&d,0,b"toolchain"))?;
+        let actual = string(&d,field(&d,entry,b"toolchain"))?;
+        if !equal(&expected,&actual) {
+            eprint_bytes(b"mixed Windows reader and console toolchains\n");
+            return None;
+        }
+    }
+    let raw = read_argument(3,usize::MAX)?;
+    check_core(&d,&raw)?;
+    let image = read_argument(4,usize::MAX)?;
+    let artifact = string(&d,field(&d,entry,b"artifact"))?;
+    let digest = v1(b"artifact",&image)?;
+    if !equal(&digest,&artifact) {
+        eprint_bytes(b"reader proof inputs differ from the verified release\n");
+        return None;
+    }
+    let input = read_argument(5,usize::MAX)?;
+    let checkout = path_argument(6)?;
+    let directory = path_argument(7)?;
+    let mut files = Archive { names: vec_new(), contents: vec_new(), hashes: vec_new() };
+    sources(&mut files,&checkout,input)?;
+    // Compare exactly the inputs consumed by Lean before creating the
+    // destination. The scratch directory also contains private .oleans.
+    if publishing { compare(&directory,&files,true)?; }
+    let results = report(&d,&files.hashes)?;
+    let hash = std::sha256::hex(&results);
+    insert(&mut files,b"core.json",raw,false)?;
+    insert(&mut files,b"results.json",results,false)?;
+    if publishing {
+        let destination = path_argument(8)?;
+        publish(&destination,&files)?;
+    } else { compare(&directory,&files,false)?; }
+    copy(&hash)
+}
+
+// Compare the exact #print axioms transcripts from the Lean processes.
+// Recompute the ordered batch names from the discovered paths so a missing
+// or repeated leaf proof cannot be hidden by a successful final command.
+fn dependency(d: &[u8], pos: usize, name: &[u8]) -> Option<()> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"'");
+    put(&mut out,&name);
+    put(&mut out,b"' depends on axioms: [propext, Classical.choice, Quot.sound]");
+    let expected = finish(out)?;
+    let actual = string(&d,pos)?;
+    if !equal(&expected,&actual) { return None; }
+    Some(())
+}
+
+fn single(d: &[u8], pos: usize, name: &[u8]) -> Option<()> uses alloc {
+    let lines = array_offsets(&d,pos)?;
+    if lines.len() != 1 { return None; }
+    dependency(&d,lines[0],&name)
+}
+
+fn transcript(d: &[u8], complete: bool) -> Option<Vec<u8>> uses alloc,io {
+    let log = array_offsets(&d,field(&d,0,b"log"))?;
+    if log.len() != 2 { return None; }
+    dependency(&d,log[0],b"projected")?;
+    let paths = string(&d,log[1])?;
+    let mut request: Vec<u8> = vec_new();
+    add(&mut request,b"paths",&paths,false)?;
+    add_value(&mut request,b"bound",&d,field(&d,0,b"bound"))?;
+    let doc = object(&request)?;
+    let modules = plan::generate(&doc)?;
+    if !complete { return Some(modules); }
+    let expected = member_offsets(&modules,field(&modules,0,b"parts"))?;
+    let batches = array_offsets(&d,field(&d,0,b"batches"))?;
+    if expected.len() != batches.len() { return None; }
+    for i in 0usize..batches.len() {
+        if i >= expected.len() || i >= batches.len() { return None; }
+        let name = string(&modules,expected[i].key)?;
+        single(&d,batches[i],&name)?;
+    }
+    single(&d,field(&d,0,b"conclusion"),b"translation")?;
+    let prefixes = array_offsets(&doc,field(&doc,0,b"paths"))?;
+    std::decimal::digits(prefixes.len() as u64)
+}
+
+fn run() -> Option<Vec<u8>> uses env,alloc,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"model") { return model(); }
+    if equal(&mode,b"inputs") || equal(&mode,b"signed") {
+        let directory = path_argument(2)?;
+        return inputs(&directory,equal(&mode,b"signed"));
+    }
+    if equal(&mode,b"core") {
+        let directory = path_argument(2)?;
+        return read(&directory,b"core.json");
+    }
+    let raw = read_argument(2,usize::MAX)?;
+    if equal(&mode,b"plan") { return plan::generate(&raw); }
+    let d = sorted_ascii(&raw)?;
+    if equal(&mode,b"discover") || equal(&mode,b"verify") {
+        return transcript(&d,equal(&mode,b"verify"));
+    }
+    if equal(&mode,b"entry") {
+        let ofuda = read_argument(3,usize::MAX)?;
+        let doc = sorted_ascii(&ofuda)?;
+        return binding(&d,&doc);
+    }
+    if equal(&mode,b"regression") {
+        let core = read_argument(3,usize::MAX)?;
+        check_core(&d,&core)?;
+        return copy(b"true");
+    }
+    if equal(&mode,b"check") || equal(&mode,b"publish") {
+        return archive(&d,equal(&mode,b"publish"));
+    }
+    None
+}
+
+fn main() -> u8 uses env,alloc,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid reader plan or proof inputs\n"); 1 },
+    }
+}

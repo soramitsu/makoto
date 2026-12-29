@@ -1,0 +1,135 @@
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::digits;
+use std::lean_tokens::identifier;
+use std::template::captures;
+use std::template::render_one;
+use std::template::render_two;
+use std::unicode::trim;
+
+fn position(params: &[Vec<u8>], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..params.len() {
+        if i >= params.len() { return None; }
+        if equal(&params[i],&name) { return digits(i as u64); }
+    }
+    None
+}
+
+pub fn measure(text: &[u8], params: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if text.len() == 0 { return None; }
+    let mut spelling = copy(b"(@0@ + (1 : Int)).toNat")?;
+    let mut form = copy(b".scalar @0@")?;
+    if starts_with(&text,b"((Makoto.Seq.len ") {
+        spelling = copy(b"((Makoto.Seq.len @0@) + (1 : Int)).toNat")?;
+        form = copy(b".length @0@")?;
+    } else if starts_with(&text,b"((") {
+        let fields = captures(&text,b"((@0@ - @1@) + (1 : Int)).toNat")?;
+        if fields.len() != 2 { return None; }
+        let high = position(&params,&fields[0])?;
+        let low = position(&params,&fields[1])?;
+        let variant = render_two(b".interval @0@ @1@",&high,&low)?;
+        if variant.len() == 0 { return None; }
+        return Some(variant);
+    }
+    let fields = captures(&text,&spelling)?;
+    if fields.len() != 1 { return None; }
+    let index = position(&params,&fields[0])?;
+    let result_bytes = render_one(&form,&index)?;
+    if result_bytes.len() == 0 { return None; }
+    Some(result_bytes)
+}
+
+fn plain(name: &[u8]) -> bool {
+    identifier(&name,false) && find(&name,b"'",0) == name.len()
+}
+
+fn parameters(header: &[u8], start: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut params: Vec<Vec<u8>> = vec_new();
+    let mut pos = start;
+    while pos < header.len() && starts_with(&header[pos..header.len()],b" (")
+        decreases header.len()-pos
+    {
+        if header.len()-pos < 2 { return None; }
+        let stop = find(&header,b")",pos+2);
+        if stop < pos+2 || stop >= header.len() { return None; }
+        let fields = captures(&header[pos+2..stop],b"@0@ : @1@")?;
+        if fields.len() != 2 || !plain(&fields[0]) || find(&fields[1],b"(",0) < fields[1].len() {
+            return None;
+        }
+        let param = copy(&fields[0])?;
+        let room = vec_try_reserve(&mut params,1);
+        if !room { return None; }
+        vec_push(&mut params,param);
+        pos = stop+1;
+    }
+    if pos >= header.len() || !starts_with(&header[pos..header.len()],b" : ")
+        || !ends_with(&header,b" :=") { return None; }
+    Some(params)
+}
+
+fn declaration(data: &[u8]) -> Option<Declaration> uses alloc {
+    let block = trim(&data)?;
+    let header = line(&block,0)?;
+    let body = line(&block,header.next)?;
+    let term = line(&block,body.next)?;
+    if !starts_with(&block,b"def ") || header.end < 4 ||
+        !equal(&block[term.next..block.len()],b"decreasing_by makoto_decreasing") { return None; }
+    let key = word(&block,4)?;
+    if key.start != 4 || key.end >= header.end { return None; }
+    let ids = captures(&block[key.start..key.end],b"m_@0@.sf_@1@")?;
+    if ids.len() != 2 || !plain(&ids[0]) || !plain(&ids[1]) { return None; }
+    let params = parameters(&block[0..header.end],key.end)?;
+    let prefix = b"termination_by ";
+    if term.start > term.end || term.end-term.start <= prefix.len()
+        || !starts_with(&block[term.start..term.end],&prefix) { return None; }
+    let variant = measure(&block[term.start+prefix.len()..term.end],&params)?;
+    if body.start > body.end || body.end-body.start <= 2 ||
+        !starts_with(&block[body.start..body.end],b"  ") { return None; }
+    let expression = copy(&block[body.start+2..body.end])?;
+    Some(Declaration { namespace:copy(&ids[0])?, function:copy(&ids[1])?,
+        params:params, body:expression, measure:variant })
+}
+
+fn boundary(row: &[u8]) -> bool {
+    starts_with(&row,b"def ") || starts_with(&row,b"structure ") || starts_with(&row,b"inductive ")
+    || starts_with(&row,b"instance ") || starts_with(&row,b"theorem ") || starts_with(&row,b"noncomputable ")
+    || starts_with(&row,b"end ") || starts_with(&row,b"namespace ")
+}
+
+fn collect(out: &mut Vec<Declaration>, data: &[u8]) -> Option<()> uses alloc {
+    if find(&data,b"termination_by",0) == data.len() { return Some(()); }
+    let item = declaration(&data)?;
+    let room = vec_try_reserve(&mut out,1);
+    if !room { return None; }
+    vec_push(&mut out,item);
+    Some(())
+}
+
+pub fn read(text: &[u8]) -> Option<Vec<Declaration>> {
+    if text.len() == 0 { return None; }
+    let mut items: Vec<Declaration> = vec_new();
+    let mut start = 0usize;
+    let mut pos = 0usize;
+    while pos < text.len()
+        invariant start <= pos && pos <= text.len()
+        decreases text.len()-pos
+    {
+        let s = line(&text,pos)?;
+        if boundary(&text[pos..s.end]) {
+            let ok = collect(&mut items,&text[start..pos]);
+            ok?;
+            start = pos;
+        }
+        pos = s.next;
+    }
+    if start > text.len() { return None; }
+    let ok = collect(&mut items,&text[start..text.len()]);
+    ok?;
+    if items.len() == 0 { return None; }
+    Some(items)
+}

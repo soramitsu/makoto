@@ -1,0 +1,234 @@
+// The input records are canonically sorted by the archive reader.
+// Every digest comparison below is against the named dependency.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_object::checked;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+fn link(d: &[u8], row: usize, key: &[u8], pins: usize, name: &[u8]) -> bool {
+    same(&d,field(&d,row,&key),field(&d,pins,&name))
+}
+
+fn checked_pin(d: &[u8], key: usize) -> Option<()> uses alloc {
+    let digest = string(&d,key)?;
+    if digest.len() != 64 || !std::hex::is_lowercase(&digest) { return None; }
+    Some(())
+}
+
+
+fn receipts(d: &[u8], helper: &[u8]) -> Option<()> uses alloc {
+    let prepared = field(&d,0,b"prepared");
+    let assignment = field(&d,0,b"assignment");
+    let caller = field(&d,0,b"caller");
+    let entry = field(&d,0,b"entry");
+    let lane = field(&d,0,b"lane");
+    let wide = field(&d,0,b"wide");
+    let suffix = field(&d,0,b"suffix");
+    let frame = field(&d,0,b"frame");
+    let pins = field(&d,0,b"pins");
+    checked_pin(&d,field(&d,0,b"reference"))?;
+    checked_pin(&d,field(&d,0,b"core"))?;
+    checked_pin(&d,field(&d,0,b"table"))?;
+    let all = [prepared,assignment,caller,entry,lane,wide,suffix,frame];
+    let labels = [field(&d,pins,b"prepared"),field(&d,pins,b"assignment"),field(&d,pins,b"caller"),
+                  field(&d,pins,b"entry"),field(&d,pins,b"lane"),field(&d,pins,b"wide"),
+                  field(&d,pins,b"suffix"),field(&d,pins,b"frame")];
+    for i in 0usize..8 {
+        checked_pin(&d,labels[i])?;
+        if !same(&d,field(&d,all[i],b"image_sha256"),field(&d,0,b"reference")) {
+            return None;
+        }
+    }
+    let readers = [entry,lane,wide,suffix];
+    for i in 0usize..4 {
+        let digest = string(&d,field(&d,readers[i],b"helper_sha256"))?;
+        if !equal(&digest,&helper) { return None; }
+    }
+    let stages = [prepared,caller,entry,lane,wide,suffix];
+    for i in 0usize..6 {
+        if !link(&d,stages[i],b"frame_receipt_sha256",pins,b"frame") { return None; }
+    }
+    if !same(&d,field(&d,field(&d,caller,b"signed"),b"checked_core_sha256"),field(&d,0,b"core"))
+        || !link(&d,assignment,b"frame_imports_sha256",pins,b"frame")
+        || !link(&d,assignment,b"prepared_receipt_sha256",pins,b"prepared")
+        || !link(&d,caller,b"prepared_receipt_sha256",pins,b"prepared")
+        || !link(&d,entry,b"lane_receipt_sha256",pins,b"lane")
+        || !link(&d,wide,b"tail_receipt_sha256",pins,b"lane")
+        || !link(&d,suffix,b"lane_receipt_sha256",pins,b"lane")
+        || !link(&d,suffix,b"entry_receipt_sha256",pins,b"entry")
+        || !same(&d,field(&d,suffix,b"crc_table_sha256"),field(&d,0,b"table")) { return None; }
+    Some(())
+}
+
+fn patch(d: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let call = field(&d,0,b"call");
+    let saved = field(&d,field(&d,0,b"caller"),b"call");
+    let addr = unsigned(&d,field(&d,0,b"target"))?;
+    if !same(&d,call,saved) || unsigned(&d,field(&d,call,b"target"))? != addr { return None; }
+    let bl = unsigned(&d,field(&d,call,b"bl"))?;
+    let pc = unsigned(&d,field(&d,call,b"pc"))?;
+    // BL imm26 encodes a signed displacement in words from the call site.
+    if bl >> 26 != 37 || pc%4 != 0 || pc > 0xffffffff { return None; }
+    let target = pc+4*(bl & 0x3ffffff);
+    if (bl & 0x2000000) == 0 {
+        if target != addr { return None; }
+    } else if target < 0x10000000 || target-0x10000000 != addr { return None; }
+    let instruction = digits(bl)?;
+    let site = digits(pc)?;
+    let callee = digits(addr)?;
+    let first = replace_unique(&template,b"CALL_WORD",&instruction)?;
+    let second = replace_unique(&first,b"CALL_SITE",&site)?;
+    replace_unique(&second,b"CALL_TARGET",&callee)
+}
+
+fn loader(out: &mut Writer, d: &[u8], id: &[u8]) -> Option<()> uses alloc {
+    let original = string(&d,field(&d,0,b"reference"))?;
+    let comparison = field(&d,0,b"packaging");
+    if is_value(&d,comparison,b"null") {
+        if !equal(&id,&original) { return None; }
+    } else {
+        checked_pin(&d,field(&d,0,b"comparison"))?;
+        let actual = string(&d,field(&d,comparison,b"image_sha256"))?;
+        let old_id = field(&d,comparison,b"reference_image_sha256");
+        if !equal(&id,&actual) || !same(&d,old_id,field(&d,0,b"reference")) { return None; }
+        put(&mut out,b",\"packaging\":{\"reference_image_sha256\":");
+        put_json(&mut out,&d,old_id)?;
+        put(&mut out,b",\"image_comparison_sha256\":");
+        put_json(&mut out,&d,field(&d,0,b"comparison"))?;
+        put(&mut out,b",\"uuid\":");
+        put_json(&mut out,&d,field(&d,comparison,b"uuid"))?;
+        put(&mut out,b"}");
+    }
+    Some(())
+}
+
+pub fn machine(code: &[u8], facts: &[u8], template: &[u8], image: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len()%4 != 0 || image.len() == 0 { return None; }
+    let d = checked(&facts)?;
+    let helper = hex(&code);
+    let id = hex(&image);
+    receipts(&d,&helper)?;
+    let program = patch(&d,&template)?;
+    let mut out = writer();
+    put(&mut out,b"{\"theorem\":\"Norito.Release.PreparedCrcMachine.encode\",\"guarded_input\":\"Norito.Release.PreparedCrcMachine.fromInput\",\"guarded_status\":\"Norito.Release.PreparedCrcMachine.exactStatus\",\"assigned\":\"Norito.Release.PreparedCrcMachine.assigned\",\"helper\":\"Norito.Release.CrcFullRead.fromCall\",\"every_return\":\"Norito.Release.CrcFullRead.refines\"");
+    put(&mut out,b",\"domain\":\"Mapped, nonwrapping, disjoint output, Text and schema loans and private stack. On every admitted input, an actual CRC read execution exists and every modeled return gives the complete frame. Every rejected request preserves the caller heap. The assignment and guarded-input theorems also use valid descriptor and mutable Text loans and returning Darwin memcpy.\"");
+    put(&mut out,b",\"physical_text_bytes\":[0,65535],\"image_sha256\":\"");
+    put(&mut out,&id);
+    put(&mut out,b"\",\"helper_sha256\":\"");
+    put(&mut out,&helper);
+    put(&mut out,b"\",\"crc_table_sha256\":");
+    put_json(&mut out,&d,field(&d,0,b"table"))?;
+    put(&mut out,b",\"signed\":");
+    put_json(&mut out,&d,field(&d,field(&d,0,b"caller"),b"signed"))?;
+    put(&mut out,b",\"call\":");
+    put_json(&mut out,&d,field(&d,0,b"call"))?;
+    put(&mut out,b",\"receipts\":");
+    put_json(&mut out,&d,field(&d,0,b"pins"))?;
+    loader(&mut out,&d,&id)?;
+    put(&mut out,b"}\n");
+    put(&mut out,&program);
+    finish(out)
+}
+
+pub fn edit_word(code: &[u8], row: &[u8]) -> Option<Vec<u8>> {
+    if code.len() < 4 || code.len()%4 != 0 { return None; }
+    let d = checked(&row)?;
+    let pc = unsigned(&d,item(&d,0,0))? as usize;
+    let mask = unsigned(&d,item(&d,0,1))?;
+    if pc >= code.len()/4 || mask == 0 || mask > 0xffffffff { return None; }
+    let mut changed = copy(&code)?;
+    for i in 0usize..4 {
+        let p = 4*pc+i;
+        if p >= changed.len() { return None; }
+        changed[p] = changed[p] ^ ((mask >> ((8*i) as u32)) & 255) as u8;
+    }
+    Some(changed)
+}
+
+pub fn imports(facts: &[u8]) -> Option<Vec<u8>> {
+    if facts.len() == 0 { return None; }
+    let d = checked(&facts)?;
+    let known = index(&d,field(&d,0,b"bound"))?;
+    let seen = index(&d,field(&d,0,b"compiled"))?;
+    let stage = field(&d,0,b"phase");
+    let fresh = if is_value(&d,stage,b"\"machine\"") {
+        get(&seen,b"PreparedCrcCall")?;
+        get(&seen,b"CrcReadEntry")?;
+        get(&seen,b"CrcWideResult")?;
+        get(&seen,b"CrcReadSuffix")?;
+        get(&seen,b"PreparedAssign")?;
+        get(&seen,b"PreparedFrame")?;
+        copy(b"[\"PreparedCrcReturn\",\"CrcReadObservations\",\"CrcFullRead\",\"PreparedCrcMachine\"]")?
+    } else if is_value(&d,stage,b"\"caller\"") {
+        copy(b"[\"PreparedCrcCall\"]")?
+    } else if is_value(&d,stage,b"\"schedule\"") {
+        copy(b"[\"CrcReadSchedule\"]")?
+    } else if is_value(&d,stage,b"\"lane_tail\"") {
+        copy(b"[\"CrcReadLaneTail\"]")?
+    } else if is_value(&d,stage,b"\"entry\"") {
+        copy(b"[\"CrcReadEntry\"]")?
+    } else if is_value(&d,stage,b"\"suffix\"") {
+        copy(b"[\"CrcReadSuffix\"]")?
+    } else if is_value(&d,stage,b"\"wide\"") {
+        copy(b"[\"CrcReadWide\",\"DecodedWide\",\"CrcWideTransfers\",\"CrcWideResult\"]")?
+    } else { return None; };
+    let names = array_offsets(&fresh,0)?;
+    let mut wanted = writer();
+    let mut actual = writer();
+    put(&mut wanted,b"[{");
+    put(&mut actual,b",{");
+    let mut first = true;
+    let mut skipped = 0usize;
+    for i in 0usize..seen.keys.len() {
+        if i >= seen.keys.len() { return None; }
+        let a = seen.keys[i].start;
+        let b = seen.keys[i].end;
+        if a >= b || b > seen.names.len() { return None; }
+        let key = encode(&seen.names[a..b])?;
+        let mut exclude = false;
+        for j in 0usize..names.len() {
+            if j >= names.len() { return None; }
+            if is_value(&fresh,names[j],&key) { exclude = true; }
+        }
+        if exclude {
+            if skipped >= names.len() { return None; }
+            skipped += 1;
+            continue;
+        }
+        if !first { put(&mut wanted,b","); put(&mut actual,b","); }
+        first = false;
+        if a >= b || b > seen.names.len() { return None; }
+        let m = get(&known,&seen.names[a..b])?;
+        // Compare all source and object hashes, then retain both maps for
+        // a second comparison by the independent Lean module reader.
+        let n = get(&seen,&seen.names[a..b])?;
+        if !same(&d,m,n) { return None; }
+        put(&mut wanted,&key); put(&mut wanted,b":"); put_json(&mut wanted,&d,m)?;
+        put(&mut actual,&key); put(&mut actual,b":"); put_json(&mut actual,&d,n)?;
+    }
+    if skipped > seen.keys.len() || skipped != names.len() { return None; }
+    if !is_value(&d,stage,b"\"machine\"") && !is_value(&d,stage,b"\"caller\"")
+        && !is_value(&d,stage,b"\"schedule\"") && known.keys.len() != seen.keys.len()-skipped { return None; }
+    let right = finish(actual)?;
+    put(&mut wanted,b"}");
+    put(&mut wanted,&right);
+    put(&mut wanted,b"}]");
+    finish(wanted)
+}

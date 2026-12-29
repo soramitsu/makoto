@@ -1,0 +1,125 @@
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_fields::line;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::bytes::concat;
+use std::bytes::find;
+
+pub fn token(name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    for i in 0usize..name.len() {
+        let c = name[i];
+        if !(c == 95 || c == 46 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
+             (c >= 48 && c <= 57)) { return false; }
+        if c == 46 && (i == 0 || i == name.len()-1 || name[i-1] == 46) { return false; }
+    }
+    true
+}
+
+pub fn names(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let rows = array_offsets(&doc,pos)?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i])?;
+        if !token(&name) { return None; }
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn status(out: &mut Writer, name: &[u8], doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    if !token(&name) { return None; }
+    let slots = array_offsets(&doc,field(&doc,pos,b"slots"))?;
+    let bodies = unsigned(&doc,field(&doc,pos,b"bodies"))?;
+    let released = array_offsets(&doc,field(&doc,pos,b"released_ids"))?;
+    let additional = unsigned(&doc,field(&doc,pos,b"additional"))?;
+    let mutations = unsigned(&doc,field(&doc,pos,b"mutations"))?;
+    let certified = boolean(&doc,field(&doc,pos,b"scalar_certified"))?;
+    if slots.len() as u64 > bodies || certified && slots.len() == 0 { return None; }
+    put(&mut out,&name);
+    put(&mut out,b": ");
+    number(&mut out,slots.len() as u64);
+    put(&mut out,b"/");
+    number(&mut out,bodies);
+    put(&mut out,b" bodies, ");
+    number(&mut out,released.len() as u64);
+    put(&mut out,b" release goals, ");
+    number(&mut out,additional);
+    put(&mut out,b" additional laws. ");
+    if certified {
+        put(&mut out,b"Scalar certificate accepted, ");
+        number(&mut out,mutations);
+        put(&mut out,b" mutations refused.\n");
+    } else if slots.len() > 0 {
+        put(&mut out,b"Validity remains a premise.\n");
+    } else {
+        put(&mut out,b"No selected bodies.\n");
+    }
+    Some(())
+}
+
+pub fn summary(doc: &[u8]) -> Option<Vec<u8>> {
+    let fields = member_offsets(&doc,0)?;
+    if doc.len() < 2 || fields.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let key = string(&doc,fields[i].key)?;
+        status(&mut out,&key,&doc,fields[i].value)?;
+    }
+    finish(out)
+}
+
+pub fn report(data: &[u8]) -> Option<Vec<u8>> {
+    // One compact result from s1_goals per line, in probe order.
+    let mut fields: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < data.len() decreases data.len()-pos {
+        let s = line(&data,pos)?;
+        let sep = find(&data,b" ",s.start);
+        if sep <= s.start || sep >= s.end || s.end > data.len() { return None; }
+        if !token(&data[s.start..sep]) { return None; }
+        std::json_members::add(&mut fields,&data[s.start..sep],&data[sep+1..s.end],false)?;
+        pos = s.next;
+    }
+    if data.len() == 0 { return None; }
+    let ordered = std::json_members::ordered_object(&fields)?;
+    let _validated = summary(&ordered)?;
+    Some(ordered)
+}
+
+pub fn probes(plan: &[u8], stage: &[u8]) -> Option<Vec<u8>> {
+    if plan.len() == 0 || stage.len() == 0 { return None; }
+    let probes = array_offsets(&plan,field(&plan,0,b"probes"))?;
+    let samples = array_offsets(&stage,field(&stage,0,b"samples"))?;
+    if probes.len() != samples.len() { return None; }
+    let mut out = writer();
+    for i in 0usize..probes.len() {
+        if i >= probes.len() || i >= samples.len() { return None; }
+        let probe = string(&plan,probes[i])?;
+        let keys = string(&stage,samples[i])?;
+        if !token(&probe) { return None; }
+        put(&mut out,&probe);
+        let mut pos = 0usize;
+        while pos < keys.len() decreases keys.len()-pos {
+            let entry = std::byte_fields::word(&keys,pos)?;
+            if !token(&keys[entry.start..entry.end]) { return None; }
+            put(&mut out,b" ");
+            put(&mut out,&keys[entry.start..entry.end]);
+            pos = entry.next;
+        }
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}

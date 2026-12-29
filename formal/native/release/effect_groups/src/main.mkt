@@ -1,0 +1,542 @@
+// The host invokes the independent proof lifts. This checker decides which
+// rows can be published, and which callees each such row assumes.
+use std::byte_fields::line;
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::find;
+use std::fs::read;
+use std::decimal::parse_u64;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::json_string::encode;
+use std::little_endian::load32;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8;4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn uint(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    parse_u64(&d[p..q])
+}
+
+fn text(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    decode(&d[p..q])
+}
+
+fn array(d: &[u8], p: usize) -> Option<Vec<usize>>
+    uses alloc
+{
+    if p >= d.len() || d[p] != 91 { return None; }
+    let mut offsets: Vec<usize> = vec_new();
+    let mut i = p + 1;
+    while i < d.len()
+        decreases d.len()-i
+    {
+        if d[i] == 93 { return Some(offsets); }
+        let ok = vec_try_reserve(&mut offsets, 1);
+        if !ok { return None; }
+        vec_push(&mut offsets, i);
+        let next = end(&d, i);
+        if next <= i || next >= d.len() { return None; }
+        if d[next] == 93 { return Some(offsets); }
+        i = next+1;
+    }
+    None
+}
+
+fn token(d: &[u8], a: usize, b: usize) -> bool {
+    let q = end(&d, a);
+    a < q && q <= d.len() && is_value(&d, b, &d[a..q])
+}
+
+fn member(d: &[u8], xs: &[usize], key: usize) -> bool {
+    for i in 0usize..xs.len() {
+        if token(&d, key, xs[i]) { return true; }
+    }
+    false
+}
+
+fn put_name(out: &mut Writer, d: &[u8], p: usize) -> Option<bool>
+    uses alloc
+{
+    let q = end(&d, p);
+    if q <= p || q > d.len() || p >= d.len() || d[p] != 34 { return None; }
+    put(&mut out, &d[p..q]);
+    Some(true)
+}
+
+fn push_name(names: &mut Vec<usize>, p: usize) -> Option<bool>
+    uses alloc
+{
+    let ok = vec_try_reserve(&mut names, 1);
+    if !ok { return None; }
+    vec_push(&mut names, p);
+    Some(true)
+}
+
+fn selection(out: &mut Writer, d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let wanted = array(&d, field(&d, 0, b"expected"))?;
+    let actual = array(&d, field(&d, 0, b"actual"))?;
+    if actual.len() != wanted.len() { return None; }
+    let mut seen: Vec<usize> = vec_new();
+    for i in 0usize..actual.len() {
+        if i >= actual.len() { return None; }
+        let name = actual[i];
+        if !member(&d, &wanted, name) || member(&d, &seen, name) { return None; }
+        push_name(&mut seen, name)?;
+    }
+    put(&mut out, b"true");
+    Some(true)
+}
+
+// A test is visible to later groups only after all its callees have
+// returned matching evidence. The order within each group matters too.
+fn sha_entries(out: &mut Writer, d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let rows = array(&d, field(&d, 0, b"rows"))?;
+    let mut proved: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let name = field(&d, row, b"name");
+        if member(&d, &proved, name) { return None; }
+        let deps = array(&d, field(&d, row, b"requires_entries"))?;
+        for j in 0usize..deps.len() {
+            if j >= deps.len() { return None; }
+            if !member(&d, &proved, deps[j]) { return None; }
+        }
+        push_name(&mut proved, name)?;
+    }
+    let all = array(&d, field(&d, 0, b"functions"))?;
+    let mut count = 0usize;
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        let name = all[i];
+        let full = text(&d, name)?;
+        if full.len() == 0 { return None; }
+        if find(&full, b"sha2::", 0) == 0 || find(&full, b"sha256::", 0) == 0
+            || find(&full, b"sha512::", 0) == 0 {
+            let p = find(&full, b"::", 0);
+            if p >= full.len() || full.len()-p < 2 { return None; }
+            if equal(&full[p+2..full.len()], b"rotate_right") { continue; }
+            if !member(&d, &proved, name) || count >= proved.len() { return None; }
+            count += 1;
+        }
+    }
+    if count != proved.len() { return None; }
+    put(&mut out, b"true");
+    Some(true)
+}
+
+fn units(out: &mut Writer, d: &[u8], literals: bool) -> Option<bool>
+    uses alloc
+{
+    let tests = array(&d, 0)?;
+    let mut selected: Vec<usize> = vec_new();
+    put(&mut out, b"[");
+    for i in 0usize..tests.len() {
+        if i >= tests.len() { return None; }
+        let name = tests[i];
+        let full = text(&d, name)?;
+        if full.len() == 0 { return None; }
+        if (find(&full, b"literal::", 0) == 0) == literals {
+            if member(&d, &selected, name) { return None; }
+            if selected.len() > 0 { put(&mut out, b","); }
+            put_name(&mut out, &d, name)?;
+            push_name(&mut selected, name)?;
+        }
+    }
+    if literals {
+        if selected.len() != 3 { return None; }
+    } else {
+        if selected.len() > 0 { put(&mut out, b","); }
+        put(&mut out, b"\"main::main\",\"payload::boolean_and_character_payloads\",");
+        put(&mut out, b"\"payload::signed_and_nonzero_payloads\",\"encoder::unfinished_fields_and_failed_writes_cannot_seal\"");
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn literal_rows(out: &mut Writer, d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let names = array(&d, field(&d, 0, b"operations"))?;
+    let fixtures = array(&d, field(&d, 0, b"fixtures"))?;
+    let closed = array(&d, field(&d, 0, b"closed"))?;
+    if fixtures.len() != 3 || closed.len() != 3 || uint(&d, field(&d, 0, b"controls"))? != 2 { return None; }
+    let mut cache = false;
+    put(&mut out, b"[");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"{\"requires_entries\":[\"literal::prefix_crc\",\"simdutf8::valid_utf8\"]");
+        if is_value(&d, names[i], b"\"literal::format\"") {
+            if cache { return None; }
+            cache = true;
+            put(&mut out, b",\"cache_helper_total\":true");
+        }
+        put(&mut out, b"}");
+    }
+    if !cache { return None; }
+    let mut seen: Vec<usize> = vec_new();
+    for i in 0usize..closed.len() {
+        if i >= closed.len() { return None; }
+        let row = closed[i];
+        let name = item(&d, row, 0);
+        if !is_value(&d, item(&d, row, 1), b"false") || !member(&d, &fixtures, name)
+            || member(&d, &seen, name) { return None; }
+        push_name(&mut seen, name)?;
+        if is_value(&d, name, b"\"literal::literal_roundtrip_and_capacity\"")
+            || is_value(&d, name, b"\"literal::literal_spelling_and_invalid_text\"") {
+            put(&mut out, b",{\"mutation_checks\":1}");
+        } else { put(&mut out, b",{}"); }
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+// A private helper and a Darwin contract are not ordinary Core entries.
+// Qualify unqualified frame names and retain the original byte sort order.
+fn frame_deps(out: &mut Writer, d: &[u8], row: usize) -> Option<bool>
+    uses alloc
+{
+    let assumptions = array(&d, field(&d, row, b"assumes"))?;
+    let mut helper = false;
+    let mut names = writer();
+    for i in 0usize..assumptions.len() {
+        if i >= assumptions.len() { return None; }
+        let a = text(&d, assumptions[i])?;
+        if equal(&a, b"Darwin bzero contract") { continue; }
+        if equal(&a, b"crc") || equal(&a, b"_mk_crc64_xz_copy") {
+            helper = true;
+            continue;
+        }
+        let mut p = 0usize;
+        if find(&a, b"certified ", 0) == 0 { p = 10; }
+        if p >= a.len() || find(&a, b"\n", 0) < a.len() || find(&a, b"\r", 0) < a.len() { return None; }
+        if find(&a, b"::", p) == a.len() { put(&mut names, b"frame::"); }
+        put(&mut names, &a[p..a.len()]);
+        put(&mut names, b"\n");
+    }
+    let data = finish(names)?;
+    let mut keys: Vec<Key> = vec_new();
+    let mut offset = 0usize;
+    while offset < data.len()
+        decreases data.len()-offset
+    {
+        let r = line(&data, offset)?;
+        let ok = vec_try_reserve(&mut keys, 1);
+        if !ok { return None; }
+        vec_push(&mut keys, Key { start: offset, end: r.end, value: 0 });
+        offset = r.next;
+    }
+    let sorted = sort_unique(&data, &mut keys);
+    if !sorted { return None; }
+    put(&mut out, b"{\"requires_entries\":[");
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        if i > 0 { put(&mut out, b","); }
+        let a = keys[i].start;
+        let b = keys[i].end;
+        if a > b || b > data.len() { return None; }
+        let n = encode(&data[a..b])?;
+        put(&mut out, &n);
+    }
+    put(&mut out, b"]");
+    if helper { put(&mut out, b",\"requires_helpers\":[\"_mk_crc64_xz_copy\"]"); }
+    put(&mut out, b"}");
+    Some(true)
+}
+
+fn frame_name(name: &[u8]) -> bool {
+    name.len() > 7 && find(&name, b"frame::", 0) == 0
+        && !equal(&name, b"frame::payload_start") && !equal(&name, b"frame::extend_crc")
+        && !equal(&name, b"frame::crc64_xz") && !equal(&name, b"frame::read_word")
+        && !equal(&name, b"frame::write_word")
+}
+
+fn frames(out: &mut Writer, d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let all = array(&d, field(&d, 0, b"functions"))?;
+    let rows = array(&d, field(&d, 0, b"rows"))?;
+    let mut expected: Vec<usize> = vec_new();
+    let mut bounded = false;
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        let name = text(&d, all[i])?;
+        if frame_name(&name) {
+            if equal(&name, b"frame::inspect_header_bounded") { bounded = true; }
+            push_name(&mut expected, all[i])?;
+        }
+    }
+    if expected.len() != rows.len() { return None; }
+    if bounded {
+        let images = array(&d, field(&d, 0, b"images"))?;
+        if images.len() != 3 || !token(&d, images[0], images[1]) || !token(&d, images[0], images[2]) { return None; }
+    }
+    put(&mut out, b"[");
+    let mut seen: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = field(&d, rows[i], b"name");
+        if !member(&d, &expected, name) || member(&d, &seen, name) { return None; }
+        push_name(&mut seen, name)?;
+        if i != 0 { put(&mut out, b","); }
+        frame_deps(&mut out, &d, rows[i])?;
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+struct Routine {
+    name: usize,
+    pc: u64,
+    start: usize,
+    size: usize,
+}
+
+// The image observer supplies names in sorted order and cumulative byte
+// offsets. An empty span names a linker stub, never a Core entry.
+fn routines(d: &[u8], raw: &[u8]) -> Option<Vec<Routine>>
+    uses alloc
+{
+    let entries = array(&d, field(&d, 0, b"routines"))?;
+    if entries.len() > 512 { return None; }
+    let mut rows: Vec<Routine> = vec_new();
+    let mut start = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = entries[i];
+        let name = item(&d, row, 0);
+        let pc = uint(&d, item(&d, row, 1))?;
+        let stop = uint(&d, item(&d, row, 2))?;
+        if name >= d.len() || d[name] != 34 || pc > 4294967295 || pc % 4 != 0
+            || stop > raw.len() as u64 || stop < start as u64 || stop % 4 != 0 { return None; }
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            if pc == rows[j].pc || token(&d, name, rows[j].name) { return None; }
+        }
+        let ok = vec_try_reserve(&mut rows, 1);
+        if !ok { return None; }
+        vec_push(&mut rows, Routine { name: name, pc: pc, start: start, size: (stop as usize)-start });
+        start = stop as usize;
+    }
+    if start != raw.len() { return None; }
+    Some(rows)
+}
+
+fn lookup(d: &[u8], rows: &[Routine], name: usize) -> Option<usize> {
+    for i in 0usize..rows.len() {
+        if token(&d, name, rows[i].name) && rows[i].size > 0 { return Some(i); }
+    }
+    None
+}
+
+fn endpoint(d: &[u8], rows: &[Routine], addr: u64) -> Option<usize> {
+    for i in 0usize..rows.len() {
+        if rows[i].pc == addr {
+            let name = rows[i].name;
+            if rows[i].size == 0 && !is_value(&d, name, b"\"_memcpy\"")
+                && !is_value(&d, name, b"\"_memmove\"") { return None; }
+            return Some(i);
+        }
+    }
+    None
+}
+
+// Scan the entire routine, including bounded fallback paths. Both a
+// direct BL and a tail B use a signed displacement from the current PC.
+fn outgoing(d: &[u8], raw: &[u8], rows: &[Routine], idx: usize) -> Option<[bool;512]> {
+    if idx >= rows.len() { return None; }
+    let pc = rows[idx].pc;
+    let start = rows[idx].start;
+    let size = rows[idx].size;
+    if pc > 4294967295 || start > raw.len() || size > 67108864 || size > raw.len()-start {
+        return None;
+    }
+    let mut targets = [false;512];
+    for i in 0usize..size/4 {
+        let word = load32(&raw, start+4*i) as u64;
+        let op = word / 67108864;
+        if op == 5 || op == 37 {
+            let imm = word % 67108864;
+            let mut dest = pc + 4*(i as u64) + 4*imm;
+            if imm >= 33554432 {
+                if dest < 268435456 { return None; }
+                dest -= 268435456;
+            }
+            if dest < pc || dest >= pc+(size as u64) {
+                let callee = endpoint(&d, &rows, dest)?;
+                if callee >= 512 { return None; }
+                targets[callee] = true;
+            }
+        }
+    }
+    Some(targets)
+}
+
+fn names(out: &mut Writer, d: &[u8], rows: &[Routine], targets: &[bool;512], imports: bool) -> Option<bool>
+    uses alloc
+{
+    put(&mut out, b"[");
+    let mut comma = false;
+    for i in 0usize..rows.len() {
+        if i >= 512 { return None; }
+        if targets[i] && (rows[i].size == 0) == imports {
+            if comma { put(&mut out, b","); }
+            put_name(&mut out, &d, rows[i].name)?;
+            comma = true;
+        }
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn publish(out: &mut Writer, d: &[u8], rows: &[Routine], targets: &[bool;512],
+           ready: &[usize;512], round: usize, row: usize, comma: bool) -> Option<bool>
+    uses alloc
+{
+    let mut linked = false;
+    for j in 0usize..rows.len() {
+        if j >= 512 { return None; }
+        if targets[j] {
+            if rows[j].size == 0 { linked = true; }
+            else if ready[j] > round { return Some(false); }
+        }
+    }
+    if comma { put(&mut out, b","); }
+    put(&mut out, b"{\"name\":");
+    put_name(&mut out, &d, item(&d, row, 0))?;
+    let count = uint(&d, item(&d, row, 1))?;
+    put(&mut out, b",\"reachable_words\":");
+    number(&mut out, count);
+    put(&mut out, b",\"requires_entries\":");
+    names(&mut out, &d, &rows, &targets, false)?;
+    if linked {
+        put(&mut out, b",\"linked_imports\":");
+        names(&mut out, &d, &rows, &targets, true)?;
+        put(&mut out, b",\"requires_imports\":[\"_memcpy\"]");
+    }
+    put(&mut out, b"}");
+    Some(true)
+}
+
+fn containers(out: &mut Writer, d: &[u8], raw: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let rows = routines(&d, &raw)?;
+    let available = array(&d, field(&d, 0, b"available"))?;
+    let pending = array(&d, field(&d, 0, b"pending"))?;
+    if pending.len() > 64 { return None; }
+    let mut ready = [65usize;512];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i >= 512 { return None; }
+        if member(&d, &available, rows[i].name) { ready[i] = 0; }
+    }
+    let mut done = [false;64];
+    let mut total = 0usize;
+    put(&mut out, b"[");
+    // A newly proved callee becomes visible only in the following pass.
+    // Preserve the observer's ordering within a pass.
+    for round in 0usize..pending.len() {
+        let before = total;
+        for i in 0usize..pending.len() {
+            if i >= pending.len() { return None; }
+            if i >= 64 { return None; }
+            if done[i] { continue; }
+            let row = pending[i];
+            let idx = lookup(&d, &rows, item(&d, row, 0))?;
+            if idx >= 512 { return None; }
+            let targets = outgoing(&d, &raw, &rows, idx)?;
+            let accept = publish(&mut out, &d, &rows, &targets, &ready, round, row, total > 0)?;
+            if accept {
+                if ready[idx] != 0 { ready[idx] = round+1; }
+                done[i] = true;
+                if total >= pending.len() { return None; }
+                total += 1;
+            }
+        }
+        if total == pending.len() { break; }
+        if total == before { return None; }
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    let mut extra = [0u8;1];
+    let is_group = equal(&mode, b"containers");
+    let more = os_arg(if is_group { 4 } else { 3 }, &mut extra);
+    if more != -2 { return None; }
+    let data = input(2)?;
+    let d = compact(&data)?;
+    let mut out = writer();
+    if equal(&mode, b"selection") {
+        selection(&mut out, &d)?;
+    } else if equal(&mode, b"sha") {
+        sha_entries(&mut out, &d)?;
+    } else if equal(&mode, b"units") || equal(&mode, b"fixtures") {
+        units(&mut out, &d, equal(&mode, b"fixtures"))?;
+    } else if equal(&mode, b"literals") {
+        literal_rows(&mut out, &d)?;
+    } else if equal(&mode, b"frames") {
+        frames(&mut out, &d)?;
+    } else if is_group {
+        let raw = input(3)?;
+        containers(&mut out, &d, &raw)?;
+    } else if equal(&mode, b"complete") {
+        let rows = array(&d, 0)?;
+        if rows.len() != 39 { return None; }
+        let mut seen: Vec<usize> = vec_new();
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            if member(&d, &seen, rows[i]) { return None; }
+            push_name(&mut seen, rows[i])?;
+        }
+        put(&mut out, b"true");
+    } else { return None; }
+    finish(out)
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    let mut mode = [0u8;24];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 1; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid release effect observations\n"); 1 },
+    }
+}

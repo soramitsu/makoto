@@ -1,0 +1,571 @@
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::writer;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::repeat;
+use std::decimal::digits;
+use std::json_order::sorted_ascii;
+use std::json_text::indented;
+use std::little_endian::store64;
+use std::sha256::hex;
+
+/// Match the observer in order, or emit the independent binary transcript.
+struct Wire {
+    mode: u8,
+    pos: usize,
+    output: Writer,
+}
+
+fn start(mode: u8) -> Wire uses alloc {
+    Wire { mode:mode, pos:0, output:writer() }
+}
+
+fn consume(w: &mut Wire, observed: &[u8], data: &[u8], label: &[u8]) -> Option<()> uses alloc,io {
+    if w.mode == 0 || w.mode == 4 { return Some(()); }
+    if w.mode == 2 {
+        put(&mut w.output,&data);
+        return Some(());
+    }
+    let i = w.pos;
+    if i > observed.len() || data.len() > observed.len()-i ||
+       !equal(&observed[i..i+data.len()],&data) {
+        eprint_bytes(b"capture probe ");
+        eprint_bytes(&label);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    w.pos = i+data.len();
+    Some(())
+}
+
+fn complete(w: &mut Wire, observed: &[u8], report: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if w.mode == 4 {
+        put(&mut w.output,&report);
+        return take(&mut w.output);
+    }
+    if w.mode == 2 { return take(&mut w.output); }
+    if w.mode == 1 && w.pos != observed.len() {
+        eprint_bytes(b"capture probe unexpected probe bytes\n");
+        return None;
+    }
+    copy(&report)
+}
+
+fn list(values: &[u64]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..values.len() {
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,values[i]);
+    }
+    put(&mut out,b"]");
+    let text = finish(out)?;
+    if text.len() < 2 { return None; }
+    Some(text)
+}
+const SEED: u64 = 0x0123456789abcdef;
+
+// Byte vectors allocate eight slots on the first push. The other
+// six vectors start with four slots. All double when full.
+fn capacity_for(n: u64, initial: u64) -> Option<u64> {
+    if n == 0 { return Some(0); }
+    let mut cap = initial;
+    for i in 0usize..20usize {
+        if cap >= n { return Some(cap); }
+        if cap > u64::MAX/2 { return None; }
+        cap *= 2;
+    }
+    None
+}
+
+fn capacity_list(n: u64) -> Option<Vec<u8>> uses alloc {
+    let byte = capacity_for(n,8)?;
+    let word = capacity_for(n,4)?;
+    let all = [byte,word,word,word,word,word,word,byte];
+    list(&all)
+}
+
+fn growth_case(w: &mut Wire, data: &[u8], out: &mut Writer, n: u64) -> Option<()> uses alloc,io {
+    let prefix = digits(n)?;
+    let label = concat(b"growth at ",&prefix)?;
+    let mut row = writer();
+    let capacities = capacity_list(n)?;
+    put(&mut row,&prefix);
+    put(&mut row,b" ");
+    put(&mut row,&capacities);
+    put(&mut row,b"\n");
+    let line = finish(row)?;
+    consume(&mut w,&data,&line,&label)?;
+    if n > 0 { put(&mut out,b","); }
+    let values = [n,capacity_for(n,8)?,capacity_for(n,4)?];
+    let summary = list(&values)?;
+    put(&mut out,&summary);
+    Some(())
+}
+
+fn write_growth(w: &mut Wire, data: &[u8], out: &mut Writer) -> Option<()> uses alloc,io {
+    put(&mut out,b",\"growth_rows_byte_capacity_word_capacity\":[");
+    // Adjacent powers overlap at the low end. Start with 0 through 5.
+    for i in 0usize..6usize { growth_case(&mut w,&data,&mut out,i as u64)?; }
+    for e in 3usize..20usize {
+        let n = 1u64 <<% (e as u32);
+        if n < 8 || n > 524288 { return None; }
+        if e == 16 || e == 17 { growth_case(&mut w,&data,&mut out,n-2)?; }
+        growth_case(&mut w,&data,&mut out,n-1)?;
+        growth_case(&mut w,&data,&mut out,n)?;
+        growth_case(&mut w,&data,&mut out,n+1)?;
+    }
+    growth_case(&mut w,&data,&mut out,999999)?;
+    growth_case(&mut w,&data,&mut out,1000000)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn name(i: usize) -> Option<Vec<u8>> uses alloc {
+    match i {
+        0 => copy(b"kind"),
+        1 => copy(b"scheduled"),
+        2 => copy(b"collected"),
+        3 => copy(b"waived"),
+        4 => copy(b"count"),
+        5 => copy(b"assessed_count"),
+        6 => copy(b"assessed_fee"),
+        7 => copy(b"flags"),
+        _ => None,
+    }
+}
+
+fn summary(w: &mut Wire, data: &[u8], out: &mut Writer, columns: &[u8], n: usize)
+    -> Option<()> uses alloc,io
+{
+    if n > 1000000 || columns.len() != 50*n { return None; }
+    let caps = capacity_list(n as u64)?;
+    let line = concat(&caps,b"\n")?;
+    consume(&mut w,&data,&line,b"capacity")?;
+    put(&mut out,b"{\"rows\":");
+    number(&mut out,n as u64);
+    put(&mut out,b",\"bytes\":");
+    number(&mut out,columns.len() as u64);
+    put(&mut out,b",\"capacities\":");
+    put(&mut out,&caps);
+    put(&mut out,b",\"sha256\":{");
+    let mut pos = 0usize;
+    for i in 0usize..8usize {
+        let key = name(i)?;
+        let label = concat(&key,b" bytes")?;
+        let size = if i == 0 || i == 7 { n } else { 8*n };
+        if pos > columns.len() || size > columns.len()-pos { return None; }
+        let stop = pos+size;
+        consume(&mut w,&data,&columns[pos..stop],&label)?;
+        let sum = hex(&columns[pos..stop]);
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&key);
+        put(&mut out,b"\":\"");
+        put(&mut out,&sum);
+        put(&mut out,b"\"");
+        pos = stop;
+    }
+    if pos != columns.len() { return None; }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn place(columns: &mut [u8], n: usize, i: usize, row: &[u64;8]) -> Option<()> {
+    if n > 1000000 || i >= n || columns.len() != 50*n || row[0] > 1 || row[7] > 15 {
+        return None;
+    }
+    if i >= columns.len() || 49*n+i >= columns.len() { return None; }
+    columns[i] = row[0] as u8;
+    columns[49*n+i] = row[7] as u8;
+    for j in 0usize..6usize {
+        let base = (1+8*j)*n;
+        if base > 50000000 || i > 1000000 { return None; }
+        let stored = store64(&mut columns,base+8*i,row[1+j]);
+        if !stored { return None; }
+    }
+    Some(())
+}
+
+pub fn status(row: &[u64;8]) -> u64 {
+    if row[2] as u128 + row[3] as u128 != row[1] as u128 { return 1; }
+    if row[0] == 0 {
+        return if row[4] == 0 && row[7] == 4 { 0 } else { 2 };
+    }
+    if row[3] == 0 && row[4] > 0 && row[7] == 11 && row[4] == row[5] && row[2] == row[6] {
+        return 0;
+    }
+    3
+}
+
+fn amounts(i: usize) -> [u64;6] {
+    let hi = 0x8000000000000000u64;
+    let m = u64::MAX;
+    match i {
+        0 => [0u64;6],
+        1 => [m,m,0,m,m,m],
+        2 => [m,0,m,0,hi,m],
+        3 => [m,hi,hi-1,0,m,hi],
+        4 => [0,m,1,m,m,0],
+        5 => [1,1,0,m,m-1,1],
+        6 => [hi,hi,0,1,1,hi+1],
+        _ => [0,0,0,1,1,0],
+    }
+}
+
+fn write_edges(w: &mut Wire, data: &[u8], out: &mut Writer) -> Option<()> uses alloc,io {
+    let mut columns = [0u8;28800];
+    let mut codes = [0u8;576];
+    let mut outcomes = [0u64;4];
+    let mut flags = [false;16];
+    let mut i = 0usize;
+    for kind in 0usize..2usize {
+        for bits in 0usize..8usize {
+            let present = (bits & 2) != 0;
+            let variants = if present { 8usize } else { 1usize };
+            for different in 0usize..variants {
+                let tag = if present && different == 0 { bits+8 } else { bits };
+                if tag >= 16 { return None; }
+                flags[tag] = true;
+                for k in 0usize..8usize {
+                    let a = amounts(k);
+                    let assessed = if present { a[4] } else { 0u64 };
+                    let fee = if present { a[5] } else { 0u64 };
+                    let row = [kind as u64,a[0],a[1],a[2],a[3],assessed,fee,tag as u64];
+                    place(&mut columns,576,i,&row)?;
+                    let code = status(&row) as usize;
+                    if i >= 576 || code >= 4 || outcomes[code] >= 576 { return None; }
+                    outcomes[code] += 1;
+                    codes[i] = code as u8;
+                    i += 1;
+                }
+            }
+        }
+    }
+    if i != 576 { return None; }
+    put(&mut out,b",\"edges\":");
+    summary(&mut w,&data,&mut out,&columns,576)?;
+    consume(&mut w,&data,&codes,b"refusal codes")?;
+    let hash = hex(&codes);
+    put(&mut out,b",\"refusal_sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"flags\":[");
+    for j in 0usize..16usize {
+        if flags[j] {
+            if j > 0 { put(&mut out,b","); }
+            number(&mut out,j as u64);
+        }
+    }
+    put(&mut out,b"],\"outcomes\":{");
+    for j in 0usize..4usize {
+        if j > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        number(&mut out,j as u64);
+        put(&mut out,b"\":");
+        number(&mut out,outcomes[j]);
+    }
+    put(&mut out,b"}}");
+    Some(())
+}
+
+// Independent xorshift64* stream and arithmetic on the live fields.
+// A waived maintenance payment consumes the fourth draw even at zero.
+fn draw(state: &mut [u64;1]) -> u64 {
+    let x = state[0]^(state[0] >> 12);
+    let y = x^(x <<% 25);
+    let z = y^(y >> 27);
+    state[0] = z;
+    z*%0x2545f4914f6cdd1d
+}
+
+fn next_row(state: &mut [u64;1], totals: &mut [u64;7]) -> Option<[u64;8]> {
+    let a = draw(&mut state);
+    let b = draw(&mut state);
+    let c = draw(&mut state);
+    if a%5 != 0 {
+        let n = b%3+1;
+        let fee = if c%3 == 0 { 0u64 } else { n*10 };
+        if totals[4] >= 1000000 || totals[5] > 3000000 || totals[6] > 30000000 { return None; }
+        totals[4] += 1;
+        totals[5] += n;
+        totals[6] += fee;
+        return Some([1,fee,fee,0,n,n,fee,11]);
+    }
+    let tariff = [100u64,200,300,500,1000];
+    let amount = tariff[(b%5) as usize];
+    if amount == 0 || amount > 1000 { return None; }
+    let mut collected = amount;
+    if c%10 == 0 {
+        let d = draw(&mut state);
+        collected = d%amount;
+    }
+    if collected > amount { return None; }
+    let waived = amount-collected;
+    if totals[0] >= 1000000 || totals[1] > 1000000000 || totals[2] > 1000000000 ||
+       totals[3] > 1000000000 { return None; }
+    totals[0] += 1;
+    totals[1] += amount;
+    totals[2] += collected;
+    totals[3] += waived;
+    Some([0,amount,collected,waived,0,0,0,4])
+}
+
+fn refusals(w: &mut Wire, data: &[u8], out: &mut Writer, prefixes: &[u64;28]) -> Option<()> uses alloc,io {
+    put(&mut out,b",\"refusals\":[");
+    let stops = [65534u64,65535,65536,999999];
+    for k in 0usize..4usize {
+        let pos = stops[k];
+        let accepted = pos%65535;
+        if accepted > pos { return None; }
+        let lo = pos-accepted;
+        let sums = list(&prefixes[7*k..7*k+7])?;
+        for j in 1usize..4usize {
+            let code = j as u64;
+            let mut fields = [0u64;13];
+            fields[0] = pos;
+            fields[1] = lo;
+            fields[2] = accepted;
+            fields[3] = code;
+            fields[5] = code;
+            for i in 0usize..7usize { fields[i+6] = prefixes[7*k+i]; }
+            let expected = list(&fields)?;
+            let line = concat(&expected,b"\n")?;
+            consume(&mut w,&data,&line,b"rejected row or retry")?;
+            if k != 0 || j != 1 { put(&mut out,b","); }
+            put(&mut out,b"{\"index\":");
+            number(&mut out,pos);
+            put(&mut out,b",\"lo\":");
+            number(&mut out,lo);
+            put(&mut out,b",\"accepted\":");
+            number(&mut out,accepted);
+            put(&mut out,b",\"code\":");
+            number(&mut out,code);
+            put(&mut out,b",\"retry_accepted\":0,\"retry_code\":");
+            number(&mut out,code);
+            put(&mut out,b",\"sums\":");
+            put(&mut out,&sums);
+            put(&mut out,b"}");
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn retail(w: &mut Wire, data: &[u8], out: &mut Writer) -> Option<()> uses alloc,io {
+    let mut state = [SEED];
+    let mut totals = [0u64;7];
+    let mut prefixes = [0u64;28];
+    let mut columns = repeat(0,50000000)?;
+    for i in 0usize..1000000usize {
+        if i == 65534 || i == 65535 || i == 65536 || i == 999999 {
+            let k = if i == 999999 { 3usize } else { i-65534 };
+            if k >= 4 { return None; }
+            for j in 0usize..7usize { prefixes[k*7+j] = totals[j]; }
+        }
+        let row = next_row(&mut state,&mut totals)?;
+        place(&mut columns,1000000,i,&row)?;
+    }
+    put(&mut out,b",\"retail\":");
+    if w.mode == 4 { put(&mut w.output,&columns); }
+    summary(&mut w,&data,&mut out,&columns,1000000)?;
+    let sums = list(&totals)?;
+    let line = concat(&sums,b"\n")?;
+    consume(&mut w,&data,&line,b"ledger sums")?;
+    put(&mut out,b",\"seed\":\"0x123456789abcdef\",\"sums\":");
+    put(&mut out,&sums);
+    put(&mut out,b"}");
+    refusals(&mut w,&data,&mut out,&prefixes)
+}
+// The first waived maintenance row and the first payment exercise all
+// seven nonzero opening balances. Reflect the observer's thirteen edits
+// on the corresponding projected fields, including the kind swap.
+fn damaged(maintenance: bool, edit: usize) -> [u64;8] {
+    if maintenance {
+        let mut r = [0u64,100,66,34,0,0,0,4];
+        match edit {
+            0 => { r[1] = 101; },
+            1 => { r[2] = 67; },
+            2 => { r[3] = 35; },
+            3 => { r[7] = 5; },
+            4 => { r[7] = 0; },
+            5 => { r[4] = 1; },
+            6 => { r[1] = 99; },
+            7 => { r[7] = 14; },
+            8 => { r[4] = 1; },
+            9 => { r[7] = 5; },
+            10 => { r[7] = 0; },
+            11 => { r[0] = 1; },
+            _ => { r[4] = u64::MAX; },
+        }
+        return r;
+    }
+    let mut r = [1u64,10,10,0,1,1,10,11];
+    match edit {
+        0 => { r[1] = 11; },
+        1 => { r[2] = 11; },
+        2 => { r[3] = 1; },
+        3 => { r[7] = 10; },
+        4 => { r[7] = 15; },
+        5 => { r[4] = 0; },
+        6 => { r[5] = 0; r[6] = 0; r[7] = 1; },
+        7 => { r[5] = 2; },
+        8 => { r[6] = 11; },
+        11 => { r[0] = 0; },
+        _ => { r[7] = 3; },
+    }
+    r
+}
+
+fn defect(w: &mut Wire, data: &[u8], out: &mut Writer, maintenance: bool,
+          i: usize, sums: &[u8]) -> Option<()> uses alloc,io {
+    let row = damaged(maintenance,i);
+    let code = status(&row);
+    if code == 0 { return None; }
+    let index = if maintenance { 48u64 } else { 0u64 };
+    let fields = list(&row)?;
+    let mut event = writer();
+    put(&mut event,b"[");
+    number(&mut event,index);
+    put(&mut event,b", ");
+    number(&mut event,i as u64);
+    put(&mut event,b", ");
+    put(&mut event,&fields);
+    for j in 0usize..2usize {
+        put(&mut event,b", 0, ");
+        number(&mut event,code);
+        put(&mut event,b", ");
+        put(&mut event,&sums);
+    }
+    put(&mut event,b"]\n");
+    let line = finish(event)?;
+    consume(&mut w,&data,&line,b"corrupted row or retry")?;
+
+    if !maintenance || i != 0 { put(&mut out,b","); }
+    put(&mut out,b"{\"index\":");
+    number(&mut out,index);
+    put(&mut out,b",\"defect\":");
+    number(&mut out,i as u64);
+    put(&mut out,b",\"row\":");
+    put(&mut out,&fields);
+    put(&mut out,b",\"accepted\":0,\"code\":");
+    number(&mut out,code);
+    put(&mut out,b",\"sums\":");
+    put(&mut out,&sums);
+    put(&mut out,b",\"retry_accepted\":0,\"retry_code\":");
+    number(&mut out,code);
+    put(&mut out,b",\"retry_sums\":");
+    put(&mut out,&sums);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn defects(w: &mut Wire, data: &[u8], out: &mut Writer) -> Option<()> uses alloc,io {
+    let values = [1u64,100,66,34,1,1,10];
+    let opening = list(&values)?;
+    let line = concat(&opening,b"\n")?;
+    consume(&mut w,&data,&line,b"defect opening sums")?;
+    put(&mut out,b",\"defects\":{\"opening\":");
+    put(&mut out,&opening);
+    put(&mut out,b",\"refusals\":[");
+    for k in 0usize..2usize {
+        for i in 0usize..13usize {
+            defect(&mut w,&data,&mut out,k==0,i,&opening)?;
+        }
+    }
+    put(&mut out,b"],\"noops\":[");
+    // An assignment to the current account or revision changes no field.
+    let balances = [1u64,100,66,34,2,2,20];
+    let sums = list(&balances)?;
+    for i in 0usize..2usize {
+        let ordinal = 9+i as u64;
+        let account = 8-i as u64;
+        let revision = 1+i as u64;
+        let mut event = writer();
+        put(&mut event,b"[");
+        number(&mut event,ordinal);
+        put(&mut event,b", ");
+        number(&mut event,account);
+        put(&mut event,b", ");
+        number(&mut event,revision);
+        put(&mut event,b", 1, 0, ");
+        put(&mut event,&sums);
+        put(&mut event,b"]\n");
+        let expected = finish(event)?;
+        consume(&mut w,&data,&expected,b"unchanged payment")?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"defect\":");
+        number(&mut out,ordinal);
+        put(&mut out,b",\"account\":");
+        number(&mut out,account);
+        put(&mut out,b",\"revision\":");
+        number(&mut out,revision);
+        put(&mut out,b",\"accepted\":1,\"code\":0,\"sums\":");
+        put(&mut out,&sums);
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]}");
+    Some(())
+}
+// Expected compiler, source and layout identities for the pinned
+// observer. The host checks the actual input bytes before compilation.
+fn header(w: &mut Wire, data: &[u8], out: &mut Writer) -> Option<()> uses alloc,io {
+    put(&mut out,b"{");
+    put(&mut out,b"\"rustc\":\"rustc 1.97.1 (8bab26f4f 2026-07-14)\"");
+    put(&mut out,b",\"host\":\"aarch64-apple-darwin\"");
+    put(&mut out,b",\"flags\":[\"--edition=2021\",\"--cfg\",\"inline_port\",\"--cfg\",\"thread_cpu\",\"-C\",\"opt-level=3\",\"-C\",\"codegen-units=1\",\"-C\",\"lto=fat\",\"-C\",\"link-arg=kernel.o\"]");
+    put(&mut out,b",\"sources\":{");
+    put(&mut out,b"\"main.rs\":\"efd58cf6c62a1c7958d48506e005e1a535462fc51cf2ba24a41792c6837ecd45\"");
+    put(&mut out,b",\"selfcheck.rs\":\"d680abf27302fcf9a551956eec471f1c59278869020dc8859eb4e7e37371c4df\"");
+    put(&mut out,b",\"oracles.rs\":\"9e5ed0892610d08f1a4675a9a7662d32065998cd4ee962cd79e9ad45e9aa5e96\"");
+    put(&mut out,b",\"timing.rs\":\"b04d064a35269e89ef6a2b6c0290e2bfe4ef26ece08e13077ab42f2ea1c6681e\"");
+    put(&mut out,b",\"kernel.c\":\"8bd21e638c282d3d24c594aca5689c491825eb88d92691ae94df3b6423877a74\"");
+    put(&mut out,b"}");
+    put(&mut out,b",\"cc_flags\":[\"-std=c11\",\"-O3\",\"-fwrapv\",\"-fno-strict-aliasing\",\"-fno-builtin\"]");
+    put(&mut out,b",\"kernel_object_sha256\":\"38613d42f51d0e580991e90767e88dff228555a3baa177b65b7fdab1bf71330b\"");
+    put(&mut out,b",\"probe_sha256\":\"7b0f16ad1af9f2fd7ae0c945bb38a06b15ed25059bff532690911d666acaa9b3\"");
+    put(&mut out,b",\"layout\":{");
+    put(&mut out,b"\"receipt_bytes\":160");
+    put(&mut out,b",\"receipt_offsets\":[0,16,64,72,80,88,96,104,112,120,121]");
+    put(&mut out,b",\"assessment_payload\":24");
+    put(&mut out,b",\"assessment_offsets\":[0,8,16,24,32]");
+    put(&mut out,b",\"capture_bytes\":8");
+    put(&mut out,b",\"header_bytes\":192");
+    put(&mut out,b",\"vector_offsets\":[0,24,48,72,96,120,144,168]");
+    put(&mut out,b",\"capacity_pointer_length\":[0,8,16]");
+    put(&mut out,b"}");
+    consume(&mut w,&data,b"[0, 16, 64, 72, 80, 88, 96, 104, 112, 120, 121]\n",b"receipt_offsets")?;
+    consume(&mut w,&data,b"[0, 24, 48, 72, 96, 120, 144, 168]\n",b"vector_offsets")?;
+    consume(&mut w,&data,b"[0, 8, 16, 24, 32]\n",b"assessment_offsets")?;
+    Some(())
+}
+
+pub fn replay(mode: u8, data: &[u8]) -> Option<Vec<u8>> {
+    if mode > 4 { return None; }
+    let stream = if mode == 3 { 0u8 } else { mode };
+    let mut w = start(stream);
+    let mut out = writer();
+    header(&mut w,&data,&mut out)?;
+    if mode == 3 {
+        put(&mut out,b"}");
+        let pins = finish(out)?;
+        if pins.len() == 0 { return None; }
+        return Some(pins);
+    }
+    write_edges(&mut w,&data,&mut out)?;
+    write_growth(&mut w,&data,&mut out)?;
+    retail(&mut w,&data,&mut out)?;
+    defects(&mut w,&data,&mut out)?;
+    put(&mut out,b"}");
+    let doc = finish(out)?;
+    let sorted = sorted_ascii(&doc)?;
+    let text = indented(&sorted,2)?;
+    let report = concat(&text,b"\n")?;
+    let output = complete(&mut w,&data,&report)?;
+    if output.len() == 0 { return None; }
+    Some(output)
+}

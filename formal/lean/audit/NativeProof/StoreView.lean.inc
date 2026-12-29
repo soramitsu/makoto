@@ -1,4 +1,4 @@
--- Appended after StoreOrigin.lean.inc by kvstore_decrease.py.
+-- Appended after StoreOrigin.lean.inc by kvstore_decrease.sh.
 
 namespace NativeProof.StoreOrigin
 

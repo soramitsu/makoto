@@ -1,0 +1,774 @@
+mod scalar;
+mod memory;
+mod receipts;
+use receipts::projections;
+use receipts::receipt;
+use memory::memory_goals;
+use scalar::column_rows;
+use std::sha256::hex;
+use std::little_endian::load32;
+use std::json::field;
+use std::json::is_value;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::item;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::bytes::find;
+
+struct Buffer {
+    data: Vec<u8>,
+    ok: bool,
+}
+
+fn buffer() -> Buffer
+    uses alloc
+{
+    Buffer { data: vec_new(), ok: true }
+}
+
+fn put(out: &mut Buffer, text: &[u8])
+    uses alloc
+{
+    let done = append(&mut out.data, &text);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn number(out: &mut Buffer, n: u64)
+    uses alloc
+{
+    let done = append_decimal(&mut out.data, n);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn num(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    parse_u64(&d[p..q])
+}
+
+fn field_num(d: &[u8], row: usize, index: usize) -> Option<u64> {
+    num(&d, item(&d, row, index))
+}
+fn text(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    decode(&d[p..q])
+}
+fn word(code: &[u8], pc: usize) -> Option<u64> {
+    if pc >= code.len() / 4 {
+        return None;
+    }
+    Some(load32(&code, 4 * pc) as u64)
+}
+fn words(out: &mut Buffer, code: &[u8], gap: bool) -> Option<bool>
+    uses alloc
+{
+    if code.len() % 4 != 0 {
+        return None;
+    }
+    for i in 0usize..code.len() / 4 {
+        if i != 0 {
+            put(&mut out, b",");
+            if gap {
+                put(&mut out, b" ");
+            }
+        }
+        number(&mut out, word(&code, i)?);
+    }
+    Some(true)
+}
+fn flag(out: &mut Buffer, v: bool)
+    uses alloc
+{
+    if v {
+        put(&mut out, b"true");
+    } else {
+        put(&mut out, b"false");
+    }
+}
+fn target(pc: usize, w: u64) -> Option<u64> {
+    if pc > 67108864 {
+        return None;
+    }
+    let direct = (w >> 26) == 5;
+    let raw = if direct { w % 67108864 } else { (w >> 5) % 524288 };
+    let range: u64 = if direct { 67108864 } else { 524288 };
+    if raw < range / 2 {
+        return Some((pc as u64) + raw);
+    }
+    if raw >= range || (pc as u64) < range - raw {
+        return None;
+    }
+    Some((pc as u64) - (range - raw))
+}
+fn clause(out: &mut Buffer, i: usize, op: &[u8])
+    uses alloc
+{
+    put(&mut out, b"  | ");
+    number(&mut out, i as u64);
+    put(&mut out, b" => ");
+    put(&mut out, &op);
+}
+// A proposal only. The lifted theorem independently decodes the raw words
+// at every index, including the gap reserved for the non-release path.
+fn operations(out: &mut Buffer, code: &[u8]) -> Option<bool>
+    uses alloc
+{
+    for i in 0usize..code.len() / 4 {
+        if i < 3 || i >= 55 {
+            let w = word(&code, i)?;
+            let high = w & 0xffc00000;
+            let rd = w & 31;
+            let rn = (w >> 5) & 31;
+            let imm = (w >> 10) & 4095;
+            let reg: u64 = if 58 < i && i < 175 { 9 } else { 1 };
+            let mut emitted = true;
+            if w == 0xd65f03c0 {
+                clause(&mut out, i, b".ret");
+            } else if i == 0 {
+                clause(&mut out, i, b".desc");
+            } else if i == 1 {
+                clause(&mut out, i, b".bounds");
+            } else if w & 0xff000010 == 0x54000000 {
+                clause(&mut out, i, b".branch ");
+                number(&mut out, w & 15);
+                put(&mut out, b" ");
+                number(&mut out, target(i, w)?);
+            } else if w & 0xff000000 == 0xb4000000 {
+                clause(&mut out, i, b".cbz ");
+                number(&mut out, target(i, w)?);
+            } else if w >> 26 == 5 {
+                clause(&mut out, i, b".jump ");
+                number(&mut out, target(i, w)?);
+            } else if high == 0xf1000000 && rd == 31 && rn == reg {
+                clause(&mut out, i, b".cmp ");
+                number(&mut out, imm);
+            } else if (high == 0xf1000000 || high == 0xd1000000)
+                && rn == reg
+                && (rd == reg || (i == 58 && rd == 9)) {
+                clause(&mut out, i, b".sub ");
+                number(&mut out, imm);
+                put(&mut out, b" ");
+                flag(&mut out, high == 0xf1000000);
+            } else {
+                emitted = false;
+            }
+            if emitted {
+                put(&mut out, b"\n");
+            }
+        }
+    }
+    Some(true)
+}
+fn prefix(out: &mut Buffer, code: &[u8], d: &[u8], template: &[u8], wrapper: &[u8]) -> Option<bool>
+    uses alloc, io
+{
+    let n = code.len() / 4;
+    let entry = field_num(&d, 0, 0)?;
+    let caller = field_num(&d, 0, 1)?;
+    let count = field_num(&d, 0, 2)?;
+    if n <= 77 || code.len() % 4 != 0 || ((n - 52) as u64) != count || wrapper.len() != 8 {
+        eprint_bytes(b"incorrect admitted instruction inventory\n");
+        return None;
+    }
+    let edge = word(&code, 77)?;
+    if edge & 0xff00001f != 0x54000008 || target(77, edge)? != 68 {
+        eprint_bytes(b"unexpected hardware backedge\n");
+        return None;
+    }
+    if entry > u64::MAX - 308 || caller > u64::MAX - 4 {
+        return None;
+    }
+    let altered = edge & 0xff00001f;
+    let mut source = buffer();
+    let mut from = 0usize;
+    for i in 0usize..template.len() {
+        if i >= from && template[i] == 36 {
+            let q = find(&template, b"$", i + 1);
+            if q <= i || q >= template.len() {
+                return None;
+            }
+            put(&mut source, &template[from..i]);
+            if equal(&template[i + 1..q], b"operations") {
+                operations(&mut source, &code)?;
+            } else if equal(&template[i + 1..q], b"words") {
+                words(&mut source, &code, true)?;
+            } else if equal(&template[i + 1..q], b"wrapper") {
+                words(&mut source, &wrapper, true)?;
+            } else if equal(&template[i + 1..q], b"size") {
+                number(&mut source, n as u64);
+            } else if equal(&template[i + 1..q], b"entry") {
+                number(&mut source, entry / 4);
+            } else if equal(&template[i + 1..q], b"caller") {
+                number(&mut source, (caller + 4) / 4);
+            } else if equal(&template[i + 1..q], b"altered") {
+                number(&mut source, altered);
+            } else {
+                return None;
+            }
+            from = q + 1;
+        }
+    }
+    if from > template.len() {
+        return None;
+    }
+    put(&mut source, &template[from..template.len()]);
+    if !source.ok {
+        return None;
+    }
+    let digest = hex(&source.data);
+    put(&mut out, b"{\"obligation_sha256\":\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\",\"entries\":{\"literal::prefix_crc\":{\"address\":");
+    number(&mut out, entry);
+    put(&mut out, b",\"admitted_words\":");
+    number(&mut out, count);
+    put(&mut out, b"},\"literal::checksum\":{\"address\":");
+    number(&mut out, caller);
+    put(
+        &mut out,
+        b",\"admitted_words\":2}},\"domain\":\"valid initialized nonwrapping slice with prefix <= length, supported ARM64 PMULL, valid return address\",\"decreases\":[16,4,1],\"mutation\":{\"pc\":",
+    );
+    number(&mut out, entry + 308);
+    put(&mut out, b",\"original\":");
+    number(&mut out, edge);
+    put(&mut out, b",\"modified\":");
+    number(&mut out, altered);
+    put(
+        &mut out,
+        b",\"witness_length\":64,\"iterations\":\"infinite\"},\"empty_instructions\":{\"literal::prefix_crc\":11,\"literal::checksum\":13}}\n",
+    );
+    put(&mut out, &source.data);
+    Some(true)
+}
+// Only typed expression wrappers may lose fields. Constructor payloads
+// still require the exact singleton object and exact argument arity.
+fn unwrap_term(d: &[u8], pos: usize) -> usize {
+    let mut p = pos;
+    for i in 0usize..d.len() {
+        let k = field(&d, p, b"kind");
+        if k >= d.len() || field(&d, p, b"ty") == d.len() {
+            return p;
+        }
+        if k <= p {
+            return d.len();
+        }
+        p = k;
+    }
+    d.len()
+}
+fn unit_arg(d: &[u8], pos: usize, key: &[u8]) -> usize {
+    let p = unwrap_term(&d, pos);
+    let value = field(&d, p, &key);
+    let q = end(&d, value);
+    if p >= d.len()
+        || value <= p
+        || value - p < 4
+        || value - p - 4 != key.len()
+        || q >= d.len()
+        || d[q] != 125 {
+        return d.len();
+    }
+    value
+}
+fn contract(d: &[u8]) -> bool {
+    let f = field(&d, 0, b"fn");
+    if !is_value(
+        &d,
+        field(&d, f, b"params"),
+        b"[{\"local\":0,\"mode\":\"Ref\"},{\"local\":1,\"mode\":\"Value\"},{\"local\":2,\"mode\":\"Value\"}]",
+    )
+        || !is_value(&d, field(&d, f, b"ret"), b"{\"Int\":\"U64\"}") {
+        return false;
+    }
+    let postconditions = field(&d, f, b"ensures");
+    let eq = unit_arg(&d, field(&d, item(&d, postconditions, 0), b"prop"), b"Binary");
+    let call = unit_arg(&d, item(&d, eq, 2), b"Call");
+    let args = item(&d, call, 1);
+    let reference = field(&d, 0, b"spec");
+    let stop = end(&d, reference);
+    item(&d, postconditions, 1) == d.len()
+        && item(&d, eq, 3) == d.len()
+        && is_value(&d, item(&d, eq, 0), b"\"Eq\"")
+        && is_value(&d, unwrap_term(&d, item(&d, eq, 1)), b"\"Result\"")
+        && reference < stop
+        && stop <= d.len()
+        && is_value(&d, item(&d, call, 0), &d[reference..stop])
+        && item(&d, call, 2) == d.len()
+        && item(&d, args, 3) == d.len()
+        && is_value(&d, unwrap_term(&d, unit_arg(&d, item(&d, args, 0), b"View")), b"{\"Local\":0}")
+        && is_value(&d, unwrap_term(&d, unit_arg(&d, item(&d, args, 1), b"Lift")), b"{\"Local\":1}")
+        && is_value(&d, unwrap_term(&d, unit_arg(&d, item(&d, args, 2), b"Lift")), b"{\"Local\":2}")
+}
+fn span(out: &mut Buffer, code: &[u8], d: &[u8], template: &[u8], image: &[u8]) -> Option<bool>
+    uses alloc, io
+{
+    if !contract(&d) {
+        eprint_bytes(b"changed CRC64 Core contract\n");
+        return None;
+    }
+    let h = field(&d, 0, b"helper");
+    let digest = hex(&image);
+    let claimed = text(&d, field(&d, h, b"image_sha256"))?;
+    let start = num(&d, field(&d, 0, b"start"))?;
+    let dest = num(&d, field(&d, 0, b"dest"))?;
+    let size = num(&d, field(&d, 0, b"size"))?;
+    let count = num(&d, field(&d, h, b"whole_routine_words"))?;
+    if !equal(&digest, &claimed)
+        || !is_value(&d, field(&d, h, b"symbol"), b"\"_mk_crc64_xz_copy\"")
+        || dest != num(&d, field(&d, h, b"function_start"))?
+        || size % 4 != 0
+        || size / 4 != count {
+        eprint_bytes(b"missing release CRC64 helper proof\n");
+        return None;
+    }
+    put(&mut out, b"{\"name\":\"frame::crc64_xz\",\"entry\":");
+    number(&mut out, start);
+    put(&mut out, b",\"helper\":");
+    number(&mut out, dest);
+    put(
+        &mut out,
+        b",\"domain\":\"valid immutable nonwrapping slice; start \xe2\x89\xa4 end \xe2\x89\xa4 length\"}\n",
+    );
+    let mut from = 0usize;
+    for i in 0usize..template.len() {
+        if i >= from && template[i] == 36 {
+            let q = find(&template, b"$", i + 1);
+            if q <= i || q >= template.len() {
+                return None;
+            }
+            put(&mut out, &template[from..i]);
+            if equal(&template[i + 1..q], b"words") {
+                words(&mut out, &code, false)?;
+            } else if equal(&template[i + 1..q], b"entry") {
+                number(&mut out, start);
+            } else if equal(&template[i + 1..q], b"helper") {
+                number(&mut out, dest);
+            } else {
+                return None;
+            }
+            from = q + 1;
+        }
+    }
+    if from > template.len() {
+        return None;
+    }
+    put(&mut out, &template[from..template.len()]);
+    Some(true)
+}
+// Lane row fields: PC, copy flag, absorb flag, lane count, residual skip,
+// residual-group number. The machine checker supplies block extents and
+// register schedules. Read each loop destination from the raw backedge.
+fn bool_at(d: &[u8], row: usize, i: usize) -> Option<u64> {
+    let p = item(&d, row, i);
+    if is_value(&d, p, b"true") {
+        return Some(1);
+    }
+    if is_value(&d, p, b"false") {
+        return Some(0);
+    }
+    None
+}
+fn add_row(rows: &mut Vec<[u64; 6]>, row: [u64; 6], n: usize) -> Option<bool>
+    uses alloc
+{
+    if row[0] >= n as u64 {
+        return None;
+    }
+    let ok = vec_try_reserve(&mut rows, 1);
+    if !ok {
+        return None;
+    }
+    vec_push(&mut rows, row);
+    Some(true)
+}
+fn lane_rows(d: &[u8], code: &[u8]) -> Option<Vec<[u64; 6]>>
+    uses alloc
+{
+    let mut rows: Vec<[u64; 6]> = vec_new();
+    let blocks = field(&d, 0, b"blocks");
+    let n = code.len() / 4;
+    for i in 0usize..d.len() {
+        let b = item(&d, blocks, i);
+        if b == d.len() {
+            break;
+        }
+        let copy = bool_at(&d, b, 0)?;
+        let first = field_num(&d, b, 1)?;
+        let intro = field_num(&d, b, 2)?;
+        let width = field_num(&d, b, 3)?;
+        let merge = field_num(&d, b, 4)?;
+        let skip = field_num(&d, b, 5)?;
+        if first > 67108864 || intro > 67108864 || width > 67108864 || merge > 67108864 {
+            return None;
+        }
+        let after = first + intro + width;
+        if after == 0 || after > n as u64 || after > 268435456 {
+            return None;
+        }
+        let edge = (after - 1) as usize;
+        let w = word(&code, edge)?;
+        if w & 0xff000010 != 0x54000000 {
+            return None;
+        }
+        let start = target(edge, w)?;
+        add_row(&mut rows, [start, copy, 1, 16, 0, 0], n)?;
+        add_row(&mut rows, [after, copy, 0, 8, 0, 0], n)?;
+        add_row(&mut rows, [after + merge + 3, copy, 1, 8, skip, 0], n)?;
+    }
+    if rows.len() == 0 {
+        return None;
+    }
+    let mini = field(&d, 0, b"mini");
+    for i in 0usize..d.len() {
+        let m = item(&d, mini, i);
+        if m == d.len() {
+            break;
+        }
+        let copy = bool_at(&d, m, 0)?;
+        let take = bool_at(&d, m, 1)?;
+        let start = field_num(&d, m, 2)?;
+        let count = field_num(&d, m, 3)?;
+        if start > 67108864 || (count != 4 && count != 2 && count != 1) {
+            return None;
+        }
+        let pc = if take == 1 && count == 1 { start + 1 } else { start };
+        add_row(&mut rows, [pc, copy, take, count, 0, i as u64], n)?;
+    }
+    Some(rows)
+}
+fn lane_prefix(out: &mut Buffer, copy: bool)
+    uses alloc
+{
+    if copy {
+        put(&mut out, b"copy");
+    } else {
+        put(&mut out, b"read");
+    }
+}
+fn group(out: &mut Buffer, r: [u64; 6])
+    uses alloc
+{
+    put(&mut out, b"\xe2\x9f\xa8");
+    flag(&mut out, r[1] != 0);
+    put(&mut out, b",");
+    flag(&mut out, r[2] != 0);
+    put(&mut out, b",");
+    number(&mut out, r[3]);
+    put(&mut out, b"\xe2\x9f\xa9");
+}
+fn output_row(out: &mut Buffer, r: [u64; 6])
+    uses alloc
+{
+    let take = r[2] != 0;
+    let copy = r[1] != 0;
+    if r[3] < 8 {
+        put(&mut out, b"Residual.decodedResidues ");
+        flag(&mut out, copy);
+        put(&mut out, b" ");
+        flag(&mut out, take);
+        put(&mut out, b" ");
+        number(&mut out, r[3]);
+        put(&mut out, b" small");
+        number(&mut out, r[5]);
+        put(&mut out, b"Ops");
+        return;
+    }
+    if r[3] == 16 {
+        put(&mut out, b"fromLive 16 (execute ");
+    } else if take {
+        put(&mut out, b"fromLive 8 (execute8 ");
+    } else {
+        put(&mut out, b"fromLive 8 (merge8 ");
+    }
+    flag(&mut out, copy);
+    put(&mut out, b" ");
+    if r[3] == 8 && take {
+        number(&mut out, r[4]);
+        put(&mut out, b" ");
+    }
+    lane_prefix(&mut out, copy);
+    if r[3] == 16 {
+        put(&mut out, b"Words)");
+    } else if take {
+        put(&mut out, b"Residual)");
+    } else {
+        put(&mut out, b"MergeWords)");
+    }
+}
+fn lane_theorem(out: &mut Buffer, r: [u64; 6])
+    uses alloc
+{
+    put(&mut out, b"theorem raw");
+    number(&mut out, r[0]);
+    put(&mut out, b" : checked ");
+    number(&mut out, r[0]);
+    put(&mut out, b" ");
+    group(&mut out, r);
+    put(
+        &mut out,
+        b" := by\n  intro v src\n  simp only [outputs,regList,joinLanes,List.zipWith_map,List.zipWith_self]\n",
+    );
+    if r[3] < 8 {
+        put(&mut out, b"  exact Residual.decodedResidues_correct small");
+        number(&mut out, r[5]);
+        put(&mut out, b"Fold (by decide) v src\n");
+        return;
+    }
+    put(&mut out, b"  rw [");
+    lane_prefix(&mut out, r[1] != 0);
+    if r[3] == 16 {
+        put(&mut out, b"Block");
+    } else if r[2] != 0 {
+        put(&mut out, b"ResidualBlock");
+    } else {
+        put(&mut out, b"Merge");
+    }
+    put(
+        &mut out,
+        b"]\n  apply congrArg some\n  apply List.map_congr_left\n  intro i member\n  have bound := List.mem_range.mp member\n  have finite : ",
+    );
+    let count: usize = if r[3] == 16 { 16 } else { 8 };
+    for j in 0usize..count {
+        if j != 0 {
+            put(&mut out, b" \xe2\x88\xa8 ");
+        }
+        put(&mut out, b"i = ");
+        number(&mut out, j as u64);
+    }
+    put(&mut out, b" := by omega\n  rcases finite with rfl");
+    for j in 1usize..count {
+        put(&mut out, b" | rfl");
+    }
+    put(&mut out, b"\n  all_goals exact ");
+    if count == 16 {
+        put(&mut out, b"wire_lane _ _ v src\n");
+    } else if r[2] != 0 {
+        put(&mut out, b"(eight_remainders _ 0 _ v src).2\n");
+    } else {
+        put(&mut out, b"(eight_remainders _ _ 0 v src).1\n");
+    }
+}
+fn final_rows(out: &mut Buffer, d: &[u8], declarations: bool) -> Option<bool>
+    uses alloc
+{
+    let finals = field(&d, 0, b"finals");
+    let blocks = field(&d, 0, b"blocks");
+    for j in 0usize..d.len() {
+        let row = item(&d, finals, j);
+        if row == d.len() {
+            break;
+        }
+        let index = field_num(&d, row, 0)?;
+        let at = field_num(&d, row, 1)?;
+        let mut nearest = 0u64;
+        let mut found = false;
+        let mut copy = false;
+        for i in 0usize..d.len() {
+            let b = item(&d, blocks, i);
+            if b == d.len() {
+                break;
+            }
+            let pc = field_num(&d, b, 1)?;
+            if pc < at && (!found || pc > nearest) {
+                nearest = pc;
+                found = true;
+                copy = bool_at(&d, b, 0)? == 1;
+            }
+        }
+        if !found {
+            return None;
+        }
+        put(&mut out, b"  | ");
+        lane_prefix(&mut out, copy);
+        if declarations {
+            put(
+                &mut out,
+                b" (s : FinalState) (k : s.x 12 = foldToWord) (a : s.x 9 = reciprocal)\n      (b : s.x 8 = reductionPolynomial) (returned : finalize finish",
+            );
+            number(&mut out, index);
+            put(&mut out, b"Words s 8 = some x8) :\n      Finish CrcLaneImage.");
+            lane_prefix(&mut out, copy);
+            put(&mut out, b"Exit (remW (s.v 1)) x8\n");
+        } else {
+            put(
+                &mut out,
+                b" s k a b returned => exact Option.some.inj (returned.symm.trans (finish",
+            );
+            number(&mut out, index);
+            put(&mut out, b"Residue s k a b))\n");
+        }
+    }
+    Some(true)
+}
+fn lane_section(out: &mut Buffer, key: &[u8], rows: &[[u64; 6]], d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let declarations = equal(&key, b"finals");
+    if declarations || equal(&key, b"finish") {
+        final_rows(&mut out, &d, declarations)?;
+        return Some(true);
+    }
+    let groups = equal(&key, b"groups");
+    for i in 0usize..rows.len() {
+        let r = rows[i];
+        if groups || equal(&key, b"outputs") {
+            put(&mut out, b"  | ");
+            number(&mut out, r[0]);
+            put(&mut out, b" => ");
+            if groups {
+                put(&mut out, b"some ");
+                group(&mut out, r);
+            } else {
+                output_row(&mut out, r);
+            }
+            put(&mut out, b"\n");
+        } else if equal(&key, b"cases") {
+            put(&mut out, b"  \xc2\xb7 obtain rfl := Option.some.inj hit; exact raw");
+            number(&mut out, r[0]);
+            put(&mut out, b"\n");
+        } else if equal(&key, b"theorems") {
+            lane_theorem(&mut out, r);
+        } else {
+            return None;
+        }
+    }
+    Some(true)
+}
+fn lanes(out: &mut Buffer, code: &[u8], d: &[u8], template: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let rows = lane_rows(&d, &code)?;
+    let mut from = 0usize;
+    for i in 0usize..template.len() {
+        if i >= from && template[i] == 36 {
+            let stop = find(&template, b"$", i + 1);
+            if stop <= i || stop >= template.len() {
+                return None;
+            }
+            put(&mut out, &template[from..i]);
+            lane_section(&mut out, &template[i + 1..stop], &rows, &d)?;
+            from = stop + 1;
+        }
+    }
+    if from > template.len() {
+        return None;
+    }
+    put(&mut out, &template[from..template.len()]);
+    Some(true)
+}
+
+fn dispatch(out: &mut Buffer) -> Option<bool>
+    uses io, env, fs, alloc
+{
+    let mut mode = [0u8; 16];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 {
+        return None;
+    }
+    let mut extra = [0u8; 1];
+    if equal(&mode[0..n as usize], b"columns") {
+        let more = os_arg(4, &mut extra);
+        if more != -2 { return None; }
+        let raw = input(2)?;
+        let paths = compact(&raw)?;
+        let bits = input(3)?;
+        let packet = column_rows(&paths,&bits)?;
+        put(&mut out,&packet);
+        return Some(true);
+    }
+    let plan = equal(&mode[0..n as usize], b"layout");
+    let full = equal(&mode[0..n as usize], b"compose");
+    if plan || full || equal(&mode[0..n as usize], b"footprint") {
+        let code = input(2)?;
+        let raw = input(3)?;
+        let layout = compact(&raw)?;
+        if plan {
+            let more = os_arg(4, &mut extra);
+            if more != -2 { return None; }
+            let packet = projections(&code,&layout)?;
+            put(&mut out,&packet);
+        } else {
+            let packet = receipt(&code,&layout,full)?;
+            put(&mut out,&packet);
+        }
+        return Some(true);
+    }
+    if equal(&mode[0..n as usize], b"memory") {
+        let more = os_arg(10, &mut extra);
+        if more != -2 { return None; }
+        let code = input(2)?;
+        let raw = input(3)?;
+        let data = compact(&raw)?;
+        let packet = memory_goals(&code, &data)?;
+        put(&mut out, &packet);
+        return Some(true);
+    }
+    let physical = equal(&mode[0..n as usize], b"lanes");
+    let more = os_arg(if physical { 5 } else { 6 }, &mut extra);
+    if more != -2 {
+        return None;
+    }
+    let code = input(2)?;
+    let raw = input(3)?;
+    let d = compact(&raw)?;
+    let template = input(4)?;
+    if physical {
+        lanes(&mut out, &code, &d, &template)?;
+        return Some(true);
+    }
+    let aux = input(5)?;
+    if equal(&mode[0..n as usize], b"prefix") {
+        prefix(&mut out, &code, &d, &template, &aux)?;
+    } else if equal(&mode[0..n as usize], b"span") {
+        span(&mut out, &code, &d, &template, &aux)?;
+    } else {
+        return None;
+    }
+    Some(true)
+}
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    let mut out = buffer();
+    let status = dispatch(&mut out);
+    match status {
+        Some(ok) => {
+            if ok && out.ok {
+                print_bytes(&out.data);
+                return 0;
+            }
+            1
+        },
+        None => { 1 },
+    }
+}

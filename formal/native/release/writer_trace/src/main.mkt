@@ -1,0 +1,468 @@
+// Execute the linked field, byte-slice, string and owned Text callers.
+// Each symbolic value denotes the entire incoming object or descriptor.
+// Values 0..2 denote actual ABI scalars. The caller's 64-bit cursor,
+// pointers and source length remain arbitrary throughout execution.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_text::compact;
+use std::fs::read;
+
+const OBJECT: u64 = 10;
+const OUTPUT: u64 = 11;
+const SOURCE: u64 = 12;
+const POS: u64 = 13;
+const NEXT: u64 = 14;
+const SIZE: u64 = 15;
+const LOCAL_OUTPUT: u64 = 16;
+const LOCAL_SOURCE: u64 = 17;
+const LOCAL_FP: u64 = 18;
+const RESUME: u64 = 19;
+const UNKNOWN: u64 = 20;
+const CALLER: u64 = 100;
+
+struct Machine {
+    base: u64,
+    target: u64,
+    utf: u64,
+    kind: u8,
+    count: usize,
+    code: [u64; 128],
+}
+
+struct State {
+    x: [u64; 32],
+    stack: u64,
+    pair: bool,
+    high: bool,
+    ret: bool,
+    out: bool,
+    src: bool,
+    descriptors: bool,
+    compare: Option<bool>,
+    utf: bool,
+    called: bool,
+    mode: bool,
+    advanced: bool,
+    failed: bool,
+    marked: bool,
+}
+
+fn bit(b: bool) -> u64
+    ensures result <= 1
+{
+    if b { 1 } else { 0 }
+}
+
+fn frame(kind: u8) -> u64 {
+    if kind == 3 { 48 } else if kind == 2 { 80 } else { 64 }
+}
+
+// Save and restore pairs only at their designated disjoint slots.
+fn stack(s: &mut State, w: u64, n: u64) -> bool {
+    if w == 0xd100c3ff || w == 0xd10103ff || w == 0xd10143ff {
+        if s.stack != 0 || ((w >> 10) & 4095) != n { return false; }
+        s.stack = n;
+        return true;
+    }
+    if s.stack != n { return false; }
+    if w == 0x9100c3ff || w == 0x910103ff || w == 0x910143ff {
+        if ((w >> 10) & 4095) != n || s.pair || s.high || s.ret { return false; }
+        s.stack = 0;
+        s.descriptors = false;
+    } else if w == 0x910083fd || w == 0x9100c3fd || w == 0x910103fd {
+        if ((w >> 10) & 4095)+16 != n { return false; }
+        s.x[29] = LOCAL_FP;
+    } else if w == 0xa90257f6 || w == 0xa94257f6 {
+        if n != 80 || s.high != (w == 0xa94257f6) { return false; }
+        if s.high {
+            s.x[21] = CALLER+21;
+            s.x[22] = CALLER+22;
+        } else if s.x[21] != CALLER+21 || s.x[22] != CALLER+22 { return false; }
+        s.high = !s.high;
+    } else if w == 0xa9014ff4 || w == 0xa9024ff4 || w == 0xa9034ff4
+        || w == 0xa9414ff4 || w == 0xa9424ff4 || w == 0xa9434ff4 {
+        if ((w >> 15) & 127)*8+32 != n || s.pair != ((w & 0x400000) != 0) { return false; }
+        if s.pair {
+            s.x[19] = CALLER+19;
+            s.x[20] = CALLER+20;
+        } else if s.x[19] != CALLER+19 || s.x[20] != CALLER+20 { return false; }
+        s.pair = !s.pair;
+    } else if w == 0xa9027bfd || w == 0xa9037bfd || w == 0xa9047bfd
+        || w == 0xa9427bfd || w == 0xa9437bfd || w == 0xa9447bfd {
+        if ((w >> 15) & 127)*8+16 != n || s.ret != ((w & 0x400000) != 0) { return false; }
+        if s.ret {
+            s.x[29] = CALLER+29;
+            s.x[30] = CALLER+30;
+        } else if s.x[29] != CALLER+29 || s.x[30] != CALLER+30 { return false; }
+        s.ret = !s.ret;
+    } else { return false; }
+    true
+}
+
+fn descriptor(s: &mut State, w: u64, text: bool) -> bool {
+    if w == 0x3dc00021 && !text { s.out = s.x[1] == OUTPUT; return s.out; }
+    if w == 0x3dc00040 && !text { s.src = s.x[2] == SOURCE; return s.src; }
+    if w == 0x3dc00020 && text { s.out = s.x[1] == OUTPUT; return s.out; }
+    if s.stack == 0 { return false; }
+    if (w == 0xad0007e0 && !text && s.src && s.out) || (w == 0x3d8003e0 && text && s.out) {
+        s.descriptors = true;
+    } else if !s.descriptors { return false; }
+    else if w == 0x910043e0 && !text { s.x[0] = LOCAL_OUTPUT; }
+    else if w == 0x910003e0 { s.x[0] = if text { LOCAL_OUTPUT } else { LOCAL_SOURCE }; }
+    else if w == 0x910003e3 && !text { s.x[3] = LOCAL_SOURCE; }
+    else if w == 0xf94007e2 && !text { s.x[2] = SIZE; }
+    else { return false; }
+    true
+}
+
+fn data(s: &mut State, w: u64, layout: u64) -> bool {
+    if w == 0x52800000 { s.x[0] = 0; }
+    else if w == 0x52800028 { s.x[8] = 1; }
+    else if w == 0xd2800001 { s.x[1] = 0; }
+    else if w == 0xaa0003f3 { s.x[19] = s.x[0]; }
+    else if w == 0xaa0803e1 { s.x[1] = s.x[8]; }
+    else if w == 0xaa1403e1 { s.x[1] = s.x[20]; }
+    else if w == 0xaa0203e3 { s.x[3] = s.x[2]; }
+    else if w == 0x39406008 && s.x[0] == OBJECT { s.x[8] = bit(s.failed); }
+    else if w == 0x39406668 && s.x[19] == OBJECT { s.x[8] = bit(s.marked); }
+    else if w == 0xb9400268 && s.x[19] == OBJECT { s.x[8] = layout; }
+    else if w == 0xb9400009 && s.x[0] == OBJECT { s.x[9] = layout; }
+    else if w == 0xb9400015 && s.x[0] == OBJECT { s.x[21] = layout; }
+    else if w == 0xb9400002 && s.x[0] == OBJECT { s.x[2] = layout; }
+    else if w == 0xf9400808 || w == 0xf9400814 || w == 0xf9400801 {
+        if s.x[0] != OBJECT { return false; }
+        let k = (w & 31) as usize;
+        if k >= 32 { return false; }
+        s.x[k] = if s.advanced { NEXT } else { POS };
+    } else if w == 0xf9000a61 && s.x[19] == OBJECT && s.x[1] == NEXT { s.advanced = true; }
+    else if w == 0x39006268 && s.x[19] == OBJECT && s.x[8] <= 1 { s.failed = s.x[8] == 1; }
+    else if w == 0x39006668 && s.x[19] == OBJECT && s.x[8] <= 1 { s.marked = s.x[8] == 1; }
+    else { return false; }
+    true
+}
+
+fn flags(s: &mut State, w: u64) -> bool {
+    if w == 0xf2401c1f && s.x[0] <= 1 {
+        s.compare = Some(s.x[0] == 0);
+    } else if w == 0x7100013f || w == 0x7100093f || w == 0x7100051f || w == 0x7100011f || w == 0x710002bf {
+        let k = ((w >> 5) & 31) as usize;
+        if k >= 32 || s.x[k] > 2 { return false; }
+        s.compare = Some(s.x[k] == ((w >> 10) & 4095));
+    } else if w == 0x1a9f07e2 || w == 0x1a9f17e2 || w == 0x1a9f17e8 || w == 0x1a9f07e8 {
+        let k = (w & 31) as usize;
+        if k >= 32 { return false; }
+        match s.compare {
+            Some(eq) => { s.x[k] = bit(eq == ((w & 4096) != 0)); },
+            None => { return false; },
+        }
+    } else { return false; }
+    true
+}
+
+// The call displacement is signed and measured from the BL itself.
+enum Failure { Other, SpanTarget, SpanOperands }
+
+fn call(error: &mut Failure, m: &Machine, s: &mut State, pc: usize, w: u64, layout: u64, valid: bool, ok: bool) -> bool {
+    if m.base > 0xffffffff || pc >= 128 || !s.descriptors || s.stack == 0 || s.called { return false; }
+    let off = w & 0x3ffffff;
+    let mut addr = m.base + (pc as u64)*4 + off*4;
+    if off >= 0x2000000 {
+        if addr < 0x10000000 { return false; }
+        addr -= 0x10000000;
+    }
+    let validate = m.kind == 2 && !s.utf;
+    if validate {
+        if addr != m.utf || s.x[0] != LOCAL_SOURCE || s.x[1] != 0 || s.x[2] != SIZE { return false; }
+        s.utf = true;
+    } else {
+        if addr != m.target {
+            if m.kind < 2 { error = Failure::SpanTarget; }
+            return false;
+        }
+        if s.x[0] != LOCAL_OUTPUT || s.x[1] != POS {
+            if m.kind < 2 { error = Failure::SpanOperands; }
+            return false;
+        }
+        if m.kind == 3 {
+            if s.x[2] != layout || s.x[3] != SOURCE { return false; }
+        } else {
+            if s.x[3] != LOCAL_SOURCE || s.x[2] > 1 { return false; }
+            s.mode = s.x[2] == 1;
+            if m.kind == 2 && (!valid || s.mode != (layout != 0)) { return false; }
+        }
+        s.called = true;
+    }
+    for i in 0usize..19 { s.x[i] = UNKNOWN; }
+    s.x[30] = RESUME;
+    s.x[0] = if validate { bit(valid) } else { bit(ok) };
+    if !validate { s.x[1] = if ok { NEXT } else { 0 }; }
+    s.src = false;
+    s.out = false;
+    s.compare = None;
+    true
+}
+
+fn branch(s: &State, pc: usize, w: u64) -> Option<usize> {
+    if pc >= 128 { return None; }
+    let mut distance = ((w >> 5) & 0x7ffff) as usize;
+    let mut range = 0x80000usize;
+    if (w & 0xff00001f) == 0x34000008 {
+        if s.x[8] > 1 { return None; }
+        if s.x[8] != 0 { return Some(pc+1); }
+    } else if (w & 0xff00001f) == 0x54000000 {
+        let taken = s.compare?;
+        if !taken { return Some(pc+1); }
+    } else if (w & 0xfff8001f) == 0x36000000 {
+        if s.x[0] > 1 { return None; }
+        if s.x[0] != 0 { return Some(pc+1); }
+        distance = ((w >> 5) & 0x3fff) as usize;
+        range = 0x4000;
+    } else if w >> 26 == 5 {
+        distance = (w & 0x3ffffff) as usize;
+        range = 0x4000000;
+    } else { return None; }
+    if distance >= range || range > 0x4000000 || distance > 0x4000000 { return None; }
+    if distance >= range/2 {
+        if pc+distance < range { return None; }
+        return Some(pc+distance-range);
+    }
+    Some(pc+distance)
+}
+
+fn observation(s: &State, kind: u8, layout: u64, failed: bool, marked: bool, valid: bool, ok: bool) -> Option<u64> {
+    if s.stack != 0 || s.x[0] > 1 { return None; }
+    for i in 19usize..31 {
+        if s.x[i] != CALLER+i as u64 { return None; }
+    }
+    let mut flags = bit(s.called) * 8 + bit(s.mode) * 16;
+    // For String and Text, the independently lifted contract already
+    // determines the precise order of calls and the visible state.
+    if kind >= 2 {
+        let run = !failed && (kind == 3 || valid);
+        let changed = run && ok;
+        if s.x[0] != 0 || s.called != run || s.utf != (!failed && kind == 2)
+            || s.advanced != changed || s.failed == changed
+            || s.marked != (marked || (changed && layout == 1)) { return None; }
+        if kind == 2 { flags = bit(s.utf) * 8 + bit(s.called) * 16; }
+    }
+    if flags > 24 { return None; }
+    Some(bit(s.advanced) + 2*bit(s.failed) + 4*bit(s.marked) + flags + 32*s.x[0])
+}
+
+fn run_case(error: &mut Failure, m: &Machine, seen: &mut [bool; 128], layout: u64, failed: bool, marked: bool, valid: bool, ok: bool) -> Option<u64> {
+    let mut s = State { x: [UNKNOWN; 32], stack: 0, pair: false, high: false, ret: false,
+        src: false, out: false, descriptors: false, compare: None, utf: false, called: false,
+        mode: false, advanced: false, failed: failed, marked: marked };
+    s.x[0] = OBJECT;
+    s.x[1] = OUTPUT;
+    s.x[2] = SOURCE;
+    for i in 19usize..31 { s.x[i] = CALLER+i as u64; }
+    let mut pc = 0usize;
+    for step in 0usize..128 {
+        if pc >= m.count || pc >= 128 { return None; }
+        seen[pc] = true;
+        let w = m.code[pc];
+        if w == 0xd65f03c0 { return observation(&s, m.kind, layout, failed, marked, valid, ok); }
+        if w >> 26 == 37 {
+            let accepted = call(&mut error, &m, &mut s, pc, w, layout, valid, ok);
+            if !accepted { return None; }
+        } else {
+            let mut handled = data(&mut s, w, layout);
+            if !handled { handled = flags(&mut s, w); }
+            if !handled { handled = stack(&mut s, w, frame(m.kind)); }
+            if !handled { handled = descriptor(&mut s, w, m.kind == 3); }
+            if !handled {
+                // An unsupported MOV into X1 cannot establish the forwarded cursor.
+                if m.kind < 2 && (w & 0xffe0ffff) == 0xaa0003e1 {
+                    error = Failure::SpanOperands;
+                }
+                pc = branch(&s, pc, w)?;
+                continue;
+            }
+        }
+        pc += 1;
+    }
+    None
+}
+
+fn table(error: &mut Failure, m: &Machine) -> Option<[u64;48]> {
+    let mut seen = [false; 128];
+    let mut values = [0u64; 48];
+    let count = if m.kind == 2 { 48usize } else { 24usize };
+    for i in 0usize..count {
+        if i >= 48 { return None; }
+        let key = if m.kind == 2 { i/2 } else { i };
+        let valid = m.kind == 2 && (i / 2) % 2 == 1;
+        let value = run_case(&mut error, &m, &mut seen, (key/8) as u64, (key/4)%2 == 1, (key/2)%2 == 1, valid, i%2 == 1)?;
+        values[i] = value;
+    }
+    for i in 0usize..m.count {
+        if i >= 128 || !seen[i] { return None; }
+    }
+    Some(values)
+}
+
+fn refuted(m: &mut Machine, rows: &[u64;48], i: usize, mask: u64) -> bool {
+    if i >= m.count || i >= 128 || mask == 0 || mask > 0xffffffff { return false; }
+    let w = m.code[i];
+    m.code[i] = w ^ mask;
+    let mut reason = Failure::Other;
+    let outcome = table(&mut reason, &m);
+    m.code[i] = w;
+    match outcome {
+        Some(changed) => {
+            for k in 0usize..48 {
+                if rows[k] != changed[k] { return true; }
+            }
+            false
+        },
+        None => true,
+    }
+}
+
+fn emit(out: &mut Writer, m: &mut Machine, rows: &[u64;48], i: usize, mask: u64, label: &[u8], comma: bool) -> Option<bool>
+    uses alloc
+{
+    let rejected = refuted(&mut m, &rows, i, mask);
+    if i >= 128 || m.base > 0xffffffff || !rejected { return None; }
+    if comma { put(&mut out, b","); }
+    put(&mut out, b"{\"pc\":");
+    number(&mut out, m.base + (i as u64)*4);
+    put(&mut out, b",\"property\":");
+    put(&mut out, &label);
+    put(&mut out, b",\"old\":");
+    number(&mut out, m.code[i]);
+    put(&mut out, b",\"new\":");
+    number(&mut out, m.code[i] ^ mask);
+    put(&mut out, b"}");
+    Some(true)
+}
+
+fn text_controls(out: &mut Writer, m: &mut Machine, rows: &[u64;48]) -> Option<bool>
+    uses alloc
+{
+    let mut found = [false;4];
+    let mut comma = false;
+    for i in 0usize..m.count {
+        if i >= 128 { return None; }
+        let w = m.code[i];
+        if w >> 26 == 37 {
+            emit(&mut out, &mut m, &rows, i, 1, b"\"callee\"", comma)?;
+            found[0] = true;
+        } else if (w & 0xffc00000) == 0x39000000 || (w & 0xffc00000) == 0xf9000000 {
+            emit(&mut out, &mut m, &rows, i, 1024, b"\"writer field store\"", comma)?;
+            found[1] = true;
+        } else if w == 0x3d8003e0 {
+            emit(&mut out, &mut m, &rows, i, 1, b"\"callee output descriptor\"", comma)?;
+            found[2] = true;
+        } else if w >> 24 == 52 || w >> 24 == 53 {
+            emit(&mut out, &mut m, &rows, i, 0x1000000, b"\"state branch\"", comma)?;
+            found[3] = true;
+        } else { continue; }
+        comma = true;
+    }
+    if !found[0] || !found[1] || !found[2] || !found[3] { return None; }
+    Some(true)
+}
+
+fn controls(out: &mut Writer, m: &mut Machine, d: &[u8], tests: usize, rows: &[u64;48]) -> Option<bool>
+    uses alloc
+{
+    if m.kind == 3 { return text_controls(&mut out, &mut m, &rows); }
+    let expected = if m.kind == 2 { 20usize } else if m.kind == 1 { 18usize } else { 21usize };
+    if count(&d, tests)? != expected { return None; }
+    let mut used = [false;128];
+    for i in 0usize..expected {
+        let test = item(&d, tests, i);
+        let offset = unsigned(&d, item(&d, test, 0))?;
+        if offset % 4 != 0 || offset >= 512 { return None; }
+        let k = (offset/4) as usize;
+        if k >= 128 || used[k] { return None; }
+        used[k] = true;
+        let mask = unsigned(&d, item(&d, test, 1))?;
+        let name = item(&d, test, 2);
+        let limit = end(&d, name);
+        if name >= d.len() || limit > d.len() || limit <= name || d[name] != 34 { return None; }
+        emit(&mut out, &mut m, &rows, k, mask, &d[name..limit], i > 0)?;
+    }
+    Some(true)
+}
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8;4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 1048576) {
+        Ok(data) => compact(&data),
+        Err(_) => None,
+    }
+}
+
+fn run(error: &mut Failure) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let d = input(1)?;
+    let name = field(&d, 0, b"name");
+    let kind = if is_value(&d, name, b"\"write_field\"") { 0u8 }
+        else if is_value(&d, name, b"\"write_bytes\"") { 1u8 }
+        else if is_value(&d, name, b"\"write_string\"") { 2u8 }
+        else if is_value(&d, name, b"\"write_text\"") { 3u8 }
+        else { return None; };
+    let target = unsigned(&d, field(&d, 0, b"target"))?;
+    let base = unsigned(&d, field(&d, 0, b"base"))?;
+    let utf = if kind == 2 { unsigned(&d, field(&d, 0, b"utf"))? } else { 0u64 };
+    let code = field(&d, 0, b"code");
+    let n = count(&d, code)?;
+    if n == 0 || n > 128 || base > 0xffffffff || base%4 != 0 { return None; }
+    let mut m = Machine { base: base, target: target, utf: utf, kind: kind, count: n, code: [0u64;128] };
+    for i in 0usize..n {
+        let w = unsigned(&d, item(&d, code, i))?;
+        if w > 0xffffffff || i >= 128 { return None; }
+        m.code[i] = w;
+    }
+    let rows = table(&mut error, &m)?;
+    let mut out = writer();
+    put(&mut out, b"{\"rows\":[");
+    for i in 0usize..48 {
+        if kind != 2 && i == 24 { break; }
+        if i != 0 { put(&mut out, b","); }
+        number(&mut out, rows[i]);
+    }
+    put(&mut out, b"],\"controls\":[");
+    let tests = field(&d, 0, b"tests");
+    if tests < d.len() { controls(&mut out, &mut m, &d, tests, &rows)?; }
+    put(&mut out, b"]}");
+    finish(out)
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    let mut extra = [0u8;1];
+    let more = os_arg(2, &mut extra);
+    if more != -2 { return 1; }
+    let mut error = Failure::Other;
+    let data = run(&mut error);
+    match data {
+        Some(out) => { print_bytes(&out); 0 },
+        None => {
+            match error {
+                Failure::SpanTarget => eprint_bytes(b"unexpected span call\n"),
+                Failure::SpanOperands => eprint_bytes(b"different span operands\n"),
+                Failure::Other => eprint_bytes(b"invalid linked encoder writer trace\n"),
+            }
+            1
+        },
+    }
+}

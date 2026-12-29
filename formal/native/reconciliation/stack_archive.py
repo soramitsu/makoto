@@ -7,6 +7,8 @@ Lean build, then supply that directory with --rebuilt for full comparison.
 import argparse
 import json
 from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
 
 if __package__:
     from . import caller_archive as prior, stack_timing, stack_verify as stack
@@ -64,10 +66,52 @@ def check(root, independent=False, fresh=None):
     return result
 
 
+def controls(root):
+    """Run operand controls and feed separate proof edits to the archive reader."""
+    previous, out = root / "caller", root / "proof"
+    linked = proof(previous, out)
+    modules = stack.sources()
+    rejects = stack_timing.prefix.rejects
+    with TemporaryDirectory(prefix="stack-tests-") as temp:
+        work = Path(temp)
+        raw, ops = stack.arm.listing(previous / "arm/validation/delta-run/measure",
+                                                   work, saved=out / "deferred-llvm.txt")
+        tested = stack.inventory(raw, ops, controls=True)
+        require(linked["changed_bits"] == 1120 and len(tested) == 8, "wrong SP coverage")
+        copy = shutil.copytree(out, work / "proof")
+        prior.compare_proofs(out, copy)
+        sources = stack.trajectory.encoded({k: v.decode() for k, v in modules.items()})
+        edits = stack.trajectory.run_checker(stack.CHECKER, ["reader"],
+                                             [sources, (copy / "SpillImage.log").read_bytes()])
+        reasons = {".log": "unexpected dependencies", ".olean": "changed caller proof",
+                   ".lean": "changed stack source"}
+        for name, label, text in json.loads(edits):
+            path = copy / name
+            with verify.edited(path, text.encode()), rejects(tested, label, reasons[path.suffix]):
+                stack.report(previous, copy, modules)
+        with verify.edited(copy / "SpillRun.olean", b""):
+            with rejects(tested, "object", "changed data"):
+                proof(previous, copy)
+            with rejects(tested, "rebuild", "different proof rebuild"):
+                prior.compare_proofs(out, copy)
+        (copy / "unknown.log").write_bytes(b"")
+        with rejects(tested, "inventory", "stack proof inventory"):
+            proof(previous, copy)
+    require(len(tested) == 24, "incomplete stack archive controls")
+    return {"reader_changes": tested, "changed_bits": linked["changed_bits"],
+            "timing_changes": stack_timing.controls(previous, root / "full")}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--independent", action="store_true", help="regenerate the 21 million input rows")
     parser.add_argument("--rebuilt", type=Path, help="fresh output from stack_verify.py")
+    parser.add_argument("--controls", action="store_true", help="run proof and timing mutation checks")
     args = parser.parse_args()
+    if args.controls:
+        if args.independent or args.rebuilt is not None:
+            parser.error("use --controls separately from --independent and --rebuilt")
+        print(json.dumps(controls(args.archive), indent=2))
+        raise SystemExit(0)
     print(json.dumps(check(args.archive, args.independent, args.rebuilt), indent=2, sort_keys=True, allow_nan=False))

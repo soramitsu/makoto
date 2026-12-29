@@ -7,6 +7,8 @@ proof inputs. Use deferred_verify.py to run Lean and leanchecker afresh.
 import argparse
 import json
 from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
 
 if __package__:
     from . import deferred_timing, deferred_verify, delta_archive
@@ -24,7 +26,7 @@ def fingerprint(root):
     files = verify.inventory(root)
     evidence = {key: value for key, value in files.items()
                 if key not in ("README.md", "SHA256SUMS") and not key.startswith("reproduce/")}
-    return verify.digest(base.delta_run.source.canonical(evidence))
+    return verify.digest(verify.source.canonical(evidence))
 
 
 def compare(path, record):
@@ -63,9 +65,64 @@ def check(root, independent=False):
             "proof": linked, "pairs": timings["pairs"], "changes": timings["changes"]}
 
 
+def controls(root):
+    """Feed emitted changes back to the same listing, proof and trial readers."""
+    previous, proof = root / "validation", root / "proof"
+    image = previous / "delta-run/measure"
+    code = deferred_verify
+    address, raw = code.arm.Image(image).symbol(code.arm.SYMBOL)
+    modules, machine, text = code.generate(previous, saved=proof / "deferred-llvm.txt")
+    typed = json.loads((proof / "report.json").read_bytes())
+    compare(proof / "deferred-report.json", code.report(proof, modules, machine, typed))
+    changes = []
+    reject = deferred_timing.rejects
+    edits = json.loads(code.trajectory.run_checker(code.CHECKER, ["llvm"], [raw, text], trailing=[str(address)]))
+    require(len(edits["words"]) == code.COUNT, "incomplete LLVM changes")
+    listing = text.decode()
+    for pc, encoded in enumerate(edits["words"]):
+        with reject(changes, f"word {pc}", f"LLVM byte mismatch at {pc}"):
+            code.arm.llvm_listing(listing, address, bytes.fromhex(encoded),
+                                           count=code.COUNT, parse=code.operation)
+    for label, reason, changed in edits["listings"]:
+        with reject(changes, label, reason):
+            code.arm.llvm_listing(changed, address, raw, count=code.COUNT, parse=code.operation)
+    with TemporaryDirectory(prefix="deferred-tests-") as tmp:
+        work = Path(tmp)
+        edit = work / "edit.txt"
+        for label, reason, changed in edits["operands"]:
+            edit.write_text(changed)
+            with reject(changes, label, reason):
+                code.generate(previous, saved=edit)
+        copy = shutil.copytree(proof, work / "proof")
+        trials = root / "retest/hold-delta"
+        files = [copy / name for name in ("DeferredFrame.lean", "DeferredLinked.log", "DeferredOutput.log")]
+        evidence = json.loads(code.trajectory.run_checker(
+            code.CHECKER, ["reader", *files, trials / "trials.csv"], ()))
+        for path, (label, reason, changed) in zip(files, evidence["proof"], strict=True):
+            with verify.edited(path, changed.encode()), reject(changes, label, reason):
+                code.report(copy, modules, machine, typed)
+        obj = copy / "DeferredCode.olean"
+        with verify.edited(obj, obj.read_bytes() + b" "), reject(changes, "object", "changed data"):
+            compare(copy / "deferred-report.json", code.report(copy, modules, machine, typed))
+        seen = set()
+        deferred_timing._trials(trials, seen)
+        for prior, (label, reason, changed) in zip((seen, set()), evidence["clocks"], strict=True):
+            (work / "trials.csv").write_text(changed)
+            with reject(changes, label, reason):
+                deferred_timing._trials(work, prior)
+    require(len(changes) == code.COUNT + 13, "incomplete deferred controls")
+    return {"word_edits": code.COUNT, "other_edits": changes[code.COUNT:], "total": len(changes)}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--independent", action="store_true", help="regenerate 21 million input rows")
+    parser.add_argument("--controls", action="store_true", help="run linked proof and timing changes")
     args = parser.parse_args()
+    if args.controls:
+        if args.independent:
+            parser.error("use --controls separately from --independent")
+        print(json.dumps(controls(args.archive), indent=2))
+        raise SystemExit(0)
     print(json.dumps(check(args.archive, args.independent), indent=2, sort_keys=True))

@@ -37,10 +37,10 @@ sha256() {
 
 # Pin the two source images, then independently remove the added clauses
 # and compare the remaining bytes with the exact repository kernel.
-[ "$(sha256 "$out/original.mkt")" = eca2020b5c5cb5fcf299c909f361cdd05fe9f228cd6ba224b302d65f7226ce93 ] ||
+[ "$(sha256 "$out/original.mkt")" = 063479f6ed21a4b1d1bc26abc75fd5c479bb9b1904d32aedf7c46a5ab95d937a ] ||
     { echo "Kernel source changed. Review the arithmetic overlay before use." >&2; exit 1; }
 patch -f -F 0 "$src/kernel.mkt" < "$data/kernel.patch"
-[ "$(sha256 "$src/kernel.mkt")" = 127fab06799fb7fb888cfabca5c2803ed65b7a2c26f77b0184c72179c8281751 ] ||
+[ "$(sha256 "$src/kernel.mkt")" = 27190fa8b5a3e17d31d8e505a7dc27c3b3f55f2281d9a803972a3be8a9fa024b ] ||
     { echo "Unexpected annotated kernel source." >&2; exit 1; }
 awk '
 /^[[:space:]]*(requires|ensures|invariant|assert)[[:space:]]/ {next}

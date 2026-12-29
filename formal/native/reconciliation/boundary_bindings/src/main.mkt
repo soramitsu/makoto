@@ -1,0 +1,137 @@
+mod imports;
+mod pusher;
+mod push_paths;
+mod refill;
+mod lifetime;
+mod layout;
+use imports::resolver;
+use imports::helper;
+use imports::stub;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json::end;
+use std::json_text::compact;
+use std::source_text::replace_span;
+
+fn changed(doc: &[u8], row: usize, key: &[u8], replacement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = field(&doc,row,&key);
+    if pos >= doc.len() || is_value(&doc,pos,&replacement) { return None; }
+    replace_span(&doc,pos,end(&doc,pos),&replacement)
+}
+
+// Change each claim independently. The host submits each candidate to
+// the same complete archive reader used for a retained observation.
+fn observations(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let row = item(&doc,field(&doc,0,b"cases"),0);
+    let reads = changed(&doc,row,b"reads",b"1")?;
+    let accepted = changed(&doc,row,b"accepted",b"0")?;
+    let released = changed(&doc,row,b"released",b"1")?;
+    let requests = changed(&doc,row,b"requests",b"0")?;
+    let code = changed(&doc,row,b"code",b"0")?;
+    let peak = changed(&doc,row,b"peak_requested_bytes",b"1")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&reads);
+    put(&mut out,b",");
+    put(&mut out,&accepted);
+    put(&mut out,b",");
+    put(&mut out,&released);
+    put(&mut out,b",");
+    put(&mut out,&requests);
+    put(&mut out,b",");
+    put(&mut out,&code);
+    put(&mut out,b",");
+    put(&mut out,&peak);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"lifetime-request") {
+        let raw = read_argument(2,1048576)?;
+        let n = std::decimal::argument(3,3)?;
+        let doc = compact(&raw)?;
+        return lifetime::request(&doc,n);
+    }
+    if equal(&mode,b"lifetime-complete") || equal(&mode,b"lifetime-tested") {
+        let raw = read_argument(2,1048576)?;
+        let summary = read_argument(3,1048576)?;
+        let doc = compact(&raw)?;
+        if equal(&mode,b"lifetime-complete") { return lifetime::complete(&doc,&summary,b"",b""); }
+        let a = read_argument(4,65536)?;
+        let b = read_argument(5,65536)?;
+        let c = read_argument(6,65536)?;
+        let d = read_argument(7,65536)?;
+        let e = read_argument(8,65536)?;
+        let x = std::json_array::concat(&a,&b)?;
+        let y = std::json_array::concat(&c,&d)?;
+        let labels = std::json_array::concat(&x,&y)?;
+        let changes = compact(&e)?;
+        return lifetime::complete(&doc,&summary,&labels,&changes);
+    }
+    if equal(&mode,b"lifetime-report") || equal(&mode,b"lifetime-controls") {
+        let code = read_argument(2,1048576)?;
+        let index = read_argument(3,33554432)?;
+        let image = read_argument(4,67108864)?;
+        let selected = compact(&code)?;
+        let doc = compact(&index)?;
+        return lifetime::record(&selected,&doc,&image,equal(&mode,b"lifetime-controls"));
+    }
+    if equal(&mode,b"refill-report") || equal(&mode,b"refill-controls") {
+        let code = read_argument(2,1048576)?;
+        let index = read_argument(3,33554432)?;
+        let image = read_argument(4,67108864)?;
+        let selected = compact(&code)?;
+        let doc = compact(&index)?;
+        return refill::report(&selected,&doc,&image,equal(&mode,b"refill-controls"));
+    }
+    if equal(&mode,b"push-report") || equal(&mode,b"push-controls") {
+        let code = read_argument(2,1048576)?;
+        let index = read_argument(3,33554432)?;
+        let selected = compact(&code)?;
+        let doc = compact(&index)?;
+        return push_paths::report(&selected,&doc,equal(&mode,b"push-controls"));
+    }
+    if equal(&mode,b"reservation") {
+        let index = read_argument(2,33554432)?;
+        let code = read_argument(3,1048576)?;
+        let image = read_argument(4,67108864)?;
+        let doc = compact(&index)?;
+        let selected = compact(&code)?;
+        return layout::reservation(&doc,&selected,&image);
+    }
+    let input = read_argument(2,1048576)?;
+    if equal(&mode,b"push") {
+        let n = pusher::verify(&input)?;
+        return std::decimal::digits(n);
+    }
+    let data = compact(&input)?;
+    if equal(&mode,b"observations") { return observations(&data); }
+    if equal(&mode,b"resolver") || equal(&mode,b"resolver-controls") {
+        return resolver(&data,equal(&mode,b"resolver-controls"));
+    }
+    if equal(&mode,b"helper") {
+        let text = read_argument(3,67108864)?;
+        return helper(&data,&text);
+    }
+    if equal(&mode,b"stub") || equal(&mode,b"stub-controls") {
+        let table = read_argument(3,67108864)?;
+        return stub(&data,&table,equal(&mode,b"stub-controls"));
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(out) => { print_bytes(&out); print_bytes(b"\n"); 0 },
+        None => 1,
+    }
+}

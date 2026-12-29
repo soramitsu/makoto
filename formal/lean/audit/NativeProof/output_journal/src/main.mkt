@@ -1,0 +1,333 @@
+// Completion order across the arena (A), plain search (P), reply (R),
+// transfer (T) and lookup (L) streams. A write can end a line which was
+// started before a write to another stream.
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::source_text::replace_unique;
+use std::source_text::replace_exact;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+
+fn input(i: usize) -> Option<Vec<u8>> uses alloc, fs, env {
+    read_argument(i, 16 * 1024 * 1024)
+}
+
+fn prepare(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let include = b"#include \"local_output_observe.c\"\n";
+    let finish_line = b"    output_finish();\n";
+    if find(&text, &include, 0) < text.len() || find(&text, &finish_line, 0) < text.len() { return None; }
+    let included = replace_unique(&text, b"#include <string.h>\n",
+                                 b"#include <string.h>\n#include \"local_output_observe.c\"\n")?;
+    let modified = replace_unique(&included, b"    return 0;\n}", b"    output_finish();\n    return 0;\n}")?;
+    let stripped = replace_unique(&modified, &include, b"")?;
+    let original = replace_unique(&stripped, &finish_line, b"")?;
+    if !equal(&original, &text) { return None; }
+    Some(modified)
+}
+
+// Move real C completion sites while preserving the order within each file.
+fn variant(text: &[u8], caller: bool) -> Option<Vec<u8>> uses alloc {
+    if caller {
+        return replace_unique(&text,
+            b"        snapshot(&table);\n#ifdef CAPTURE_PAYLOADS\n        record_snapshot(&table);\n#endif\n",
+            b"#ifdef CAPTURE_PAYLOADS\n        record_snapshot(&table);\n#endif\n        snapshot(&table);\n");
+    }
+    let first = replace_unique(&text,
+        b"    plain_result(v5); /* plain observation */\n    transfer_search(); /* transfer observation */\n",
+        b"    transfer_search(); /* transfer observation */\n    plain_result(v5); /* plain observation */\n")?;
+    replace_unique(&first,
+        b"    plain_result(v6); /* plain observation */\n    transfer_search(); /* transfer observation */\n",
+        b"    transfer_search(); /* transfer observation */\n    plain_result(v6); /* plain observation */\n")
+}
+
+fn repeat(out: &mut Writer, tag: &[u8], n: usize) uses alloc {
+    for i in 0usize..n { put(&mut out, &tag); }
+}
+
+fn at(offsets: &[usize], i: usize) -> Option<usize> {
+    if i >= offsets.len() { return None; }
+    Some(offsets[i])
+}
+
+fn schedule(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let groups = array_offsets(&d, 0)?;
+    if groups.len() != 9 { return None; }
+    let ops = array_offsets(&d, groups[0])?;
+    let lookup = array_offsets(&d, groups[1])?;
+    let timeline = array_offsets(&d, groups[2])?;
+    let probes = array_offsets(&d, groups[3])?;
+    let reads = array_offsets(&d, groups[4])?;
+    let events = array_offsets(&d, groups[5])?;
+    let cells = array_offsets(&d, groups[6])?;
+    let cleanup = array_offsets(&d, groups[7])?;
+    let reuse = boolean(&d, groups[8])?;
+    if ops.len() != 35 { return None; }
+    if lookup.len() != 35 { return None; }
+    if timeline.len() != 36 { return None; }
+    if probes.len() != 35 { return None; }
+    if reads.len() != 35 { return None; }
+    if events.len() != 35 { return None; }
+    if cells.len() != 35 { return None; }
+    if cleanup.len() != 1 { return None; }
+    let mut out = writer();
+    if reuse { put(&mut out, b"A"); }
+    for i in 0usize..35usize {
+        // U in transfer.log precedes each lookup. The entry image, both
+        // caller arguments and the insert guard precede plain_begin.
+        repeat(&mut out, b"TL", count(&d, at(&lookup, i)?)?);
+        put(&mut out, b"TTTTP");
+        let args = if is_value(&d, at(&ops, i)?, b"\"insert\"") { 2usize } else { 1usize };
+        let marks = count(&d, at(&timeline, i)?)?;
+        if marks <= 4 + args { return None; }
+        let search = item(&d, at(&timeline, i)?, 4 + args);
+        if !is_value(&d, item(&d, search, 0), b"\"S\"") { return None; }
+        repeat(&mut out, b"T", args);
+        put(&mut out, b"PPP");
+        repeat(&mut out, b"PP", count(&d, at(&probes, i)?)?);
+        repeat(&mut out, b"P", count(&d, at(&reads, i)?)?);
+        repeat(&mut out, b"T", marks - 4 - args);
+        put(&mut out, b"RA");
+        repeat(&mut out, b"A", count(&d, at(&events, i)?)?);
+        repeat(&mut out, b"A", count(&d, at(&cells, i)?)?);
+    }
+    repeat(&mut out, b"T", count(&d, at(&timeline, 35)?)?);
+    put(&mut out, b"A");
+    repeat(&mut out, b"A", count(&d, at(&cleanup, 0)?)?);
+    finish(out)
+}
+
+struct Files {
+    arena: Vec<u8>,
+    search: Vec<u8>,
+    reply: Vec<u8>,
+    transfer: Vec<u8>,
+    lookup: Vec<u8>,
+}
+
+fn files() -> Option<Files> uses alloc, fs, env {
+    Some(Files { arena: input(4)?, search: input(5)?, reply: input(6)?, transfer: input(7)?, lookup: input(8)? })
+}
+
+fn part(data: &[u8], offset: usize, line: &[u8]) -> bool {
+    if offset > data.len() || line.len() > data.len() - offset { return false; }
+    equal(&data[offset..offset+line.len()], &line)
+}
+
+// The diagnostics distinguish truncation, empty records, order and bytes.
+// Check the complete order even when a file projection has already failed.
+fn check(raw: &[u8], tags: &[u8], f: &Files) -> u8 {
+    if raw.len() == 0 || raw[raw.len()-1] != 10 { return 1; }
+    let mut offsets = [0usize;5];
+    let mut pos = 0usize;
+    let mut i = 0usize;
+    let mut ordered = true;
+    let mut correct = true;
+    while pos < raw.len()
+        invariant i <= pos
+        decreases raw.len() - pos
+    {
+        let lf = find(&raw, b"\n", pos);
+        if lf >= raw.len() { return 1; }
+        if lf <= pos + 1 { return 2; }
+        if i >= tags.len() || raw[pos] != tags[i] { ordered = false; }
+        let channel = find(b"APRTL", &raw[pos..pos+1], 0);
+        if channel < 5 {
+            let at = offsets[channel];
+            if at > pos { return 4; }
+            let ok = if channel == 0 { part(&f.arena, at, &raw[pos+1..lf+1]) }
+                else if channel == 1 { part(&f.search, at, &raw[pos+1..lf+1]) }
+                else if channel == 2 { part(&f.reply, at, &raw[pos+1..lf+1]) }
+                else if channel == 3 { part(&f.transfer, at, &raw[pos+1..lf+1]) }
+                else { part(&f.lookup, at, &raw[pos+1..lf+1]) };
+            if !ok { correct = false; }
+            offsets[channel] = at + (lf - pos);
+        } else { correct = false; }
+        i += 1;
+        pos = lf + 1;
+    }
+    if !ordered || i != tags.len() { return 3; }
+    if !correct || offsets[0] != f.arena.len() || offsets[1] != f.search.len() ||
+       offsets[2] != f.reply.len() || offsets[3] != f.transfer.len() || offsets[4] != f.lookup.len() { return 4; }
+    0
+}
+
+fn changed(raw: &[u8], start: usize, stop: usize, replacement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if start > stop || stop > raw.len() { return None; }
+    let mut out = writer();
+    put(&mut out, &raw[0..start]);
+    put(&mut out, &replacement);
+    put(&mut out, &raw[stop..raw.len()]);
+    finish(out)
+}
+
+fn mistakes(raw: &[u8], tags: &[u8], f: &Files) -> Option<()> uses alloc {
+    if raw.len() < 2 { return None; }
+    let first = find(&raw, b"\n", 0);
+    let crlf = changed(&raw, first, first, b"\r")?;
+    if check(&crlf, &tags, &f) != 4 || check(&raw[0..raw.len()-1], &tags, &f) != 1 { return None; }
+    if first >= raw.len() || check(&raw[first+1..raw.len()], &tags, &f) != 3 { return None; }
+    let mut last = raw.len()-1;
+    while last > 0
+        invariant last < raw.len()
+        decreases last
+    {
+        if raw[last-1] == 10 { break; }
+        last -= 1;
+    }
+    let longer = changed(&raw, raw.len(), raw.len(), &raw[last..raw.len()])?;
+    if check(&longer, &tags, &f) != 3 { return None; }
+    Some(())
+}
+
+fn pair(a: u8, b: u8) -> usize {
+    // TL TP PT TR RA AT LT TA, in control order.
+    let pairs = b"TLTPPTTRRAATLTTA";
+    for i in 0usize..8usize {
+        if pairs[2*i] == a && pairs[2*i+1] == b { return i; }
+    }
+    8
+}
+
+struct Counts {
+    total: usize,
+    pairs: [usize;8],
+}
+
+// Actually exchange each selected pair. For each exchange require that
+// the altered schedule accepts the original files and the original order
+// rejects the journal specifically for its order.
+fn swaps(raw: &[u8], tags: &[u8], f: &Files, all: bool, reuse: bool) -> Option<Counts> uses alloc {
+    if tags.len() == 0 { return None; }
+    let mut tested = 0usize;
+    let mut counts = [0usize;8];
+    let mut pos = 0usize;
+    for i in 0usize..tags.len()-1 {
+        let lf = find(&raw, b"\n", pos);
+        if lf >= raw.len() { return None; }
+        let k = pair(tags[i], tags[i+1]);
+        if all && tags[i] != tags[i+1] && k == 8 { return None; }
+        if k < 8 && (all || (k < 6 && counts[k] == 0)) {
+            let next = find(&raw, b"\n", lf+1);
+            if next >= raw.len() { return None; }
+            let mut data = writer();
+            put(&mut data, &raw[0..pos]);
+            put(&mut data, &raw[lf+1..next+1]);
+            put(&mut data, &raw[pos..lf+1]);
+            put(&mut data, &raw[next+1..raw.len()]);
+            let swapped = finish(data)?;
+            let reversed = [tags[i+1], tags[i]];
+            let expected = changed(&tags, i, i+2, &reversed)?;
+            if check(&swapped, &expected, &f) != 0 || check(&swapped, &tags, &f) != 3 { return None; }
+            let n = counts[k];
+            if n > i || tested > i { return None; }
+            counts[k] = n + 1;
+            tested += 1;
+        }
+        pos = lf + 1;
+    }
+    if all {
+        let owner = if reuse { 36usize } else { 35usize };
+        let wanted = [379usize,70usize,70usize,35usize,35usize,owner,379usize,1usize];
+        for i in 0usize..8usize {
+            if counts[i] != wanted[i] { return None; }
+        }
+    } else if tested != 6 { return None; }
+    Some(Counts { total: tested, pairs: counts })
+}
+
+fn report(lines: usize, bytes: usize, counts: &Counts) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number(&mut out, lines as u64);
+    put(&mut out, b" lines, ");
+    number(&mut out, bytes as u64);
+    put(&mut out, b" bytes. Preserved all files and rejected ");
+    number(&mut out, counts.total as u64);
+    put(&mut out, b" swaps. {");
+    // AT LT PT RA TA TL TP TR in the original report order.
+    let sorted = b"ATLTPTRATATLTPTR";
+    for i in 0usize..8usize {
+        let k = pair(sorted[2*i], sorted[2*i+1]);
+        if k >= 8 { return None; }
+        if i > 0 { put(&mut out, b", "); }
+        put(&mut out, b"'");
+        put(&mut out, &sorted[2*i..2*i+2]);
+        put(&mut out, b"': ");
+        number(&mut out, counts.pairs[k] as u64);
+    }
+    put(&mut out, b"}\n");
+    finish(out)
+}
+
+fn diagnostic(status: u8) uses io {
+    if status == 1 { eprint_bytes(b"unterminated output journal\n"); }
+    else if status == 2 { eprint_bytes(b"empty output record\n"); }
+    else if status == 3 { eprint_bytes(b"wrong output order\n"); }
+    else { eprint_bytes(b"changed output bytes\n"); }
+}
+
+fn run(mode: &[u8]) -> Option<u8> uses env, fs, io, alloc {
+    let data = input(2)?;
+    if equal(&mode, b"prepare") {
+        let text = prepare(&data)?;
+        print_bytes(&text);
+        return Some(0);
+    }
+    let caller = equal(&mode, b"caller");
+    if caller || equal(&mode, b"process") {
+        let text = variant(&data, caller)?;
+        print_bytes(&text);
+        return Some(0);
+    }
+    if equal(&mode, b"check") {
+        let wanted = input(3)?;
+        let f = files()?;
+        let status = check(&data, &wanted, &f);
+        if status != 0 { diagnostic(status); return Some(1); }
+        return Some(0);
+    }
+    let d = compact(&data)?;
+    let tags = schedule(&d)?;
+    if equal(&mode, b"schedule") { print_bytes(&tags); return Some(0); }
+    let raw = input(3)?;
+    let f = files()?;
+    if equal(&mode, b"reorder") {
+        let early_search = replace_exact(&tags, b"PPT", b"PTP", 35)?;
+        let early_owner = replace_exact(&early_search, b"RA", b"AR", 35)?;
+        if check(&raw, &early_owner, &f) != 0 || check(&raw, &tags, &f) != 3 { return None; }
+        return Some(0);
+    }
+    let all = equal(&mode, b"crossings");
+    if !all && !equal(&mode, b"observe") { return None; }
+    let status = check(&raw, &tags, &f);
+    if status != 0 { diagnostic(status); return Some(1); }
+    let reuse = boolean(&d, item(&d, 0, 8))?;
+    let counts = swaps(&raw, &tags, &f, all, reuse)?;
+    if all {
+        let message = report(tags.len(), raw.len(), &counts)?;
+        print_bytes(&message);
+    } else {
+        mistakes(&raw, &tags, &f)?;
+        print_bytes(&tags);
+    }
+    Some(0)
+}
+
+fn main() -> u8 uses alloc, fs, env, io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 || n > 32 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(status) => { status },
+        None => { eprint_bytes(b"invalid output journal input or control\n"); 1 },
+    }
+}

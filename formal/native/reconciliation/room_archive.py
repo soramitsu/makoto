@@ -2,28 +2,25 @@
 """Cross-check the archived 1,635-goal capacity release offline.
 
 Run this script from trusted source. All archive files, including Python,
-Lean, executables and toolchain binaries, are data. Use room_run.py for
+Lean, executables and toolchain binaries, are data. Use carry_run.py --variant room for
 certificate replay and room_verify.py for fresh Lean and LLVM checks.
 """
 import argparse
 import json
 from pathlib import Path
 import re
-import struct
+import shutil
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 if __package__:
-    from . import (carry_run, column_tests, compare_batches, pay_verify, room_arm, room_core,
-                   room_iteration, room_run, source, verify)
+    from . import (carry_run, carry_verify, pay_verify, room_core,
+                   source, verify)
 else:
     import carry_run
-    import column_tests
-    import compare_batches
+    import carry_verify
     import pay_verify
-    import room_arm
     import room_core
-    import room_iteration
-    import room_run
     import source
     import verify
 
@@ -70,7 +67,7 @@ def check_inputs(root):
     for name, total, fixture in [
         ("run", 844, mixes.rebuilt_fixture), ("carry", carry_run.TOTAL, mixes.carry_fixture),
         ("pay-run", pay_verify.TOTAL, mixes.pay_fixture),
-        ("room-run", room_run.TOTAL, mixes.room_fixture),
+        ("room-run", carry_run.RELEASES["room"]["total"], mixes.room_fixture),
     ]:
         run = root / name
         expect(name + " manifest", digest(run / "manifest.json"), MANIFESTS[name])
@@ -84,7 +81,7 @@ def check_inputs(root):
         require(len(files) == 8 and files == verify.inventory(root / "package"),
                 "different prepared capacity package")
         carry_run.check_source(root / "carry/package", base, work / "expected-carry")
-        return room_run.check_source(root / "room-run/package", base, work / "expected", root / "pay-run")
+        return carry_run.project("room", root / "room-run/package", base, work / "expected", root / "pay-run")
 
 
 def check_measurements(root):
@@ -142,13 +139,13 @@ def check_replay(root, projection, primary_times):
            [MANIFESTS[k] for k in ("run", "pay-run", "room-run")])
     expect("primary measurements", replay["timing"], primary_times)
     expect("replay projection", replay["source"],
-           {**projection, "c_sha256": fixture.source, "locked_files": room_run.TOTAL + 3})
+           {**projection, "c_sha256": fixture.source, "locked_files": carry_run.RELEASES["room"]["total"] + 3})
     image = mixes.arm.Image(run / "measure")
     address, raw = image.symbol(mixes.arm.SYMBOL)
     rebuild = replay["rebuild"]
     expected = {"object_sha256": fixture.obj, "function_sha256": verify.digest(raw),
                 "image_sha256": fixture.image, "entry": hex(address),
-                "wrapper_call": verify.wrapper.lift(run / "measure")["call"],
+                "wrapper_call": verify.arm.adapter(run / "measure")["call"],
                 "sections": len(image.sections), "text_bytes": image.text.size}
     expect("rebuild links", {k: rebuild[k] for k in expected}, expected)
     require(rebuild["whole_file_identical"] is False and rebuild["rebuild_sha256"] != fixture.image,
@@ -172,7 +169,8 @@ def check_modules(folder, report, *, extra=(), listings=()):
         lines = (folder / (name + ".log")).read_text(encoding="utf-8").splitlines()
         require(not any("sorry" in line or "error:" in line for line in lines)
                 and all(t in lines for t in info["theorems"]), "inconsistent proof log " + name)
-    expect("selector dependencies", modules["RoomEntry"]["theorems"], room_arm.checked_axioms(folder))
+    expect("selector dependencies", modules["RoomEntry"]["theorems"],
+           verify.arm.entry_axioms("room", folder / "RoomEntry.log"))
     for name, theorem in [("RoomCore", "Batch.roomCoreBatch"), ("RoomBridge", "A64.roomAgreement"),
                           ("RoomExecution", "A64.Room.execution"), ("RoomMemory", "A64.Room.million"),
                           ("RoomWriteback", "A64.Room.Writeback.liveReturn"),
@@ -187,44 +185,21 @@ def check_modules(folder, report, *, extra=(), listings=()):
                 "missing theorem " + theorem)
 
 
-def check_entry(folder, entry, raw, *, decoder=room_arm, variant="Room", branch_count=69):
-    """Reconstruct the Lean instruction table from both retained LLVM listings."""
-    base = int(entry["address"], 16)
-    words = [w for w, in struct.iter_unpack("<I", raw)]
-
-    def listing(name, changes):
-        lines = (folder / name).read_text(encoding="utf-8").splitlines()
-        rows = [line.strip() for line in lines if re.match(r"^\s*[0-9a-f]+:", line)]
-        require(len(rows) == len(words) == decoder.COUNT, "LLVM row count " + name)
-        ops = []
-        for pc, row in enumerate(rows):
-            item = decoder.compare_decode.ROW.fullmatch(row)
-            require(item and int(item[1], 16) == base + 4 * pc, f"LLVM address {name} {pc}")
-            word = (int(item[2], 16) if len(item[2]) == 8 else
-                    int.from_bytes(bytes.fromhex(item[2]), "little"))
-            require(word == words[pc] ^ changes.get(pc, 0), f"LLVM bytes {name} {pc}")
-            text = re.split(r"\s+(?:<|;|//)", item[3], 1)[0].strip()
-            ops.append(decoder.operation(text, word, base))
-        return ops
-
-    ops = listing(variant.lower() + "-llvm.txt", {})
-    altered = listing(variant.lower() + "-changed.txt", decoder.EDITS)
-    require(decoder.selector_operands(ops) and
-            {i for i in range(len(ops)) if ops[i] != altered[i]} == decoder.EDITS.keys(),
-            "different selector operands")
-    branches = {str(pc): int(op.split()[-1]) for pc, op in enumerate(ops)
-                if op.split()[0] in (".jump", ".bCond", ".higher", ".cbz", ".tbz", ".tbnz")}
-    expect("branch destinations", [entry["branches"], entry["destinations"]], [branch_count, branches])
-    controls = []
-    for pc, bit in decoder.EDITS.items():
-        word, term = words[pc] ^ bit, decoder.term(altered[pc])
-        controls.append(f"example : decode{variant} {pc} {word:#x} = some ({term}) := by rfl")
-    text = ((HERE / (variant + "Entry.lean.in")).read_text(encoding="utf-8")
-            .replace("@BYTES@", ", ".join(map(str, raw)))
-            .replace("@WORDS@", ", ".join(map(hex, words)))
-            .replace("@LLVM@", ",\n  ".join(map(decoder.term, ops)))
-            .replace("@CONTROLS@", "\n".join(controls)))
-    expect("generated selector", digest(folder / (variant + "Entry.lean")), verify.digest(text.encode()))
+def check_entry(folder, entry, raw, *, variant="Room"):
+    """Check both retained LLVM listings without executing any archived file."""
+    family = variant.lower()
+    args = ["entry-rows", family, str(int(entry["address"], 16))]
+    files = [folder / (family + suffix) for suffix in ("-llvm.txt", "-changed.txt")]
+    template = HERE / (variant + "Entry.lean.in")
+    payload = verify.run_checker("reconciliation/llvm_batch", args, [raw],
+                                 trailing=[*files, template])
+    header, module = payload.split(b"\n", 1)
+    facts = json.loads(header)
+    keys = ["branches", "destinations", "llvm_changes"]
+    if variant == "Grouped":
+        keys.extend(["higher", "first_reads"])
+    expect("selector evidence", [entry[k] for k in keys], [facts[k] for k in keys])
+    expect("generated selector", digest(folder / (variant + "Entry.lean")), verify.digest(module))
 
 
 def check_sources(root, report, *, proof_dir="room-proof"):
@@ -248,19 +223,19 @@ def check_sources(root, report, *, proof_dir="room-proof"):
     expect("capacity manifest", proof["manifest_sha256"], MANIFESTS["room-run"])
     raw = mixes.arm.linked(run / "measure")
     core, record = room_core.generate(run / "package", root / "pay-run/package", True)
-    loop, paths = room_iteration.generate(raw)
+    loop, paths = verify.arm.generated("room", raw, "RoomIteration.lean.in")
     for name, text in [("RoomCore.lean", core), ("RoomIteration.lean", loop)]:
         expect("generated " + name, report["source"][name], verify.digest(text.encode()))
     expect("projected Core", proof["core"], record)
     expect("row paths", proof["iteration"], paths)
     entry = proof["entry"]
     expect("selector image", [entry["instructions"], entry["image_sha256"], entry["body_sha256"],
-                              entry["module_sha256"], entry["llvm_changes"]],
+                              entry["module_sha256"]],
            [290, digest(run / "measure"), verify.digest(raw),
-            report["source"]["RoomEntry.lean"], sorted(room_arm.EDITS)])
+            report["source"]["RoomEntry.lean"]])
     check_entry(folder, entry, raw)
     driver = {}
-    compare_batches.check_driver(run, driver, folder)
+    verify.check_driver(run, driver, folder)
     for key, value in driver.items():
         expect("capacity " + key, proof[key], value)
     calls = proof["driver"]["calls"]
@@ -282,26 +257,154 @@ def check_controls(root):
     expect("projection controls", [controls["count"], len(set(controls["rejected"])), controls["core"],
                                    controls["ofuda_sha256"], controls["linked_sha256"],
                                    controls["headroom_sha256"]],
-           [21, 21, room_run.CORE, room_run.RECEIPT, room_arm.BODY, mixes.HEADROOM])
+           [21, 21, carry_run.RELEASES["room"]["core"], carry_run.RELEASES["room"]["receipt"], mixes.room_fixture(root / "room-run").body, mixes.HEADROOM])
     inputs = load(root / "checks/input-controls.json")
     expect("input controls", [inputs["archives"], inputs["count"], len(set(inputs["rejected"])),
                               inputs["uuid_changes_accepted"]], [4, 7, 7, 2])
     folder = root / "memory-controls"
-    expected = []
-    for module, edits in column_tests.EDITS.items():
-        original = (root / "room-proof" / (module + ".lean")).read_text(encoding="utf-8")
-        for name, old, new in [("Original" + module, "", ""), *edits]:
-            changed = original.replace(old, new) if old else original
-            path = folder / (name + ".lean")
-            expect("memory control " + name, digest(path), verify.digest(changed.encode()))
-            log = path.with_suffix(".log").read_text(encoding="utf-8").splitlines()
-            errors = [line for line in log if ": error:" in line]
-            require(bool(errors) == bool(old) and all(line.startswith(path.name + ":") and
-                    int(line.split(":")[1]) > 2 for line in errors), "unexpected control log " + name)
-            expected.append({"name": name, "module": module, "source_sha256": digest(path),
-                             "rejected": bool(old), "first_error": errors[0] if errors else None})
+    # Saved logs have no independent exit-code files. Reconstruct the same
+    # edits and require every error to be local to its changed module.
+    expected = json.loads(verify.run_checker("reconciliation/column_controls",
+                                            ["archive", HERE, root / "room-proof", folder], []))
     expect("memory controls", load(folder / "report.json"), expected)
     return sum(row["rejected"] for row in expected)
+
+
+def input_controls(root, base, payment, tools):
+    """Validate the releases before bypassing their outer hashes in scratch copies."""
+    for run, total, fixture in [(base, 844, mixes.rebuilt_fixture),
+                                (payment, pay_verify.TOTAL, mixes.pay_fixture),
+                                (root, carry_run.RELEASES["room"]["total"], mixes.room_fixture)]:
+        verify.inputs(run, tools, expected_obligations=total)
+        body = mixes.check_inputs(run, fixture(run))
+    rejected = []
+    with TemporaryDirectory(prefix="room-controls-") as tmp:
+        work = Path(tmp)
+        current = shutil.copytree(root, work / "run", symlinks=True)
+        verify.inventory(current)
+        package = current / "package"
+
+        def project():
+            with TemporaryDirectory(dir=work) as stage:
+                return carry_run.project("room", package, base, Path(stage) / "expected", payment)
+
+        pristine = project()
+        delta = pristine["comparison"]
+        expect("goal transitions", [len(delta[k]) for k in ("changed", "added", "removed")],
+               [1052, 583, 110])
+        receipt = verify.project_controls("room", package, project, rejected)
+        previous = (payment / receipt.relative_to(current)).read_bytes()
+        changed = json.loads(verify.mutation("payment", previous))
+        with verify.rejects(rejected, "payment receipt order", "payment receipt"):
+            carry_run.compare_goals(changed, load(receipt), "room")
+
+        matched = mixes.matching_reference(current, mixes.MATCHED)
+        mixes.matching_reference(current, mixes.HEADROOM)
+        for name, label, reason, data in verify.edits(
+                "room", (current / "measure").read_bytes(), body,
+                (current / "kernel.c").read_bytes(), (current / "kernel.o").read_bytes(), matched):
+            with verify.rehashed(current, name, data):
+                with verify.rejects(rejected, label, reason):
+                    mixes.check_inputs(current, mixes.room_fixture(current))
+                if name == "selfcheck.rs":
+                    with verify.rejects(rejected, "original Rust reference", "different Rust reference"):
+                        mixes.matching_reference(current, mixes.HEADROOM)
+
+        templates = ("matched.rs", "room.rs")
+        for name in templates:
+            shutil.copyfile(mixes.HERE / name, work / name)
+        with patch.object(mixes, "HERE", work):
+            reference = mixes.matching_reference(current, mixes.HEADROOM)
+            for name, label, reason, data in verify.edits(
+                    "references", *((work / name).read_bytes() for name in templates)):
+                require(name in templates, "unknown Rust template")
+                with verify.edited(work / name, data), verify.rejects(rejected, label, reason):
+                    mixes.matching_reference(current, mixes.HEADROOM)
+        require(verify.digest(reference) == mixes.HEADROOM, "unexpected headroom reference")
+        require(mixes.check_inputs(current, mixes.room_fixture(current)) == body,
+                "different linked code after controls")
+        expect("restored projection", project(), pristine)
+    return {"core": pristine["core"], "ofuda_sha256": pristine["ofuda_sha256"],
+            "linked_sha256": verify.digest(body), "headroom_sha256": mixes.HEADROOM,
+            "rejected": rejected, "count": len(rejected)}
+
+
+def archive_inputs(base, carry, payment, archive, tools):
+    """Exercise the snapshot and projection stages without a build or certificate replay."""
+    rejected = []
+    with TemporaryDirectory(prefix="batch-inputs-") as tmp:
+        work = Path(tmp)
+
+        def linked_digest(root, info, directory):
+            return {"function_sha256": verify.digest(verify.arm.linked(root / "measure"))}
+
+        stage = work / "stage"
+        with patch.object(verify, "replay", return_value={}), \
+                patch.object(verify, "rebuild", side_effect=linked_digest), \
+                patch.object(carry_run, "project", wraps=carry_run.project) as projection:
+            report = carry_run.variant("room", archive, tools, stage, base=base, payment=payment)
+        original, current, previous = (stage / k for k in ("base", "archive", "payment"))
+        projection.assert_called_once_with("room", current / "package", original, stage / "expected", previous)
+        expect("payment snapshot", report["payment_manifest_sha256"], mixes.digest(previous / "manifest.json"))
+        variant = shutil.copytree(carry, work / "carry", symlinks=True)
+        verify.inputs(variant, tools, expected_obligations=carry_run.TOTAL)
+        carry_run.check_source(variant / "package", original, work / "expected")
+        body = mixes.check_inputs(variant, mixes.carry_fixture(variant))
+
+        release = Path("package/target/release") / source.PACKAGE
+        receipt = release.with_suffix(".ofuda")
+        blob = next((current / release.with_suffix(".evidence")).iterdir())
+        for name, data, label, reason in [
+            (blob.relative_to(current), blob.read_bytes() + b" ", "reindexed evidence", "evidence digest mismatch"),
+            (receipt, verify.mutation("reassign", (current / receipt).read_bytes()),
+             "reassigned evidence", "evidence inventory mismatch"),
+        ]:
+            with verify.rehashed(current, name.as_posix(), data), verify.rejects(rejected, label, reason):
+                verify.inputs(current, tools, expected_obligations=carry_run.RELEASES["room"]["total"])
+
+        before, after = [(folder / receipt).read_bytes() for folder in (original, variant)]
+        reversed_base = json.loads(verify.mutation("payment", before))
+        with verify.rejects(rejected, "baseline order", "baseline receipt"):
+            carry_run.compare_goals(reversed_base, json.loads(after))
+        altered = json.loads(verify.mutation("added", before, after))
+        with verify.rejects(rejected, "new carry goal", "carry receipt"):
+            carry_run.compare_goals(json.loads(before), altered)
+
+        for name, label, reason, data in verify.edits(
+                "carry", (variant / "measure").read_bytes(), body,
+                (variant / "kernel.c").read_bytes(), (variant / "kernel.o").read_bytes()):
+            with verify.rehashed(variant, name, data), verify.rejects(rejected, label, reason):
+                carry_verify.join(original, variant, work)
+
+        accepted = 0
+        for run, fixture in [(original, mixes.rebuilt_fixture), (variant, mixes.carry_fixture)]:
+            expected = mixes.check_inputs(run, fixture(run))
+            alternate = verify.mutation("uuid", (run / "measure").read_bytes())
+            with verify.rehashed(run, "measure", alternate):
+                require(mixes.check_inputs(run, fixture(run)) == expected, "relink changed body")
+                accepted += 1
+    return {"archives": 4, "uuid_changes_accepted": accepted, "rejected": rejected, "count": len(rejected)}
+
+
+def chain_controls(primary, chain):
+    room_chain.check(primary, chain)
+    rejected = []
+    with TemporaryDirectory(prefix="chain-tests-") as temp:
+        root = shutil.copytree(chain, Path(temp) / "chain", symlinks=True)
+        verify.inventory(root)
+        first, repeat = root / "first", root / "repeat"
+        for name, label, reason, data in verify.edits(
+                "chain", (primary / "selfcheck.rs").read_bytes(), (root / "main.rs").read_bytes(),
+                (root / "kernel.o").read_bytes(), (repeat / "manifest.json").read_bytes()):
+            with verify.rehashed(root, name, data), verify.rejects(rejected, label, reason):
+                room_chain.check(primary, root)
+
+        with (verify.edited(repeat / "trials.csv", (first / "trials.csv").read_bytes()),
+              verify.edited(repeat / "measurement.log", (first / "measurement.log").read_bytes()),
+              verify.rehashed(root, "repeat/manifest.json", (first / "manifest.json").read_bytes()),
+              verify.rejects(rejected, "duplicated run", "duplicate trial data")):
+            room_chain.check(primary, root)
+    return {"count": len(rejected), "rejected": rejected}
 
 
 def check(root):
@@ -327,4 +430,37 @@ def check(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", required=True, type=Path)
-    check(parser.parse_args().archive)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--controls", action="store_true", help="run projection controls")
+    mode.add_argument("--inputs", action="store_true", help="test the four input archives")
+    mode.add_argument("--chain", type=Path, help="test the chained comparison directory")
+    parser.add_argument("--carry", type=Path)
+    for option in ("base", "payment", "tools", "output"):
+        parser.add_argument("--" + option, type=Path)
+    args = parser.parse_args()
+    if args.carry and not args.inputs:
+        parser.error("--carry requires --inputs")
+    if args.output and not args.controls:
+        parser.error("--output requires --controls")
+    if args.inputs:
+        if not all((args.base, args.carry, args.payment, args.tools)):
+            parser.error("--inputs requires --base, --carry, --payment and --tools")
+        result = archive_inputs(args.base, args.carry, args.payment, args.archive, args.tools)
+        print(json.dumps(result, sort_keys=True))
+    elif args.controls:
+        if not all((args.base, args.payment, args.tools)):
+            parser.error("--controls requires --base, --payment and --tools")
+        if args.output and args.output.exists():
+            parser.error("--output must be a new file")
+        report = input_controls(args.archive, args.base, args.payment, args.tools)
+        text = json.dumps(report, indent=2, sort_keys=True)
+        if args.output:
+            with args.output.open("x", encoding="utf-8") as out:
+                out.write(text + "\n")
+        print(text)
+    elif any((args.base, args.payment, args.tools)):
+        parser.error("--base, --payment and --tools require --inputs or --controls")
+    elif args.chain:
+        print(json.dumps(chain_controls(args.archive, args.chain), sort_keys=True))
+    else:
+        check(args.archive)

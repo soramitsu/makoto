@@ -1,0 +1,462 @@
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json::field;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::json_array::join_strings;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::source_text::replace_all;
+use std::source_text::replace_first;
+use std::source_text::replace_unique;
+use std::decimal::digits;
+use shape::Shape;
+
+fn read_d(out: &mut Writer) uses alloc {
+    put(&mut out,b"int64_t @d; ");
+    put(&mut out,b"{ ");
+    put(&mut out,b"RECREATE(lbits)(&@dBits); ");
+    put(&mut out,b"CONVERT_OF(lbits, fbits)(&@dBits, zRd, UINT64_C(5), true); ");
+    put(&mut out,b"RECREATE(sail_int)(&@dInt); ");
+    put(&mut out,b"sail_unsigned(&@dInt, @dBits); ");
+    put(&mut out,b"@d = CONVERT_OF(mach_int, sail_int)(@dInt); ");
+    put(&mut out,b"} ");
+}
+
+fn read_n(out: &mut Writer) uses alloc {
+    put(&mut out,b"int64_t @n; ");
+    put(&mut out,b"{ ");
+    put(&mut out,b"RECREATE(lbits)(&@nBits); ");
+    put(&mut out,b"CONVERT_OF(lbits, fbits)(&@nBits, zRn, UINT64_C(5), true); ");
+    put(&mut out,b"RECREATE(sail_int)(&@nInt); ");
+    put(&mut out,b"sail_unsigned(&@nInt, @nBits); ");
+    put(&mut out,b"@n = CONVERT_OF(mach_int, sail_int)(@nInt); ");
+    put(&mut out,b"} ");
+}
+
+fn wide(out: &mut Writer) uses alloc {
+    put(&mut out,b"int64_t @esize; ");
+    put(&mut out,b"{ ");
+    put(&mut out,b"int64_t @shift; ");
+    put(&mut out,b"{ ");
+    put(&mut out,b"RECREATE(lbits)(&@shiftBits); ");
+    put(&mut out,b"CONVERT_OF(lbits, fbits)(&@shiftBits, zszz, UINT64_C(1), true); ");
+    put(&mut out,b"RECREATE(sail_int)(&@shiftInt); ");
+    put(&mut out,b"sail_unsigned(&@shiftInt, @shiftBits); ");
+    put(&mut out,b"@shift = CONVERT_OF(mach_int, sail_int)(@shiftInt); ");
+    put(&mut out,b"} ");
+    put(&mut out,b"@esize = shl_mach_int(INT64_C(32), @shift); ");
+    put(&mut out,b"} ");
+}
+
+fn data_size(out: &mut Writer) uses alloc {
+    put(&mut out,b"int64_t @data; ");
+    put(&mut out,b"{ bool @quad; ");
+    put(&mut out,b"@quad = (zQ == UINT64_C(0b1)); ");
+    put(&mut out,b"if (@quad) { @data = INT64_C(128); } else { @data = INT64_C(64); } ");
+    put(&mut out,b"} ");
+}
+
+fn lane_count(out: &mut Writer) uses alloc {
+    put(&mut out,b"int64_t @elements; ");
+    put(&mut out,b"{ ");
+    put(&mut out,b"RECREATE(sail_int)(&@sizeN); ");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@sizeN, zdatasizze); ");
+    put(&mut out,b"RECREATE(sail_int)(&@widthN); ");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@widthN, zesizze); ");
+    put(&mut out,b"RECREATE(sail_int)(&@lanesN); ");
+    put(&mut out,b"ediv_int(&@lanesN, @sizeN, @widthN); ");
+    put(&mut out,b"@elements = CONVERT_OF(mach_int, sail_int)(@lanesN); ");
+    put(&mut out,b"} ");
+}
+
+fn mode(out: &mut Writer) uses alloc {
+    put(&mut out,b"{ uint64_t @mode; ");
+    put(&mut out,b"@mode = (zo1 << 1) | zo2; ");
+    put(&mut out,b"zrounding = zFPDecodeRounding(@mode); ");
+    put(&mut out,b"} ");
+}
+
+fn invoke(out: &mut Writer) uses alloc {
+    put(&mut out,b"bool zis_unsigned; ");
+    put(&mut out,b"zis_unsigned = (zU == UINT64_C(0b1)); ");
+    put(&mut out,b"{ ");
+    put(&mut out,b"RECREATE(sail_int)(&@count); ");
+    put(&mut out,b"CONVERT_OF(sail_int, mach_int)(&@count, zelements); ");
+    put(&mut out,b"#RESULT = #TARGET(zd, zdatasizze, @count, zesizze, zn, #MODE zis_unsigned); ");
+    put(&mut out,b"if (have_exception) { goto @exception; } ");
+    put(&mut out,b"} ");
+}
+
+fn reject_half(out: &mut Writer) uses alloc {
+    put(&mut out,b"{ ");
+    put(&mut out,b"bool @reject; ");
+    put(&mut out,b"@reject = not(true); ");
+    put(&mut out,b"unit @ok; ");
+    put(&mut out,b"if (@reject) { ");
+    put(&mut out,b"struct zexception @error; ");
+    put(&mut out,b"CREATE(zexception)(&@error); ");
+    put(&mut out,b"zError_Undefined(&@error, UNIT); ");
+    put(&mut out,b"COPY(zexception)(current_exception, @error); ");
+    put(&mut out,b"have_exception = true; ");
+    put(&mut out,b"COPY(sail_string)(throw_location, \"src/instrs64.sail:#LINE.8-#LINE.32\"); ");
+    put(&mut out,b"KILL(zexception)(&@error); ");
+    put(&mut out,b"goto @exception; ");
+    put(&mut out,b"/* unreachable after throw */ ");
+    put(&mut out,b"KILL(zexception)(&@error); ");
+    put(&mut out,b"} else { @ok = UNIT; } ");
+    put(&mut out,b"} ");
+}
+
+fn reject_pair(out: &mut Writer) uses alloc {
+    put(&mut out,b"{ ");
+    put(&mut out,b"bool @reject; ");
+    put(&mut out,b"{ uint64_t @pair; ");
+    put(&mut out,b"@pair = (zszz << 1) | zQ; ");
+    put(&mut out,b"@reject = (@pair == UINT64_C(0b10)); ");
+    put(&mut out,b"} ");
+    put(&mut out,b"unit @ok; ");
+    put(&mut out,b"if (@reject) { ");
+    put(&mut out,b"struct zexception @error; ");
+    put(&mut out,b"CREATE(zexception)(&@error); ");
+    put(&mut out,b"zError_Undefined(&@error, UNIT); ");
+    put(&mut out,b"COPY(zexception)(current_exception, @error); ");
+    put(&mut out,b"have_exception = true; ");
+    put(&mut out,b"COPY(sail_string)(throw_location, \"src/instrs64.sail:#LINE.8-#LINE.32\"); ");
+    put(&mut out,b"KILL(zexception)(&@error); ");
+    put(&mut out,b"goto @exception; ");
+    put(&mut out,b"/* unreachable after throw */ ");
+    put(&mut out,b"KILL(zexception)(&@error); ");
+    put(&mut out,b"} else { @ok = UNIT; } ");
+    put(&mut out,b"} ");
+}
+
+
+// Reconstruct both source variants. The first throwing line in the Sail
+// definition determines the byte-for-byte location in the C exception.
+fn original(s: &Shape, name: &[u8], target: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if target.len() < 2 { return None; }
+    let args = join_strings(&s.args,0,b", ")?;
+    let mut out = writer();
+    put(&mut out,b"function "); put(&mut out,&name); put(&mut out,b" (");
+    put(&mut out,&args); put(&mut out,b") = {\n");
+    if s.half {
+        put(&mut out,b"    if not_bool(HaveFP16Ext()) then {\n        throw(Error_Undefined())\n    };\n");
+    }
+    put(&mut out,b"    let 'd = UInt(Rd);\n    let 'n = UInt(Rn);\n");
+    if !s.half && !s.scalar {
+        put(&mut out,b"    if (sz @ Q) == 0b10 then {\n        throw(Error_Undefined())\n    };\n");
+    }
+    if s.half { put(&mut out,b"    let 'esize = 16;\n"); }
+    else { put(&mut out,b"    let 'esize = (32 << UInt(sz));\n"); }
+    if s.scalar {
+        put(&mut out,b"    let 'datasize = esize;\n    let 'elements = 1;\n");
+    } else {
+        put(&mut out,b"    let 'datasize = if Q == 0b1 then 128 else 64;\n");
+        put(&mut out,b"    let 'elements = DIV(datasize, esize);\n");
+    }
+    if s.family == 0 { put(&mut out,b"    let rounding : FPRounding = FPDecodeRounding(o1 @ o2);\n"); }
+    else if s.family == 1 { put(&mut out,b"    let rounding : FPRounding = FPRounding_TIEAWAY;\n"); }
+    put(&mut out,b"    let is_unsigned : bool = U == 0b1;\n    ");
+    put(&mut out,&target[1..target.len()]);
+    put(&mut out,b"(d, datasize, elements, esize, n, ");
+    if s.family != 2 { put(&mut out,b"rounding, "); }
+    put(&mut out,b"is_unsigned)\n}");
+    finish(out)
+}
+
+fn line(source: &[u8], definition: &[u8]) -> Option<u64> {
+    let p = find(&source,&definition,0);
+    if p >= source.len() { return None; }
+    let at = find(&definition,b"throw(",0);
+    if at >= definition.len() { return Some(0); }
+    if at >= source.len()-p { return None; }
+    let n = occurrences(&source[0..p+at],b"\n");
+    if n == usize::MAX { return None; }
+    Some((n+1) as u64)
+}
+
+fn variable(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"zd"); }
+    if i == 1 { return copy(b"zn"); }
+    if i == 2 { return copy(b"zesizze"); }
+    if i == 3 { return copy(b"zdatasizze"); }
+    if i == 4 { return copy(b"zelements"); }
+    None
+}
+
+fn assignment(out: &mut Writer, i: usize, s: &Shape) -> Option<()> uses alloc {
+    let name = variable(i)?;
+    put(&mut out,b"int64_t "); put(&mut out,&name);
+    put(&mut out,b"; "); put(&mut out,&name); put(&mut out,b" = ");
+    if i == 0 { put(&mut out,b"@d"); }
+    else if i == 1 { put(&mut out,b"@n"); }
+    else if i == 2 {
+        if s.half { put(&mut out,b"INT64_C(16)"); } else { put(&mut out,b"@esize"); }
+    } else if i == 3 {
+        if s.scalar { put(&mut out,b"zesizze"); } else { put(&mut out,b"@data"); }
+    } else {
+        if s.scalar { put(&mut out,b"INT64_C(1)"); } else { put(&mut out,b"@elements"); }
+    }
+    put(&mut out,b"; ");
+    Some(())
+}
+
+fn saved(s: &Shape, i: usize) -> bool {
+    if s.half { return i == 0 || i == 2 || i == 4; }
+    if s.scalar { return i == 1 || i == 3; }
+    i == 1 || i == 2 || i == 4
+}
+
+fn signature(out: &mut Writer, name: &[u8], s: &Shape) -> Option<()> uses alloc {
+    put(&mut out,b"unit "); put(&mut out,&name); put(&mut out,b"(");
+    let fields = array_offsets(&s.args,0)?;
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let arg = string(&s.args,fields[i])?;
+        let id = replace_all(&arg,b"z",b"zz")?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"uint64_t z");
+        put(&mut out,&id);
+    }
+    put(&mut out,b"){ __label__ @case0,@finish0,@ret,@exception; unit @result; ");
+    Some(())
+}
+
+// Each match arm binds one fresh variable, then unwinds to its own
+// finish label. Save the required closing fragments in nesting order.
+fn generated(s: &Shape, name: &[u8], plain: &[u8], target: &[u8], row: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    signature(&mut out,&name,&s)?;
+    if s.half { reject_half(&mut out); }
+    let mut current = copy(b"@result")?;
+    let mut ends: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..5usize {
+        if i == 0 { read_d(&mut out); }
+        if i == 1 { read_n(&mut out); }
+        if i == 2 && !s.half {
+            if !s.scalar { reject_pair(&mut out); }
+            wide(&mut out);
+        }
+        if i == 3 && !s.scalar { data_size(&mut out); }
+        if i == 4 && !s.scalar { lane_count(&mut out); }
+        let mut suffix = writer();
+        let n = i as u64;
+        put(&mut suffix,b"goto @finish"); number(&mut suffix,n);
+        put(&mut suffix,b"; } @case"); number(&mut suffix,n);
+        put(&mut suffix,b": ; sail_match_failure(\""); put(&mut suffix,&plain);
+        put(&mut suffix,b"\"); @finish"); number(&mut suffix,n);
+        put(&mut suffix,b": ; ");
+        if saved(&s,i) {
+            let index = digits(n)?;
+            let local = concat(b"@saved",&index)?;
+            put(&mut out,b"unit "); put(&mut out,&local); put(&mut out,b"; ");
+            put(&mut suffix,&current); put(&mut suffix,b" = ");
+            put(&mut suffix,&local); put(&mut suffix,b"; ");
+            current = local;
+        }
+        let end = finish(suffix)?;
+        let room = vec_try_reserve(&mut ends,1);
+        if !room { return None; }
+        vec_push(&mut ends,end);
+        put(&mut out,b"{ ");
+        if i < 4 {
+            put(&mut out,b"__label__ @case"); number(&mut out,n+1);
+            put(&mut out,b", @finish"); number(&mut out,n+1); put(&mut out,b"; ");
+        }
+        assignment(&mut out,i,&s)?;
+    }
+    if s.family != 2 {
+        put(&mut out,b"enum zFPRounding zrounding; ");
+        if s.family == 0 { mode(&mut out); }
+        else { put(&mut out,b"zrounding = zFPRounding_TIEAWAY; "); }
+    }
+    invoke(&mut out);
+    if ends.len() != 5 { return None; }
+    for i in 0usize..5usize { put(&mut out,&ends[4-i]); }
+    put(&mut out,b"@ret: ; return @result; @exception: ; return UNIT; }");
+    let body = finish(out)?;
+    let location = digits(row)?;
+    let located = replace_all(&body,b"#LINE",&location)?;
+    let bound = replace_unique(&located,b"#RESULT",&current)?;
+    let call = replace_unique(&bound,b"#TARGET",&target)?;
+    if s.family == 2 { return replace_unique(&call,b"#MODE",b""); }
+    replace_unique(&call,b"#MODE",b"zrounding,")
+}
+
+fn reject_change(pattern: &[u8], actual: &[u8], before: &[u8], after: &[u8]) -> Option<()> uses alloc {
+    let edit = replace_first(&actual,&before,&after)?;
+    if equal(&actual,&edit) { return None; }
+    match patterns::roles(&pattern,&edit,true) { Some(_) => None, None => Some(()), }
+}
+fn rounding_sail() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"function FPDecodeRounding rmode = {\n");
+    put(&mut out,b"    match rmode {\n");
+    put(&mut out,b"      0b00 => {\n");
+    put(&mut out,b"          return(FPRounding_TIEEVEN)\n");
+    put(&mut out,b"      },\n");
+    put(&mut out,b"      0b01 => {\n");
+    put(&mut out,b"          return(FPRounding_POSINF)\n");
+    put(&mut out,b"      },\n");
+    put(&mut out,b"      0b10 => {\n");
+    put(&mut out,b"          return(FPRounding_NEGINF)\n");
+    put(&mut out,b"      },\n");
+    put(&mut out,b"      0b11 => {\n");
+    put(&mut out,b"          return(FPRounding_ZERO)\n");
+    put(&mut out,b"      },\n");
+    put(&mut out,b"      _ => {\n");
+    put(&mut out,b"          return(undefined : FPRounding)\n");
+    put(&mut out,b"      }\n");
+    put(&mut out,b"    }\n");
+    put(&mut out,b"}");
+    finish(out)
+}
+
+pub fn runtime(text: &[u8]) -> bool {
+    if !helper(&text,b"mach_int CONVERT_OF(mach_int, sail_int)(",b"mach_int CONVERT_OF(mach_int, sail_int)(const sail_int op){return mpz_get_si(op);}") { return false; }
+    if !helper(&text,b"void CONVERT_OF(sail_int, mach_int)(",b"void CONVERT_OF(sail_int, mach_int)(sail_int *rop,const mach_int op){mpz_set_si(*rop,op);}") { return false; }
+    if !helper(&text,b"mach_int shl_mach_int(",b"mach_int shl_mach_int(const mach_int op1,const mach_int op2){return op1 << op2;}") { return false; }
+    if !helper(&text,b"void sail_unsigned(",b"void sail_unsigned(sail_int *rop,const lbits op){mpz_set(*rop,*op.bits);}") { return false; }
+    if !helper(&text,b"fbits safe_rshift(",b"fbits safe_rshift(const fbits x,const fbits n){ if (n >= 64) { return 0ul; } else { return x >> n; } }") { return false; }
+    if !helper(&text,b"void CONVERT_OF(lbits, fbits)(",b"void CONVERT_OF(lbits, fbits)(lbits *rop,const fbits op,const uint64_t len,const bool direction){ rop->len = len; mpz_set_ui(*rop->bits, op & safe_rshift(UINT64_MAX, 64 - len)); }") { return false; }
+    if !helper(&text,b"void ediv_int(",b"void ediv_int(sail_int *rop,const sail_int op1,const sail_int op2){ if (mpz_sgn(op2) >= 0) { mpz_fdiv_q(*rop, op1, op2); } else { mpz_cdiv_q(*rop, op1, op2); } }") { return false; }
+    text.len() > 0
+}
+
+fn helper(text: &[u8], head: &[u8], expected: &[u8]) -> bool uses alloc {
+    let raw = match patterns::function(&text,&head) { Some(data) => data, None => { return false; }, };
+    let clean = match std::source_text::strip_c_comments(&raw) { Some(data) => data, None => { return false; }, };
+    match patterns::roles(&expected,&clean,false) { Some(row) => equal(&row,b"{}"), None => false, }
+}
+
+fn arm(i: usize, out: &mut Writer) uses alloc {
+    if i == 0 { put(&mut out,b"00)); "); }
+    else if i == 1 { put(&mut out,b"01)); "); }
+    else if i == 2 { put(&mut out,b"10)); "); }
+    else { put(&mut out,b"11)); "); }
+    put(&mut out,b"if (!(@test#I)) { goto @case#I; } @result = zFPRounding_");
+    if i == 0 { put(&mut out,b"TIEEVEN; "); }
+    else if i == 1 { put(&mut out,b"POSINF; "); }
+    else if i == 2 { put(&mut out,b"NEGINF; "); }
+    else { put(&mut out,b"ZERO; "); }
+}
+
+fn rounding_c() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"enum zFPRounding zFPDecodeRounding(uint64_t zrmode) { ");
+    put(&mut out,b"__label__ @case0,@case1,@case2,@case3,@case4,@finish,@ret,@exception; ");
+    put(&mut out,b"enum zFPRounding @result; ");
+    for i in 0usize..5usize {
+        let mut fragment = writer();
+        put(&mut fragment,b"{ __label__ @clean#I,@after#I; ");
+        if i < 4 {
+            put(&mut fragment,b"uint64_t zb__#I; zb__#I = zrmode; bool @test#I; ");
+            put(&mut fragment,b"@test#I = (zb__#I == UINT64_C(0b");
+            arm(i,&mut fragment);
+        } else {
+            put(&mut fragment,b"enum zFPRounding @default; @default = zundefined_FPRounding(UNIT); @result = @default; ");
+        }
+        put(&mut fragment,b"goto @clean#I; /* unreachable after return */ goto @finish; goto @after#I; ");
+        put(&mut fragment,b"@clean#I: ; goto @ret; @after#I: ; } @case#I: ; ");
+        let text = finish(fragment)?;
+        let digit = digits(i as u64)?;
+        let code = replace_all(&text,b"#I",&digit)?;
+        put(&mut out,&code);
+    }
+    put(&mut out,b"@finish: ; @ret: ; return @result; @exception: ; return zFPRounding_NEGINF; }");
+    finish(out)
+}
+
+fn bind_rounding(base: &[u8], config: &[u8], generated: &[u8], names: &std::json_object::Index) -> Option<Vec<u8>> uses alloc {
+    let sail = rounding_sail()?;
+    if find(&base,&sail,0) == base.len() ||
+       find(&config,b"\nfunction HaveFP16Ext() = true\n",0) == config.len() { return None; }
+    let actual = string(&generated,std::json_object::get(&names,b"zFPDecodeRounding")?)?;
+    let pattern = rounding_c()?;
+    let roles = patterns::roles(&pattern,&actual,true)?;
+    let source = std::sha256::hex(&sail);
+    let body = std::sha256::hex(&actual);
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"sail",&source,true)?;
+    add(&mut fields,b"generated",&body,true)?;
+    add(&mut fields,b"roles",&roles,false)?;
+    object(&fields)
+}
+
+fn decoder(bindings: &[u8], at: usize, target: &[u8], sail: &[u8], bodies: &[u8],
+           index: &std::json_object::Index) -> Option<Vec<u8>> uses alloc {
+    let s = shape::prototype(&bindings,at)?;
+    let inner = string(&bindings,field(&bindings,at,b"inner"))?;
+    if inner.len() < 2 || inner[0] != 122 { return None; }
+    let plain = replace_all(&inner[1..inner.len()],b"zz",b"z")?;
+    let source = original(&s,&plain,&target)?;
+    let pos = line(&sail,&source)?;
+    let body = string(&bodies,std::json_object::get(&index,&inner)?)?;
+    let hash = std::sha256::hex(&body);
+    let declared = string(&bindings,field(&bindings,at,b"decode"))?;
+    if !equal(&hash,&declared) { return None; }
+    let pattern = generated(&s,&inner,&plain,&target,pos)?;
+    let roles = patterns::roles(&pattern,&body,true)?;
+    reject_change(&pattern,&body,b"zis_unsigned = (zU ==",b"zis_unsigned = (zU !=")?;
+    reject_change(&pattern,&body,b"zesizze, zn,",b"zesizze, zd,")?;
+    reject_change(&pattern,&body,b"if (have_exception)",b"if (!have_exception)")?;
+    let family = shape::label(s.family)?;
+    let sail_hash = std::sha256::hex(&source);
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"inner",&inner,true)?;
+    add(&mut data,b"family",&family,true)?;
+    flag(&mut data,b"half",s.half)?;
+    flag(&mut data,b"scalar",s.scalar)?;
+    add(&mut data,b"sail",&sail_hash,true)?;
+    add(&mut data,b"generated",&hash,true)?;
+    add(&mut data,b"roles",&roles,false)?;
+    add(&mut data,b"fields",&s.args,false)?;
+    add_value(&mut data,b"tag",&bindings,field(&bindings,at,b"tag"))?;
+    add_value(&mut data,b"positions",&bindings,field(&bindings,at,b"positions"))?;
+    object(&data)
+}
+
+fn flag(data: &mut Vec<u8>, key: &[u8], b: bool) -> Option<()> uses alloc {
+    if b { add(&mut data,&key,b"true",false) }
+    else { add(&mut data,&key,b"false",false) }
+}
+
+pub fn bind(bindings: &[u8], sail: &[u8], base: &[u8], config: &[u8], bodies: &[u8]) -> Option<Vec<u8>> {
+    let names = std::json_object::index(&bodies,0)?;
+    let rounding = bind_rounding(&base,&config,&bodies,&names)?;
+    let rows = array_offsets(&bindings,0)?;
+    let mut out = writer();
+    let mut count = 0usize;
+    let mut positions = 0u64;
+    put(&mut out,b"{\"decoders\":[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let at = rows[i];
+        let target = string(&bindings,field(&bindings,at,b"execute"))?;
+        if shape::family(&target) == 3 { continue; }
+        let n = std::json_value::unsigned(&bindings,field(&bindings,at,b"positions"))?;
+        if count >= 48 || positions > 328 || n > 328-positions { return None; }
+        let item = decoder(&bindings,at,&target,&sail,&bodies,&names)?;
+        if count > 0 { put(&mut out,b","); }
+        put(&mut out,&item);
+        count += 1;
+        positions += n;
+    }
+    if count != 48 || positions != 328 { return None; }
+    put(&mut out,b"],\"rounding\":");
+    put(&mut out,&rounding);
+    put(&mut out,b"}");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}

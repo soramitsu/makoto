@@ -8,7 +8,7 @@ about the instruction selectors and the calls they make.
 
 ## Proof boundary
 
-[One reader](dispatch_source.py) consumes the scattered Sail clauses.
+[The Makoto reader](dispatch_clauses/README.md) consumes the scattered Sail clauses.
 [A second reader](dispatch_c.py) consumes C tokens. They extract the
 four entry modes A64, A32, T32 and T16, including SVE and SME routes.
 All 19 groups and 3,939 numbered clauses are represented in order.
@@ -17,6 +17,14 @@ exception tests, miss behavior and target names. The C reader checks
 label use, tests of the exception flag, global scratch-cell lifetimes
 and whether a name is shared with another procedure. Both readers
 and their model of primitive operations are trusted.
+
+The [Makoto comparison](dispatch_tables/src/comparison.mkt) checks
+the ordered tests, fields, locations and destinations. The [Lean
+generator](dispatch_tables/src/lean.mkt) retains the original rows on
+both sides of the comparison. The [forced exception and handler
+checks](dispatch_tables/src/inventory.mkt) compute the tags and retail
+symbols. The [mutation checks](dispatch_tables/src/changes.mkt)
+isolate and change individual definitions for independent re-reading.
 
 [Dispatch.lean](Dispatch.lean) establishes the bit extractions,
 negative tests, ordering, signed `SEE` comparisons and field transfers.
@@ -54,7 +62,7 @@ See [wrapper evidence](top-control.md) and [security-state evidence](ARM-SECURIT
 | Lean modules checked by both tools | 78 |
 | Named theorem dependency checks | 82 |
 
-The [native probe](dispatch_probe.py) keeps the C dispatch code, generated
+The [native probe](dispatch_trials/README.md) keeps the C dispatch code, generated
 exception helpers and Sail 0.19 integer runtime. Recording functions stand
 in for instruction handlers. Each of 73,784 real call observations was
 paired with an injected exception, including direct returns. A further
@@ -93,7 +101,7 @@ and include reproduction commands for the combined proof.
 
 ## Loading the selected decoder's arguments
 
-The [formal parameter reader](dispatch_formals.py) pairs all 3,939
+The [formal parameter reader](dispatch_formals/README.md) pairs all 3,939
 function declarations and definitions across Sail and the newly
 generated C. It checks the actual call operands against the ordered
 parameters in both languages. Of 21,597 C locals used as arguments,
@@ -113,7 +121,7 @@ loads. This is a proof about the projected bindings. It trusts the
 reader for the identifier spelling convention, the unit argument
 and the correspondence with the program text.
 
-[The generated proof](dispatch_bindings.py) checks each chunk, assembles
+[The generated proof](dispatch_links/src/signatures.mkt) checks each chunk, assembles
 all 19 catalogs and specializes `prepared` to the two real decoders.
 Every successful dispatch supplies a signature in the selected catalog
 and two complete lists of parameter values. [The step proof](BindingStep.lean)
@@ -135,6 +143,21 @@ loader remain outside the theorem.
 
 ## Reproduction
 
+With Kamotsu built from this checkout, run the [source reader](dispatch_clauses/README.md),
+[table comparison](dispatch_tables/README.md), [recording probe](dispatch_trials/README.md),
+[signature](dispatch_formals/README.md) and [linked proof](dispatch_links/README.md)
+regressions before the full packet checks.
+
+```sh
+export KAMOTSU="$PWD/target/release/kamotsu"
+sh formal/native/reconciliation/dispatch_clauses/test.sh
+sh formal/native/reconciliation/dispatch_tables/test.sh
+sh formal/native/reconciliation/dispatch_trials/test.sh
+sh formal/native/reconciliation/dispatch_formals/test.sh
+sh formal/native/reconciliation/dispatch_links/test.sh
+sh formal/native/reconciliation/kernel_bundle/test.sh
+```
+
 Set `packet` to the extracted dispatch packet, `prior` to the extracted
 `qualification-sail-20261221` inside its `base.zip`, and `field` to
 `qualification-field-20261220` inside the latter's `base.zip`.
@@ -142,11 +165,17 @@ Use Python 3.12. Lean 4.30.0 and its `leanchecker` belong in `leanbin`.
 Set `gmp` to a local GMP installation. Use the Apple C compiler on the
 tool path. Set `work` to a fresh directory.
 
+The [Makoto import planner](kernel_bundle/src/main.mkt) stages each
+fresh module in a private directory. For dispatch replays, it treats
+`Init` and `Std` as toolchain imports and emits each group of ready
+modules in alphabetical order. A cycle or a missing local dependency
+stops the replay before the first worker starts.
+
 ```sh
 d=formal/native/reconciliation
 python3.12 -OBS "$d/dispatch_audit.py" "$prior" \
   --lean-bin "$leanbin" --gmp "$gmp" --jobs 1 --out "$work/dispatch"
-python3.12 -OBS "$d/dispatch_retail.py" --packet "$prior" --bundle "$field" \
+python3.12 -OBS "$d/dispatch_audit.py" --retail --packet "$prior" --bundle "$field" \
   --dispatch "$work/dispatch" --lean-bin "$leanbin" --out "$work/retail"
 ```
 
@@ -158,7 +187,7 @@ use these commands.
 
 ```sh
 python3.12 -OBS "$d/dispatch_audit.py" "$prior" --archive "$packet/arm64/dispatch"
-python3.12 -OBS "$d/dispatch_retail.py" --packet "$prior" --bundle "$field" \
+python3.12 -OBS "$d/dispatch_audit.py" --retail --packet "$prior" --bundle "$field" \
   --dispatch "$packet/arm64/dispatch" --archive "$packet/arm64/retail"
 ```
 
@@ -171,10 +200,10 @@ the entire closure, including its parent modules. Replace `--lean-bin`,
 ```sh
 a="$packet/arm64"
 c="$a/compiler"
-python3.12 -OBS "$d/dispatch_formals.py" --packet "$prior" \
+python3.12 -OBS "$d/dispatch_audit.py" --signatures --packet "$prior" \
   --model "$c/fixed/arm-v9.4-a/c/armv9.c" --archive "$c/formals"
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 65520; fi
-python3.12 -OBS "$d/dispatch_bindings.py" --packet "$prior" --arm "$a" \
+python3.12 -OBS "$d/dispatch_audit.py" --bindings --packet "$prior" --arm "$a" \
   --selection "$c/fixed/dispatch.json" --formals "$c/formals/formals.json" \
   --lean-bin "$leanbin" --jobs 3 --out "$work/bindings"
 cmp "$work/bindings/report.json" "$c/bindings/report.json"
@@ -182,7 +211,7 @@ cmp "$work/bindings/report.json" "$c/bindings/report.json"
 
 ## From a decoder to an execution routine
 
-The [call inventory](execution_edges.py) reads direct `execute_` references
+The [Makoto call inventory](decoder_edges/src/audit.mkt) reads direct `execute_` references
 in the same 3,939 Sail and repaired C decoder bodies. It counts textual
 call sites, including repetitions under different case labels. Each
 source decoder names one execution routine. Of 2,588 distinct Sail
@@ -220,8 +249,26 @@ reduction and the 30 instantiations on that list. Both modules passed
 Lean and `leanchecker` with 33 dependency checks. Ten changed C token
 sequences were rejected.
 
+[The Makoto source reader](decoder_edges/src/sail.mkt) checks the barrier
+instantiation and emulator implementation. The C reader uses
+`std::c_tokens::definition_spans` to index complete, disjoint definitions.
+[Terminal reductions](decoder_edges/src/leaf.mkt) use
+`std::c_tokens::numbered_bindings` to require a consistent one-to-one
+renaming of generated temporaries and labels. The [C inventory](compiler_views/README.md) uses numbered pairs to
+check the same rule when a projection needs the actual name map.
+The Thumb replay pins the earlier readers inside the archive and checks
+the current source set separately. The [security replay](ARM-SECURITY.md)
+also checks both reader inventories.
+
+The package test uses small C and Sail fixtures. The full replay below
+requires the repaired C model pinned in the archive. On a private model
+with the recorded instruction locations restored, both readers produced
+the same cases and report, including the hash of that private model.
+Both rejected it against the archive pin.
+
 ```sh
-python3.12 -OBS "$d/execution_edges.py" --packet "$prior" \
+sh "$d/decoder_edges/test.sh"
+python3.12 -OBS "$d/terminal_boot.py" --edges --packet "$prior" \
   --model "$c/fixed/arm-v9.4-a/c/armv9.c" --formals "$c/formals/formals.json" \
   --lean-bin "$leanbin" --out "$work/edges"
 cmp "$work/edges/report.json" "$c/edges/report.json"

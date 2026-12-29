@@ -1,0 +1,161 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::hex_bytes;
+use std::bytes::copy;
+use std::bytes::repeat;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::end;
+use std::json::item;
+use std::json::member;
+use std::json::field;
+use std::json_edit::overlay;
+use std::json_edit::remove_member;
+use std::json_edit::replace_value;
+use std::json_order::sorted_utf8;
+use std::json_string::encode;
+use std::json_text::spaced;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::source_text::replace_unique;
+use std::source_text::snake_case;
+use std::template::render;
+
+fn add(cases: &mut Vec<Case>, name: &[u8], data: Vec<u8>, status: &[u8], trace: &[u8]) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut cases,1);
+    if !room { return None; }
+    let row = Case { label:copy(&name)?, data:data, status:copy(&status)?, trace:copy(&trace)? };
+    vec_push(&mut cases,row);
+    Some(())
+}
+
+fn token(doc: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let q = end(&doc,p);
+    if p >= q || q > doc.len() { return None; }
+    copy(&doc[p..q])
+}
+
+fn edits_for(cases: &mut Vec<Case>, base: &[u8], edits: &[u8], part: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&edits,field(&edits,0,&part))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        let name = string(&edits,item(&edits,p,0))?;
+        let changes = token(&edits,item(&edits,p,1))?;
+        let status = token(&edits,item(&edits,p,2))?;
+        let trace = token(&edits,item(&edits,p,3))?;
+        let changed = overlay(&base,&changes)?;
+        let raw = sorted_utf8(&changed)?;
+        add(&mut cases,&name,raw,&status,&trace)?;
+    }
+    Some(())
+}
+
+fn selectors(cases: &mut Vec<Case>, base: &[u8], schema: &[u8], groups: bool) -> Option<()> uses alloc {
+    let group = token(&schema,item(&schema,0,1))?;
+    let names = array_offsets(&schema,item(&schema,0,if groups { 1usize } else { 0usize }))?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let p = names[i];
+        let name = string(&schema,p)?;
+        let quoted = token(&schema,p)?;
+        let id = snake_case(&name)?;
+        if groups {
+            let a = copy(&id)?;
+            let values = [a];
+            let patch = render(b"{\"translation\":\"@0@\",\"components\":[\"direct\",\"expanded\"],\"weights\":[[18],[20],[21]]}",&values)?;
+            let changed = overlay(&base,&patch)?;
+            let raw = sorted_utf8(&changed)?;
+            let trace = render(b"\"components(17,@0@);leaf(18,direct);leaf(19,expanded);kernel(18,[18]);kernel(20,[20]);kernel(21,[21])\"",&values)?;
+            add(&mut cases,&id,raw,b"\"accepted\"",&trace)?;
+        } else if !equal(&id,b"tree") && !equal(&id,b"pruned") && !equal(&id,b"direct")
+            && !equal(&id,b"expanded") && !equal(&id,b"thin") && find(&group,&quoted,0) == group.len() {
+            let label = concat(b"select-",&id)?;
+            let value = encode(&id)?;
+            let raw = replace_value(&base,field(&base,0,b"translation"),&value)?;
+            let lifted = equal(&id,b"lifted_products");
+            let values = [id];
+            let trace = if lifted { copy(b"\"\"")? } else { render(b"\"leaf(17,@0@)\"",&values)? };
+            add(&mut cases,&label,raw,b"\"rejected\"",&trace)?;
+        }
+    }
+    Some(())
+}
+
+fn missing(cases: &mut Vec<Case>, initial: &[u8], base: &[u8]) -> Option<()> uses alloc {
+    let mut p = 1usize;
+    while p < initial.len() && initial[p] != 125
+        decreases initial.len()-p
+    {
+        let m = member(&initial,p)?;
+        let key = string(&initial,m.key)?;
+        let label = concat(b"missing-",&key)?;
+        let data = remove_member(&base,0,&key)?;
+        add(&mut cases,&label,data,b"\"rejected\"",b"\"\"")?;
+        p = m.next;
+    }
+    Some(())
+}
+
+fn malformed(cases: &mut Vec<Case>, name: &[u8], raw: Vec<u8>) -> Option<()> uses alloc {
+    add(&mut cases,&name,raw,b"\"rejected\"",b"\"\"")
+}
+
+pub fn payloads(schema: &[u8], edits: &[u8], profile: &[u8]) -> Option<Vec<Case>> {
+    if schema.len() == 0 || edits.len() == 0 { return None; }
+    let seed = token(&edits,field(&edits,0,b"base"))?;
+    let encoded = encode(&profile)?;
+    let initial = replace_value(&seed,field(&seed,0,b"profile"),&encoded)?;
+    let base = sorted_utf8(&initial)?;
+    let mut cases: Vec<Case> = vec_new();
+    edits_for(&mut cases,&base,&edits,b"direct")?;
+    selectors(&mut cases,&base,&schema,true)?;
+    edits_for(&mut cases,&base,&edits,b"tree")?;
+    selectors(&mut cases,&base,&schema,false)?;
+    edits_for(&mut cases,&base,&edits,b"wrong")?;
+    missing(&mut cases,&initial,&base)?;
+    edits_for(&mut cases,&base,&edits,b"values")?;
+    let space = concat(b" ",&base)?;
+    malformed(&mut cases,b"space",space)?;
+    let trailing = concat(&base,b"\n")?;
+    malformed(&mut cases,b"trailing",trailing)?;
+    let unsorted = spaced(&initial)?;
+    malformed(&mut cases,b"reordered",unsorted)?;
+    let duplicate = replace_unique(&base,b"}",b",\"weights\":[[17]]}")?;
+    malformed(&mut cases,b"duplicate",duplicate)?;
+    let escaped = replace_unique(&base,b"λ",b"\\u03bb")?;
+    malformed(&mut cases,b"utf8-escape",escaped)?;
+    let bad = replace_unique(&base,b"λ",b"\xff")?;
+    malformed(&mut cases,b"bad-utf8",bad)?;
+    let null_data = copy(b"null")?;
+    malformed(&mut cases,b"null",null_data)?;
+    let long = repeat(32,1048577)?;
+    malformed(&mut cases,b"too-long",long)?;
+    let padded = replace_unique(&base,b"[17]",b"[017]")?;
+    malformed(&mut cases,b"zero-padded-number",padded)?;
+    Some(cases)
+}
+
+pub fn export_cases(cases: &[Case]) -> Option<Vec<u8>> {
+    if cases.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        let label = encode(&cases[i].label)?;
+        put(&mut out,&label);
+        put(&mut out,b",\"");
+        hex_bytes(&mut out,&cases[i].data,false);
+        put(&mut out,b"\",");
+        put(&mut out,&cases[i].status);
+        put(&mut out,b",");
+        put(&mut out,&cases[i].trace);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

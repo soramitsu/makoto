@@ -1,0 +1,323 @@
+use corpus::corpus;
+use representation::type_name;
+use std::byte_fields::line;
+use std::byte_fields::identifier;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::canonical_u64;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::end;
+use std::json::is_value;
+use std::json::only_member;
+use std::json_value::same;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::source_text::replace_unique;
+
+struct Site {
+    owner: usize,
+    name: Vec<u8>,
+}
+
+fn site(xs: &mut Vec<Site>, owner: usize, name: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut xs,1);
+    if !room { return None; }
+    vec_push(&mut xs,Site { owner: owner, name: name });
+    Some(())
+}
+
+fn text(xs: &mut Vec<Vec<u8>>, name: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut xs,1);
+    if !room { return None; }
+    vec_push(&mut xs,name);
+    Some(())
+}
+
+// A missing element denotes a non-reserve callee. A malformed reserve
+// specialization must instead fail the whole extraction.
+fn reserve(d: &[u8], f: usize) -> Option<usize> {
+    if !is_value(&d,field(&d,f,b"intrinsic"),b"{\"Heap\":\"VecTryReserve\"}") { return Some(d.len()); }
+    let params = field(&d,f,b"params");
+    if count(&d,params)? != 2 { return None; }
+    let target = item(&d,params,0);
+    let amount = item(&d,params,1);
+    if !is_value(&d,field(&d,target,b"mode"),b"\"RefMut\"")
+        || !is_value(&d,field(&d,amount,b"mode"),b"\"Value\"") { return None; }
+    let locals = field(&d,f,b"locals");
+    let a = unsigned(&d,field(&d,target,b"local"))? as usize;
+    let b = unsigned(&d,field(&d,amount,b"local"))? as usize;
+    let n = field(&d,item(&d,locals,b),b"ty");
+    if !is_value(&d,n,b"{\"Int\":\"Usize\"}") { return None; }
+    let elem = field(&d,field(&d,item(&d,locals,a),b"ty"),b"Vec");
+    if elem >= d.len() { return None; }
+    Some(elem)
+}
+
+fn callees(d: &[u8], fns: &[usize]) -> Option<Vec<usize>> uses alloc {
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..fns.len() {
+        let elem = reserve(&d,fns[i])?;
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,elem);
+    }
+    Some(out)
+}
+
+fn generated(d: &[u8], fns: &[usize], table: &[usize], out: &mut Writer) -> Option<()> uses alloc {
+    let id = unsigned(&d,field(&d,0,b"entry"))? as usize;
+    if id >= fns.len() { return None; }
+    let main = fns[id];
+    let rows = array_offsets(&d,field(&d,main,b"body"))?;
+    let locals = array_offsets(&d,field(&d,main,b"locals"))?;
+    let mut first = true;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let call = field(&d,field(&d,rows[i],b"kind"),b"Call");
+        if call >= d.len() { continue; }
+        let fid = unsigned(&d,field(&d,field(&d,call,b"callee"),b"Fn"))? as usize;
+        if fid >= table.len() { return None; }
+        let ty = table[fid];
+        if ty >= d.len() { continue; }
+        let place = field(&d,item(&d,field(&d,call,b"args"),0),b"Mut");
+        let local = unsigned(&d,field(&d,place,b"local"))? as usize;
+        if local >= locals.len() || !is_value(&d,field(&d,place,b"proj"),b"[]") { return None; }
+        let actual = field(&d,locals[local],b"ty");
+        only_member(&d,actual)?;
+        if !same(&d,ty,field(&d,actual,b"Vec")) { return None; }
+        if !first { put(&mut out,b","); }
+        first = false;
+        put_json(&mut out,&d,ty)?;
+    }
+    Some(())
+}
+
+// The validated JSON is compact. Scan all nested statement lists in
+// source order. Quoted data cannot contain the unescaped closing quote
+// followed by a colon in the member token below.
+fn linked_calls(d: &[u8], fns: &[usize], table: &[usize]) -> Option<Vec<Site>> uses alloc {
+    let mut expected: Vec<Site> = vec_new();
+    for i in 0usize..fns.len() {
+        let body = field(&d,fns[i],b"body");
+        let limit = end(&d,body);
+        if body >= limit || limit > d.len() { return None; }
+        let mut at = body;
+        while at < limit
+            decreases limit - at
+        {
+            let offset = find(&d[0..limit],b"\"Call\":",at);
+            if offset >= limit { break; }
+            if offset < at || limit-offset < 8 { return None; }
+            at = offset+7;
+            let target = field(&d,at,b"callee");
+            if target >= d.len() { continue; }
+            let id = unsigned(&d,field(&d,target,b"Fn"))? as usize;
+            if id >= table.len() { return None; }
+            let ty = table[id];
+            if ty < d.len() {
+                let name = type_name(&d,ty,true)?;
+                site(&mut expected,i,name)?;
+            }
+        }
+    }
+    if expected.len() != 6 { return None; }
+    Some(expected)
+}
+
+fn linked_types(d: &[u8], table: &[usize], out: &mut Writer) -> Option<()> uses alloc {
+    let decls = array_offsets(&d,field(&d,0,b"types"))?;
+    if decls.len() != 14 { return None; }
+    for i in 0usize..decls.len() {
+        if i >= decls.len() { return None; }
+        let pair = only_member(&d,decls[i])?;
+        if i > 0 { put(&mut out,b","); }
+        if is_value(&d,pair.key,b"\"Refine\"") { put(&mut out,b"{\"Refined\":"); }
+        else if is_value(&d,pair.key,b"\"Struct\"") { put(&mut out,b"{\"Struct\":"); }
+        else if is_value(&d,pair.key,b"\"Enum\"") { put(&mut out,b"{\"Enum\":"); }
+        else { return None; }
+        number(&mut out,i as u64);
+        put(&mut out,b"}");
+    }
+    for i in 0usize..table.len() {
+        if table[i] < d.len() {
+            put(&mut out,b",");
+            put_json(&mut out,&d,table[i])?;
+        }
+    }
+    Some(())
+}
+
+fn owner_of(row: &[u8]) -> Option<usize> {
+    if !starts_with(&row,b"static ") || !ends_with(&row,b") {") { return None; }
+    let returned = identifier(&row,7)?;
+    let start = returned.end;
+    if returned.start != 7 || start > row.len() || row.len()-start < 7 { return None; }
+    if !starts_with(&row[start..row.len()],b" mk_fn") { return None; }
+    let stop = find(&row,b"(",start+6);
+    if stop <= start+6 || stop >= row.len() { return None; }
+    Some(canonical_u64(&row[start+6..stop])? as usize)
+}
+
+fn argument(row: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = find(&row,b"sizeof(",0);
+    if start >= row.len() || row.len()-start < 8 { return None; }
+    let name = identifier(&row,start+7)?;
+    let sep = name.end;
+    if name.start != start+7 || sep > row.len() || row.len()-sep < 13
+        || !starts_with(&row[sep..row.len()],b"), _Alignof(") { return None; }
+    let align = identifier(&row,sep+12)?;
+    if align.start != sep+12 || align.end > row.len()
+        || !equal(&row[align.end..row.len()],b"), &ok);")
+        || !equal(&row[name.start..name.end],&row[align.start..align.end]) { return None; }
+    copy(&row[name.start..name.end])
+}
+
+fn growth(source: &[u8]) -> Option<Vec<Site>> uses alloc {
+    let mut sites: Vec<Site> = vec_new();
+    let mut at = 0usize;
+    let mut owner = usize::MAX;
+    while at < source.len()
+        decreases source.len()-at
+    {
+        let row = line(&source,at)?;
+        if row.end < at || row.end > source.len() || row.next <= at || row.next > source.len() { return None; }
+        match owner_of(&source[at..row.end]) {
+            Some(id) => { owner = id; },
+            None => {
+                if equal(&source[at..row.end],b"}") { owner = usize::MAX; }
+                else if find(&source[at..row.end],b" = mk_vec_grow(",0) < row.end-at {
+                    let name = argument(&source[at..row.end])?;
+                    site(&mut sites,owner,name)?;
+                }
+            },
+        }
+        at = row.next;
+    }
+    Some(sites)
+}
+
+fn store_sites(source: &[u8], expected: &[Site]) -> Option<bool> uses alloc {
+    let observed = growth(&source)?;
+    if expected.len() != 6 || observed.len() != 6 { return Some(false); }
+    let mut buckets = 0usize;
+    for i in 0usize..6 invariant buckets <= i {
+        if i >= expected.len() || i >= observed.len() { return None; }
+        if observed[i].owner != expected[i].owner || !equal(&observed[i].name,&expected[i].name) { return Some(false); }
+        if equal(&observed[i].name,b"mk_s6") { buckets += 1; }
+        else if !equal(&observed[i].name,b"uint8_t") { return Some(false); }
+    }
+    Some(buckets == 1)
+}
+
+fn check_store(source: &[u8], expected: &[Site], controls: bool) -> Option<()> uses alloc {
+    if !store_sites(&source,&expected)? { return None; }
+    if controls {
+        let before = b"sizeof(mk_s6), _Alignof(mk_s6), &ok";
+        let both = replace_unique(&source,&before,b"sizeof(uint8_t), _Alignof(uint8_t), &ok")?;
+        if store_sites(&both,&expected)? { return None; }
+        let align = replace_unique(&source,&before,b"sizeof(mk_s6), _Alignof(uint8_t), &ok")?;
+        match store_sites(&align,&expected) { Some(_) => { return None; }, None => {}, }
+    }
+    Some(())
+}
+
+fn labels_match(d: &[u8], offsets: &[usize], labels: &[Vec<u8>]) -> Option<bool> uses alloc {
+    if offsets.len() != labels.len() { return Some(false); }
+    for i in 0usize..offsets.len() {
+        if i >= labels.len() { return None; }
+        let name = type_name(&d,offsets[i],false)?;
+        if !equal(&name,&labels[i]) { return Some(false); }
+    }
+    Some(true)
+}
+
+fn names_match(d: &[u8], offsets: &[usize], sites: &[Site]) -> Option<bool> uses alloc {
+    if offsets.len() != sites.len() { return Some(false); }
+    for i in 0usize..offsets.len() {
+        if i >= sites.len() { return None; }
+        let name = type_name(&d,offsets[i],true)?;
+        if !equal(&name,&sites[i].name) { return Some(false); }
+    }
+    Some(true)
+}
+
+fn swap(order: &mut Vec<usize>, a: usize, b: usize) -> Option<()> {
+    if a >= order.len() || b >= order.len() { return None; }
+    let x = order[a];
+    order[a] = order[b];
+    order[b] = x;
+    Some(())
+}
+
+fn check_generated(d: &[u8], source: &[u8], offsets: &mut Vec<usize>, controls: bool) -> Option<()> uses alloc {
+    let lengths = [0u64,1,3,7,9,17];
+    let cases = corpus(&lengths)?;
+    let sites = growth(&source)?;
+    if !labels_match(&d,&offsets,&cases.labels)? || !names_match(&d,&offsets,&sites)? { return None; }
+    if controls {
+        if sites.len() < 21 || cases.labels.len() < 21
+            || !equal(&cases.labels[19],b"BigInt") || !equal(&cases.labels[20],b"BigUint")
+            || !equal(&sites[19].name,b"mk_big") || !equal(&sites[20].name,b"mk_big")
+            || !equal(&cases.labels[0],b"()") || !equal(&cases.labels[1],b"bool")
+            || equal(&sites[0].name,&sites[1].name) { return None; }
+        swap(&mut offsets,19,20)?;
+        if labels_match(&d,&offsets,&cases.labels)? { return None; }
+        swap(&mut offsets,19,20)?;
+        swap(&mut offsets,0,1)?;
+        if labels_match(&d,&offsets,&cases.labels)? || names_match(&d,&offsets,&sites)? { return None; }
+        swap(&mut offsets,0,1)?;
+    }
+    Some(())
+}
+
+pub fn catalog(d: &[u8], source: &[u8], linked: bool, controls: bool) -> Option<Catalog> {
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let table = callees(&d,&fns)?;
+    let mut out = writer();
+    put(&mut out,b"{\"types\":");
+    put_json(&mut out,&d,field(&d,0,b"types"))?;
+    put(&mut out,b",\"elements\":[");
+    if linked {
+        let expected = linked_calls(&d,&fns,&table)?;
+        check_store(&source,&expected,controls)?;
+        linked_types(&d,&table,&mut out)?;
+    } else { generated(&d,&fns,&table,&mut out)?; }
+    put(&mut out,b"]}");
+    let data = finish(out)?;
+    let mut offsets = array_offsets(&data,field(&data,0,b"elements"))?;
+    let mut labels: Vec<Vec<u8>> = vec_new();
+    if linked {
+        if offsets.len() != 16 { return None; }
+    } else { check_generated(&data,&source,&mut offsets,controls)?; }
+    let mut names: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let name = type_name(&data,offsets[i],true)?;
+        if linked {
+            let mut w = writer();
+            put(&mut w,b"store_");
+            number(&mut w,i as u64);
+            put(&mut w,b"_");
+            put(&mut w,&name);
+            let label = finish(w)?;
+            text(&mut labels,label)?;
+        } else {
+            let source_name = type_name(&data,offsets[i],false)?;
+            text(&mut labels,source_name)?;
+        }
+        text(&mut names,name)?;
+    }
+    if names.len() == 0 || names.len() != labels.len() || labels.len() != offsets.len() { return None; }
+    Some(Catalog { data: data, offsets: offsets, labels: labels, names: names })
+}

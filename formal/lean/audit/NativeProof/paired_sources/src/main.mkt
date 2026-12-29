@@ -1,0 +1,89 @@
+mod report;
+mod ordered;
+mod evidence;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json_value::string;
+
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(file) => Some(file), Err(_) => None, }
+}
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::fs::read(&file,1073741824) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::fs::write_new(&file,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+
+fn sample(root: &[u8], first: &[u8], second: &[u8]) -> Option<()> uses alloc,fs {
+    let native = report::executable(&first)?;
+    let lean = report::executable(&second)?;
+    save(&root,b"native.sha",&native)?;
+    save(&root,b"lean.sha",&lean)
+}
+
+fn capture(root: &[u8], archive: &[u8], events: &[u8], kernel: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let contents = read(&root,&archive)?;
+    let log = read(&root,&events)?;
+    if !std::makoto_artifact::accepted_verification(&contents,&log,&kernel,false) { return None; }
+    Some(contents)
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let action = path_argument(1)?;
+    let root = path_argument(2)?;
+    let first = path_argument(3)?;
+    let second = path_argument(4)?;
+    if equal(&action,b"sample") { return sample(&root,&first,&second); }
+    if !equal(&action,b"compare") { return None; }
+    let native_dir = path_argument(5)?;
+    let reference_dir = path_argument(6)?;
+    let tests = path_argument(7)?;
+    let output = path_argument(8)?;
+    if !equal(&tests,b"controls") && !equal(&tests,b"plain") { return None; }
+    if !equal(&output,b"selectors") && !equal(&output,b"plain") { return None; }
+    let native = capture(&root,b"native.ofuda",b"native.events",b"makoto-linear")?;
+    let reference = capture(&root,b"lean.ofuda",b"lean.events",b"lean4")?;
+    let a = std::makoto_digest::v1(b"ofuda",&native)?;
+    let b = std::makoto_digest::v1(b"ofuda",&reference)?;
+    let n = std::json_order::sorted_utf8(&native)?;
+    let r = std::json_order::sorted_utf8(&reference)?;
+    let rows = ordered::compare(&n,&r)?;
+    let tree = string(&n,field(&n,field(&n,0,b"sources"),b"tree"))?;
+    let count = std::decimal::digits(rows.native.len() as u64)?;
+    if equal(&tests,b"controls") && rows.native.len() > 0 {
+        ordered::controls(&n,&r,&rows)?;
+        evidence::controls(&n,&r,&rows,&native_dir,&reference_dir)?;
+    }
+    if equal(&output,b"selectors") {
+        let before_n = read(&root,b"native.sha")?;
+        let before_r = read(&root,b"lean.sha")?;
+        let native_id = report::identity(&n,&a,&first,&before_n)?;
+        let lean_id = report::identity(&r,&b,&second,&before_r)?;
+        let data = report::selectors(&n,&r,&rows,&native_dir,&reference_dir,&native_id,&lean_id)?;
+        save(&root,b"selectors.json",&data)?;
+    }
+    print_bytes(b"Independently verified ");
+    print_bytes(&count);
+    print_bytes(b" identical ordered source obligations.\nSource tree ");
+    print_bytes(&tree);
+    print_bytes(b"\nNative Ofuda ");
+    print_bytes(&a);
+    print_bytes(b"\nLean Ofuda ");
+    print_bytes(&b);
+    print_bytes(b"\n");
+    Some(())
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"Cross-profile verification, ordered source goals or bound proof evidence differ\n"); 1 },
+    }
+}

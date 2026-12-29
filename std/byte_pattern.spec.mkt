@@ -1,0 +1,71 @@
+/// A nonempty match or the empty range at the end of the input for
+/// a failed search. Offsets are measured in bytes.
+pub struct Hit {
+    pub start: usize,
+    pub end: usize,
+    pub captures: Vec<Vec<u8>>,
+}
+
+/// Search from offset for the first occurrence of a byte pattern.
+/// Literal bytes match themselves. Write @@ for a literal @.
+/// Capture a nonempty run with @w@ (ASCII letters, digits or underscore),
+/// @d@ (ASCII digits), @l@ (through the end of a line, excluding CR/LF),
+/// or @*@ (up to the next literal byte on the same line). The last form
+/// requires an ordinary literal byte directly after it. @s@ skips zero
+/// or more ASCII whitespace bytes and @W@ skips zero or more word bytes.
+/// Runs consume as many bytes as possible. There is no backtracking.
+/// Return an empty range at the end on no match, or None for invalid
+/// offsets, invalid or possibly empty patterns, or allocation failure.
+pub fn search(text: &[u8], pattern: &[u8], offset: usize) -> Option<Hit> uses alloc
+    ensures match result {
+        Some(m) => offset <= m.start && m.start <= m.end && m.end <= text.len()
+            && (m.start < m.end || m.end == text.len()),
+        None => true,
+    };
+
+example search(b"z x_1=22!",b"@w@=@d@",0) admits
+    Some(Hit { start:2, end:8, captures:[[120,95,49],[50,50]] });
+example search(b"z x_1=22!",b"@w@=@d@",3) admits
+    Some(Hit { start:3, end:8, captures:[[95,49],[50,50]] });
+example search(b"@a, @b",b"@@@w@",1) admits
+    Some(Hit { start:4, end:6, captures:[[98]] });
+example search(b"xy\n\t3!",b"x@W@@s@@d@!",0) admits
+    Some(Hit { start:0, end:6, captures:[[51]] });
+example search(b"x3!",b"x@W@@d@!",0) admits
+    Some(Hit { start:3, end:3, captures:[] });
+example search(b"=a + b;X",b"=@*@;",0) admits
+    Some(Hit { start:0, end:7, captures:[[97,32,43,32,98]] });
+example search(b"=;\n=X;",b"=@*@;",0) admits
+    Some(Hit { start:3, end:6, captures:[[88]] });
+example search(b"=x\ny;",b"=@*@;",0) admits
+    Some(Hit { start:5, end:5, captures:[] });
+example search(b"@x\r\ny",b"@l@",1) admits
+    Some(Hit { start:1, end:2, captures:[[120]] });
+example search([0,255,1],[255,1],0) admits
+    Some(Hit { start:1, end:3, captures:[] });
+example search(b"",b"X",0) admits Some(Hit { start:0, end:0, captures:[] });
+example search(b"x",b"x",1) admits Some(Hit { start:1, end:1, captures:[] });
+example search(b"x",b"x",2) admits None;
+example search(b"",b"",0) admits None;
+example search(b"x",b"@s@@W@",0) admits None;
+example search(b"x",b"@*@",0) admits None;
+example search(b"x",b"@*@@w@",0) admits None;
+example search(b"x",b"x@",0) admits None;
+example search(b"",b"@x@",0) admits None;
+example search(b"x12",b"x@d@",0) forbids Some(Hit { start:2, end:1, captures:[[49]] });
+
+/// Collect successive nonoverlapping matches in input order. The
+/// returned list omits the final unsuccessful search.
+pub fn all(text: &[u8], pattern: &[u8]) -> Option<Vec<Hit>> uses alloc
+    ensures match result { Some(found) => found.len() <= text.len(), None => true, };
+
+example all(b"aaabb",b"aa") admits Some([Hit { start:0, end:2, captures:[] }]);
+example all(b"a=2,a=7",b"a=@d@") admits Some([
+    Hit { start:0, end:3, captures:[[50]] },
+    Hit { start:4, end:7, captures:[[55]] },
+]);
+example all(b"ab",b"@w@!") admits Some([]);
+example all(b"",b"!") admits Some([]);
+example all(b"",b"@") admits None;
+example all(b"123",b"@s@") admits None;
+example all(b"",b"@d@") forbids Some([Hit { start:0, end:0, captures:[] }]);

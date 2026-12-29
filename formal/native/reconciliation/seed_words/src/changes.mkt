@@ -1,0 +1,102 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::decimal_bytes;
+use std::little_endian::load64;
+use std::sha256::hex;
+
+fn valid(input: &[u8]) -> bool uses io {
+    if input.len() != 580 { return false; }
+    let code = hex(&input[0..532]);
+    if !equal(&code,b"03fd273a68ceb8f55df839a23fbb7cea2c958537d94222c6106a8ad505f75d72") {
+        eprint_bytes(b"wrong generator code\n");
+        return false;
+    }
+    let table = [7u64,1793530800000,100,200,300,500];
+    for i in 0usize..6usize {
+        if load64(&input,532+8*i) != table[i] {
+            eprint_bytes(b"wrong generator literals\n");
+            return false;
+        }
+    }
+    true
+}
+
+pub fn inputs(input: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    if input.len() != 580 || !valid(&input) { return None; }
+    let hash = hex(&source);
+    if !equal(&hash,b"0e2483350ba033c5651563c2900ce9aa8276f2f07e96c3cba189510b2e1f2885") {
+        eprint_bytes(b"different local interpreter\n");
+        return None;
+    }
+    copy(&input)
+}
+
+fn change(input: &[u8], name: &[u8], address: u64, bit: u32, expected: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut out = writer();
+    if input.len() == 0 {
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\":");
+        put(&mut out,&expected);
+        return finish(out);
+    }
+    let mut offset = 0usize;
+    if 0x1000037a0 <= address && address < 0x1000039b4 {
+        if bit >= 32 { return None; }
+        offset = (address-0x1000037a0) as usize;
+    } else {
+        if address < 0x10004a6d0 || address > 0x10004a6f8 || bit >= 64 { return None; }
+        offset = 532+(address-0x10004a6d0) as usize;
+    }
+    if offset >= 580 || bit >= 64 { return None; }
+    let i = offset+(bit/8) as usize;
+    let mut data = copy(&input)?;
+    if i >= data.len() { return None; }
+    data[i] = data[i]^(1u8 <<% (bit%8));
+    put(&mut out,b"[\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",");
+    put(&mut out,&expected);
+    put(&mut out,b",");
+    decimal_bytes(&mut out,&data,false);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn edits(input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() != 0 && (input.len() != 580 || !valid(&input)) { return None; }
+    let mut out = writer();
+    if input.len() == 0 { put(&mut out,b"{"); } else { put(&mut out,b"["); }
+    for i in 0usize..17usize {
+        let edit = match i {
+            0 => change(&input,b"seed",0x1000037c4,5,b"0"),
+            1 => change(&input,b"multiplier",0x1000037a8,5,b"0"),
+            2 => change(&input,b"shift",0x100003908,10,b"0"),
+            3 => change(&input,b"inverse",0x10000381c,5,b"0"),
+            4 => change(&input,b"payment select",0x100003880,12,b"0"),
+            5 => change(&input,b"rotate",0x100003964,10,b"48"),
+            6 => change(&input,b"remainder",0x10000398c,10,b"48"),
+            7 => change(&input,b"inactive time",0x1000038ac,10,b"0"),
+            8 => change(&input,b"count load",0x1000038b4,10,b"0"),
+            9 => change(&input,b"hash",0x100003824,5,b"0"),
+            10 => change(&input,b"tariff",0x10004a6e0,0,b"6"),
+            11 => change(&input,b"account",0x10004a6d0,0,b"0"),
+            12 => change(&input,b"kind dispatch",0x100003920,0,b"0"),
+            13 => change(&input,b"stride",0x1000038fc,15,b"\"output cursor\""),
+            14 => change(&input,b"decrement",0x100003900,10,b"\"row counter\""),
+            15 => change(&input,b"slot overlap",0x1000038f4,12,b"\"store address\""),
+            16 => change(&input,b"escaped PC",0x100003830,13,b"\"branch target\""),
+            _ => None,
+        };
+        let entry = edit?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&entry);
+    }
+    if input.len() == 0 { put(&mut out,b"}"); } else { put(&mut out,b"]"); }
+    finish(out)
+}

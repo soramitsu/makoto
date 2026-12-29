@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
 """SVE integer vector body qualification and exact reached-call composition."""
+import argparse
 from collections import Counter
 import json
 from pathlib import Path
 import re
-from tempfile import TemporaryDirectory
+import sys
 
-import effect_vector_lean as lean
-import effect_vector_reader as reader
-import effect_vector_terms as terms
-import execution_sites
-import inner_completion
-import inner_selected
+import inner_effects as setup
 import operand_proofs as proof
 from open_operands import abi,base,check,dims,read
 
 REPORT = "ea33f0692943b8ace351d1d3567d0b260b4dba75455205c914b030f8ea49eeb1"
-PINS = dict(completion=inner_completion.REPORT,selected=inner_selected.REPORT)
+TRIAL_REPORT = "ecd6160584a1bdbf8064dc41367884470671d42488428efebff25735779414b9"
+PINS = dict(completion=proof.STAGES["completion"]["report"],selected=proof.STAGES["selected"]["report"])
 NEGATIVE = ["independent (.node .add .previous .lane .lane) = true",
             "satShift true 8 (-100) = -8",
             "pair true 8 10 255 = 255",
@@ -30,12 +27,25 @@ CLASTA_Z_P_ZZ__ CLASTB_Z_P_ZZ__ CPY_Z_P_R__ CPY_Z_P_V__ DUP_Z_R__
 URECPE_Z_P_Z__ URSQRTE_Z_P_Z__ PMOV_Z_PI_B PMOV_Z_PI_H PMOV_Z_PI_S PMOV_Z_PI_D""".split())
 
 
+TABLES = proof.HERE/"vector_tables"
+STAGES = json.loads((TABLES/"stages.json").read_bytes())
+
+
+def native(mode,*values):
+    return proof.run_checker("reconciliation/vector_tables",[mode],
+        [v if isinstance(v,bytes) else proof.serialized(v) for v in values])
+
+
+def render(stage,rows,calls,programs):
+    return native(stage,rows,calls,programs,(TABLES/"Rows.lean.in").read_bytes()).decode()
+
+
 def candidates(decls,sigs):
     found = set()
     for k in sigs:
         d = decls[k]
         s = " ".join(d.body.split())
-        if not (s.startswith(reader.START) and s.count("foreach")==1 and
+        if not (s.startswith("CheckSVEEnabled(); ") and s.count("foreach")==1 and
                 "Z_set(" in s and "esize" in d.pattern and "FP" not in s and
                 "DecodePredCount(" not in s):
             continue
@@ -61,7 +71,7 @@ def modules(inner):
 
 
 def bind(a,rows,doc,sites,files):
-    _,cl = dims.pinned(a.operands/"closure",execution_sites.PARENTS["closure"])
+    _,cl = dims.pinned(a.operands/"closure",proof.SITE_PARENTS["closure"])
     programs = json.loads(cl["programs.json"])
     _,op = dims.pinned(a.root/"execution-operands",base.REPORT)
     ordinary = json.loads(op["positions.json"])
@@ -95,7 +105,7 @@ def bind(a,rows,doc,sites,files):
 def load(a):
     files = modules(a.inner)
     _,doc = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
-    report,sites = dims.pinned(a.operands/"sites",execution_sites.REPORT)
+    report,sites = dims.pinned(a.operands/"sites",proof.SITE_REPORT)
     check(report["signatures"]==abi.REPORT and report["model"]==abi.dec.MODEL,"model binding")
     tree = a.packet/"inputs/new/arm-v9.4-a"
     inputs = abi.source.pin.arm(tree,"new")[0]["inputs"]
@@ -105,28 +115,30 @@ def load(a):
     spans = abi.census.index(model)
     sigs = json.loads(doc["signatures.json"])
     check(len(sigs)==2573,"changed execution universe")
-    rows,examples = [],[]
+    rows,examples,inputs = [],[],[]
     for k in candidates(decls,sigs):
         d,c = decls[k],model[spans[k]].decode()
         sig = sigs[k]
         params = sig["parameters"]
-        sailTree = reader.source(d.body,d.pattern,params)
-        cTree,cost,conversions = reader.generated(k,c,params)
-        check(cTree==sailTree,"different projected traces "+k)
-        src,dst = (terms.project(t,params) for t in (sailTree,cTree))
-        check(src==dst and "zDecodePredCount(" not in c,"different vector operation "+k)
+        sailTree = vector_source(d.body,d.pattern,params)
+        cTree,cost,conversions = vector_generated(k,c,params)
+        check("zDecodePredCount(" not in c,"different vector operation "+k)
+        inputs.append([params,sig["finite"],sailTree,cTree,conversions])
         digest = proof.digest
-        rows.append(dict(target=k,source=src,emitted=dst,parameters=params,domain=sig["finite"],
+        rows.append(dict(target=k,parameters=params,domain=sig["finite"],
                          sailBody=digest(d.body.encode()),cBody=digest(c.encode()),
                          trace=digest(proof.serialized(sailTree)),cost=cost,
                          predicated="P_read(" in d.body))
-        examples.append((k,d.body,d.pattern,c,params,sailTree,conversions))
+        examples.append((k,d.body,d.pattern,c,params,sailTree))
+    operations = (proof.HERE/"vector_projection/operations.json").read_bytes()
+    projected = proof.run_checker("reconciliation/vector_projection",[],[proof.serialized(inputs),operations])
+    for row,(source,emitted,machine,placements) in zip(rows,json.loads(projected),strict=True):
+        row.update(source=source,emitted=emitted,machine=machine,placements=placements)
     calls,programs = bind(a,rows,doc,sites,files)
     files["VectorEffect"] = (proof.HERE/"VectorEffect.lean").read_text()
-    files["VectorEffectRows"] = lean.render(rows,calls,programs)
+    files["VectorEffectRows"] = render("vector",rows,calls,programs)
     files["VectorEffectCompletion"] = (proof.HERE/"VectorEffectCompletion.lean").read_text()
     return files,rows,calls,examples,model
-
 
 
 def controls(examples):
@@ -135,15 +147,15 @@ def controls(examples):
         check(modified!=before,"empty mutation")
         try:
             run(modified)
-        except (ValueError,KeyError,reader.Need):
+        except (ValueError,KeyError):
             counts[label] += 1
             return
         raise ValueError("accepted mutation "+label)
-    for k,s,p,c,params,tree,_ in examples:
+    for k,s,p,c,params,tree in examples:
         def changed_sail(text):
-            check(reader.source(text,p,params)==tree,"source term")
+            check(vector_source(text,p,params)==tree,"source term")
         def changed_c(text):
-            check(reader.generated(k,text,params)[0]==tree,"generated term")
+            check(vector_generated(k,text,params)[0]==tree,"generated term")
         reject("Sail lane",changed_sail,s,
                re.sub(r"Elem_set\(result, ([^,]+),",r"Elem_set(result, (\1) + 1,",s,count=1))
         reject("C induction",changed_c,c,
@@ -158,15 +170,10 @@ def controls(examples):
 
 
 def audit(a):
-    import effect_vector_bounds as ranges
     files,rows,calls,examples,_ = load(a)
     edits = controls(examples)
-    for r,(k,s,p,c,params,t,conversions) in zip(rows,examples,strict=True):
-        check(k==r["target"],"target order")
-        r["machine"] = ranges.machine(params,r["domain"],conversions,r["source"])
-        r["placements"] = ranges.bounds(params,r["domain"],t,r["source"])
     info = dict(model=abi.dec.MODEL,signatures=abi.REPORT,parents=PINS,
-                sites=execution_sites.REPORT,ordinary=base.REPORT,
+                sites=proof.SITE_REPORT,ordinary=base.REPORT,
                 targets=len(rows),decoders=len({r[1] for r in calls}),calls=len(calls),
                 predicated=sum(r["predicated"] for r in rows),
                 positions=sum(r[7] for r in calls),programs=len({r[4] for r in calls}),
@@ -178,24 +185,252 @@ def audit(a):
     return files,dict(targets=[r["target"] for r in rows],rows=rows,calls=calls),info
 
 
-def finish(a,files,tables,info,logs):
-    data = {k+".json":proof.serialized(v) for k,v in tables.items()}
-    data.update({name+".lean":s.encode() for name,s in files.items()})
-    info.update(audited=proof.validate(files,logs),logs=logs,negative=NEGATIVE,
-                files={k:proof.digest(v) for k,v in data.items()})
-    data["report.json"] = proof.serialized(info)
-    pin = proof.digest(data["report.json"])
-    print("Vector effects",pin,len(files),"modules",info["audited"],"declarations",
-          info["targets"],"targets",info["calls"],"sites",info["positions"],"arguments")
-    check(pin==REPORT,"vector pin")
-    if a.archive:
-        check({p.name for p in a.archive.iterdir()}==data.keys(),"vector inventory")
-        for k,b in data.items():
-            check(read(a.archive/k,16<<20)==b,"changed "+k)
+def ordinary_ranges(rows,calls,programs):
+    folder = proof.HERE/"ordinary_ranges"
+    kinds = {row["target"]:row["source"] for row in rows}
+    selected = [[n,kinds[target],idx,*programs[idx]]
+                for n,_,_,target,idx,_,_,ordinary in calls if ordinary]
+    return proof.run_checker("reconciliation/ordinary_ranges",[],
+        [proof.serialized(selected),(folder/"Ticket.lean.in").read_bytes(),
+         (folder/"evidence.json").read_bytes(),(folder/"RemainingRangeRows.lean.in").read_bytes()]).decode()
+
+
+REMAINING = proof.HERE/"vector_reader/Remaining.json"
+
+
+def vector_reader(mode,*args):
+    return proof.run_checker("reconciliation/vector_reader",[mode],
+                             [a if isinstance(a,bytes) else proof.serialized(a) for a in args])
+
+
+def vector_source(body,pattern,params):
+    return proof.freeze(json.loads(vector_reader("vector-s",[body,pattern,params])))
+
+
+def vector_generated(key,raw,params):
+    typ,args,ins = proof.helper_c(key,raw)
+    tree,cost,narrow = json.loads(vector_reader("vector-c",[params,typ,args,ins]))
+    return proof.freeze(tree),cost,[proof.freeze(x) for x in narrow]
+
+
+class Predicate:
+    """Pass the common C syntax reader's flattened instructions to Makoto."""
+    def __init__(self):
+        self.TAGS,entries = json.loads(vector_reader("catalog"))
+        self.TEMPLATES = {body:name for name,_,body in entries}
+        self.CMP = {name for name,family,_ in entries if family=="comparison"}
+        self.LOGIC = {name for name,family,_ in entries if family=="logic"}
+
+    def source(self,body,pattern,params):
+        return vector_reader("source",[body,pattern,params]).decode()
+
+    def generated(self,key,raw,params):
+        text = vector_reader("prepare",raw.encode()).decode()
+        typ,args,ins = proof.helper_c(key,text)
+        return tuple(json.loads(vector_reader("generated",[params,typ,args,ins])))
+
+
+class Remaining:
+    def source(self,pattern,body):
+        return vector_reader("source-sve",[pattern,body],REMAINING.read_bytes()).decode()
+
+    def generated(self,key,raw,sig):
+        data = vector_reader("prepare-sve",raw.encode())
+        check(data[:1] in (b"0",b"1"),"missing store mode")
+        typ,args,ins = proof.helper_c(key,data[1:].decode())
+        row = [sig["parameters"],typ,args,ins,data[:1]==b"1",sig["finite"].get("imm")]
+        return tuple(json.loads(vector_reader("generated-sve",row)))
+
+
+def specialized(a,stage,decoder):
+    """Read the pinned parents and replay the independent Sail and C readers."""
+    _,doc = dims.pinned(a.arm/"compiler/execution-formals",abi.REPORT)
+    _,site = dims.pinned(a.operands/"sites",proof.SITE_REPORT)
+    _,closure = dims.pinned(a.operands/"closure",proof.SITE_PARENTS["closure"])
+    _,plain = dims.pinned(a.root/"execution-operands",base.REPORT)
+    _,parent = dims.pinned(a.vector,REPORT)
+    for k,text in modules(a.inner).items():
+        check(parent[k+".lean"]==text.encode(),"changed dependency "+k)
+    check(all(parent[k]==b for k,b in site.items() if k.endswith(".lean")),"operand inventory")
+    files = {k[:-5]:b.decode() for k,b in parent.items() if k.endswith(".lean")}
+    old = set(json.loads(parent["targets.json"]))
+    sigs = json.loads(doc["signatures.json"])
+    root = a.packet/"inputs/new/arm-v9.4-a"
+    tree = {k:read(root/k,12<<20,p).decode() for k,p in abi.source.pin.arm(root,"new")[0]["inputs"]}
+    decls,_ = abi.source_syntax(tree)
+    model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
+    ix = abi.census.index(model)
+    predicate = stage=="predicate"
+    if predicate:
+        enum = ", ".join("zCmp_"+k for k in decoder.TAGS)
+        check(("\nenum zSVECmp { "+enum+" };\n").encode() in model,"C comparison order")
+        tags = ", ".join("Cmp_"+k for k in decoder.TAGS)
+        check("enum SVECmp = {"+tags+"}" in tree["src/v8_base.sail"].splitlines(),"Sail comparison order")
+        selected = sorted(k for k in sigs if " ".join(decls[k].body.split()) in decoder.TEMPLATES)
     else:
-        a.out.mkdir(parents=True,exist_ok=False)
-        for k,b in data.items():
-            (a.out/k).write_bytes(b)
+        selected = sorted("zexecute_"+k for k in OUTSIDE)
+    check(old.isdisjoint(selected),"overlapping vector families")
+    rows,examples = [],[]
+    for k in selected:
+        s,c = decls[k],model[ix[k]].decode()
+        params = sigs[k]["parameters"]
+        if predicate:
+            a0 = decoder.source(s.body,s.pattern,params)
+            a1,count,branches = decoder.generated(k,c,params)
+        else:
+            a0 = decoder.source(s.pattern,s.body)
+            a1,(count,branches) = decoder.generated(k,c,sigs[k])
+        check(a0==a1,"different transfer "+k)
+        rows.append(dict(target=k,source=a0,emitted=a1,parameters=params,
+                         domain=sigs[k]["finite"],cost=[count,branches],
+                         sailBody=proof.digest(s.body.encode()),cBody=proof.digest(c.encode())))
+        examples.append((k,s,c,params if predicate else sigs[k],a0))
+    programs = closure["programs.json"]
+    calls = json.loads(native("select-"+stage,rows,site["labels.json"],site["sites.json"],
+                              plain["positions.json"],programs))
+    family = stage.title()+"Effect"
+    files[family] = (proof.HERE/(family+".lean")).read_text()
+    files[family+"Rows"] = render(stage,rows,calls,programs)
+    if predicate:
+        files["PredicateEffectCompletion"] = files["VectorEffectCompletion"].replace(
+            "VectorEffect","PredicateEffect")
+    else:
+        native("extension-guards",rows,tree["src/instrs64_sve.sail"].encode())
+        files["RemainingRangeRows"] = ordinary_ranges(rows,calls,json.loads(programs))
+        for name in ("RemainingEffectCompletion","RemainingRanges","RemainingBound","RemainingSelectors"):
+            files[name] = (proof.HERE/(name+".lean")).read_text()
+    return files,rows,calls,examples,model
+
+
+def check_changes(stage,decoder,examples):
+    predicate = stage=="predicate"
+    bodies = [[s.body,c,predicate and op in decoder.CMP,predicate and op in decoder.LOGIC]
+              for _,s,c,_,op in examples]
+    edits = Counter()
+    for line in native("changes-"+stage,bodies).splitlines():
+        i,source,label,changed = json.loads(line)
+        k,s,_,sig,mode = examples[i]
+        try:
+            if source:
+                value = decoder.source(changed,s.pattern,sig) if predicate else decoder.source(s.pattern,changed)
+            else:
+                value = decoder.generated(k,changed,sig)[0]
+        except (ValueError,KeyError):
+            value = None
+        check(value!=mode,"unnoticed "+label)
+        edits[label] += 1
+    return edits
+
+
+def verify(stage,labels,expected,observed,denied):
+    if stage=="vector":
+        return json.loads(native("verify-vector",labels,expected,observed,denied))
+    native("verify-"+stage,[len({r[0] for r in labels}),len(labels)],expected,observed,denied)
+
+
+TRIALS = proof.HERE/"predicate_trials"
+
+
+def trial_harness(stage,model,rows):
+    mode,body = {"vector":("full-harness","VECTOR.c.in"),
+                 "remaining":("vector-harness","VECTOR.c.in")}.get(stage,("harness","BODY.c.in"))
+    return proof.run_checker("reconciliation/predicate_trials",[mode],
+        [proof.serialized(rows),model,setup.native.reset.abi(model).encode(),
+         setup.ABI.encode(),setup.PRE.encode(),(TRIALS/body).read_bytes(),setup.TRAPS.encode()])
+
+
+def trial_records(stage,rows):
+    mode,n,request,answer = {
+        "vector":("vector",27540,1152,256),
+        "predicate":("cases",7440,1248,40),
+        "search":("search",5120,1248,40),
+        "remaining":("remaining",4800,1152,256),
+    }[stage]
+    raw = proof.run_checker("reconciliation/predicate_trials",[mode],[proof.serialized(rows)])
+    header,body = raw.split(b"\n",1)
+    check(len(body)==n*(request+answer),"trial framing")
+    info = json.loads(header)
+    if stage!="search":
+        check(len(info)==n,"trial count")
+        info = list(map(tuple,info))
+    return body[:n*request],body[n*request:],info
+
+
+def run_trials(a):
+    parent,bundle = dims.pinned(a.vector,REPORT)
+    rows = json.loads(bundle["rows.json"])
+    check(parent["model"]==abi.dec.MODEL and len(rows)==parent["targets"]==281,
+          "different proof inputs")
+    model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
+    driver = trial_harness("vector",model,rows)
+    runtime = base.values.runtime(a.packet)
+    inputs,expected,labels = trial_records("vector",rows)
+    if a.archive:
+        program = json.loads(read(a.archive/"report.json",1<<20,TRIAL_REPORT))["executable"]
+        trapped = read(a.archive/"traps.bin",1<<20)
+        observed = read(a.archive/"observed.bin",16<<20)
+    else:
+        check(a.object and a.gmp,"--out needs --object and --gmp")
+        raw,program = setup.native.run(a.packet,a.object,a.gmp.resolve(),a.clang.resolve(),driver,inputs)
+        border = (len(rows)+1)*42*8
+        trapped,observed = raw[:border],raw[border:]
+    results = verify("vector",labels,expected,observed,trapped)
+    check(results["targets"]==len(rows),"incomplete trials")
+    data = {"traps.bin":trapped,"observed.bin":observed,"driver.c":driver}
+    report = dict(results,vector=REPORT,model=abi.dec.MODEL,object=setup.native.OBJECT,
+                  calls=len(labels),disabled=len(rows),inputs=proof.digest(inputs),
+                  runtime=runtime,executable=program,files={k:proof.digest(b) for k,b in data.items()})
+    data["report.json"] = proof.serialized(report)
+    print("Vector native",proof.digest(data["report.json"]),len(labels),"enabled,",
+          len(rows),"disabled,",len(results["controls"]),"controls")
+    proof.publish(a,TRIAL_REPORT,data)
+
+
+def observe(a,stage):
+    predicate = stage=="predicate"
+    if predicate:
+        decoder = Predicate()
+    else:
+        decoder = Remaining()
+    files,rows,calls,examples,model = specialized(a,stage,decoder)
+    edits = check_changes(stage,decoder,examples)
+    driver = trial_harness(stage,model,rows)
+    inputs,expected,labels = trial_records(stage,rows)
+    runtime = base.values.runtime(a.packet)
+    if a.archive:
+        report = json.loads(read(a.archive/"report.json",1<<20,STAGES[stage]["report"]))
+        observed = read(a.archive/"observed.bin",1<<20 if predicate else 2<<20)
+        denied = read(a.archive/"denied.bin",1<<20)
+        binary = report["executable"]
+    else:
+        check(a.object and a.gmp,"supply --object and --gmp")
+        raw,binary = setup.native.run(a.packet,a.object,a.gmp.resolve(),
+                                             a.clang.resolve(),driver,inputs)
+        end = (len(rows)+1)*42*8
+        denied,observed = raw[:end],raw[end:]
+    verify(stage,labels,expected,observed,denied)
+    changes = (((0,"predicate bit"),(31,"upper bits"),(32,"NZCV")) if predicate else
+               ((0,"low byte"),(255,"high byte"),(len(observed)-1,"last byte")))
+    for index,label in changes:
+        changed = observed[:index]+bytes([observed[index]^1])+observed[index+1:]
+        try:
+            verify(stage,labels,expected,changed,denied)
+        except ValueError:
+            edits[label] += 1
+            continue
+        raise ValueError("accepted "+label)
+    blobs = {"driver.c":driver,"observed.bin":observed,"denied.bin":denied}
+    tables = dict(rows=rows,calls=calls,targets=[r["target"] for r in rows])
+    info = dict(vector=REPORT,model=abi.dec.MODEL,signatures=abi.REPORT,
+                targets=len(rows),decoders=len({r[1] for r in calls}),calls=len(calls),
+                positions=sum(r[6] for r in calls),programs=len({r[4] for r in calls}),
+                modes=Counter(r["source"] for r in rows),controls=edits,
+                operations=sum(r["cost"][0] for r in rows),paths=sum(r["cost"][1] for r in rows),
+                object=setup.native.OBJECT,runtime=runtime,executable=binary,
+                native=len(labels),inputs=proof.digest(inputs),disabled=len(rows))
+    if not predicate:
+        info["complete"] = sum(r[7] for r in calls)
+    return files,tables,info,blobs
 
 
 def options(doc):
@@ -206,19 +441,42 @@ def options(doc):
 
 
 def main():
-    p = options(__doc__)
-    p.add_argument("--jobs",type=int,choices=range(1,5),default=2)
-    a = p.parse_args()
-    check(bool(a.lean_bin)==bool(a.out),"use --lean-bin with --out")
-    files,tables,info = audit(a)
-    if a.archive:
-        logs = json.loads(read(a.archive/"report.json",1<<20,REPORT))["logs"]
+    trials = "--run-trials" in sys.argv[1:]
+    if trials:
+        p = argparse.ArgumentParser(description="Compare SVE transfers with the fixed object.")
+        p.add_argument("--run-trials",action="store_true",required=True)
+        for name in ("packet","arm"):
+            p.add_argument("--"+name,type=Path,required=True)
+        mode = p.add_mutually_exclusive_group(required=True)
+        mode.add_argument("--archive",type=Path)
+        mode.add_argument("--out",type=Path)
     else:
-        with TemporaryDirectory() as tmp:
-            work = Path(tmp)/"proof"
-            logs = base.dispatch_audit.replay(files,work,a.lean_bin.resolve(),a.jobs)
-            proof.reject(work,a.lean_bin.resolve(),IMPORTS,NEGATIVE)
-    finish(a,files,tables,info,logs)
+        p = options(__doc__)
+        stages = p.add_mutually_exclusive_group()
+        for stage in STAGES:
+            stages.add_argument("--run-"+stage,dest="stage",action="store_const",const=stage)
+        p.add_argument("--jobs",type=int,choices=range(1,5),default=2)
+    p.add_argument("--vector",type=Path,required=trials)
+    p.add_argument("--object",type=Path)
+    p.add_argument("--gmp",type=Path)
+    p.add_argument("--clang",type=Path,default=Path("/usr/bin/clang"))
+    a = p.parse_args()
+    if trials:
+        return run_trials(a)
+    if bool(a.stage)!=bool(a.vector):
+        p.error("use --vector with --run-predicate or --run-remaining")
+    check(bool(a.lean_bin)==bool(a.out),"use --lean-bin with --out")
+    if a.stage:
+        stage = STAGES[a.stage]
+        files,tables,info,blobs = observe(a,a.stage)
+        label = "Predicate effects" if a.stage=="predicate" else "Remaining vector effects"
+        proof.seal(a,stage["report"],files,tables,info,stage["imports"],stage["negative"],blobs,
+                   jobs=a.jobs,label=label,details=(info["targets"],"targets",info["calls"],"sites",
+                                                info["native"],"native trials"))
+    else:
+        files,tables,info = audit(a)
+        proof.seal(a,REPORT,files,tables,info,IMPORTS,NEGATIVE,jobs=a.jobs,label="Vector effects",
+                   details=(info["targets"],"targets",info["calls"],"sites",info["positions"],"arguments"))
 
 
 if __name__=="__main__":

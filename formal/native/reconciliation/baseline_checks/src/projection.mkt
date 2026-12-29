@@ -1,0 +1,242 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::element;
+use std::json::end;
+use std::json::only_member;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_pointer::resolve;
+use std::json_string::encode;
+use std::json_text::compact;
+
+struct Site {
+    id: u64,
+    kind: usize,
+    start: usize,
+    stop: usize,
+}
+
+fn lookup(sites: &[Site], id: u64) -> Option<usize> {
+    for i in 0usize..sites.len() {
+        if sites[i].id == id { return Some(sites[i].kind); }
+    }
+    None
+}
+
+fn walk(doc: &[u8], body: usize, sites: &mut Vec<Site>, depth: usize)
+    -> Option<()> uses alloc decreases depth {
+    if depth == 0 { return None; }
+    let rows = array_offsets(&doc,body)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if row == 0 { return None; }
+        let kind = field(&doc,row,b"kind");
+        let tag = only_member(&doc,kind)?;
+        let key = string(&doc,tag.key)?;
+        if !equal(&key,b"Ghost") {
+            let id = unsigned(&doc,field(&doc,row,b"site"))?;
+            match lookup(&sites,id) { Some(_) => { return None; }, None => {}, }
+            let ok = vec_try_reserve(&mut sites,1);
+            if !ok { return None; }
+            // Drop one adjacent comma, including when the next row is a ghost.
+            let span = element(&doc,row)?;
+            let start = if i == 0 { row } else { row-1 };
+            let stop = if i == 0 { span.next } else { span.limit };
+            vec_push(&mut sites,Site { id:id, kind:kind, start:start, stop:stop });
+            let node = tag.value;
+            if equal(&key,b"If") {
+                walk(&doc,field(&doc,node,b"then_block"),&mut sites,depth-1)?;
+                walk(&doc,field(&doc,node,b"else_block"),&mut sites,depth-1)?;
+            } else if equal(&key,b"While") {
+                walk(&doc,field(&doc,node,b"head"),&mut sites,depth-1)?;
+                walk(&doc,field(&doc,node,b"body"),&mut sites,depth-1)?;
+            } else if equal(&key,b"Switch") {
+                let arms = array_offsets(&doc,field(&doc,node,b"arms"))?;
+                for j in 0usize..arms.len() {
+                    if j >= arms.len() { return None; }
+                    walk(&doc,field(&doc,arms[j],b"body"),&mut sites,depth-1)?;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn collect(doc: &[u8], fns: usize, index: usize, name: &[u8])
+    -> Option<Vec<Site>> uses alloc {
+    let entry = item(&doc,fns,index);
+    let actual = string(&doc,resolve(&doc,entry,b"/name/name")?)?;
+    if !equal(&actual,&name) { return None; }
+    let mut sites: Vec<Site> = vec_new();
+    walk(&doc,field(&doc,entry,b"body"),&mut sites,128)?;
+    Some(sites)
+}
+
+fn deletions(out: &mut Writer, name: &[u8], sites: &[Site]) uses alloc {
+    for i in 0usize..sites.len() {
+        put(&mut out,b"[\"");
+        put(&mut out,&name);
+        put(&mut out,b" site ");
+        number(&mut out,sites[i].id);
+        put(&mut out,b"\",\"");
+        put(&mut out,&name);
+        put(&mut out,b" executable\",");
+        number(&mut out,sites[i].start as u64);
+        put(&mut out,b",");
+        number(&mut out,sites[i].stop as u64);
+        put(&mut out,b",\"\"],");
+    }
+}
+
+fn edit(out: &mut Writer, doc: &[u8], pos: usize, path: &[u8], label: &[u8],
+        reason: &[u8], replacement: &[u8]) -> Option<()> uses alloc {
+    let start = resolve(&doc,pos,&path)?;
+    let stop = end(&doc,start);
+    if start >= stop || stop > doc.len() { return None; }
+    if equal(&doc[start..stop],&replacement) { return None; }
+    let quoted = encode(&replacement)?;
+    put(&mut out,b"[\"");
+    put(&mut out,&label);
+    put(&mut out,b"\",\"");
+    put(&mut out,&reason);
+    put(&mut out,b"\",");
+    number(&mut out,start as u64);
+    put(&mut out,b",");
+    number(&mut out,stop as u64);
+    put(&mut out,b",");
+    put(&mut out,&quoted);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn operand(out: &mut Writer, doc: &[u8], sites: &[Site], id: u64, path: &[u8],
+           label: &[u8], value: &[u8]) -> Option<()> uses alloc {
+    let pos = lookup(&sites,id)?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,pos,&path,&label,b"executable",&value)
+}
+
+pub fn plan(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let validated = compact(&doc)?;
+    if !equal(&validated,&doc) { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"edits\":[");
+    let fns = field(&doc,0,b"fns");
+    let add = collect(&doc,fns,13,b"add_wide")?;
+    let one = collect(&doc,fns,6,b"record_one")?;
+    let batch = collect(&doc,fns,7,b"record_batch")?;
+    deletions(&mut out,b"add_wide",&add);
+    deletions(&mut out,b"record_one",&one);
+    deletions(&mut out,b"record_batch",&batch);
+    edit(&mut out,&doc,0,b"/types/0/Struct/fields/0/name",b"limb order",b"Wide",b"\"lo\"")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,0,b"/types/1/Struct/fields/4/ty",b"counter width",b"Totals",b"{\"Int\":\"U8\"}")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,0,b"/types/3/Struct/fields/1/ty",b"return width",b"Outcome",b"{\"Int\":\"U64\"}")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,0,b"/fns/7/params/1/mode",b"slice access",b"parameters",b"\"RefMut\"")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,0,b"/fns/7/locals/1/ty",b"slice type",b"locals",b"{\"Slice\":{\"Int\":\"U64\"}}")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,0,b"/fns/6/requires",b"new precondition",b"conditions",b"[true]")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,0,b"/fns/13/ret",b"helper type",b"result",b"{\"Struct\":0}")?;
+    operand(&mut out,&doc,&add,4,b"/Let/rv/Binary/op",b"carry boundary",b"\"Lt\"")?;
+    operand(&mut out,&doc,&add,21,b"/Let/rv/Binary/rhs",b"high limb increment",
+            b"{\"Const\":{\"Int\":{\"ty\":\"U64\",\"value\":\"2\"}}}")?;
+    operand(&mut out,&doc,&one,25,b"/If/cond",b"flag check",b"{\"Copy\":17}")?;
+    operand(&mut out,&doc,&one,46,b"/Return/value",b"overflow code",
+            b"{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"4\"}}}")?;
+    operand(&mut out,&doc,&one,43,b"/Call/args/1/Value",b"sum operand",b"{\"Copy\":3}")?;
+    operand(&mut out,&doc,&one,64,b"/Assign/place/proj/0/Field",b"write destination",b"3")?;
+    operand(&mut out,&doc,&batch,36,b"/Let/rv/Binary/rhs",b"batch cap",
+            b"{\"Const\":{\"Int\":{\"ty\":\"Usize\",\"value\":\"65536\"}}}")?;
+    operand(&mut out,&doc,&batch,44,b"/Let/rv/Binary/op",b"loop guard",b"\"Le\"")?;
+    operand(&mut out,&doc,&batch,45,b"/BoundsCheck/index",b"index",b"{\"Copy\":9}")?;
+    operand(&mut out,&doc,&batch,61,b"/Call/callee",b"callee",b"{\"Fn\":13}")?;
+    operand(&mut out,&doc,&batch,61,b"/Call/args/2/Value",b"column order",b"{\"Copy\":42}")?;
+    operand(&mut out,&doc,&batch,80,b"/Let/rv/Struct/fields/1",b"exit code",
+            b"{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"0\"}}}")?;
+    operand(&mut out,&doc,&batch,105,b"/Assign/place/local",b"boolean as index",b"false")?;
+    operand(&mut out,&doc,&batch,118,b"/Let/rv/Cast/arg",b"exit count",b"{\"Copy\":35}")?;
+    put(&mut out,b"],\"deleted_statements\":{\"add_wide\":");
+    number(&mut out,add.len() as u64);
+    put(&mut out,b",\"record_one\":");
+    number(&mut out,one.len() as u64);
+    put(&mut out,b",\"record_batch\":");
+    number(&mut out,batch.len() as u64);
+    put(&mut out,b"}}");
+    finish(out)
+}
+
+fn function_id(doc: &[u8], pos: usize) -> Option<usize> uses alloc {
+    let n = unsigned(&doc,pos)?;
+    if n > usize::MAX as u64 { return None; }
+    Some(n as usize)
+}
+
+pub fn translation(doc: &[u8], indices: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || indices.len() == 0 { return None; }
+    let validated = compact(&doc)?;
+    if !equal(&validated,&doc) { return None; }
+    let ids = compact(&indices)?;
+    let positions = array_offsets(&ids,0)?;
+    if positions.len() != 3 { return None; }
+    let fns = field(&doc,0,b"fns");
+    let helper = function_id(&ids,positions[0])?;
+    let add = collect(&doc,fns,helper,b"add_wide")?;
+    let one = collect(&doc,fns,function_id(&ids,positions[1])?,b"record_one")?;
+    let batch = collect(&doc,fns,function_id(&ids,positions[2])?,b"record_batch")?;
+    let callee = digits(helper as u64)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    edit(&mut out,&doc,lookup(&batch,45)?,b"/BoundsCheck/index",b"badIndex",
+         b"checked index",b"{\"Copy\":9}")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,lookup(&batch,46)?,b"/Let/rv/Load/local",b"wrongColumn",
+         b"matching bound",b"2")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,lookup(&batch,61)?,b"/Call/callee/Fn",b"wrongCallee",
+         b"unrecognised call",&callee)?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,lookup(&batch,118)?,b"/Let/rv/Cast/wrapping",b"uncheckedCast",
+         b"unchecked cast",b"true")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,lookup(&add,21)?,b"/Let/rv/Binary/op",b"unknownOp",
+         b"unknown binary op",b"\"Mul\"")?;
+    // These changes must stay translatable. Select the affected definition
+    // for a disagreement on a concrete input checked by Lean.
+    put(&mut out,b",");
+    edit(&mut out,&doc,lookup(&add,4)?,b"/Let/rv/Binary/op",b"carryBoundary",b"ADD",b"\"Lt\"")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,lookup(&add,21)?,b"/Let/rv/Binary/rhs",b"increment",b"ADD",
+         b"{\"Const\":{\"Int\":{\"ty\":\"U64\",\"value\":\"2\"}}}")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,lookup(&one,43)?,b"/Call/args/1/Value",b"scheduled",b"ROW",b"{\"Copy\":3}")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,lookup(&one,46)?,b"/Return/value",b"overflow",b"ROW",
+         b"{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"4\"}}}")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,lookup(&batch,36)?,b"/Let/rv/Binary/rhs",b"lengthCap",b"ENTRY",
+         b"{\"Const\":{\"Int\":{\"ty\":\"Usize\",\"value\":\"65536\"}}}")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,lookup(&batch,44)?,b"/Let/rv/Binary/op",b"loopGuard",b"ITERATION",b"\"Le\"")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,lookup(&batch,61)?,b"/Call/args/2/Value",b"columnOrder",b"ITERATION",
+         b"{\"Copy\":42}")?;
+    put(&mut out,b",");
+    edit(&mut out,&doc,lookup(&batch,80)?,b"/Let/rv/Struct/fields/1",b"failureStatus",b"ITERATION",
+         b"{\"Const\":{\"Int\":{\"ty\":\"U8\",\"value\":\"0\"}}}")?;
+    put(&mut out,b"]");
+    finish(out)
+}

@@ -1,0 +1,332 @@
+mod observations;
+use observations::split;
+// Instrument only the pinned statement in its containing C function.
+// Each catalogue row has a function, anchor, placement, site, lvalue and
+// optional guard. Multiple samples can share a statement.
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_fields::line;
+use std::byte_fields::separated;
+use std::byte_fields::identifier;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::source_text::replace_span;
+
+struct Sites {
+    start: [usize;42],
+    function: [usize;42],
+    key: [usize;42],
+    end: [usize;42],
+    active: [bool;42],
+}
+
+fn catalog(data: &[u8], caller: bool) -> Option<Sites> {
+    let mut items = Sites { start: [0usize;42], function: [0usize;42], key: [0usize;42],
+                            end: [0usize;42], active: [false;42] };
+    let mut offset = 0usize;
+    let mut active = 0usize;
+    for i in 0usize..42usize {
+        let span = line(&data, offset)?;
+        let name = separated(&data, offset, 9)?;
+        let anchor = separated(&data, name.next, 9)?;
+        if name.end <= offset || name.end >= name.next || anchor.end <= name.next ||
+           anchor.end >= span.end || span.end > data.len() { return None; }
+        items.start[i] = offset;
+        items.function[i] = name.end;
+        items.key[i] = anchor.end;
+        items.end[i] = span.end;
+        if equal(&data[offset..name.end], b"main") == caller {
+            if active >= 42 { return None; }
+            items.active[i] = true;
+            active += 1;
+        }
+        offset = span.next;
+    }
+    if offset != data.len() || active != (if caller { 4usize } else { 38usize }) { return None; }
+    Some(items)
+}
+
+fn function(text: &[u8]) -> Option<usize> {
+    if text.len() < 8 || !equal(&text[text.len()-3..text.len()], b") {") { return None; }
+    let mut i = 4usize;
+    if equal(&text[0..7], b"static ") {
+        let ty = identifier(&text, 7)?;
+        if ty.start != 7 || ty.end >= text.len() || text[ty.end] != 32 { return None; }
+        i = ty.end+1;
+    } else if !equal(&text[0..4], b"int ") { return None; }
+    let name = identifier(&text, i)?;
+    if i != name.start || name.end >= text.len() || text[name.end] != 40 { return None; }
+    Some(i)
+}
+
+fn sample(out: &mut Writer, prefix: &[u8], fields: &[u8], after: bool) -> Option<()> uses alloc {
+    let place = separated(&fields, 0, 9)?;
+    let site = separated(&fields, place.next, 9)?;
+    let obj = separated(&fields, site.next, 9)?;
+    if place.end >= place.next || place.next >= site.end || site.end >= site.next ||
+       site.next >= obj.end || obj.end >= obj.next || obj.next >= fields.len() { return None; }
+    if !equal(&fields[0..place.end], b"before") && !equal(&fields[0..place.end], b"after") { return None; }
+    if equal(&fields[0..place.end], b"after") != after { return Some(()); }
+    put(&mut out, &prefix);
+    if !equal(&fields[obj.next..fields.len()], b"-") {
+        put(&mut out, b"if (");
+        put(&mut out, &fields[obj.next..fields.len()]);
+        put(&mut out, b") ");
+    }
+    put(&mut out, b"local_sample(");
+    put(&mut out, &fields[place.next..site.end]);
+    put(&mut out, b", &(");
+    put(&mut out, &fields[site.next..obj.end]);
+    put(&mut out, b"), sizeof(");
+    put(&mut out, &fields[site.next..obj.end]);
+    put(&mut out, b")); /* local observation */\n");
+    Some(())
+}
+
+struct Anchors { starts: [usize;34], stops: [usize;34], count: usize, }
+struct Installed { source: Vec<u8>, anchors: Anchors, }
+
+fn instrument(src: &[u8], data: &[u8], sites: &Sites, caller: bool) -> Option<Installed> uses alloc {
+    if find(&src, b" /* local observation */", 0) < src.len() { return None; }
+    let mut anchors = Anchors { starts: [0usize;34], stops: [0usize;34], count: 0 };
+    let mut seen = [false;42];
+    let mut out = writer();
+    let mut pos = 0usize;
+    let mut first = 0usize;
+    let mut last = 0usize;
+    let mut included = false;
+    while pos < src.len()
+        decreases src.len()-pos
+    {
+        let span = line(&src, pos)?;
+        if pos > span.end || span.end > span.next || span.next > src.len() || span.next <= pos { return None; }
+        let end = span.end;
+        let mut left = pos;
+        while left < end && (src[left] == 32 || src[left] == 9)
+            invariant pos <= left && left <= end
+            decreases end-left
+        { left += 1; }
+        let mut right = end;
+        while right > left && (src[right-1] == 32 || src[right-1] == 9)
+            invariant left <= right && right <= end
+            decreases right-left
+        { right -= 1; }
+        match function(&src[pos..end]) {
+            Some(index) => {
+                if index >= end-pos { return None; }
+                first = pos+index;
+                let name = identifier(&src, first)?;
+                last = name.end;
+            },
+            None => {},
+        }
+        let mut matched = false;
+        if equal(&src[left..right], b"#include \"header_observe.c\" /* header observation */") {
+            if included || caller { return None; }
+            put(&mut out, &src[pos..span.next]);
+            put(&mut out, b"#include \"local_observe.c\" /* local observation */\n");
+            included = true;
+            matched = true;
+        } else {
+            for pass in 0usize..2usize {
+                if pass == 1 { put(&mut out, &src[pos..span.next]); }
+                for j in 0usize..42usize {
+                    if sites.active[j] && first < last {
+                        let a = sites.start[j];
+                        let b = sites.function[j];
+                        let c = sites.key[j];
+                        let d = sites.end[j];
+                        if a >= b || b >= c || c >= d || d > data.len() || last > src.len() { return None; }
+                        if equal(&src[first..last], &data[a..b]) && equal(&src[left..right], &data[b+1..c]) {
+                            if pass == 0 {
+                                if seen[j] { return None; }
+                                seen[j] = true;
+                                matched = true;
+                            }
+                            sample(&mut out, &src[pos..left], &data[c+1..d], pass == 1)?;
+                        }
+                    }
+                }
+            }
+        }
+        if matched {
+            let i = anchors.count;
+            if i >= 34 { return None; }
+            anchors.starts[i] = pos;
+            anchors.stops[i] = span.next;
+            anchors.count = i+1;
+        }
+        if src[pos] == 125 { first = 0; last = 0; }
+        pos = span.next;
+    }
+    if included == caller { return None; }
+    for j in 0usize..42usize { if seen[j] != sites.active[j] { return None; } }
+    Some(Installed { source: finish(out)?, anchors: anchors })
+}
+
+fn restored(full: &[u8], src: &[u8]) -> Option<()> {
+    let mark = b" /* local observation */";
+    let mut i = 0usize;
+    let mut at = 0usize;
+    while i < full.len()
+        decreases full.len()-i
+    {
+        let s = line(&full, i)?;
+        if i > s.end || s.end > s.next || s.next > full.len() || s.next <= i { return None; }
+        if s.end-i < mark.len() || !equal(&full[s.end-mark.len()..s.end], &mark) {
+            let n = s.next-i;
+            if at > src.len() || n > src.len()-at || !equal(&full[i..s.next], &src[at..at+n]) { return None; }
+            at += n;
+        }
+        i = s.next;
+    }
+    if at != src.len() { return None; }
+    Some(())
+}
+
+fn check(src: &[u8], data: &[u8], caller: bool) -> Option<()> uses alloc {
+    let sites = catalog(&data, caller)?;
+    let full = instrument(&src, &data, &sites, caller)?;
+    restored(&full.source, &src)?;
+    match instrument(&full.source, &data, &sites, caller) {
+        Some(_) => { return None; },
+        None => {},
+    }
+    let count = full.anchors.count;
+    if count != (if caller { 3usize } else { 34usize }) { return None; }
+    for i in 0usize..count {
+        if i >= 34 { return None; }
+        let a = full.anchors.starts[i];
+        let b = full.anchors.stops[i];
+        if a >= b || b > src.len() { return None; }
+        let removed = replace_span(&src, a, b, b"")?;
+        let repeated = replace_span(&src, b, b, &src[a..b])?;
+        match instrument(&removed, &data, &sites, caller) {
+            Some(_) => { return None; },
+            None => {},
+        }
+        match instrument(&repeated, &data, &sites, caller) {
+            Some(_) => { return None; },
+            None => {},
+        }
+    }
+    Some(())
+}
+
+fn arg(i: usize, expected: &[u8]) -> bool uses env {
+    let mut b = [0u8;32];
+    let n = os_arg(i, &mut b);
+    n > 0 && n <= 32 && equal(&b[0..n as usize], &expected)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, fs, env {
+    let data = read_argument(2, 1024*1024)?;
+    if arg(1,b"split") { return split(&data); }
+    let src = read_argument(3, 1024*1024)?;
+    if arg(1,b"controls") {
+        let fixture = read_argument(4, 1024*1024)?;
+        check(&src, &data, false)?;
+        check(&fixture, &data, true)?;
+        let raw = read_argument(5, 4096)?;
+        let expected = read_argument(6, 4096)?;
+        logs(&raw, &expected)?;
+        let mut report = writer();
+        put(&mut report, b"Rejected omission and duplication of all 36 statement anchors and the include, plus both repeated insertions.\n");
+        put(&mut report, b"Checked field order and call boundaries. Rejected 26 malformed local logs.\n");
+        return finish(report);
+    }
+    let caller = arg(1,b"caller");
+    if !caller && !arg(1,b"process") { return None; }
+    let sites = catalog(&data, caller)?;
+    let result_data = instrument(&src, &data, &sites, caller)?;
+    restored(&result_data.source, &src)?;
+    let mut answer = writer();
+    put(&mut answer, &result_data.source);
+    finish(answer)
+}
+
+fn main() -> u8 uses alloc, fs, env, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid local sample source or log\n"); 1 },
+    }
+}
+
+fn reject(raw: &[u8], start: usize, stop: usize, replacement: &[u8]) -> Option<()> uses alloc {
+    let changed = replace_span(&raw, start, stop, &replacement)?;
+    if equal(&raw, &changed) { return None; }
+    match split(&changed) { Some(_) => { None }, None => { Some(()) } }
+}
+
+fn fields(raw: &[u8], start: usize, column: usize) -> Option<()> uses alloc {
+    let mut pos = start;
+    for i in 0usize..column {
+        let s = separated(&raw, pos, 32)?;
+        pos = s.next;
+    }
+    let part = separated(&raw, pos, 32)?;
+    let end = part.end;
+    if column == 1 {
+        reject(&raw, pos, end, b"0")?;
+        reject(&raw, pos, end, b"2")?;
+        reject(&raw, pos, end, b"01")?;
+    } else if column == 2 {
+        reject(&raw, pos, end, b"01")?;
+        reject(&raw, pos, end, b"-1")?;
+        reject(&raw, pos, end, b"18446744073709551616")?;
+    } else if column == 3 {
+        reject(&raw, pos, end, b"0")?;
+        reject(&raw, pos, end, b"42")?;
+        reject(&raw, pos, end, b"05")?;
+    } else if column == 4 {
+        reject(&raw, pos, end, b"0")?;
+        reject(&raw, pos, end, b"+128")?;
+        reject(&raw, pos, end, b"18446744073709551616")?;
+    } else {
+        reject(&raw, pos, end, b"0")?;
+        reject(&raw, pos, end, b"024")?;
+        reject(&raw, pos, end, b"24")?;
+        reject(&raw, pos, end, b"49")?;
+    }
+    Some(())
+}
+
+fn logs(raw: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let original = split(&raw)?;
+    if !equal(&original, &expected) { return None; }
+    let first = line(&raw, 0)?;
+    let left = line(&raw, first.next)?;
+    if first.next >= left.end || left.end >= left.next || left.next > raw.len() { return None; }
+    let n = left.end;
+    let end = left.next;
+    reject(&raw[0..end], n-1, n, b"")?;
+    reject(&raw[0..end], n, n, b"0")?;
+    let mut upper = writer();
+    for i in first.next..n {
+        let byte = raw[i];
+        let one = [if byte >= 97 && byte <= 122 { byte-32 } else { byte }];
+        put(&mut upper, &one);
+    }
+    let text = finish(upper)?;
+    reject(&raw[0..end], first.next, n, &text)?;
+    reject(&raw[0..end], n, n, b" ")?;
+    reject(&raw[0..end], n, n, b" 0")?;
+    reject(&raw[0..end], first.next+1, first.next+1, b" ")?;
+    for i in 1usize..6usize { fields(&raw[0..end], first.next, i)?; }
+
+    // Missing row start, a timestamp before the release, repeated row
+    // and a skipped row. The first five records are otherwise unchanged.
+    reject(&raw[0..end], 0, first.next, b"")?;
+    let mut at = end;
+    for i in 0usize..3usize { let r = line(&raw, at)?; at = r.next; }
+    let right = line(&raw, at)?;
+    if at >= right.end || right.end >= right.next || right.next > raw.len() || right.end-at < 5 ||
+       !equal(&raw[at..at+5], b"L 1 2") { return None; }
+    reject(&raw[0..right.next], at+4, at+5, b"1")?;
+    reject(&raw, raw.len(), raw.len(), b"B 1 0\n")?;
+    reject(&raw, raw.len(), raw.len(), b"B 4 0\n")?;
+    Some(())
+}

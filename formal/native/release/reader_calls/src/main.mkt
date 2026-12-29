@@ -1,0 +1,59 @@
+mod paths;
+use paths::rows;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+// Keep the Text writer observations independent of the Lean transition.
+fn forwarding(values: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if values.len() != 48 { return None; }
+    let mut out = writer();
+    put(&mut out, b"\ndef textRows : Array Nat := #[");
+    for i in 0usize..48 {
+        if i >= values.len() { return None; }
+        if i != 0 { put(&mut out, b", "); }
+        number(&mut out, values[i] as u64);
+    }
+    put(&mut out, b"]\ntheorem textForwarding : ∀ (l : Fin 3) (failed marked success flag : Bool),\n");
+    put(&mut out, b"  textRows[(((l.val*2+failed.toNat)*2+marked.toNat)*2+success.toNat)*2+flag.toNat]! =\n");
+    put(&mut out, b"    ((!failed && success).toNat + 2*(failed || !success).toNat +\n");
+    put(&mut out, b"     4*(marked || (!failed && success && l.val==1)).toNat + 8*(!failed).toNat) := by decide +kernel\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut arg = [0u8;12];
+    let n = os_arg(1, &mut arg);
+    if n <= 0 { return None; }
+    let mut extra = [0u8;1];
+    if equal(&arg[0..n as usize], b"text") {
+        let third = os_arg(3, &mut extra);
+        if third != -2 { return None; }
+        let data = read_argument(2, 48)?;
+        return forwarding(&data);
+    }
+    let control = equal(&arg[0..n as usize], b"control");
+    if !control && !equal(&arg[0..n as usize], b"rows") { return None; }
+    let fourth = os_arg(4, &mut extra);
+    if fourth != -2 { return None; }
+    let meta = read_argument(2, 1024)?;
+    let d = compact(&meta)?;
+    let a = array_offsets(&d, 0)?;
+    if a.len() != 4 { return None; }
+    let body = read_argument(3, 65536)?;
+    rows(unsigned(&d, a[0])? as usize, unsigned(&d, a[1])?, unsigned(&d, a[2])?,
+         unsigned(&d, a[3])?, &body, control)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid linked reader path\n"); 1 },
+    }
+}

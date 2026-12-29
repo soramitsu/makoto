@@ -1,0 +1,147 @@
+// Estimate each operation from the pre-call bucket and the selected
+// index. Grants and releases occur before, between and after the moves.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::json::item;
+use std::json::field;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+fn num(d: &[u8], p: usize, index: usize) -> Option<u64> {
+    unsigned(&d,item(&d,p,index))
+}
+
+fn decimal(w: &mut Writer, n: u64) uses alloc {
+    put(&mut w,b",");
+    number(&mut w,n);
+}
+
+fn operation(w: &mut Writer, kind: u64, tick: u64, source: u64, start: u64, target: u64, stop: u64)
+    uses alloc
+{
+    put(&mut w,b"[");
+    number(&mut w,kind);
+    decimal(&mut w,tick);
+    decimal(&mut w,source);
+    decimal(&mut w,start);
+    decimal(&mut w,target);
+    decimal(&mut w,stop);
+    put(&mut w,b",[");
+}
+
+fn tail(w: &mut Writer, o: &[u8], chain: usize, start: usize, n: usize) -> Option<()> uses alloc {
+    if start > n || n > 8 { return None; }
+    for i in start..n {
+        let pair = item(&o,chain,i);
+        if i != start { put(&mut w,b","); }
+        number(&mut w,num(&o,pair,0)?);
+        decimal(&mut w,num(&o,pair,1)?);
+    }
+    Some(())
+}
+
+fn hash(rows: &[u8], row: usize) -> Option<usize> {
+    let key = field(&rows,row,b"key");
+    let n = count(&rows,key)?;
+    let mut slot = 0u64;
+    for i in 0usize..n {
+        let byte = num(&rows,key,i)?;
+        if byte > 255 || slot >= 4 { return None; }
+        slot = (3*slot+byte)%4;
+    }
+    Some(slot as usize)
+}
+
+fn steps(w: &mut Writer, rows: &[u8], row: usize, o: &[u8], call: usize, previous: usize,
+         answers: &[u8], selection: usize, table: bool) -> Option<()> uses alloc
+{
+    let mut slot = hash(&rows,row)?;
+    let mut hit = selection;
+    if table {
+        hit = item(&answers,selection,0);
+        slot = num(&answers,selection,1)? as usize;
+    }
+    if slot >= 4 { return None; }
+    let mut chain = o.len();
+    let mut old_bucket = 0u64;
+    let mut n = 0usize;
+    if previous < o.len() {
+        chain = item(&o,field(&o,previous,b"buckets"),slot);
+        old_bucket = num(&o,field(&o,previous,b"storage"),slot)?;
+        n = count(&o,chain)?;
+    }
+    if n > 8 { return None; }
+    let key = unsigned(&o,field(&o,call,b"key"))?;
+    let vp = field(&o,call,b"value");
+    let value = if is_value(&o,vp,b"null") { 0u64 } else { unsigned(&o,vp)? };
+    let mut tick = 0u64;
+    if key != 0 { tick += 1; }
+    if value != 0 { tick += 1; }
+    let insert = is_value(&rows,field(&rows,row,b"op"),b"\"insert\"");
+    if !is_value(&answers,hit,b"null") {
+        let index = unsigned(&answers,hit)? as usize;
+        if index >= n || index >= 8 { return None; }
+        let pair = item(&o,chain,index);
+        let at = (index as u64)*48;
+        let saved = num(&o,pair,1)?;
+        if insert {
+            // Save the old value before replacement.
+            operation(&mut w,5,tick,old_bucket,at+24,0,0);
+            number(&mut w,saved);
+            put(&mut w,b"]],");
+            operation(&mut w,2,tick,0,0,old_bucket,at+24);
+            number(&mut w,value);
+        } else {
+            // Removing the last pair still emits a zero-width shift.
+            operation(&mut w,3,tick,old_bucket,at,0,0);
+            number(&mut w,num(&o,pair,0)?);
+            decimal(&mut w,saved);
+            put(&mut w,b"]],");
+            operation(&mut w,4,tick,old_bucket,at+48,old_bucket,at);
+            tail(&mut w,&o,chain,index+1,n)?;
+        }
+        put(&mut w,b"]]");
+    } else if insert && is_value(&o,field(&o,call,b"error"),b"false") {
+        let new_bucket = num(&o,field(&o,call,b"storage"),slot)?;
+        if unsigned(&o,field(&o,call,b"grant"))? != 0 {
+            tick += 1;
+            if old_bucket != 0 {
+                operation(&mut w,0,tick,old_bucket,0,new_bucket,0);
+                tail(&mut w,&o,chain,0,n)?;
+                put(&mut w,b"]],");
+                tick += 1;
+            }
+        }
+        operation(&mut w,1,tick,0,0,new_bucket,(n as u64)*48);
+        number(&mut w,key);
+        decimal(&mut w,value);
+        put(&mut w,b"]]");
+    }
+    Some(())
+}
+
+pub fn plans(rows: &[u8], owners: &[u8], answers: &[u8], at: usize, table: bool) -> Option<Vec<u8>> {
+    if at >= answers.len() { return None; }
+    let cases = array_offsets(&rows,0)?;
+    let calls = array_offsets(&owners,field(&owners,0,b"calls"))?;
+    let items = array_offsets(&answers,at)?;
+    if cases.len() != 35 || calls.len() != 35 || items.len() != 35 { return None; }
+    let mut w = writer();
+    let mut previous = owners.len();
+    put(&mut w,b"[");
+    for i in 0usize..35 {
+        if i >= cases.len() || i >= calls.len() || i >= items.len() { return None; }
+        if i != 0 { put(&mut w,b","); }
+        put(&mut w,b"[");
+        steps(&mut w,&rows,cases[i],&owners,calls[i],previous,&answers,items[i],table)?;
+        put(&mut w,b"]");
+        previous = calls[i];
+    }
+    put(&mut w,b"]");
+    finish(w)
+}

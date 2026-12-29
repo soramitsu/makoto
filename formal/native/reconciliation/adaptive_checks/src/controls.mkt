@@ -1,0 +1,100 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+
+fn record(out: &mut Writer, requests: bool, command: &[u8], answer: &[u8]) uses alloc {
+    put(&mut out,b",");
+    if requests { put(&mut out,&command); }
+    else { put(&mut out,&answer); }
+}
+
+fn step(out: &mut Writer, requests: bool, pc: u64, word: u32, answer: &[u8]) uses alloc {
+    put(&mut out,b",");
+    if requests {
+        put(&mut out,b"[\"step\",");
+        number(&mut out,pc);
+        put(&mut out,b",");
+        number(&mut out,word as u64);
+        put(&mut out,b"]");
+    } else { put(&mut out,&answer); }
+}
+
+fn backward(out: &mut Writer, requests: bool, word: u32, taken: bool) uses alloc {
+    if taken { step(&mut out,requests,1,word,b"[true,0]"); }
+    else { step(&mut out,requests,1,word,b"[false,0]"); }
+    step(&mut out,requests,0,word,b"\"branch before function\"");
+}
+
+// Keep commands paired with their expected observations. The host only
+// receives the command column. It returns serialized results in order.
+fn column(commands: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if commands { put(&mut out,b"[[\"init\"]"); }
+    else { put(&mut out,b"[null"); }
+    step(&mut out,commands,7,0xd65f03c0,b"[true,-1]");
+    step(&mut out,commands,7,0x17fffff9,b"[true,0]");
+    step(&mut out,commands,7,0x17fffff8,b"\"branch before function\"");
+
+    record(&mut out,commands,b"[\"adjust\",-16]",b"null");
+    record(&mut out,commands,b"[\"slot\",\"stack\",0,7]",b"7");
+    record(&mut out,commands,b"[\"slot\",\"stack\",16,1]",b"\"caller stack overwrite\"");
+    record(&mut out,commands,b"[\"adjust\",16]",b"null");
+    record(&mut out,commands,b"[\"adjust\",-16]",b"null");
+    record(&mut out,commands,b"[\"slot\",\"stack\",0]",b"\"uninitialized stack slot -16\"");
+    record(&mut out,commands,b"[\"slot\",\"desc\",16]",b"\"descriptor overread\"");
+    record(&mut out,commands,b"[\"slot\",\"totals\",96,9]",b"\"invalid ledger access\"");
+    record(&mut out,commands,b"[\"transfer\",2,242]",b"\"unexpected selector range\"");
+
+    // All unrotated 32-bit AND masks must reject a WSP destination.
+    for i in 0usize..31usize {
+        let mask = (i as u32) << 10;
+        step(&mut out,commands,0,0x1200011f | mask,b"\"unsupported WSP destination\"");
+    }
+    record(&mut out,commands,b"[\"sp\"]",b"-16");
+
+    record(&mut out,commands,b"[\"init\"]",b"null");
+    record(&mut out,commands,b"[\"write\",11,18446744073709551606]",b"null");
+    step(&mut out,commands,0,0x1200096b,b"null");
+    record(&mut out,commands,b"[\"inspect\",11]",b"[6,false,true,0]");
+    step(&mut out,commands,1,0x7200017f,b"null");
+    record(&mut out,commands,b"[\"inspect\",11]",b"[6,true,false,0]");
+
+    record(&mut out,commands,b"[\"init\"]",b"null");
+    step(&mut out,commands,0,0xb4000040,b"\"branch on opaque address\"");
+    step(&mut out,commands,0,0xb5000040,b"\"branch on opaque address\"");
+    step(&mut out,commands,0,0x37000040,b"\"branch on opaque address\"");
+    // W8 is zero, while X8 is 2^32.
+    step(&mut out,commands,3,0x34000048,b"[true,5]");
+    step(&mut out,commands,3,0xb4000048,b"[false,5]");
+    step(&mut out,commands,3,0x35000048,b"[false,5]");
+    step(&mut out,commands,3,0xb5000048,b"[true,5]");
+    backward(&mut out,commands,0x54ffffe1,true);
+    backward(&mut out,commands,0xb4ffffe8,false);
+    backward(&mut out,commands,0xb5ffffe8,true);
+    backward(&mut out,commands,0x3707ffe8,false);
+
+    let mismatch = b"\"different vector count\"";
+    record(&mut out,commands,b"[\"unsupported\"]",b"\"unsupported operation\"");
+    record(&mut out,commands,b"[\"selector\",\"reverse\",0]",b"null");
+    record(&mut out,commands,b"[\"selector\",\"repeat\",1]",&mismatch);
+    record(&mut out,commands,b"[\"selector\",\"literal\",0]",&mismatch);
+    record(&mut out,commands,b"[\"selector\",\"add\",1]",&mismatch);
+    record(&mut out,commands,b"[\"selector\",\"add\",9223372036854775808]",&mismatch);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn requests(limit: usize) -> Option<Vec<u8>> {
+    if limit == 0 { return None; }
+    let data = column(true)?;
+    if data.len() == 0 || data.len() > limit { return None; }
+    Some(data)
+}
+
+pub fn accepts(observed: &[u8]) -> bool {
+    if observed.len() == 0 { return false; }
+    match column(false) { Some(expected) => equal(&expected,&observed), None => false, }
+}

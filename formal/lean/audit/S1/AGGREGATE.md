@@ -67,7 +67,7 @@ observer inventory or external matrix.
 | Deep | 2 | 3 | bounds |
 | Forward | 6 | 3 | 2 bounds, 1 congruence |
 
-[The driver](aggregate.py) compares all 5 generated definition blocks,
+[The Makoto reader](../../../native/s1_counter) compares all 5 generated definition blocks,
 13 statements and 13 signed matrices with the archived production
 observations. [The row controls](AggregateVM.lean) reject 35 package
 edits, truncated or extended sequences, reordered multi-row receipts
@@ -87,7 +87,10 @@ acceptance with any replacement evidence.
 
 ## Reproduction
 
-Run from the repository root with Python 3.12 and Lean 4.30.0.
+Run from the repository root with `KAMOTSU` set to a compiler from
+this checkout. [The proof driver](../../../native/s1_counter_proof)
+checks the aggregate package inventory. The earlier forwarding receipt
+audit still uses Python 3.12. A fresh proof replay requires Lean 4.30.0.
 The archived comparison reconstructs the sources, prior release
 inventories, matrices, controls and report identity without executing
 Lean.
@@ -101,7 +104,7 @@ set -- --bundle "$e/qualification-sail-20261221/s1" \
   --agreement "$e/qualification-effects-20261221/agreement" \
   --integrated "$e/qualification-integrated-20261222/core" \
   --dispatch "$e/qualification-dispatch-20261221/s1"
-python3.12 -OBS formal/lean/audit/S1/aggregate.py "$@" \
+bash formal/lean/audit/S1/aggregate.sh "$@" \
   --archive "$e/qualification-concrete-20261222/core"
 ```
 
@@ -114,7 +117,7 @@ fresh parent replays in two separate trees.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS formal/lean/audit/S1/aggregate.py "$@" \
+bash formal/lean/audit/S1/aggregate.sh "$@" \
   --jobs 2 --work "$work/replay"
 ```
 

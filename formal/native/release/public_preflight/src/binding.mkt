@@ -1,0 +1,146 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use lift::trace;
+
+fn named(d: &[u8], p: usize, module: &[u8], name: &[u8]) -> bool {
+    let id = field(&d, p, b"name");
+    is_value(&d, field(&d, id, b"module"), &module)
+        && is_value(&d, field(&d, id, b"name"), &name)
+}
+
+fn layout(d: &[u8]) -> Option<usize> uses alloc {
+    let types = array_offsets(&d, field(&d, 0, b"types"))?;
+    let mut text = false;
+    let mut tag = usize::MAX;
+    for i in 0usize..types.len() {
+        if i >= types.len() { return None; }
+        let ty = field(&d, types[i], b"Struct");
+        if named(&d, ty, b"\"text\"", b"\"Text\"") {
+            if text { return None; }
+            let fields = field(&d, ty, b"fields");
+            if count(&d, fields)? != 2 { return None; }
+            let buf = item(&d, fields, 0);
+            let len = item(&d, fields, 1);
+            if !is_value(&d, field(&d, buf, b"name"), b"\"bytes\"") ||
+               !is_value(&d, field(&d, buf, b"ty"), b"{\"Array\":[{\"Int\":\"U8\"},65535]}") ||
+               !is_value(&d, field(&d, len, b"name"), b"\"used\"") ||
+               !is_value(&d, field(&d, len, b"ty"), b"{\"Int\":\"Usize\"}") { return None; }
+            text = true;
+        }
+        let e = field(&d, types[i], b"Enum");
+        if named(&d, e, b"\"payload\"", b"\"Layout\"") {
+            if tag != usize::MAX { return None; }
+            let variants = array_offsets(&d, field(&d, e, b"variants"))?;
+            for j in 0usize..variants.len() {
+                if j >= variants.len() { return None; }
+                if is_value(&d, variants[j], b"\"Compact\"") {
+                    if tag != usize::MAX { return None; }
+                    tag = j;
+                }
+            }
+            if tag == usize::MAX { return None; }
+        }
+    }
+    if !text || tag > 4294967295 { return None; }
+    Some(tag)
+}
+
+fn source(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let tag = layout(&d)?;
+    let fns = array_offsets(&d, field(&d, 0, b"fns"))?;
+    let mut start = usize::MAX;
+    let mut width = usize::MAX;
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        if named(&d, fns[i], b"\"frame\"", b"\"payload_start\"") {
+            if start != usize::MAX { return None; }
+            start = i;
+        }
+        if named(&d, fns[i], b"\"payload\"", b"\"varint_width\"") {
+            if width != usize::MAX { return None; }
+            width = i;
+        }
+    }
+    if start == usize::MAX || width == usize::MAX { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    number(&mut out, start as u64);
+    put(&mut out, b",");
+    number(&mut out, width as u64);
+    put(&mut out, b",");
+    number(&mut out, tag as u64);
+    put(&mut out, b"]");
+    finish(out)
+}
+
+pub fn plan(core: &[u8], image: &[u8], entry: &[u8], mode: u8) -> Option<Vec<u8>> {
+    let d = compact(&entry)?;
+    let addr = unsigned(&d, item(&d, 0, 1))?;
+    let public_abi = mode == 0;
+    if public_abi {
+        if count(&d, 0)? != 5 || !is_value(&d, item(&d, 0, 0), b"\"_makoto_13norito_string_7strings_encode\"") ||
+            addr != unsigned(&d, item(&d, 0, 2))? { return None; }
+    } else if count(&d, 0)? != 4 || !is_value(&d, item(&d, 0, 0), b"\"_makoto_encode_prepared\"") { return None; }
+    let start = if public_abi { 3usize } else { 2usize };
+    let offset = unsigned(&d, item(&d, 0, start))? as usize;
+    let len = unsigned(&d, item(&d, 0, start+1))? as usize;
+    if offset > image.len() || len > image.len() - offset { return None; }
+    let lifted = trace(&image[offset..offset+len], mode)?;
+    let doc = compact(&core)?;
+    let ids = source(&doc)?;
+    let steps = field(&lifted, item(&lifted, 0, 1), b"max_steps_to_partition");
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &ids);
+    put(&mut out, b",");
+    put_json(&mut out, &lifted, item(&lifted, 0, 0))?;
+    put(&mut out, b",{\"symbol\":");
+    put_json(&mut out, &d, item(&d, 0, 0))?;
+    put(&mut out, b",\"entry\":");
+    number(&mut out, addr);
+    put(&mut out, b",\"checked_words\":");
+    put_json(&mut out, &lifted, field(&lifted, item(&lifted, 0, 1), b"checked_words"))?;
+    put(&mut out, b",\"max_steps_to_partition\":");
+    put_json(&mut out, &lifted, steps)?;
+    put(&mut out, b",\"image_sha256\":\"");
+    let id = hex(&image);
+    put(&mut out, &id);
+    put(&mut out, b"\",\"property\":\"reaches the length write iff compact header, length prefix and text fit the output\"}]");
+    finish(out)
+}
+
+pub fn goal(binders: &[u8], proposition: &[u8]) -> Option<Vec<u8>> {
+    if !equal(&binders, b"(alignment : BitVec 64) (capacity : BitVec 64) (length : BitVec 64)") ||
+        proposition.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out, b"theorem preflight ");
+    put(&mut out, &binders);
+    put(&mut out, b" :\n  ");
+    put(&mut out, &proposition);
+    put(&mut out, b" := by\n  bv_decide (config := {binaryProofs := false, trimProofs := false, timeout := 180})\n");
+    finish(out)
+}
+
+pub fn render(binders: &[u8], proposition: &[u8], audit: &[u8]) -> Option<Vec<u8>> {
+    if proposition.len() == 0 || audit.len() == 0 { return None; }
+    let statement = goal(&binders, &proposition)?;
+    let mut out = writer();
+    put(&mut out, b"import Std.Tactic.BVDecide\nimport Lean\nset_option maxRecDepth 65536\n");
+    put(&mut out, b"set_option linter.unusedVariables false\nset_option maxHeartbeats 1000000\n");
+    put(&mut out, &statement);
+    put(&mut out, &audit);
+    put(&mut out, b"\nrun_cmd checkCoreAxioms `preflight true\n");
+    finish(out)
+}

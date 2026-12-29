@@ -84,7 +84,7 @@ bodies are hashed. The result is two three-node mode trees and a
   4.30.0 and leanchecker in a new directory. The conclusion list permits
   only the recorded subsets of propext, Classical.choice and Quot.sound.
 
-[The native control](security_native.py) compiles 30 original C function
+[The native control](security_trials/src/unit.mkt) selects 30 original C function
 bodies with the pinned Sail C runtime and GMP. It enumerates all 4,096
 combinations of current EL, RME, SEL2, four AA64 flags, SCR_EL3.NSE,
 SCR_EL3.NS, SCR_EL3.EEL2 and SCR.NS. It checks both mode results, generic
@@ -95,11 +95,44 @@ then restarts at the next input. The observed counts are 1,286 secure,
 This test checks results and exits. The reader and Lean proofs account
 for the order of reads.
 
-[The negative controls](security_tests.py) change 23 Sail and 28 C
+[The negative controls](security_trials/src/controls.mkt) change 23 Sail and 28 C
 fragments before applying any whole-file digest check. Of these, 28
 change the observations and 23 are rejected by the reader. Ten additional
 controls reject malformed tree and field encodings. Lean rejects an
 incorrect NSE offset, a missing mode read and a constant security value.
+
+## Port comparison
+
+The [Makoto trial reader](security_trials/src/trials.mkt) computes the
+process start indices from the Sail decision trees. It checks the exact
+stdout, stderr and exit status of each process. The independent C
+control still runs the original selected routines. The Python launcher
+stages files, invokes the toolchain and relays the replies of the
+[operational reader](security_paths.py) and the witness generator.
+The portable test uses jq and a matched Kamotsu and Makotoc from this
+checkout. It replays the measured [process responses](security_trials/tests/runs.jsonl)
+without running the model.
+
+```sh
+d=formal/native/reconciliation
+sh "$d/security_trials/test.sh"
+```
+
+The two drivers produced identical 74,283-byte C units on controlled
+inputs. All 385 process starts, 4,096 decisions and the transcript
+digest matched. The readers rejected 18 changes to the results and
+diagnostics. All 51 source mutation outcomes matched, with 27 changed
+observations and 24 refusals on this derivative. Both readers also
+rejected the ten malformed inputs and eleven archive edits.
+
+The comparison used a private derivative of the
+[register comparison model](ADDRESS-REGISTERS.md). It adjusted assertion
+locations and temporary names, omitted the extra exhaustive-match
+failure and supplied a separate test fragment for the unavailable
+translation caller. The archive controls used local comparison hashes,
+stand-ins for the three imported tables and expected conclusion logs.
+The register and security witnesses were regenerated. The controlled
+archive did not run Lean or authenticate the historical packet.
 
 ## Reproduce
 
@@ -120,15 +153,34 @@ nice -n 14 python3.12 -OBS "$d/security_replay.py" \
 ```
 
 The output contains the prior observations, new projections, C test
-summary, all twelve Lean sources, axiom logs and a manifest. The offline
-commands need only Python and the checked-in readers. They verify the
-issued evidence and regenerate the proof sources from the observations.
-The second command additionally rejects eleven altered packets including
-a consistent rehash with a deleted physical read.
+summary, all twelve Lean sources, axiom logs and a manifest. The
+manifest binds the reader sources. Build Kamotsu from this checkout.
+The [pinned reader table](security_trials/issued-readers.json) records
+both the 15 issued identities and the 35 current inputs. The issued
+list comes from `readers()` at revision
+`64e4720f601cfe9b1cdb5d10cfa16793a8ed0f7b9fe89b3fdd8d13af2c5cb56a`.
+The current list includes the [register readers](register_paths/src/main.mkt),
+the [trial reader](security_trials/src/main.mkt), their templates and the
+[C inventory](compiler_views/src/inventory.mkt). As in the original audit,
+the reader's own digest declarations are normalized before hashing.
+
+Set `issued` to the original packet directory. The default mode requires
+the exact historical manifest bytes and validates every current reader.
 
 ```sh
-python3.12 -OBS "$d/security_replay.py" --bundle "$work/arm-security"
-python3.12 -OBS "$d/security_tests.py" --bundle "$work/arm-security"
+python3.12 -OBS "$d/security_replay.py" --bundle "$issued" --controls
+```
+
+The fresh build above records the current reader identities. Select them
+explicitly to check that build offline. The checker verifies canonical
+bytes, both reader sets, and the full original manifest digest after
+replacing only the `readers_sha256` field with the issued list. Any
+other change, including a changed file digest, fails the comparison.
+Neither command executes archived code.
+
+```sh
+python3.12 -OBS "$d/security_replay.py" --bundle "$work/arm-security" --current
+python3.12 -OBS "$d/security_replay.py" --bundle "$work/arm-security" --current --controls
 ```
 
 ## Boundary

@@ -1,0 +1,61 @@
+import DualSliceRelease
+
+namespace Makoto.S1.DualSlice.Cases
+open Windows NativeProof.CoreJson Projection
+set_option maxRecDepth 50000
+set_option maxHeartbeats 100000000
+
+private def namesOK (vs : List Decl) :=
+  let ns := vs.map Prod.fst
+  decide ns.Nodup && !ns.contains "w0" && !ns.contains "b0_b"
+
+private def title (vs : List Decl) :=
+  let args := vs.map fun (n,k) => " (" ++ n ++ " : " ++ k.render ++ ")"
+  "∀" ++ String.join args ++ ",\n"
+
+private structure Binders where
+  vars : List Decl
+  line : String
+  ok : namesOK vars = true
+  printed : line = title vars
+
+private structure Premises where
+  bs : Binders
+  hyps : List (E .prop)
+  lines : List String
+  ok : hyps.all (fun t => t.scoped bs.vars false true) = true
+  printed : lines = hyps.zipIdx.map fun (t,j) =>
+    "  (h" ++ toString (j+1) ++ " : " ++ t.render bs.vars false ++ ") →\n"
+
+private structure Evidence where
+  row : Row
+  lines : List String
+  ok : row.checked true = true
+  printed : lines = row.lines
+
+private def proveRow (id kind : String) (p : Premises) (c : E .prop) (s : String)
+    (ok : c.scoped p.bs.vars false true = true) (printed : s = "  " ++ c.render p.bs.vars false) :
+    Evidence := by
+  refine ⟨⟨id,kind,p.bs.vars,p.hyps,c⟩,p.bs.line :: p.lines ++ [s],?_,?_⟩
+  · exact Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr ⟨p.bs.ok,p.ok⟩,ok⟩
+  · rw [p.bs.printed,p.printed,printed]
+    rfl
+
+private def inventory (es : List Evidence) : Inventory :=
+  ⟨2,es.map Evidence.row,es.map Evidence.lines⟩
+
+private theorem inventory_ok (es : List Evidence) (q : DualSlice.Shape) (h : q.goals = (inventory es).rows)
+    (unique : decide ((inventory es).rows.map Row.id).Nodup = true) :
+    DualSlice.Matches q (inventory es) := by
+  refine ⟨h,?_⟩
+  simp only [Inventory.checked,Bool.and_eq_true,beq_iff_eq]
+  refine ⟨⟨⟨rfl,unique⟩,?_⟩,?_⟩
+  · apply List.all_eq_true.mpr
+    intro r hr
+    obtain ⟨a,_,rfl⟩ := List.mem_map.mp hr
+    exact a.ok
+  · simp only [inventory,List.map_map]
+    exact List.map_congr_left fun e _ => e.printed
+
+namespace @case@
+@decls@

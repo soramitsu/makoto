@@ -1,0 +1,216 @@
+use files::token;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::frequency::Entry;
+use std::frequency::frequency;
+use std::frequency::record;
+use std::json::field;
+use std::json::item;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::captures;
+
+struct Totals {
+    accepted: u64,
+    refused: u64,
+    invalid: u64,
+    broken: u64,
+    unmet: u64,
+}
+
+fn count(doc: &[u8], pos: usize, key: &[u8]) -> Option<u64> uses alloc {
+    let n = field(&doc,pos,&key);
+    if n >= doc.len() { return Some(0); }
+    unsigned(&doc,n)
+}
+
+fn batch(stats: &[u8], at: usize, name: &[u8], line: &[u8], extras: &[Entry], sums: &mut Totals)
+    -> Option<()> uses alloc {
+    let fields = captures(&line,b"@0@: @1@ groups, @2@ functions, @3@ accepted by Lean, @4@ returns @5@ faults @6@ limits @7@ invalid @8@ unmet")?;
+    if fields.len() != 9 || !equal(&name,&fields[0]) { return None; }
+    let groups = canonical_u64(&fields[1])?;
+    let functions = canonical_u64(&fields[2])?;
+    let lean = canonical_u64(&fields[3])?;
+    let returns = canonical_u64(&fields[4])?;
+    let faults = canonical_u64(&fields[5])?;
+    let limits = canonical_u64(&fields[6])?;
+    let invalid = canonical_u64(&fields[7])?;
+    let unmet = canonical_u64(&fields[8])?;
+    if groups != unsigned(&stats,field(&stats,at,b"groups"))? { return None; }
+    let verdicts = field(&stats,at,b"functions");
+    let yes = count(&stats,verdicts,b"accepted")?;
+    let no = count(&stats,verdicts,b"refused")?;
+    let extra = frequency(&extras,&name);
+    if yes as BigInt + no as BigInt != functions as BigInt ||
+        yes as BigInt + extra as BigInt != lean as BigInt { return None; }
+    let rows = unsigned(&stats,field(&stats,at,b"rows"))?;
+    if returns as BigInt + faults as BigInt + limits as BigInt + invalid as BigInt != rows as BigInt { return None; }
+    if ends_with(&name,b".accepted") {
+        if invalid > unmet || invalid > rows { return None; }
+        if invalid == 0 {
+            let answers = field(&stats,at,b"answers");
+            let stops = count(&stats,answers,b"limit")?;
+            let depth = count(&stats,answers,b"depth")?;
+            if count(&stats,answers,b"return")? != returns ||
+                stops as BigInt + depth as BigInt != limits as BigInt { return None; }
+        }
+        if sums.accepted > u64::MAX-rows || sums.invalid > u64::MAX-invalid || sums.unmet > u64::MAX-unmet { return None; }
+        sums.accepted += rows;
+        sums.invalid += invalid;
+        sums.unmet += unmet;
+    } else {
+        if !ends_with(&name,b".refused") || sums.refused > u64::MAX-rows || sums.broken > u64::MAX-invalid { return None; }
+        sums.refused += rows;
+        sums.broken += invalid;
+    }
+    Some(())
+}
+
+fn extra(line: &[u8], config: &[u8], extras: &mut Vec<Entry>) -> Option<()> uses alloc {
+    let fields = captures(&line,b"@0@ function @1@ accepted by Lean only: @2@")?;
+    if fields.len() != 3 { return None; }
+    let id = canonical_u64(&fields[1])?;
+    let name = copy(&fields[0])?;
+    let dot = find(&name,b".",0);
+    if dot == 0 || dot >= name.len() || !equal(&name[dot..name.len()],b".refused") { return None; }
+    let expected = field(&config,0,b"ours");
+    let codes = string(&config,field(&config,expected,&name[0..dot]))?;
+    if !equal(&fields[2],&codes) { return None; }
+    let n = record(&mut extras,&name)?;
+    if n != 1 { return None; }
+    Some(())
+}
+
+fn check_goals(line: &[u8], stats: &[u8]) -> Option<()> uses alloc {
+    let fields = captures(&line,b"The @0@ goals of @1@ programs agree, and Ukehi refuses @2@.")?;
+    if fields.len() != 3 { return None; }
+    let goals = field(&stats,0,b"goals");
+    if canonical_u64(&fields[0])? != unsigned(&stats,item(&stats,goals,1))? ||
+        canonical_u64(&fields[1])? != unsigned(&stats,item(&stats,goals,0))? ||
+        canonical_u64(&fields[2])? != unsigned(&stats,item(&stats,goals,2))? { return None; }
+    Some(())
+}
+
+// Match the VM output with the independently measured Rust observations.
+// A checker-only verdict must be named in the comparison plan and must
+// account for exactly one additional accepted function in its batch.
+fn compare(stats: &[u8], config: &[u8], results: &[u8], duties: bool, sums: &mut Totals)
+    -> Option<()> uses alloc {
+    let outcomes = member_offsets(&stats,field(&stats,0,b"batches"))?;
+    let declared = member_offsets(&config,field(&config,0,b"ours"))?;
+    let expected = token(&config,b"together")?;
+    let whole = sorted_ascii(&expected)?;
+    let actual = token(&stats,b"together")?;
+    if !equal(&whole,&actual) { return None; }
+    let rows = array_offsets(&results,0)?;
+    if rows.len() == 0 { return None; }
+    let mut pos = 0usize;
+    let mut goals = false;
+    let mut extras: Vec<Entry> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let line = string(&results,rows[i])?;
+        if i == rows.len()-1 {
+            if !equal(&line,b"Finished.") { return None; }
+        } else if find(&line,b" only",0) < line.len() {
+            extra(&line,&config,&mut extras)?;
+        } else if find(&line,b" by Rust",0) < line.len() { return None; }
+        else if find(&line,b" goals of ",0) < line.len() {
+            if goals { return None; }
+            check_goals(&line,&stats)?;
+            goals = true;
+        } else if duties && (find(&line,b" refused by Ukehi: ",0) < line.len() ||
+                            ends_with(&line,b" records of heap operations are the published ones.")) {
+            // The exact diagnostic lines are part of the pinned transcript.
+        } else {
+            if pos >= outcomes.len() { return None; }
+            let key = string(&stats,outcomes[pos].key)?;
+            batch(&stats,outcomes[pos].value,&key,&line,&extras,&mut sums)?;
+            pos += 1;
+        }
+    }
+    if goals != duties || extras.len() != declared.len() || pos != outcomes.len() { return None; }
+    Some(())
+}
+
+pub fn call_summary(stats: &[u8], config: &[u8], results: &[u8], note: &[u8]) -> Option<Vec<u8>> {
+    if stats.len() == 0 || results.len() == 0 || config.len() == 0 { return None; }
+    let harness = string(&config,field(&config,0,b"goals"))?;
+    let duties = harness.len() > 0;
+    let mut sums = Totals { accepted:0,refused:0,invalid:0,broken:0,unmet:0 };
+    compare(&stats,&config,&results,duties,&mut sums)?;
+    let internal = count(&stats,field(&stats,0,b"answers"),b"internal")?;
+    if internal > sums.unmet || sums.accepted < sums.invalid { return None; }
+    let groups = field(&stats,0,b"groups");
+    let functions = field(&stats,0,b"functions");
+    let programs = unsigned(&stats,field(&stats,groups,b"accepted"))?;
+    let refused = unsigned(&stats,field(&stats,groups,b"refused"))?;
+    let yes = unsigned(&stats,field(&stats,functions,b"accepted"))?;
+    let no = unsigned(&stats,field(&stats,functions,b"refused"))?;
+    let extras = member_offsets(&config,field(&config,0,b"ours"))?;
+    let proofs = member_offsets(&config,field(&config,0,b"proofs"))?;
+    let runs = member_offsets(&config,field(&config,0,b"runs"))?;
+    let observations = member_offsets(&config,field(&config,0,b"observations"))?;
+    let mut out = writer();
+    if duties {
+        let counts = field(&stats,0,b"goals");
+        let emitted = unsigned(&stats,item(&stats,counts,0))?;
+        let obligations = unsigned(&stats,item(&stats,counts,1))?;
+        let declined = unsigned(&stats,item(&stats,counts,2))?;
+        put(&mut out,b"The obligations of all calls are the ");
+        number(&mut out,obligations);
+        put(&mut out,b" `disjoint` goals that Ukehi emits for ");
+        number(&mut out,emitted);
+        put(&mut out,b" programs.");
+        if declined > 0 {
+            put(&mut out,b" Ukehi refuses ");
+            number(&mut out,declined);
+            put(&mut out,b" other programs.");
+        }
+        put(&mut out,b"\n");
+    }
+    put(&mut out,&note);
+    put(&mut out,b"\nPrograms: Rust accepts ");
+    number(&mut out,programs);
+    put(&mut out,b" and refuses ");
+    number(&mut out,refused);
+    put(&mut out,b". All ");
+    number(&mut out,sums.accepted-sums.invalid);
+    put(&mut out,b" well-formed runs of accepted programs match.\nFunctions beside bare signatures: Rust accepts ");
+    number(&mut out,yes);
+    put(&mut out,b" and refuses ");
+    number(&mut out,no);
+    put(&mut out,b". Lean accepts ");
+    number(&mut out,extras.len() as u64);
+    put(&mut out,b" more and refuses none of the accepted ones.\n");
+    if sums.unmet > 0 {
+        number(&mut out,sums.unmet);
+        put(&mut out,b" of these runs reach a call whose obligation does not hold. ");
+        number(&mut out,sums.invalid);
+        put(&mut out,b" of them are ill-formed, and Rust reports an internal error in ");
+        number(&mut out,internal);
+        put(&mut out,b".\n");
+    }
+    number(&mut out,sums.broken);
+    put(&mut out,b" of ");
+    number(&mut out,sums.refused);
+    put(&mut out,b" runs of refused programs are ill-formed.\n");
+    number(&mut out,proofs.len() as u64);
+    put(&mut out,b" changed definitions, ");
+    number(&mut out,runs.len() as u64);
+    put(&mut out,b" changed validators and ");
+    number(&mut out,observations.len() as u64);
+    put(&mut out,b" changed observations rejected.\n");
+    finish(out)
+}

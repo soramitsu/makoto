@@ -1,0 +1,91 @@
+// The executable surface omits source spans and erased loop annotations.
+// Include the operands and destinations in order. Resolve only {"Fn": id}
+// nodes in the body when checking a profile independent of declaration order.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::json_order::sorted_ascii;
+
+fn name(core: &[u8], f: usize) -> Option<Vec<u8>> uses alloc {
+    let ident = field(&core,f,b"name");
+    let owner = string(&core,field(&core,ident,b"module"))?;
+    let method = string(&core,field(&core,ident,b"name"))?;
+    let label = std::template::render_two(b"@0@::@1@",&owner,&method)?;
+    encode(&label)
+}
+
+fn labels(core: &[u8], functions: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let text = name(&core,functions[i])?;
+        put(&mut out,&text);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// The input to this helper is already sorted. Preserve all nested key
+// ordering and all number spellings when building the canonical surface.
+fn signature(core: &[u8], f: usize) -> Option<Vec<u8>> uses alloc {
+    let locals = array_offsets(&core,field(&core,f,b"locals"))?;
+    let mut tail = writer();
+    put(&mut tail,b",\"locals\":[");
+    for i in 0usize..locals.len() {
+        if i >= locals.len() { return None; }
+        if i > 0 { put(&mut tail,b","); }
+        put_json(&mut tail,&core,field(&core,locals[i],b"ty"))?;
+    }
+    put(&mut tail,b"],\"params\":");
+    put_json(&mut tail,&core,field(&core,f,b"params"))?;
+    put(&mut tail,b",\"ret\":");
+    put_json(&mut tail,&core,field(&core,f,b"ret"))?;
+    put(&mut tail,b"}");
+    finish(tail)
+}
+
+fn surface(body: &[u8], tail: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = std::template::render_two(b"{\"body\":@0@@1@",&body,&tail)?;
+    let hash = std::sha256::hex(&doc);
+    encode(&hash)
+}
+
+pub fn inventory(core: &[u8]) -> Option<Vec<u8>> {
+    if core.len() == 0 { return None; }
+    let d = sorted_ascii(&core)?;
+    let functions = array_offsets(&d,field(&d,0,b"fns"))?;
+    let names = labels(&d,&functions)?;
+    let positions = array_offsets(&names,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..functions.len() {
+        if i >= functions.len() || i >= positions.len() { return None; }
+        let f = functions[i];
+        let tail = signature(&d,f)?;
+        let raw = encoded(&d,field(&d,f,b"body"))?;
+        let body = std::json_filter::without_keys(&raw,b"[\"span\",\"invariants\",\"decreases\"]")?;
+        let named = std::json_filter::resolve_indices(&body,b"Fn",&names)?;
+        let numeric = surface(&body,&tail)?;
+        let symbolic = surface(&named,&tail)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&names,positions[i])?;
+        put(&mut out,b",");
+        put(&mut out,&numeric);
+        put(&mut out,b",");
+        put(&mut out,&symbolic);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    let rows = finish(out)?;
+    if rows.len() < 2 { return None; }
+    Some(rows)
+}

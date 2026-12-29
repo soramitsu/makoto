@@ -61,8 +61,8 @@ def compare(packet, prior, model):
     data = json.loads(checked(prior/"report.json", earlier.REPORT))
     require(data["observations"] == audit.OBSERVED and data["disagreements"] == 112,
             "historical observations")
-    for file in ("thumb_condition.c", "thumb_gate.py", "thumb_condition.py"):
-        checked(audit.HERE/file, data["files"][file])
+    earlier.dispatch_readers(prior, data["files"])
+    checked(audit.HERE/"thumb_condition.c", data["files"]["thumb_condition.c"])
     source = packet/"inputs/new/arm-v9.4-a/src"
     fetch, base, instr = (checked(source/n, audit.ARM_INPUTS[n]).decode()
                           for n in ("fetch.sail", "v8_base.sail", "instrs32.sail"))

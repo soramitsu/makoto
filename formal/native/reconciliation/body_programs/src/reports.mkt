@@ -1,0 +1,84 @@
+use std::byte_fields::contains_word;
+use std::byte_fields::text_line;
+use std::utf8::valid;
+use std::source_text::unique;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::copy;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+// The kernel logs may contain other diagnostics. Find exactly one axiom
+// report per requested theorem and check every item in its dependency list.
+fn allowed(report: &[u8]) -> bool {
+    if equal(&report,b"does not depend on any axioms") { return true; }
+    let tag = b"depends on axioms: [";
+    if report.len() <= tag.len() || !starts_with(&report,&tag) || report[report.len()-1] != 93 {
+        return false;
+    }
+    let stop = report.len()-1;
+    let mut p = tag.len();
+    while p < stop decreases stop-p {
+        if stop > report.len() { return false; }
+        let end = find(&report[0..stop],b", ",p);
+        if p > end || end > stop { return false; }
+        if !equal(&report[p..end],b"propext") && !equal(&report[p..end],b"Classical.choice")
+            && !equal(&report[p..end],b"Quot.sound") { return false; }
+        if end == stop { return true; }
+        if stop-end <= 2 { return false; }
+        p = end+2;
+    }
+    false
+}
+
+fn verify_theorem(log: &[u8], prefix: &[u8]) -> Option<()> {
+    let mut p = 0usize;
+    let mut seen = false;
+    while p < log.len() decreases log.len()-p {
+        let row = text_line(&log,p)?;
+        if starts_with(&log[row.start..row.end],&prefix) {
+            if seen || prefix.len() > row.end-row.start { return None; }
+            if !allowed(&log[row.start+prefix.len()..row.end]) { return None; }
+            seen = true;
+        }
+        p = row.next;
+    }
+    if !seen { return None; }
+    Some(())
+}
+
+pub fn axioms(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let root = array_offsets(&doc,0)?;
+    if root.len() != 3 { return None; }
+    let ns = string(&doc,root[0])?;
+    if !contains_word(b"CarryBody RegisterBody",&ns) { return None; }
+    let log = string(&doc,root[1])?;
+    let names = array_offsets(&doc,root[2])?;
+    if names.len() == 0 { return None; }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&doc,names[i])?;
+        if name.len() == 0 { return None; }
+        let mut label = writer();
+        put(&mut label,b"'NiuePay.");
+        put(&mut label,&ns);
+        put(&mut label,b".");
+        put(&mut label,&name);
+        put(&mut label,b"' ");
+        let prefix = finish(label)?;
+        verify_theorem(&log,&prefix)?;
+    }
+    copy(b"ok\n")
+}
+
+pub fn adapter(data: &[u8]) -> Option<Vec<u8>> {
+    let loop_text = b"for (size_t r=0; r<32; r++)\n        mpz_import(*z_Z.data[r].bits, 2, -1, 8, 0, 0, regs+V+2*r);";
+    if data.len() == 0 || !valid(&data) { return None; }
+    if !unique(&data,&loop_text) { return None; }
+    copy(b"ok\n")
+}

@@ -14,7 +14,7 @@ import mixes
 import paired_stats
 import room_chain
 import room_controls
-import timing
+from run import check_timing
 
 
 REFERENCES = {"delta": local_ref.DELTA, "difference": local_ref.DIFFERENCE}
@@ -33,7 +33,7 @@ def primary(base):
     fixture = delta.fixture(base)
     body = mixes.check_inputs(base, fixture)
     meta = grouped_runs.load(base)
-    timing.check(base, meta)
+    check_timing(base, meta)
     mixes.require(meta["thread_cpu"] and meta["samples"] % 4 == 0, "incomplete primary run")
     mixes.require(grouped_runs.rust_body(base / "measure") == CHAIN_CODE["original"],
                   "changed primary Rust loop")

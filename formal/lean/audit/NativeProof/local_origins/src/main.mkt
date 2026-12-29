@@ -1,0 +1,652 @@
+// Follow original C assignment operands through the descriptor log. Use
+// byte addresses only to check observations, never in the portable indexes.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::fs::write_new;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_text::compact;
+
+fn arg(i: usize, name: &[u8]) -> bool uses env {
+    let mut buf = [0u8;32];
+    let n = os_arg(i,&mut buf);
+    n > 0 && n <= 32 && equal(&buf[0..n as usize],&name)
+}
+
+fn input(index: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(index,1048576)?;
+    compact(&raw)
+}
+
+fn value(doc: &[u8], array: usize, i: usize) -> Option<u64> {
+    unsigned(&doc,item(&doc,array,i))
+}
+
+fn nullable(doc: &[u8], pos: usize) -> Option<u64> {
+    if is_value(&doc,pos,b"null") { return Some(0); }
+    unsigned(&doc,pos)
+}
+
+// Compare the complete decimal token, including high descriptor bits.
+fn same(doc: &[u8], source: usize, other: &[u8], dest: usize) -> bool {
+    let limit = end(&doc,source);
+    source < limit && limit <= doc.len() && is_value(&other,dest,&doc[source..limit])
+}
+
+fn tab(out: &mut Writer, n: u64) uses alloc {
+    number(&mut out,n);
+    put(&mut out,b"\t");
+}
+
+fn comma(out: &mut Writer, n: u64) uses alloc {
+    put(&mut out,b",");
+    number(&mut out,n);
+}
+
+fn hex(out: &mut Writer, rows: &[u8], pos: usize) -> Option<()> uses alloc {
+    let bytes = array_offsets(&rows,pos)?;
+    put(&mut out,b"0x");
+    for i in 0usize..bytes.len() {
+        if i >= bytes.len() { return None; }
+        let byte = unsigned(&rows,bytes[i])?;
+        if byte > 255 { return None; }
+        hexadecimal(&mut out,byte,2);
+    }
+    put(&mut out,b"\t");
+    Some(())
+}
+
+struct Selection { slot: usize, index: usize, size: usize, cap: u64 }
+
+fn select(rows: &[u8], row: usize, prior: usize) -> Option<Selection> uses alloc {
+    let pos = field(&rows,row,b"key");
+    let bytes = array_offsets(&rows,pos)?;
+    let mut slot = 0usize;
+    for i in 0usize..bytes.len() {
+        if i >= bytes.len() || slot > 3 { return None; }
+        let byte = unsigned(&rows,bytes[i])?;
+        if byte > 255 { return None; }
+        slot = (3*slot+(byte as usize))%4;
+    }
+    if prior == 0 { return Some(Selection { slot: slot, index: 0, size: 0, cap: 0 }); }
+    let cap = value(&rows,field(&rows,prior,b"capacity"),slot)?;
+    let chain = array_offsets(&rows,item(&rows,field(&rows,prior,b"buckets"),slot))?;
+    let mut index = chain.len();
+    for i in 0usize..chain.len() {
+        if i >= chain.len() { return None; }
+        if same(&rows,pos,&rows,item(&rows,chain[i],0)) { index = i; break; }
+    }
+    Some(Selection { slot: slot, index: index, size: chain.len(), cap: cap })
+}
+
+fn search(rows: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let entries = array_offsets(&rows,0)?;
+    if entries.len() != 35 { return None; }
+    let mut out = writer();
+    let mut prior = 0usize;
+    put(&mut out,b"[");
+    for i in 0usize..35usize {
+        if i >= entries.len() { return None; }
+        let s = select(&rows,entries[i],prior)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        if s.index < s.size { number(&mut out,s.index as u64); }
+        else { put(&mut out,b"null"); }
+        comma(&mut out,s.slot as u64);
+        comma(&mut out,s.size as u64);
+        comma(&mut out,s.cap);
+        put(&mut out,b"]");
+        prior = entries[i];
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+struct Report {
+    edges: Writer, steps: Writer, origins: Writer,
+    n: usize, sites: [usize;42], descriptors: usize, samples: usize, saved: usize, empty: usize,
+}
+
+// A field is identified by its step and index. Each copy records an edge to
+// the immediately preceding definition. A repeated site can shadow itself.
+struct Copies {
+    last: [usize;42], fields: [usize;42], parent: [usize;84],
+    root: [usize;84], owner: [u64;84], bits: [usize;84],
+}
+
+fn nodes() -> Copies {
+    Copies { last: [0usize;42], fields: [0usize;42], parent: [0usize;84],
+             root: [0usize;84], owner: [0u64;84], bits: [0usize;84] }
+}
+
+fn path(out: &mut Writer, c: &Copies, cell: usize) -> Option<()> uses alloc {
+    let mut track = [0usize;42];
+    let mut length = 0usize;
+    let mut slot = cell;
+    for i in 0usize..42usize {
+        if slot == 0 { break; }
+        if slot >= 84 { return None; }
+        track[i] = slot/2;
+        slot = c.parent[slot];
+        length = i+1;
+    }
+    if slot != 0 || length == 0 || length > 42 { return None; }
+    tab(&mut out,(length-1) as u64);
+    for k in 0usize..length {
+        if k >= length || length > 42 { return None; }
+        if k > 0 { put(&mut out,b","); }
+        number(&mut out,track[length-1-k] as u64);
+    }
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn root_name(out: &mut Writer, root: usize) -> Option<()> uses alloc {
+    if root == 2 { put(&mut out,b"key\t"); }
+    else if root == 4 { put(&mut out,b"value\t"); }
+    else if root == 22 || root == 51 { put(&mut out,b"prior\t"); }
+    else if root == 50 { put(&mut out,b"removed\t"); }
+    else if root == 62 { put(&mut out,b"zero\t"); }
+    else { return None; }
+    Some(())
+}
+
+struct Raw { live: bool, samples: usize, moves: usize }
+
+fn edge(r: &mut Report, c: &mut Copies, step: usize, site: usize, j: usize, owner: u64,
+        source: usize, index: usize, record: &[u8], raw: &Raw, bits: usize)
+    -> Option<()> uses alloc
+{
+    if site == 0 || site >= 42 || step == 0 || step >= 42 || j >= 2 || source >= 42 { return None; }
+    let cell = step*2+j;
+    if cell >= 84 { return None; }
+    tab(&mut r.edges,r.n as u64);
+    tab(&mut r.edges,step as u64);
+    tab(&mut r.edges,site as u64);
+    tab(&mut r.edges,j as u64);
+    tab(&mut r.edges,owner);
+    c.owner[cell] = owner;
+    c.bits[cell] = bits;
+    if source > 0 {
+        let def = c.last[source];
+        if def == 0 || def >= step || def >= 42 || index >= 2 || index >= c.fields[def] { return None; }
+        let from = def*2+index;
+        if from >= 84 || c.owner[from] != owner { return None; }
+        if raw.live && !same(&record,c.bits[from],&record,bits) { return None; }
+        c.parent[cell] = from;
+        c.root[cell] = c.root[from];
+        tab(&mut r.edges,def as u64);
+        tab(&mut r.edges,source as u64);
+        tab(&mut r.edges,index as u64);
+    } else {
+        if index != j { return None; }
+        if raw.live {
+            if site == 1 || site == 2 {
+                let sample = item(&record,raw.samples,site-1);
+                if !same(&record,item(&record,item(&record,sample,4),0),&record,bits) { return None; }
+            } else if site == 11 || site == 25 {
+                let op = item(&record,raw.moves,0);
+                if !same(&record,item(&record,item(&record,op,6),j),&record,bits) { return None; }
+            } else if !is_value(&record,bits,b"0") { return None; }
+        }
+        c.root[cell] = 2*site+j;
+        put(&mut r.edges,b"-\t-\t-\t");
+    }
+    root_name(&mut r.edges,c.root[cell])?;
+    path(&mut r.edges,&c,cell)
+}
+
+fn names(out: &mut Writer, sites: &[u8], site: usize, insert: bool) -> Option<()> uses alloc {
+    let entries = array_offsets(&sites,0)?;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let entry = entries[i];
+        if value(&sites,entry,3)? != site as u64 { continue; }
+        let name = string(&sites,item(&sites,entry,0))?;
+        if site == 3 && equal(&name,b"mk_fn22") != insert { continue; }
+        let obj = string(&sites,item(&sites,entry,4))?;
+        put(&mut out,&name);
+        put(&mut out,b"\t");
+        put(&mut out,&obj);
+        put(&mut out,b"\t");
+        return Some(());
+    }
+    None
+}
+
+fn sample(r: &mut Report, c: &mut Copies, step: usize, insert: bool, sites: &[u8],
+          paths: &[u8], op: usize, plans: &[u8], pos: usize, record: &[u8], raw: &Raw)
+    -> Option<()> uses alloc
+{
+    let site = value(&plans,pos,0)? as usize;
+    let tick = value(&plans,pos,1)?;
+    let ordinal = value(&plans,pos,2)?;
+    let fields = array_offsets(&plans,item(&plans,pos,3))?;
+    let earlier = value(&plans,pos,4)? as usize;
+    let offset = value(&plans,pos,5)?;
+    if step == 0 || step >= 42 || site == 0 || site >= 42 || earlier >= 42 { return None; }
+    if value(&paths,op,0)? != site as u64 { return None; }
+    let deps = array_offsets(&paths,item(&paths,op,1))?;
+    if fields.len() != deps.len() || fields.len() == 0 || fields.len() > 2 { return None; }
+    let mut bits = 0usize;
+    if raw.live {
+        let observed = item(&record,raw.samples,step-1);
+        if value(&record,observed,0)? != site as u64 || value(&record,observed,1)? != tick ||
+           value(&record,observed,2)? != ordinal { return None; }
+        bits = item(&record,observed,4);
+        let actual = array_offsets(&record,bits)?;
+        if actual.len() != fields.len() { return None; }
+    }
+    tab(&mut r.steps,r.n as u64);
+    tab(&mut r.steps,step as u64);
+    tab(&mut r.steps,site as u64);
+    names(&mut r.steps,&sites,site,insert)?;
+    tab(&mut r.steps,tick);
+    tab(&mut r.steps,ordinal);
+    for j in 0usize..fields.len() {
+        if j >= fields.len() || j >= deps.len() { return None; }
+        let owner = nullable(&plans,fields[j])?;
+        let source = value(&paths,deps[j],0)? as usize;
+        let index = value(&paths,deps[j],1)? as usize;
+        let word = if raw.live { item(&record,bits,j) } else { 0usize };
+        edge(&mut r,&mut c,step,site,j,owner,source,index,&record,&raw,word)?;
+        if j > 0 { put(&mut r.steps,b","); }
+        number(&mut r.steps,owner);
+        if r.descriptors >= 693 { return None; }
+        r.descriptors += 1;
+    }
+    if earlier == 0 { put(&mut r.steps,b"\t-\t-\n"); }
+    else {
+        if earlier >= 42 || c.last[earlier] == 0 { return None; }
+        put(&mut r.steps,b"\t");
+        tab(&mut r.steps,c.last[earlier] as u64);
+        number(&mut r.steps,offset);
+        put(&mut r.steps,b"\n");
+    }
+    if step >= 42 || site >= 42 || r.sites[site] >= 548 || r.samples >= 548 { return None; }
+    c.last[site] = step;
+    c.fields[step] = fields.len();
+    r.sites[site] += 1;
+    r.samples += 1;
+    Some(())
+}
+
+fn copies(r: &mut Report, insert: bool, branch: usize, paths: &[u8], sites: &[u8],
+          plans: &[u8], plan: usize, record: &[u8], raw: &Raw) -> Option<Copies> uses alloc
+{
+    let mut c = nodes();
+    let route = array_offsets(&plans,item(&plans,plan,2))?;
+    let ops = array_offsets(&paths,item(&paths,0,branch))?;
+    if route.len() != ops.len() { return None; }
+    if raw.live {
+        let samples = array_offsets(&record,raw.samples)?;
+        if samples.len() != route.len() { return None; }
+    }
+    for i in 0usize..route.len() {
+        if i >= route.len() || i >= ops.len() { return None; }
+        sample(&mut r,&mut c,i+1,insert,&sites,&paths,ops[i],&plans,route[i],&record,&raw)?;
+    }
+    Some(c)
+}
+
+// A live allocation has a disjoint address range of at most 384 bytes.
+// Store provenance at (owner, byte offset) so reusing the physical address
+// after free cannot revive a stale write. Every descriptor path points back
+// to the write it copied, up to the initial append or replacement.
+struct Memory {
+    base: [u64;81], extent: [usize;81], grant: [usize;81], release: [usize;81],
+    bytes: [u16;31104], sources: [usize;36], written: usize, saved: usize,
+    parent: [usize;79], call: [usize;79], dst: [usize;79], at: [usize;79],
+    origin: [usize;79], first: [usize;79], owner: [u64;79],
+}
+
+fn memory() -> Memory {
+    Memory { base: [0u64;81], extent: [0usize;81], grant: [0usize;81], release: [0usize;81],
+             bytes: [0u16;31104], sources: [0usize;36], written: 0, saved: 0,
+             parent: [0usize;79], call: [0usize;79], dst: [0usize;79], at: [0usize;79],
+             origin: [0usize;79], first: [0usize;79], owner: [0u64;79] }
+}
+
+fn event(m: &mut Memory, n: usize, record: &[u8], pos: usize, fresh: bool) -> Option<()> {
+    let tag = item(&record,pos,0);
+    let id = value(&record,pos,1)? as usize;
+    if id == 0 || id > 80 { return None; }
+    let addr = value(&record,pos,2)?;
+    let base = if fresh { (id*384) as u64 } else { addr };
+    let length = value(&record,pos,3)?;
+    if length == 0 || length > 384 || base == 0 || base > 18446744073709551615-length { return None; }
+    if is_value(&record,tag,b"\"A\"") {
+        if n > 35 || m.grant[id] != 0 { return None; }
+        for j in 1usize..81usize {
+            let other = m.base[j];
+            if other == 0 { continue; }
+            let width = m.extent[j] as u64;
+            if other > 18446744073709551615-width || base > 18446744073709551615-length { return None; }
+            if base < other+width && other < base+length { return None; }
+        }
+        m.grant[id] = n;
+        m.base[id] = base;
+        m.extent[id] = length as usize;
+    } else {
+        if !is_value(&record,tag,b"\"F\"") || m.base[id] != base || m.extent[id] != length as usize { return None; }
+        m.base[id] = 0;
+        m.release[id] = n;
+        for j in 0usize..384usize {
+            if id >= 81 { return None; }
+            m.bytes[id*384+j] = 0;
+        }
+    }
+    Some(())
+}
+
+fn address(m: &Memory, id: usize, offset: usize, size: usize) -> Option<u64> {
+    if id == 0 { return Some(0); }
+    if id >= 81 || m.base[id] == 0 || offset > 384 || size > 384 || offset+size > m.extent[id] { return None; }
+    let base = m.base[id];
+    if base > 18446744073709551615-(offset as u64) { return None; }
+    Some(base+(offset as u64))
+}
+
+fn read_cell(m: &Memory, id: usize, off: usize, owner: u64) -> Option<usize> {
+    if id == 0 || id >= 81 || off > 360 { return None; }
+    let pos = id*384+off;
+    let key = (m.bytes[pos] as usize)/24;
+    if key == 0 || key >= 79 || m.owner[key] != owner { return None; }
+    for j in 0usize..24usize {
+        if pos > 31080 || key >= 79 || m.bytes[pos+j] as usize != 24*key+j { return None; }
+    }
+    Some(key)
+}
+
+fn write_cell(m: &mut Memory, n: usize, dst: usize, at: usize, owner: u64, src: usize, first: usize)
+    -> Option<()>
+{
+    if m.written >= 78 || dst == 0 || dst >= 81 || at > 360 || src >= 79 { return None; }
+    let k = m.written+1;
+    if k >= 79 { return None; }
+    m.written = k;
+    m.parent[k] = src;
+    m.call[k] = n;
+    m.dst[k] = dst;
+    m.at[k] = at;
+    m.owner[k] = owner;
+    m.origin[k] = if src == 0 { n } else { m.origin[src] };
+    m.first[k] = if src == 0 { first } else { m.first[src] };
+    for j in 0usize..24usize {
+        if dst >= 81 || at > 360 || k >= 79 { return None; }
+        m.bytes[dst*384+at+j] = (24*k+j) as u16;
+    }
+    Some(())
+}
+
+fn transfer(m: &mut Memory, n: usize, plans: &[u8], op: usize, record: &[u8], raw: &Raw, j: usize)
+    -> Option<()> uses alloc
+{
+    let kind = value(&plans,op,0)?;
+    let tick = value(&plans,op,1)?;
+    let src = value(&plans,op,2)? as usize;
+    let off = value(&plans,op,3)? as usize;
+    let dst = value(&plans,op,4)? as usize;
+    let at = value(&plans,op,5)? as usize;
+    let ids = array_offsets(&plans,item(&plans,op,6))?;
+    if ids.len() > 16 || n == 0 || n >= 36 || off > 384 || at > 384 { return None; }
+    let length = 24*ids.len();
+    let left = address(&m,src,off,length)?;
+    let right = address(&m,dst,at,length)?;
+    if raw.live {
+        let actual = item(&record,raw.moves,j);
+        if value(&record,actual,0)? != kind || value(&record,actual,1)? != tick ||
+           value(&record,actual,4)? != length as u64 { return None; }
+        if src != 0 && value(&record,actual,2)? != left { return None; }
+        if dst != 0 && value(&record,actual,3)? != right { return None; }
+    }
+    // Snapshot every byte before the first write, including overlapping shifts.
+    let mut prior = [0usize;16];
+    if src == 0 {
+        if (kind != 1 && kind != 2) || m.sources[n] != 0 || dst == 0 { return None; }
+        m.sources[n] = kind as usize;
+    } else {
+        for i in 0usize..ids.len() {
+            if i >= ids.len() || i >= 16 || off > 384 { return None; }
+            let owner = unsigned(&plans,ids[i])?;
+            prior[i] = read_cell(&m,src,off+24*i,owner)?;
+        }
+    }
+    if dst != 0 {
+        for i in 0usize..ids.len() {
+            if i >= ids.len() || i >= 16 || at > 384 { return None; }
+            let owner = unsigned(&plans,ids[i])?;
+            write_cell(&mut m,n,dst,at+24*i,owner,prior[i],24*i)?;
+        }
+    } else {
+        if m.saved != 0 || (kind != 3 && kind != 5) { return None; }
+        let skip = if kind == 3 { 1usize } else { 0usize };
+        if skip > 1 || ids.len() != 1+skip || off > 384 { return None; }
+        let key = prior[skip];
+        if key == 0 || key >= 79 || m.dst[key] != src || m.at[key] != off+24*skip { return None; }
+        m.saved = key;
+    }
+    Some(())
+}
+
+fn run_moves(m: &mut Memory, n: usize, plans: &[u8], plan: usize, record: &[u8], raw: &Raw,
+             events: usize, fresh: bool) -> Option<()> uses alloc
+{
+    let moves = array_offsets(&plans,item(&plans,plan,3))?;
+    let group = array_offsets(&record,events)?;
+    if raw.live {
+        let observed = array_offsets(&record,raw.moves)?;
+        if moves.len() != observed.len() { return None; }
+    }
+    m.saved = 0;
+    let mut done = 0usize;
+    if group.len() > 80 { return None; }
+    for tick in 0usize..group.len()+1 {
+        for k in 0usize..moves.len() {
+            if done >= moves.len() || value(&plans,moves[done],1)? != tick as u64 { break; }
+            transfer(&mut m,n,&plans,moves[done],&record,&raw,done)?;
+            done += 1;
+        }
+        if tick < group.len() { event(&mut m,n,&record,group[tick],fresh)?; }
+    }
+    if done != moves.len() { return None; }
+    Some(())
+}
+
+fn history(out: &mut Writer, m: &Memory, key: usize) -> Option<()> uses alloc {
+    let mut chain = [0usize;79];
+    let mut pos = key;
+    let mut length = 0usize;
+    for i in 0usize..79usize {
+        if pos == 0 { break; }
+        if pos >= 79 { return None; }
+        chain[i] = pos;
+        pos = m.parent[pos];
+        length = i+1;
+    }
+    if pos != 0 { return None; }
+    for col in 0usize..3usize {
+        for i in 0usize..length {
+            if length >= 79 || i >= length { return None; }
+            let k = chain[length-1-i];
+            if k >= 79 { return None; }
+            if i > 0 { put(&mut out,b","); }
+            let x = if col == 0 { m.call[k] } else if col == 1 { m.dst[k] } else { m.at[k] };
+            number(&mut out,x as u64);
+        }
+        put(&mut out,b"\t");
+    }
+    Some(())
+}
+
+fn returned(record: &[u8], raw: &Raw, start: usize, delivered: usize, drop: usize) -> Option<()> {
+    if start == 0 || delivered == 0 || drop == 0 { return None; }
+    let first = item(&record,field(&record,0,b"locals"),start-1);
+    let original = item(&record,item(&record,first,1),4);
+    let before = item(&record,item(&record,raw.samples,delivered-1),4);
+    let after = item(&record,item(&record,raw.samples,drop-1),4);
+    if !same(&record,original,&record,before) || !same(&record,original,&record,after) { return None; }
+    Some(())
+}
+
+fn origin(r: &mut Report, m: &mut Memory, c: &Copies, insert: bool,
+          rows: &[u8], row: usize, owners: &[u8], call: usize, record: &[u8], raw: &Raw)
+    -> Option<()> uses alloc
+{
+    let key = m.saved;
+    let prev = field(&owners,call,b"previous");
+    if (key != 0) != (c.last[24] != 0) || (key == 0) != is_value(&owners,prev,b"null") { return None; }
+    if key == 0 { return Some(()); }
+    if key >= 79 { return None; }
+    let start = m.origin[key];
+    let owner = m.owner[key];
+    let n = r.n;
+    if start == 0 || start >= 36 || start >= n || n > 35 || owner != unsigned(&owners,prev)? { return None; }
+    let op = m.sources[start];
+    if op != 1 && op != 2 { return None; }
+    let first = if op == 1 { 24usize } else { 0usize };
+    if m.first[key] != first { return None; }
+    m.sources[start] = 0;
+    let original = item(&rows,0,start-1);
+    let query = field(&rows,row,b"key");
+    let previous = field(&rows,row,b"previous");
+    if !same(&rows,query,&rows,field(&rows,original,b"key")) ||
+       !same(&rows,previous,&rows,field(&rows,original,b"value")) { return None; }
+    for i in start..n-1 {
+        let later = item(&rows,0,i);
+        if same(&rows,query,&rows,field(&rows,later,b"key")) &&
+           !is_value(&rows,field(&rows,later,b"reply"),b"\"error\"") { return None; }
+    }
+    if owner != 0 {
+        let id = owner as usize;
+        if id >= 81 || m.grant[id] != start || m.release[id] != n { return None; }
+        let drops = array_offsets(&owners,field(&owners,call,b"caller"))?;
+        if drops.len() == 0 || unsigned(&owners,drops[drops.len()-1])? != owner { return None; }
+    } else {
+        if r.empty >= 6 { return None; }
+        r.empty += 1;
+    }
+    if raw.live { returned(&record,&raw,start,c.last[24],c.last[41])?; }
+    tab(&mut r.origins,n as u64);
+    if insert { put(&mut r.origins,b"insert\t"); } else { put(&mut r.origins,b"remove\t"); }
+    hex(&mut r.origins,&rows,query)?;
+    hex(&mut r.origins,&rows,previous)?;
+    tab(&mut r.origins,owner);
+    tab(&mut r.origins,start as u64);
+    if op == 1 { put(&mut r.origins,b"append\t"); } else { put(&mut r.origins,b"replace\t"); }
+    tab(&mut r.origins,first as u64);
+    history(&mut r.origins,&m,key)?;
+    tab(&mut r.origins,if insert { 11u64 } else { 25u64 });
+    tab(&mut r.origins,c.last[24] as u64);
+    number(&mut r.origins,c.last[41] as u64);
+    put(&mut r.origins,b"\n");
+    if r.saved >= 16 { return None; }
+    r.saved += 1;
+    Some(())
+}
+
+fn cleanup(m: &mut Memory, record: &[u8], fresh: bool) -> Option<()> uses alloc {
+    let list = array_offsets(&record,field(&record,0,b"cleanup"))?;
+    if list.len() == 0 { return None; }
+    let events = array_offsets(&record,list[list.len()-1])?;
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        event(&mut m,36,&record,events[i],fresh)?;
+    }
+    for j in 0usize..81usize { if m.base[j] != 0 { return None; } }
+    for k in 0usize..36usize { if m.sources[k] != 0 { return None; } }
+    for b in 0usize..31104usize { if m.bytes[b] != 0 { return None; } }
+    Some(())
+}
+
+fn save(name: &[u8], out: &mut Writer) -> Option<()> uses alloc,fs {
+    let bytes = take(&mut out)?;
+    match write_new(&name,&bytes) { Ok(_) => { Some(()) }, Err(_) => { None } }
+}
+
+fn trace(rows: &[u8], owners: &[u8], record: &[u8], paths: &[u8], sites: &[u8], plans: &[u8],
+         fresh: bool, live: bool) -> Option<Vec<u8>> uses alloc,fs
+{
+    let entries = array_offsets(&rows,0)?;
+    let calls = array_offsets(&owners,field(&owners,0,b"calls"))?;
+    let groups = array_offsets(&record,field(&record,0,b"calls"))?;
+    let routes = array_offsets(&plans,0)?;
+    if entries.len() != 35 || calls.len() != 35 || groups.len() != 35 || routes.len() != 35 { return None; }
+    let mut m = memory();
+    let mut r = Report { edges: writer(), steps: writer(), origins: writer(), n: 0, sites: [0usize;42],
+                         descriptors: 0, samples: 0, saved: 0, empty: 0 };
+    put(&mut r.steps,b"call\tstep\tsite\tfunction\tobject\ttick\tmarkers_before\tpayload_ids\tsame_object_step\tfield_offset\n");
+    put(&mut r.origins,b"call\toperation\tkey_hex\tvalue_hex\towner\tsource_call\tsource_kind\tsource_offset\twrite_calls\tbucket_owners\tvalue_offsets\tsave_site\treturn_step\tdrop_step\n");
+    put(&mut r.edges,b"call\tstep\tsite\tfield\towner\tsource_step\tsource_site\tsource_field\troot\tcopies\tsteps_from_root\n");
+    let mut prior = 0usize;
+    for i in 0usize..35usize {
+        if i >= entries.len() || i >= calls.len() || i >= groups.len() || i >= routes.len() { return None; }
+        let row = entries[i];
+        let call = calls[i];
+        let plan = routes[i];
+        r.n = i+1;
+        let found = select(&rows,row,prior)?;
+        let hit = found.index < found.size;
+        let index = item(&plans,plan,0);
+        if value(&plans,plan,1)? != found.slot as u64 { return None; }
+        if hit {
+            if unsigned(&plans,index)? != found.index as u64 { return None; }
+        } else if !is_value(&plans,index,b"null") { return None; }
+        let insert = is_value(&rows,field(&rows,row,b"op"),b"\"insert\"");
+        let error = boolean(&owners,field(&owners,call,b"error"))?;
+        let branch = if !insert && !hit { 0usize } else if !insert { 4usize }
+                     else if hit { 3usize } else if error { 1usize } else { 2usize };
+        let mut raw = Raw { live: live, samples: 0, moves: 0 };
+        if live {
+            let actual = item(&record,field(&record,0,b"results"),i);
+            if !same(&plans,index,&record,actual) { return None; }
+            raw.samples = item(&record,field(&record,0,b"locals"),i);
+            raw.moves = item(&record,field(&record,0,b"transfers"),i);
+        }
+        let c = copies(&mut r,insert,branch,&paths,&sites,&plans,plan,&record,&raw)?;
+        run_moves(&mut m,i+1,&plans,plan,&record,&raw,groups[i],fresh)?;
+        origin(&mut r,&mut m,&c,insert,&rows,row,&owners,call,&record,&raw)?;
+        prior = row;
+    }
+    cleanup(&mut m,&record,fresh)?;
+    for site in 1usize..42usize { if r.sites[site] == 0 { return None; } }
+    if r.samples != 548 || r.descriptors != 693 || r.sites[41] != 66 || r.saved != 16 || r.empty != 6 { return None; }
+    save(b"local-steps.tsv",&mut r.steps)?;
+    save(b"local-copies.tsv",&mut r.edges)?;
+    save(b"value-origins.tsv",&mut r.origins)?;
+    finish(writer())
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let rows = input(2)?;
+    if arg(1,b"search") { return search(&rows); }
+    let live = arg(1,b"live");
+    let fresh = arg(1,b"fresh");
+    if !live && !fresh && !arg(1,b"trace") { return None; }
+    let owners = input(3)?;
+    let record = input(4)?;
+    let paths = input(5)?;
+    let sites = input(6)?;
+    let plans = input(7)?;
+    trace(&rows,&owners,&record,&paths,&sites,&plans,fresh,live)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"invalid local observation or value origin\n"); 1 },
+    }
+}

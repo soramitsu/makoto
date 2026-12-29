@@ -12,7 +12,6 @@ import re
 import runpy
 import shutil
 import subprocess
-import sys
 import tempfile
 import zipfile
 
@@ -72,8 +71,7 @@ def qualify(args, root, name):
                    (pkg / "target/release").read_bytes())
         if baseline is None:
             if name == "echo":
-                subprocess.run([sys.executable, "-B", HERE.parent / "formal/lean/audit/NativeProof/echo_delivery.py",
-                                "--observer", args.observer, "--package", pkg, "--ofuda", cert], check=True)
+                SERVICES["audit_delivery"](args.kamotsu, args.observer, pkg, cert)
             baseline = current
             (pkg / "target").rename(pkg / "first-release")
         elif current != baseline:

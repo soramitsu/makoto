@@ -1,0 +1,95 @@
+// Only the independently pinned local Rust source executes. Every
+// mutation is prepared here and must fail with its own diagnostic.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+fn save(dir:&[u8], id:&[u8], suffix:&[u8], data:&[u8]) -> Option<()> uses alloc,fs {
+    let name = concat(&id,&suffix)?;
+    let path = match std::path::join(&dir,&name) {
+        Ok(p) => p, Err(_) => { return None; },
+    };
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+pub fn stage(binary:&[u8], dir:&[u8], push:bool) -> Option<Vec<u8>> {
+    if binary.len() == 0 || dir.len() == 0 { return None; }
+    let edits = inputs::execution_edits(&binary,push)?;
+    let rows = array_offsets(&edits,0)?;
+    let expected = if push { 42usize } else { 25usize };
+    if rows.len() != expected { return None; }
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let id = std::decimal::digits(i as u64)?;
+        let reason = string(&edits,item(&edits,rows[i],1))?;
+        let input = std::json_array::octets(&edits,item(&edits,rows[i],2))?;
+        if reason.len() == 0 || input.len() != binary.len() || equal(&input,&binary) { return None; }
+        save(&dir,&id,b".input",&input)?;
+        save(&dir,&id,b".reason",&reason)?;
+        put(&mut out,&id); put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+pub fn rejected(log:&[u8], reason:&[u8], push:bool) -> bool {
+    if reason.len() == 0 { return false; }
+    let mut pos = 0usize;
+    while pos < log.len() decreases log.len()-pos {
+        let row = match std::byte_fields::line(&log,pos) {
+            Some(s) => s, None => { return false; },
+        };
+        if row.start > row.end || row.end > log.len() || row.next <= pos { return false; }
+        if push {
+            if equal(&log[row.start..row.end],&reason) { return true; }
+        } else {
+            if std::bytes::ends_with(&log[row.start..row.end],&reason) { return true; }
+        }
+        pos = row.next;
+    }
+    false
+}
+
+pub fn summary(raw:&[u8], push:bool, controls:bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = std::json_file::ordered(&raw,false)?;
+    let pretty = std::json_text::indented(&doc,2)?;
+    let encoded = concat(&pretty,b"\n")?;
+    if !equal(&encoded,&raw) { return None; }
+    let labels = audit::validate(&raw,controls,push)?;
+    let mut out = writer();
+    if push && controls {
+        put(&mut out,b"Rejected "); number(&mut out,count(&labels,0)? as u64);
+        put(&mut out,b" push report changes\n");
+    }
+    let rows = unsigned(&doc,field(&doc,0,b"rows"))?;
+    let instructions = unsigned(&doc,field(&doc,0,b"instructions"))?;
+    let edges = count(&doc,field(&doc,0,b"edge_cases"))?;
+    let edits = count(&doc,field(&doc,0,b"execution_edits"))?;
+    put(&mut out,b"Retail rows "); number(&mut out,rows);
+    put(&mut out,b" instructions per pattern "); number(&mut out,instructions);
+    put(&mut out,b" edge cases "); number(&mut out,edges as u64);
+    put(&mut out,b" execution edits "); number(&mut out,edits as u64);
+    put(&mut out,b"\n");
+    if push {
+        let info = field(&doc,0,b"synthetic");
+        let success = unsigned(&doc,field(&doc,info,b"success"))?;
+        let full = unsigned(&doc,field(&doc,info,b"full"))?;
+        put(&mut out,b"Synthetic returns "); number(&mut out,success);
+        put(&mut out,b" growth stops "); number(&mut out,full);
+        put(&mut out,b"\n");
+    } else if controls {
+        put(&mut out,b"Rejected "); number(&mut out,count(&labels,0)? as u64);
+        put(&mut out,b" report changes\n");
+    }
+    finish(out)
+}

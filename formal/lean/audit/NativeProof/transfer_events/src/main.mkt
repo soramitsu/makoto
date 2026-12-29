@@ -1,0 +1,463 @@
+// Replay from initial allocation, including the previous contents of
+// overlapping moves. No later C snapshot contributes a source byte.
+mod plan;
+mod edits;
+use edits::altered;
+use plan::plans;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::take;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::store64;
+use std::signed_decimal::from_le_bytes;
+
+// Owner zero denotes a local port or an empty descriptor. A bucket has
+// at most eight pairs of payload descriptors. Store the physical fields,
+// independently of the current owner at the payload address.
+struct Heap {
+    base: [u64;81], size: [u64;81],
+    ptr: [u64;1296], len: [u64;1296],
+}
+
+struct History {
+    row: usize, next: usize, first_move: bool, first_free: bool,
+    kinds: [usize;6], bytes: u64, released: usize,
+    transfers: Writer, releases: Writer,
+}
+
+fn num(d: &[u8], p: usize, index: usize) -> Option<u64> {
+    unsigned(&d,item(&d,p,index))
+}
+
+fn refusal(err: &mut Writer, why: &[u8], row: usize) uses alloc {
+    put(&mut err,&why);
+    put(&mut err,b" at call ");
+    number(&mut err,row as u64);
+}
+
+fn comma(w: &mut Writer, first: bool) uses alloc {
+    if !first { put(&mut w,b","); }
+}
+
+fn consume(h: &mut History, d: &[u8], sites: &[usize], tag: u8, err: &mut Writer)
+    -> Option<usize> uses alloc
+{
+    if h.next >= sites.len() { refusal(&mut err,b"wrong transfer order",h.row); return None; }
+    let p = sites[h.next];
+    h.next += 1;
+    let kind = [34u8,tag,34u8];
+    if !is_value(&d,item(&d,p,0),&kind) || num(&d,p,1)? != h.row as u64 {
+        refusal(&mut err,b"wrong transfer order",h.row); return None;
+    }
+    Some(p)
+}
+
+fn apart(p: u64, n: u64, q: u64, m: u64) -> bool {
+    (p <= q && n <= q-p) || (q <= p && m <= p-q)
+}
+
+fn local(heap: &Heap, addr: u64, width: u64) -> bool {
+    if width == 0 || addr == 0 || addr%8 != 0 || width-1 > u64::MAX-addr { return false; }
+    for i in 1usize..81 {
+        if heap.base[i] != 0 && !apart(addr,width,heap.base[i],heap.size[i]) { return false; }
+    }
+    true
+}
+
+// A genuine zero-width shift still has two checked bucket endpoints.
+fn endpoint(heap: &Heap, id: usize, offset: u64, addr: u64, width: u64, row: usize, err: &mut Writer)
+    -> Option<usize> uses alloc
+{
+    if id == 0 {
+        if !local(&heap,addr,width) { refusal(&mut err,b"wrong local operand",row); return None; }
+        return Some(0);
+    }
+    if id > 80 || heap.size[id] <= 8 || offset > heap.size[id] || width > heap.size[id]-offset ||
+       heap.base[id] > u64::MAX-offset || addr != heap.base[id]+offset || offset > 384 || offset%24 != 0 {
+        refusal(&mut err,b"wrong bucket operand",row); return None;
+    }
+    Some(id*16+(offset/24) as usize)
+}
+
+fn packed(ptr: u64, n: u64) -> Option<[u8;24]> {
+    let mut bytes = [0u8;24];
+    let base = store64(&mut bytes,0,ptr);
+    let length = store64(&mut bytes,8,n);
+    let capacity = store64(&mut bytes,16,n);
+    if !base || !length || !capacity { return None; }
+    Some(bytes)
+}
+
+fn check_input(heap: &Heap, plans: &[u8], ids: usize, n: usize, d: &[u8], before: usize, row: usize,
+               err: &mut Writer) -> Option<()> uses alloc
+{
+    if count(&d,before)? != n { refusal(&mut err,b"wrong transfer input",row); return None; }
+    for i in 0usize..n {
+        let id = num(&plans,ids,i)? as usize;
+        if id > 80 || (id != 0 && (heap.base[id] == 0 || heap.size[id] > 8)) {
+            refusal(&mut err,b"missing live payload",row); return None;
+        }
+        let image = packed(heap.base[id],heap.size[id])?;
+        let code = from_le_bytes(&image)?;
+        if !is_value(&d,item(&d,before,i),&code) {
+            refusal(&mut err,b"wrong transfer input",row); return None;
+        }
+    }
+    Some(())
+}
+
+fn copy_cells(heap: &mut Heap, plans: &[u8], ids: usize, n: usize, from: usize, to: usize, row: usize,
+              err: &mut Writer) -> Option<()> uses alloc
+{
+    // Read and check the full source before any stores. A memmove may
+    // overwrite part of it even when all observed bytes are correct.
+    if from > 1296 || to > 1296 || n > 16 { return None; }
+    if from != 0 {
+        for i in 0usize..n {
+            let id = num(&plans,ids,i)? as usize;
+            if id > 80 || from+i >= 1296 || heap.ptr[from+i] != heap.base[id] || heap.len[from+i] != heap.size[id] {
+                refusal(&mut err,b"changed source cell",row); return None;
+            }
+        }
+    }
+    if to != 0 {
+        for i in 0usize..n {
+            let id = num(&plans,ids,i)? as usize;
+            if id > 80 || to+i >= 1296 { return None; }
+            heap.ptr[to+i] = heap.base[id];
+            heap.len[to+i] = heap.size[id];
+        }
+    }
+    Some(())
+}
+
+fn step(h: &mut History, heap: &mut Heap, planned: &[u8], op: usize, d: &[u8], sites: &[usize],
+        err: &mut Writer) -> Option<()> uses alloc
+{
+    let sample = consume(&mut h,&d,&sites,84,&mut err)?;
+    let kind = num(&planned,op,0)?;
+    if count(&d,sample)? != 9 || num(&d,sample,2)? != num(&planned,op,1)? || num(&d,sample,3)? != kind {
+        refusal(&mut err,b"wrong transfer phase",h.row); return None;
+    }
+    let ids = item(&planned,op,6);
+    let n = count(&planned,ids)?;
+    let p = num(&d,sample,4)?;
+    let width = num(&d,sample,5)?;
+    let q = num(&d,sample,6)?;
+    if n > 16 || width != (n as u64)*24 {
+        refusal(&mut err,b"wrong transfer width",h.row); return None;
+    }
+    let from = endpoint(&heap,num(&planned,op,2)? as usize,num(&planned,op,3)?,p,width,h.row,&mut err)?;
+    let to = endpoint(&heap,num(&planned,op,4)? as usize,num(&planned,op,5)?,q,width,h.row,&mut err)?;
+    if (kind == 4 && (q > u64::MAX-48 || p != q+48)) || (kind != 4 && !apart(p,width,q,width)) {
+        refusal(&mut err,b"wrong transfer overlap",h.row); return None;
+    }
+    let before = item(&d,sample,7);
+    check_input(&heap,&planned,ids,n,&d,before,h.row,&mut err)?;
+    if !same(&d,before,item(&d,sample,8)) {
+        refusal(&mut err,b"wrong transfer output",h.row); return None;
+    }
+    copy_cells(&mut heap,&planned,ids,n,from,to,h.row,&mut err)?;
+    let k = kind as usize;
+    if k >= 6 || h.kinds[k] > 35 || width > 384 || h.bytes > 65536 { return None; }
+    h.kinds[k] += 1;
+    h.bytes += width;
+    comma(&mut h.transfers,h.first_move);
+    h.first_move = false;
+    put(&mut h.transfers,b"[");
+    let fields = [3usize,2,4,6,5,7,8];
+    for i in 0usize..7 {
+        comma(&mut h.transfers,i == 0);
+        put_json(&mut h.transfers,&d,item(&d,sample,fields[i]))?;
+    }
+    put(&mut h.transfers,b"]");
+    Some(())
+}
+
+fn grant(heap: &mut Heap, id: usize, addr: u64, n: u64, err: &mut Writer) -> Option<()> uses alloc {
+    if id == 0 || id > 80 || addr == 0 || n == 0 || heap.base[id] != 0 { return None; }
+    heap.base[id] = addr;
+    heap.size[id] = n;
+    if n > 8 {
+        if n%48 != 0 || n > 384 { put(&mut err,b"bad table allocation size"); return None; }
+        for i in 0usize..16 {
+            let index = id*16+i;
+            if index >= 1296 { return None; }
+            heap.ptr[index] = 0;
+            heap.len[index] = 0;
+        }
+    }
+    Some(())
+}
+
+fn release(h: &mut History, heap: &mut Heap, d: &[u8], sites: &[usize], owner: usize,
+           addr: u64, n: u64, tick: usize, o: &[u8], call: usize, err: &mut Writer) -> Option<()> uses alloc
+{
+    let p = consume(&mut h,&d,&sites,70,&mut err)?;
+    if owner == 0 || owner > 80 { return None; }
+    let mut disposal = 1u64;
+    if call < o.len() {
+        let drops = field(&o,call,b"retired");
+        let size = count(&o,drops)?;
+        for i in 0usize..size {
+            if num(&o,drops,i)? == owner as u64 { disposal = 0; }
+        }
+    }
+    let alignment = if heap.size[owner] > 8 { 8u64 } else { 1u64 };
+    if count(&d,p)? != 7 || num(&d,p,2)? != tick as u64 || num(&d,p,3)? != disposal ||
+       num(&d,p,4)? != addr || num(&d,p,5)? != n || num(&d,p,6)? != alignment ||
+       heap.base[owner] != addr || heap.size[owner] != n {
+        refusal(&mut err,b"wrong release",h.row); return None;
+    }
+    heap.base[owner] = 0;
+    heap.size[owner] = 0;
+    if h.released >= sites.len() { return None; }
+    h.released += 1;
+    comma(&mut h.releases,h.first_free);
+    h.first_free = false;
+    put(&mut h.releases,b"[");
+    for i in 2usize..7 {
+        comma(&mut h.releases,i == 2);
+        put_json(&mut h.releases,&d,item(&d,p,i))?;
+    }
+    put(&mut h.releases,b"]");
+    Some(())
+}
+
+fn run_group(h: &mut History, heap: &mut Heap, planned: &[u8], ops: &[usize], o: &[u8], call: usize,
+             d: &[u8], group: usize, sites: &[usize], err: &mut Writer) -> Option<()> uses alloc
+{
+    let events = array_offsets(&d,group)?;
+    if events.len() > 83 { return None; }
+    let mut next = 0usize;
+    for tick in 0usize..events.len()+1 {
+        if next > ops.len() { return None; }
+        while next < ops.len()
+            invariant next <= ops.len()
+            decreases ops.len()-next
+        {
+            if num(&planned,ops[next],1)? != tick as u64 { break; }
+            step(&mut h,&mut heap,&planned,ops[next],&d,&sites,&mut err)?;
+            next += 1;
+        }
+        if tick >= events.len() { break; }
+        let p = events[tick];
+        let owner = num(&d,p,1)? as usize;
+        let addr = num(&d,p,2)?;
+        let n = num(&d,p,3)?;
+        if is_value(&d,item(&d,p,0),b"\"A\"") {
+            grant(&mut heap,owner,addr,n,&mut err)?;
+        } else {
+            if !is_value(&d,item(&d,p,0),b"\"F\"") { return None; }
+            release(&mut h,&mut heap,&d,&sites,owner,addr,n,tick,&o,call,&mut err)?;
+        }
+    }
+    if next != ops.len() { refusal(&mut err,b"missing transfer",h.row); return None; }
+    Some(())
+}
+
+fn snapshot(heap: &Heap, d: &[u8], images: usize, o: &[u8], call: usize) -> Option<()> uses alloc {
+    let cells = array_offsets(&d,images)?;
+    let buckets = field(&o,call,b"buckets");
+    let storage = field(&o,call,b"storage");
+    let mut cursor = 0usize;
+    for slot in 0usize..4 {
+        let owner = num(&o,storage,slot)? as usize;
+        if owner == 0 { continue; }
+        let count = count(&o,item(&o,buckets,slot))?;
+        if owner > 80 || count > 8 || heap.size[owner] < (count as u64)*48 { return None; }
+        for j in 0usize..count*2 {
+            if cursor >= cells.len() || owner > 80 || j >= 16 { return None; }
+            let p = cells[cursor];
+            let index = owner*16+j;
+            let off = (j as u64)*24;
+            if index >= 1296 || heap.base[owner] > u64::MAX-off || num(&d,p,0)? != heap.base[owner]+off {
+                return None;
+            }
+            let image = packed(heap.ptr[index],heap.len[index])?;
+            let mut expected = writer();
+            hex_bytes(&mut expected,&image,false);
+            let hex = finish(expected)?;
+            let data = string(&d,item(&d,p,1))?;
+            if !equal(&hex,&data) { return None; }
+            cursor += 1;
+        }
+    }
+    if cursor != cells.len() { return None; }
+    Some(())
+}
+
+fn row(h: &mut History, heap: &mut Heap, planned: &[u8], ops: usize, o: &[u8], call: usize, d: &[u8],
+       group: usize, images: usize, sites: &[usize], err: &mut Writer) -> Option<()> uses alloc
+{
+    let p = consume(&mut h,&d,&sites,83,&mut err)?;
+    let mut inputs = 0u64;
+    if unsigned(&o,field(&o,call,b"key"))? != 0 { inputs += 1; }
+    let value = field(&o,call,b"value");
+    if !is_value(&o,value,b"null") && unsigned(&o,value)? != 0 { inputs += 1; }
+    if count(&d,p)? != 3 || num(&d,p,2)? != inputs {
+        refusal(&mut err,b"wrong search phase",h.row); return None;
+    }
+    let steps = array_offsets(&planned,ops)?;
+    run_group(&mut h,&mut heap,&planned,&steps,&o,call,&d,group,&sites,&mut err)?;
+    match snapshot(&heap,&d,images,&o,call) {
+        Some(_) => Some(()),
+        None => { refusal(&mut err,b"wrong reconstructed bucket bytes",h.row); None },
+    }
+}
+
+fn complete(h: &History, heap: &Heap, n: usize, err: &mut Writer) -> Option<()> uses alloc {
+    let mut remaining = false;
+    for i in 1usize..81 {
+        if heap.base[i] != 0 { remaining = true; }
+    }
+    if remaining || h.next != n { put(&mut err,b"incomplete transfer cleanup"); return None; }
+    let counts = [3usize,10usize,6usize,10usize,10usize,6usize];
+    for i in 0usize..6 {
+        if h.kinds[i] != counts[i] || h.bytes != 1872 || h.released != 50 {
+            put(&mut err,b"wrong transfer coverage"); return None;
+        }
+    }
+    Some(())
+}
+
+fn decode(rows: &[u8], o: &[u8], d: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    if count(&d,0)? != 5 { return None; }
+    let owner_rows = array_offsets(&o,field(&o,0,b"calls"))?;
+    let calls = array_offsets(&d,item(&d,0,0))?;
+    let cleanup = array_offsets(&d,item(&d,0,1))?;
+    let schedule = plans(&rows,&o,&d,item(&d,0,2),false)?;
+    let groups = array_offsets(&schedule,0)?;
+    let images = array_offsets(&d,item(&d,0,3))?;
+    let sites = array_offsets(&d,item(&d,0,4))?;
+    if calls.len() != 35 || owner_rows.len() != 35 || cleanup.len() != 1 ||
+       groups.len() != 35 || images.len() != 35 { return None; }
+    let mut heap = Heap { base: [0u64;81], size: [0u64;81], ptr: [0u64;1296], len: [0u64;1296] };
+    let mut h = History { row: 0, next: 0, first_move: true, first_free: true, kinds: [0usize;6],
+                          bytes: 0, released: 0, transfers: writer(), releases: writer() };
+    for i in 0usize..35 {
+        if i >= calls.len() || i >= owner_rows.len() || i >= images.len() || i >= groups.len() { return None; }
+        h.row = i+1;
+        h.first_move = true;
+        h.first_free = true;
+        comma(&mut h.transfers,i == 0);
+        comma(&mut h.releases,i == 0);
+        put(&mut h.transfers,b"[");
+        put(&mut h.releases,b"[");
+        row(&mut h,&mut heap,&schedule,groups[i],&o,owner_rows[i],&d,calls[i],images[i],&sites,&mut err)?;
+        put(&mut h.transfers,b"]");
+        put(&mut h.releases,b"]");
+    }
+    if cleanup.len() != 1 { return None; }
+    h.row = 36;
+    h.first_free = true;
+    put(&mut h.releases,b",[");
+    let none: Vec<usize> = vec_new();
+    run_group(&mut h,&mut heap,&schedule,&none,&o,o.len(),&d,cleanup[0],&sites,&mut err)?;
+    complete(&h,&heap,sites.len(),&mut err)?;
+    let moves = take(&mut h.transfers)?;
+    let frees = take(&mut h.releases)?;
+    let mut out = writer();
+    put(&mut out,b"{\"transfers\":[");
+    put(&mut out,&moves);
+    put(&mut out,b"],\"releases\":[");
+    put(&mut out,&frees);
+    put(&mut out,b"]]}");
+    finish(out)
+}
+
+
+fn reason(msg: &[u8], i: usize) -> bool {
+    if i == 0 { return equal(&msg,b"wrong transfer phase at call 10"); }
+    if i == 1 || i == 13 { return equal(&msg,b"wrong bucket operand at call 10"); }
+    if i == 2 { return equal(&msg,b"wrong transfer phase at call 22"); }
+    if i == 3 { return equal(&msg,b"wrong transfer input at call 22"); }
+    if i == 4 { return equal(&msg,b"wrong transfer output at call 22"); }
+    if i == 5 || i == 15 || i == 16 { return equal(&msg,b"wrong bucket operand at call 23"); }
+    if i == 6 || i == 17 { return equal(&msg,b"wrong transfer width at call 23"); }
+    if i == 7 { return equal(&msg,b"wrong local operand at call 5"); }
+    if i == 8 { return equal(&msg,b"wrong bucket operand at call 16"); }
+    if i == 9 { return equal(&msg,b"wrong release at call 10"); }
+    if i == 10 { return equal(&msg,b"wrong release at call 7"); }
+    if i == 11 || i == 12 { return equal(&msg,b"wrong release at call 36"); }
+    i == 14 && equal(&msg,b"wrong bucket operand at call 22")
+}
+
+fn reject(rows: &[u8], o: &[u8], d: &[u8], edit: usize, err: &mut Writer) -> Option<()> uses alloc {
+    let mut log = writer();
+    let tested = decode(&rows,&o,&d,&mut log);
+    match tested {
+        Some(_) => { put(&mut err,b"accepted changed transfer"); return None; },
+        None => {
+            let msg = finish(log)?;
+            if !reason(&msg,edit) { put(&mut err,&msg); return None; }
+        },
+    }
+    Some(())
+}
+
+fn controls(rows: &[u8], o: &[u8], d: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..13 {
+        let changed = altered(&d,i)?;
+        reject(&rows,&o,&changed,i,&mut err)?;
+        comma(&mut out,i == 0);
+        put_json(&mut out,&changed,item(&changed,0,4))?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn arg(mode: &[u8]) -> bool uses env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    n > 0 && n <= 32 && equal(&name[0..n as usize],&mode)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let rows = read_argument(2,33554432)?;
+    let o = read_argument(3,33554432)?;
+    let d = read_argument(4,33554432)?;
+    if arg(b"selections") { return plans(&rows,&o,&d,0,true); }
+    if arg(b"plans") { return plans(&rows,&o,&d,0,false); }
+    if arg(b"decode") { return decode(&rows,&o,&d,&mut err); }
+    if arg(b"controls") { return controls(&rows,&o,&d,&mut err); }
+    if arg(b"refuse") {
+        let which = read_argument(5,32)?;
+        let i = unsigned(&which,0)?;
+        if i < 1 || i > 5 { return None; }
+        reject(&rows,&o,&d,(12+i) as usize,&mut err)?;
+        return finish(writer());
+    }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

@@ -1,0 +1,261 @@
+use loans::lookup;
+use loans::raw;
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::put_json;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::template::render;
+
+struct Inventory {
+    sites: Writer, imports: Writer, pcs: [u64;10], n: usize, first_import: bool,
+}
+
+fn label(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let full = concat(b"frame::",&name)?;
+    encode(&full)
+}
+
+fn address(d: &[u8], entries: &[usize], name: &[u8]) -> Option<u64> uses alloc {
+    let mut value = 0u64;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = entries[i];
+        let callee = string(&d,item(&d,row,1))?;
+        if equal(&name,&callee) {
+            if value != 0 { return None; }
+            value = unsigned(&d,item(&d,row,0))?;
+            if value == 0 || value%4 != 0 || value > 0xffffffff { return None; }
+        }
+    }
+    Some(value)
+}
+
+fn record(b: &mut Writer, pc: u64, target: u64, caller: &[u8], callee: &[u8]) uses alloc {
+    put(&mut b,b"{\"pc\":");
+    number(&mut b,pc);
+    put(&mut b,b",\"target\":");
+    number(&mut b,target);
+    put(&mut b,b",\"caller\":");
+    put(&mut b,&caller);
+    put(&mut b,b",\"callee\":");
+    put(&mut b,&callee);
+}
+
+fn site(out: &mut Inventory, pc: u64, target: u64, caller: &[u8], callee: &[u8]) -> Option<()> uses alloc {
+    if out.n >= 10 || target == 0 { return None; }
+    for j in 0usize..out.n {
+        if j >= 10 || out.pcs[j] == pc { return None; }
+    }
+    out.pcs[out.n] = pc;
+    if out.n > 0 { put(&mut out.sites,b","); }
+    out.n += 1;
+    let name = label(&callee)?;
+    record(&mut out.sites,pc,target,&caller,&name);
+    Some(())
+}
+
+fn forwarder(out: &mut Inventory, source: &[u8], op: &[u8], body: &[u8],
+             base: u64, target: u64) -> Option<Vec<u8>> uses alloc {
+    if base == 0 || base > 0xffffffff || body.len() != 8 { return None; }
+    let w = load32(&body,4);
+    if w >> 26 != 5 || relative(base+4,(w & 0x3ffffff) as u64,26,2)? != target { return None; }
+    site(&mut out,base+4,target,b"\"frame::inspect_header\"",b"inspect_header_bounded")?;
+    put(&mut out.sites,b",\"frame_bytes\":0,\"private_records\":[],\"outcome\":\"domain proved\",\"forwarded_registers\":[0,1,8],\"maximum\":67108864}");
+    let values = [copy(&op)?,digits(base)?,raw(&body)?,digits(target)?];
+    let text = render(&source,&values)?;
+    encode(&text)
+}
+
+fn visited(d: &[u8], seen: &[usize], index: usize) -> Option<bool> {
+    for i in 0usize..seen.len() {
+        if i >= seen.len() { return None; }
+        if unsigned(&d,seen[i])? == index as u64 { return Some(true); }
+    }
+    Some(false)
+}
+
+// Check unsigned stack displacements below the incoming SP. Descriptors
+// take 16 bytes and the optional indirect result takes 32.
+fn private_records(d: &[u8], list: usize, depth: u64) -> Option<()> uses alloc {
+    let slots = array_offsets(&d,list)?;
+    if slots.len() > 3 { return None; }
+    let mut lo = [0u64;3];
+    let mut hi = [0u64;3];
+    for i in 0usize..slots.len() {
+        if i >= slots.len() || i >= 3 { return None; }
+        let pos = item(&d,slots[i],0);
+        if pos >= d.len() || d[pos] != 45 { return None; }
+        let delta = unsigned(&d,pos+1)?;
+        let size = unsigned(&d,item(&d,slots[i],1))?;
+        if (size != 16 && size != 32) || delta < size || delta%8 != 0 || delta > depth { return None; }
+        lo[i] = delta-size;
+        hi[i] = delta;
+        for j in 0usize..i {
+            if j >= 3 || (lo[i] < hi[j] && lo[j] < hi[i]) { return None; }
+        }
+    }
+    Some(())
+}
+
+fn direct(out: &mut Inventory, d: &[u8], sites: &[usize], entries: &[usize],
+          caller: &[u8], start: u64, code: &[u8]) -> Option<()> uses alloc {
+    let mut previous = 0u64;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let row = sites[i];
+        let pc = unsigned(&d,item(&d,row,0))?;
+        let name = string(&d,item(&d,row,1))?;
+        let depth = unsigned(&d,item(&d,row,2))?;
+        let slots = item(&d,row,3);
+        let target = address(&d,&entries,&name)?;
+        if pc <= previous || pc < start || pc%4 != 0 || pc-start >= code.len() as u64 { return None; }
+        let call = load32(&code,(pc-start) as usize);
+        if call >> 26 != 37 || relative(pc,(call & 0x3ffffff) as u64,26,2)? != target { return None; }
+        previous = pc;
+        private_records(&d,slots,depth)?;
+        site(&mut out,pc,target,&caller,&name)?;
+        put(&mut out.sites,b",\"outcome\":\"domain proved\",\"frame_bytes\":");
+        number(&mut out.sites,depth);
+        put(&mut out.sites,b",\"private_records\":");
+        put_json(&mut out.sites,&d,slots)?;
+        put(&mut out.sites,b"}");
+    }
+    Some(())
+}
+
+// Scan the actual call words before emitting reached internal transfers.
+// The header's unreachable word call precedes its reached calls in the
+// report. Darwin imports follow image order within each routine.
+fn inspect(out: &mut Inventory, d: &[u8], entries: &[usize], imports: &[usize],
+           row: usize, code: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let caller = label(&name)?;
+    let start = address(&d,&entries,&name)?;
+    if start == 0 || start > 0xffffffff || start != unsigned(&d,field(&d,row,b"start"))? { return None; }
+    let sites = array_offsets(&d,field(&d,row,b"sites"))?;
+    let seen = array_offsets(&d,field(&d,row,b"seen"))?;
+    let memory = array_offsets(&d,field(&d,row,b"memory"))?;
+    let header = equal(&name,b"write_header");
+    let word_pc = address(&d,&entries,b"write_word")?;
+    let mut checked = 0usize;
+    for i in 0usize..(code.len()/4) {
+        if i >= 16777216 { return None; }
+        let w = load32(&code,4*i);
+        if w >> 26 == 37 {
+            let pc = start+(4*i) as u64;
+            let target = relative(pc,(w & 0x3ffffff) as u64,26,2)?;
+            if header && target == word_pc && lookup(&d,&sites,pc)? == d.len() {
+                if visited(&d,&seen,i)? { return None; }
+                site(&mut out,pc,target,&caller,b"write_word")?;
+                put(&mut out.sites,b",\"outcome\":\"unreachable on header domain\"}");
+            }
+            let foreign = lookup(&d,&imports,target)?;
+            if foreign < d.len() {
+                let ext = string(&d,item(&d,foreign,1))?;
+                if equal(&ext,b"_bzero") || equal(&ext,b"_memcpy") || equal(&ext,b"_memmove") {
+                    let at = lookup(&d,&memory,pc)?;
+                    let executed = at < d.len();
+                    if executed != visited(&d,&seen,i)? { return None; }
+                    if !out.first_import { put(&mut out.imports,b","); }
+                    out.first_import = false;
+                    let callee = encode(&ext)?;
+                    record(&mut out.imports,pc,target,&caller,&callee);
+                    if executed {
+                        if checked >= memory.len() || unsigned(&d,item(&d,at,1))? != target { return None; }
+                        checked += 1;
+                        put(&mut out.imports,b",\"outcome\":\"domain proved\"}");
+                    } else { put(&mut out.imports,b",\"outcome\":\"unreachable on frame domain\"}"); }
+                }
+            }
+        }
+    }
+    if checked != memory.len() { return None; }
+    direct(&mut out,&d,&sites,&entries,&caller,start,&code)
+}
+
+fn check_order(name: &[u8], i: usize, bounded: bool) -> bool {
+    if i == 0 { return equal(&name,b"write_header"); }
+    if i == 1 {
+        if bounded { return equal(&name,b"inspect_header_bounded"); }
+        return equal(&name,b"inspect_header");
+    }
+    if i == 2 { return equal(&name,b"seal_frame"); }
+    if i == 3 { return equal(&name,b"open_frame"); }
+    i == 4 && equal(&name,b"write_frame")
+}
+
+fn statements(claims: &[u8], calls: &[u8], audit: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let offsets = array_offsets(&claims,0)?;
+    if offsets.len() != 6 { return None; }
+    let mut modules = writer();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let prelude = if i == 5 { copy(b"import audit.Norito.SliceDistance\n")? } else { copy(b"")? };
+        let theorem = if i < 2 { copy(b"header")? } else { copy(b"calls")? };
+        let statement = string(&claims,offsets[i])?;
+        if statement.len() == 0 { return None; }
+        let values = [prelude,statement,copy(&audit)?,theorem];
+        let src = render(&calls,&values)?;
+        let text = encode(&src)?;
+        if i > 0 { put(&mut modules,b","); }
+        put(&mut modules,&text);
+    }
+    finish(modules)
+}
+
+pub fn handoff(d: &[u8], code: &[u8], claims: &[u8], forward: &[u8], op: &[u8],
+               calls: &[u8], audit: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len()%4 != 0 { return None; }
+    let entries = array_offsets(&d,field(&d,0,b"entries"))?;
+    let imports = array_offsets(&d,field(&d,0,b"imports"))?;
+    let bodies = array_offsets(&d,field(&d,0,b"bodies"))?;
+    if bodies.len() != 5 { return None; }
+    let wrapper = address(&d,&entries,b"inspect_header")?;
+    let target = address(&d,&entries,b"inspect_header_bounded")?;
+    let mut pos = unsigned(&d,field(&d,0,b"wrapper"))? as usize;
+    if pos > code.len() || (target == 0 && pos != 0) { return None; }
+    let mut observed = Inventory {sites:writer(),imports:writer(),pcs:[0u64;10],n:0,first_import:true};
+    let mut out = writer();
+    put(&mut out,b"[");
+    if target != 0 {
+        let text = forwarder(&mut observed,&forward,&op,&code[0..pos],wrapper,target)?;
+        put(&mut out,&text);
+    } else { put(&mut out,b"null"); }
+    for i in 0usize..bodies.len() {
+        if i >= bodies.len() { return None; }
+        let row = bodies[i];
+        let name = string(&d,field(&d,row,b"name"))?;
+        if !check_order(&name,i,target != 0) { return None; }
+        let size = unsigned(&d,field(&d,row,b"size"))? as usize;
+        if size == 0 || size%4 != 0 || pos > code.len() || size > code.len()-pos { return None; }
+        inspect(&mut observed,&d,&entries,&imports,row,&code[pos..pos+size],&name)?;
+        pos += size;
+    }
+    let count = if target == 0 { 9usize } else { 10usize };
+    if pos != code.len() || observed.n != count { return None; }
+    let sites = take(&mut observed.sites)?;
+    let memory = take(&mut observed.imports)?;
+    let sources = statements(&claims,&calls,&audit)?;
+    put(&mut out,b",[");
+    put(&mut out,&sources);
+    put(&mut out,b"],[");
+    put(&mut out,&sites);
+    put(&mut out,b"],[");
+    put(&mut out,&memory);
+    put(&mut out,b"]]");
+    finish(out)
+}

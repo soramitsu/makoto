@@ -1,0 +1,813 @@
+// Render independently projected inventories against the observed Core bytes.
+// Chain cases transport the original bytes as a JSON string and recheck
+// their Core digest. Other evidence modes accept raw bytes separately.
+mod terms;
+mod arithmetic;
+mod chain;
+mod bridge;
+mod direct_link;
+mod direct;
+mod reserve;
+mod worker;
+use chain::render_case;
+use arithmetic::arithmetic;
+use worker::worker;
+use reserve::reserve_plan;
+use reserve::reserve_site;
+use direct::direct_proof;
+use bridge::core_vc;
+use terms::quote_terms;
+use std::sha256::hex;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut p = [0u8; 4096];
+    let n = os_arg(i, &mut p);
+    if n <= 0 { return None; }
+    match read(&p[0..n as usize], 16777216) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn number(s: &[u8], p: usize) -> Option<usize> {
+    let stop = end(&s, p);
+    if p >= stop || stop > s.len() { return None; }
+    let n = parse_u64(&s[p..stop])?;
+    if n > 65536 { return None; }
+    Some(n as usize)
+}
+
+fn literal(s: &[u8], p: usize) -> Option<bool> uses io {
+    let stop = end(&s, p);
+    if p >= stop || stop > s.len() { return None; }
+    print_bytes(&s[p..stop]);
+    Some(true)
+}
+
+fn string(s: &[u8], p: usize) -> Option<bool> uses io {
+    let stop = end(&s, p);
+    if p >= stop || stop > s.len() || stop - p < 2 || s[p] != 34 { return None; }
+    if find(&s[p+1..stop-1], b"\\", 0) < stop-p-2 { return None; }
+    print_bytes(&s[p+1..stop-1]);
+    Some(true)
+}
+
+// A byte array is one little-endian natural in the Lean representation.
+fn encode(data: &[u8]) uses io {
+    let digits = b"0123456789abcdef";
+    let mut p = data.len();
+    while p > 0
+        invariant p <= data.len()
+        decreases p
+    {
+        p -= 1;
+        let n = data[p] as usize;
+        let pair = [digits[n / 16], digits[n % 16]];
+        print_bytes(&pair);
+    }
+}
+
+fn count(s: &[u8], pos: usize) -> Option<usize> {
+    if pos >= s.len() || s[pos] != 91 { return None; }
+    for i in 0usize..1025 {
+        if item(&s, pos, i) == s.len() { return Some(i); }
+    }
+    None
+}
+
+fn vector(s: &[u8], p: usize, width: usize, options: bool) -> Option<bool> uses io {
+    if count(&s, p)? != width { return None; }
+    print_str("[");
+    for i in 0usize..width {
+        if i > 0 { print_str(", "); }
+        let v = item(&s, p, i);
+        if options && is_value(&s, v, b"null") {
+            print_str("none");
+        } else {
+            if options { print_str("some "); }
+            literal(&s, v)?;
+        }
+    }
+    print_str("]");
+    Some(true)
+}
+
+// Multi-site samples name SSA binders. Every version of a root denotes
+// the same all-zero list. Reject every assignment to an unbound name.
+fn assigned(s: &[u8], p: usize, names: usize, width: usize) -> Option<bool> {
+    if p >= s.len() || s[p] != 123 { return None; }
+    let mut at = p + 1;
+    while at < s.len()
+        decreases s.len() - at
+    {
+        if s[at] == 125 { return Some(true); }
+        let stop = end(&s, at);
+        if stop <= at || stop >= s.len() || s[stop] != 58 { return None; }
+        let mut found = false;
+        for i in 0usize..width {
+            if is_value(&s, item(&s, names, i), &s[at..stop]) { found = true; }
+        }
+        if !found { return None; }
+        let after = end(&s, stop+1);
+        if after <= stop || after >= s.len() { return None; }
+        if s[after] == 125 { return Some(true); }
+        at = after + 1;
+    }
+    None
+}
+
+fn named(s: &[u8], names: usize, width: usize, lengths: bool) -> Option<bool> uses io {
+    let values = field(&s, 0, b"ints");
+    let sizes = field(&s, 0, b"lengths");
+    if count(&s, sizes)? != 2 { return None; }
+    assigned(&s, values, names, width)?;
+    print_str("[");
+    for i in 0usize..width {
+        if i > 0 { print_str(", "); }
+        let p = item(&s, names, i);
+        let stop = end(&s, p);
+        if p >= stop || stop > s.len() || stop-p < 3 || s[p] != 34 { return None; }
+        if lengths {
+            if stop-p >= 4 && equal(&s[stop-3..stop-1], b"_p") {
+                literal(&s, item(&s, sizes, 0))?;
+            } else if stop-p >= 4 && equal(&s[stop-3..stop-1], b"_q") {
+                literal(&s, item(&s, sizes, 1))?;
+            } else { print_str("0"); }
+        } else {
+            let v = field(&s, values, &s[p+1..stop-1]);
+            if v == s.len() { print_str("0"); } else { literal(&s, v)?; }
+        }
+    }
+    print_str("]");
+    Some(true)
+}
+
+fn sample(s: &[u8], key: &[u8]) -> Option<bool> uses io {
+    let row = number(&s, field(&s, 0, b"row"))?;
+    let index = number(&s, field(&s, 0, b"index"))?;
+    let goal = field(&s, 0, b"observed");
+    let stop = end(&s, goal);
+    if goal >= stop || stop > s.len() || row == 0 || index != row-1
+        || !is_value(&s, field(&s, 0, b"failed"), &s[goal..stop]) { return None; }
+    let names = field(&s, 0, b"binders");
+    let width = count(&s, names)?;
+    let p = field(&s, 0, &key);
+    let multi = is_value(&s, field(&s, 0, b"family"), b"\"Multi\"");
+    if equal(&key, b"ints") || equal(&key, b"lengths") {
+        if multi { return named(&s, names, width, equal(&key, b"lengths")); }
+        return vector(&s, p, width, false);
+    }
+    if equal(&key, b"options") { return vector(&s, p, width, true); }
+    if equal(&key, b"flags") {
+        if !multi { return vector(&s, p, width, false); }
+        if !is_value(&s, p, b"true") && !is_value(&s, p, b"false") { return None; }
+        return literal(&s, p);
+    }
+    if equal(&key, b"n") || equal(&key, b"m") {
+        let which = if equal(&key, b"m") { 1usize } else { 0usize };
+        return literal(&s, item(&s, field(&s, 0, b"lengths"), which));
+    }
+    if equal(&key, b"index") || equal(&key, b"row") { return literal(&s, p); }
+    None
+}
+
+fn selected(s: &[u8]) -> Option<bool> uses io {
+    let rows = field(&s, 0, b"selected");
+    let hyps = field(&s, 0, b"hyps");
+    let n = count(&s, rows)?;
+    if count(&s, hyps)? != n { return None; }
+    for i in 0usize..n {
+        let indices = item(&s, rows, i);
+        let row = item(&s, hyps, i);
+        let m = count(&s, indices)?;
+        print_str("  refine valid_cons ?_ ?_\n  · refine Makoto.S1.Bridge.EdgeCases.weaken [");
+        for j in 0usize..m {
+            let k = number(&s, item(&s, indices, j))?;
+            if k == 0 { return None; }
+            if j > 0 { print_str(", "); }
+            string(&s, item(&s, row, k-1))?;
+        }
+        print_str("] (by decide +kernel) ?_\n    simp [Holds, Term.holds, Term.val]\n    all_goals intros\n    all_goals omega\n");
+    }
+    print_str("  simp [Valid]\n");
+    Some(true)
+}
+
+// Signed models keep their bounds as decimal tokens, including products
+// outside i64. Both the source and the Lean model use the same arguments.
+fn model(s: &[u8], args: usize, scale: bool) -> Option<bool> uses io {
+    let n = count(&s, args)?;
+    if !scale { print_str("⟨"); }
+    for i in 0usize..n {
+        let value = item(&s, args, i);
+        if i > 0 {
+            if scale || i > 3 { print_str(", "); } else { print_str(","); }
+        }
+        if scale || i < 3 { literal(&s, value)?; }
+        else {
+            if count(&s, value)? != 2 { return None; }
+            print_str("⟨"); literal(&s, item(&s, value, 0))?; print_str(",");
+            literal(&s, item(&s, value, 1))?; print_str("⟩");
+        }
+    }
+    if !scale { print_str("⟩"); }
+    Some(true)
+}
+
+fn environment(s: &[u8], args: usize, scale: bool, dual: bool) -> Option<bool> uses io {
+    let probe = field(&s, 0, b"values");
+    let width = if scale { 3usize } else if dual { 6usize } else { 4usize };
+    if !scale && is_value(&s, probe, b"null") {
+        print_str("{ lists := fun j => if j = 2 then [1] else [0] }");
+        return Some(true);
+    }
+    if count(&s, probe)? != width { return None; }
+    if scale {
+        print_str("probe model "); literal(&s, item(&s, probe, 0))?;
+    } else {
+        if dual { print_str("DualSlice."); }
+        print_str("probe "); literal(&s, item(&s, args, 0))?;
+    }
+    let start = if scale { 1usize } else { 0usize };
+    for i in start..width {
+        print_str(" ("); literal(&s, item(&s, probe, i))?; print_str(")");
+    }
+    Some(true)
+}
+
+fn parameter(s: &[u8], key: &[u8]) -> Option<bool> uses io {
+    let args = field(&s, 0, b"args");
+    let family = field(&s, 0, b"family");
+    let scale = is_value(&s, family, b"\"SignedScale\"");
+    let dual = is_value(&s, family, b"\"DualSlice\"");
+    if equal(&key, b"shape") { return model(&s, args, scale); }
+    if equal(&key, b"env") { return environment(&s, args, scale, dual); }
+    if equal(&key, b"first") || equal(&key, b"row") { return literal(&s, field(&s, 0, &key)); }
+    if equal(&key, b"index") {
+        let row = number(&s, field(&s, 0, b"row"))?;
+        if row == 0 { return None; }
+        print_uint((row-1) as u64);
+        return Some(true);
+    }
+    if equal(&key, b"length") { return literal(&s, item(&s, args, 0)); }
+    if key.len() == 0 || key[0] < 48 || key[0] > 56 { return None; }
+    let value = item(&s, args, (key[0]-48) as usize);
+    if key.len() == 1 { return literal(&s, value); }
+    if key.len() != 3 || key[1] != 46 || key[2] < 48 || key[2] > 49 { return None; }
+    literal(&s, item(&s, value, (key[2]-48) as usize))
+}
+
+// The second store sees the updated first slice. The last range row must
+// account for both returned slices and for both splices in the root.
+fn projection_model(s: &[u8]) -> Option<bool> uses env, fs, alloc, io {
+    let values = field(&s, 0, b"ints");
+    let n = count(&s, values)?;
+    if n == 0 {
+        let edit = field(&s, 0, b"edit");
+        let stop = label(&s, edit)?;
+        if edit >= stop || stop > s.len() || stop-edit < 3 { return None; }
+        let mut prefix: Vec<u8> = vec_new();
+        let a = append(&mut prefix, b"Projection");
+        let b = append(&mut prefix, &s[edit+1..stop-1]);
+        if !a || !b { return None; }
+        let data = fragment(&prefix, b"Model")?;
+        print_bytes(&data);
+        return Some(true);
+    }
+    if n != 4 { return None; }
+    print_str("ints := fun i => ([0");
+    for i in 0usize..4 {
+        print_str(", "); literal(&s, item(&s, values, i))?;
+    }
+    print_str("] : List Int)[i]?.getD 0\n  lists := fun i => List.replicate (if i = 5 ∨ i = 6 then 1 else 3) 0");
+    Some(true)
+}
+
+fn dynamic_lists(s: &[u8], length: bool) -> Option<bool> uses io {
+    let edit = field(&s, 0, b"edit");
+    let zero = is_value(&s, edit, b"\"Zero\"");
+    let n = if zero { 4u64 } else if is_value(&s, edit, b"\"Store\"") { 1u64 } else { 3u64 };
+    if length { print_uint(n); }
+    else if zero {
+        let width = count(&s, field(&s, 0, b"binders"))?;
+        if width == 0 { return None; }
+        print_str("fun i => if i = "); print_uint((width-1) as u64);
+        print_str(" then [0,3,0,0] else List.replicate 4 0");
+    } else {
+        print_str("fun _ => List.replicate "); print_uint(n); print_str(" 0");
+    }
+    Some(true)
+}
+
+// Slot 5 is the first user function. Relate each supported heap operation
+// to its observed program index and to the corresponding proof branch.
+fn routes(s: &[u8], key: &[u8]) -> Option<bool> uses io {
+    let sites = field(&s, 0, b"callers");
+    if count(&s, sites)? != 11 { return None; }
+    for i in 0usize..11 {
+        let name = item(&s, sites, i);
+        let stop = label(&s, name)?;
+        if name >= stop || stop > s.len() || stop-name < 3 { return None; }
+        if equal(&key, b"sites") {
+            if i > 0 { print_str(", "); }
+            print_str("observed program "); print_uint((i+5) as u64);
+        } else if equal(&key, b"expected") {
+            if i > 0 { print_str(",\n      "); }
+            print_str("expected (.Int .U8) \"u8\" .");
+            let lower = s[name+1];
+            if lower < 97 || lower > 122 { return None; }
+            let upper = [lower-32];
+            print_bytes(&upper); print_bytes(&s[name+2..stop-1]);
+        } else {
+            if i > 0 { print_str("\n"); }
+            print_str("  case "); string(&s, name)?; print_str(" => exact ⟨");
+            print_uint((i+5) as u64);
+            print_str(", Option.some.inj (congrArg (fun l => l[");
+            print_uint(i as u64); print_str("]?) checked)⟩");
+        }
+    }
+    Some(true)
+}
+
+fn same_value(s: &[u8], p: usize, other: &[u8], q: usize) -> bool {
+    let stop = end(&s, p);
+    p < stop && stop <= s.len() && is_value(&other, q, &s[p..stop])
+}
+
+fn missing(s: &[u8]) -> Option<bool> {
+    let rules = field(&s, 0, b"missing");
+    let rows = field(&s, 0, b"diagnostics");
+    if count(&s, rules)? != 6 || count(&s, rows)? != 6 { return None; }
+    for i in 0usize..6 {
+        let rule = item(&s, rules, i);
+        let row = item(&s, rows, i);
+        let notes = item(&s, row, 2);
+        if count(&s, row)? != 3 || !is_value(&s, item(&s, row, 0), b"\"U0007\"")
+            || !same_value(&s, item(&s, rule, 1), &s, item(&s, row, 1))
+            || !same_value(&s, item(&s, rule, 2), &s, item(&s, notes, 0)) { return None; }
+    }
+    Some(true)
+}
+
+fn heap_goal(s: &[u8], p: usize, guarded: bool) -> Option<bool> uses io {
+    let stop = end(&s, p);
+    if p >= stop || stop > s.len() || stop-p < 3 || s[p] != 34 { return None; }
+    if guarded { print_str(" : "); } else { print_str(" : ¬ ("); }
+    let mut start = p+1;
+    while start < stop-1
+        decreases stop-start
+    {
+        let pos = find(&s, b"\\", start);
+        if pos >= stop-1 { print_bytes(&s[start..stop-1]); break; }
+        if pos < start || pos+1 >= s.len() || s[pos+1] != 110 { return None; }
+        print_bytes(&s[start..pos]); print_str("\n");
+        start = pos+2;
+    }
+    Some(true)
+}
+
+fn heap_proof(i: usize) uses io {
+    print_str(") := by\n  intro h\n  specialize h ");
+    if i >= 3 { print_str("[] 0 0"); }
+    else if i == 2 { print_str("⟨[],0⟩ [0]"); }
+    else { print_str("⟨[],0⟩ 0"); }
+    print_str("\n  simp [Makoto.Seq.len, Makoto.Seq.get");
+    if i < 3 { print_str(", Makoto.V2.cap"); }
+    print_str("] at h\n");
+    if i == 2 {
+        print_str("  obtain ⟨i,lo,hi,wrong⟩ := h\n  have eq : i = 0 := by omega\n  simp [eq] at wrong\n");
+    }
+}
+
+fn heap_rows(s: &[u8], inventory: &[u8], guarded: bool) -> Option<bool> uses io {
+    let digest = hex(&inventory);
+    let digest_pos = if guarded { field(&s, 0, b"guarded") } else { field(&s, 0, b"open") };
+    let stop = end(&s, digest_pos);
+    if digest_pos >= stop || stop > s.len() || stop-digest_pos != 66
+        || !equal(&s[digest_pos+1..stop-1], &digest) { return None; }
+    let ids = field(&s, 0, b"ids");
+    let names = field(&s, 0, b"theorems");
+    let goals = field(&inventory, 0, b"goals");
+    if count(&inventory, goals)? != 5 || count(&s, ids)? != 5 || count(&s, names)? != 5 { return None; }
+    if guarded { print_str("namespace Makoto.S1.Heap.Contracts.Claims\n"); }
+    else { print_str("namespace Makoto.S1.Heap.Contracts.Open\n"); }
+    for i in 0usize..5 {
+        let goal = item(&inventory, goals, i);
+        if !same_value(&s, item(&s, ids, i), &inventory, field(&inventory, goal, b"id")) { return None; }
+        print_str("theorem "); string(&s, item(&s, names, i))?;
+        heap_goal(&inventory, field(&inventory, goal, b"statement"), guarded)?;
+        if guarded { print_str(" := by intros; assumption\n"); }
+        else { heap_proof(i); }
+    }
+    if guarded { print_str("end Makoto.S1.Heap.Contracts.Claims\n"); }
+    else { print_str("end Makoto.S1.Heap.Contracts.Open\n"); }
+    Some(true)
+}
+
+fn extra(s: &[u8], family: usize) -> Option<bool> uses io,env,fs,alloc {
+    let action = field(&s, 0, b"action");
+    let edit = field(&s, 0, b"edit");
+    if is_value(&s, family, b"\"Heap\"") {
+        if field(&s, 0, b"diagnostics") < s.len() { return missing(&s); }
+        let guarded = is_value(&s, action, b"\"guarded\"");
+        if guarded { part(&s, b"Heap", b"Header")?; }
+        let inventory = input(5)?;
+        return heap_rows(&s, &inventory, guarded);
+    }
+    if is_value(&s, family, b"\"Accumulator\"") {
+        if edit < s.len() {
+            print_str("\nnamespace Control\n");
+            part(&s, b"Accumulator", b"Evidence")?;
+            part(&s, b"", b"Counterexample")?;
+            part(&s, b"Accumulator", b"Rejection")?;
+        } else {
+            part(&s, b"Accumulator", b"Header")?;
+            part(&s, b"Accumulator", b"Evidence")?;
+            part(&s, b"Accumulator", b"Accepted")?;
+        }
+        if is_value(&s, field(&s, 0, b"last"), b"true") {
+            print_str("\nend Makoto.S1.Bridge.Accumulator\n");
+        }
+        return Some(true);
+    }
+    if !is_value(&s, family, b"\"Flow\"") { return None; }
+    if is_value(&s, action, b"\"observation\"") {
+        if is_value(&s, edit, b"\"Stride\"") { return part(&s, b"Flow", b"Header"); }
+        return part(&s, b"Flow", b"Evidence");
+    }
+    if is_value(&s, action, b"\"probe\"") { return part(&s, b"Flow", b"Probe"); }
+    if is_value(&s, action, b"\"reject\"") {
+        part(&s, b"Flow", b"Rejection")?;
+        if is_value(&s, field(&s, 0, b"last"), b"true") { print_str("\nend Makoto.S1.Bridge.Controls\n"); }
+        return Some(true);
+    }
+    None
+}
+
+fn slot(s: &[u8], key: &[u8]) -> Option<bool> uses env, fs, alloc, io {
+    if equal(&key, b"tree") { let data = input(4)?; print_bytes(&data); }
+    else if equal(&key, b"inventory") { let data = input(5)?; print_bytes(&data); }
+    else if equal(&key, b"probe") { let data = input(6)?; print_bytes(&data); }
+    else if equal(&key, b"hex") { let data = input(3)?; encode(&data); }
+    else if equal(&key, b"size") { print_uint(input(3)?.len() as u64); }
+    else if equal(&key, b"sites") || equal(&key, b"expected") || equal(&key, b"routes") {
+        return routes(&s, &key);
+    }
+    else if equal(&key, b"cfg") { return string(&s, field(&s, 0, b"cfg")); }
+    else if equal(&key, b"model") { return projection_model(&s); }
+    else if (equal(&key, b"lists") || equal(&key, b"n")) && is_value(&s, field(&s, 0, b"family"), b"\"Dynamic\"") {
+        return dynamic_lists(&s, equal(&key, b"n"));
+    }
+    else if equal(&key, b"decls") { let data = input(3)?; print_bytes(&data); }
+    else if field(&s, 0, b"args") < s.len() && !equal(&key, b"case") && !equal(&key, b"failed") {
+        return parameter(&s, &key);
+    }
+    else if equal(&key, b"shape") { let data = input(7)?; print_bytes(&data); }
+    else if equal(&key, b"case") || equal(&key, b"edit") || equal(&key, b"failed") {
+        return string(&s, field(&s, 0, &key));
+    } else { return sample(&s, &key); }
+    Some(true)
+}
+
+fn render(t: &[u8], s: &[u8]) -> Option<bool> uses env, fs, alloc, io {
+    let mut at = 0usize;
+    while at < t.len()
+        decreases t.len() - at
+    {
+        let start = find(&t, b"@", at);
+        if start < at || start > t.len() { return None; }
+        print_bytes(&t[at..start]);
+        if start == t.len() { break; }
+        let stop = find(&t, b"@", start+1);
+        if stop <= start || stop >= t.len() { return None; }
+        slot(&s, &t[start+1..stop])?;
+        at = stop + 1;
+    }
+    Some(true)
+}
+
+// Accept only plain names when choosing a file from the template directory.
+fn label(s: &[u8], p: usize) -> Option<usize> {
+    let stop = end(&s, p);
+    if stop <= p || stop > s.len() || stop-p < 3 || s[p] != 34 { return None; }
+    for i in p+1..stop-1 {
+        if !(s[i] >= 65 && s[i] <= 90) && !(s[i] >= 97 && s[i] <= 122) { return None; }
+    }
+    Some(stop)
+}
+
+fn fragment(prefix: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut dir = [0u8; 4096];
+    let n = os_arg(1, &mut dir);
+    if n <= 0 { return None; }
+    let mut path: Vec<u8> = vec_new();
+    let ok1 = append(&mut path, &dir[0..n as usize]);
+    let ok2 = append(&mut path, b"/");
+    let ok3 = append(&mut path, &prefix);
+    let ok4 = append(&mut path, &suffix);
+    let ok5 = append(&mut path, b".lean.in");
+    if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 { return None; }
+    let data = match read(&path, 1048576) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    Some(data)
+}
+
+fn part(s: &[u8], prefix: &[u8], suffix: &[u8]) -> Option<bool> uses env, fs, alloc, io {
+    let data = fragment(&prefix, &suffix)?;
+    render(&data, &s)
+}
+
+fn case_part(s: &[u8], suffix: &[u8]) -> Option<bool> uses env, fs, alloc, io {
+    let family = field(&s, 0, b"family");
+    let name = field(&s, 0, b"case");
+    let a = label(&s, family)?;
+    let b = label(&s, name)?;
+    if family >= a || a > s.len() || a-family < 3 || name >= b || b > s.len() || b-name < 3 {
+        return None;
+    }
+    let mut prefix: Vec<u8> = vec_new();
+    let ok1 = append(&mut prefix, &s[family+1..a-1]);
+    let ok2 = append(&mut prefix, &s[name+1..b-1]);
+    if !ok1 || !ok2 { return None; }
+    part(&s, &prefix, &suffix)
+}
+
+fn accept(s: &[u8], family: &[u8]) -> Option<bool> uses env, fs, alloc, io {
+    let name = field(&s, 0, b"case");
+    if equal(&family, b"Extended") || equal(&family, b"Mutable") {
+        part(&s, b"", b"Validity")?;
+        if field(&s, 0, b"selected") < s.len() {
+            selected(&s)?;
+        } else if is_value(&s, field(&s, 0, b"family"), b"\"Control\"")
+            && (is_value(&s, name, b"\"Combined\"") || is_value(&s, name, b"\"Recursion\"")) {
+            case_part(&s, b"Validity")?;
+        } else { print_str("  flow_valid\n"); }
+    }
+    if equal(&family, b"Extended") && is_value(&s, name, b"\"Pair\"") {
+        part(&s, b"Pair", b"Accepted")?;
+    } else { part(&s, &family, b"Accepted")?; }
+    if equal(&family, b"Mutable") { case_part(&s, b"Result")?; }
+    if equal(&family, b"Cross") && is_value(&s, field(&s, 0, b"controls"), b"true") {
+        part(&s, b"", b"OptionByte")?;
+    }
+    Some(true)
+}
+
+fn emit(s: &[u8], family: &[u8], scope: &[u8], flow: bool) -> Option<bool> uses env, fs, alloc, io {
+    let name = field(&s, 0, b"case");
+    label(&s, name)?;
+    let edit = field(&s, 0, b"edit");
+    if edit < s.len() {
+        label(&s, edit)?;
+        print_str("\nnamespace "); string(&s, edit)?; print_str("\n");
+        part(&s, &family, b"Evidence")?;
+        if flow { part(&s, b"", b"Counterexample")?; }
+        part(&s, &family, b"Rejection")?;
+        print_str("\nend "); string(&s, edit)?; print_str("\n");
+    } else {
+        part(&s, &family, b"Header")?;
+        print_str("\nnamespace "); string(&s, name)?; print_str("\n");
+        part(&s, &family, b"Evidence")?;
+        accept(&s, &family)?;
+    }
+    if is_value(&s, field(&s, 0, b"last"), b"true") {
+        print_str("\nend "); string(&s, name)?;
+        print_str("\n\nend Makoto.S1."); print_bytes(&scope); print_str("\n");
+    }
+    Some(true)
+}
+
+// The dual endpoint version shares declarations across all edits. Its header
+// is emitted after the observer has interned the last changed inventory.
+fn signed_part(s: &[u8], family: &[u8], width: usize) -> Option<bool> uses env, fs, alloc, io {
+    let action = field(&s, 0, b"action");
+    let edit = field(&s, 0, b"edit");
+    if is_value(&s, action, b"\"header\"") { return part(&s, &family, b"Header"); }
+    if is_value(&s, action, b"\"footer\"") { return part(&s, &family, b"Footer"); }
+    if count(&s, field(&s, 0, b"args"))? != width { return None; }
+    if is_value(&s, action, b"\"source\"") { return part(&s, &family, b"Source"); }
+    if is_value(&s, action, b"\"observation\"") {
+        if edit < s.len() { print_str("\nnamespace "); string(&s, edit)?; print_str("\n"); }
+        part(&s, &family, b"Evidence")?;
+        if edit == s.len() { part(&s, &family, b"Accepted")?; }
+        return Some(true);
+    }
+    if is_value(&s, action, b"\"reject\"") {
+        part(&s, &family, b"Rejection")?;
+        print_str("end "); string(&s, edit)?; print_str("\n");
+        return Some(true);
+    }
+    if is_value(&s, action, b"\"probe\"") {
+        if equal(&family, b"SignedScale") {
+            let expected = field(&s, 0, b"expected");
+            let stop = end(&s, expected);
+            if expected >= stop || stop > s.len()
+                || !is_value(&s, field(&s, 0, b"failed"), &s[expected..stop]) { return None; }
+        }
+        return part(&s, &family, b"Probe");
+    }
+    None
+}
+
+fn signed_controls(s: &[u8], name: usize, tag: usize, edit: usize, size: usize) -> Option<bool> uses io {
+    let probes = item(&s, edit, 3);
+    let n = count(&s, probes)?;
+    if n == 0 || n > size || n >= 1025 { return None; }
+    for j in 0usize..n+1 {
+        print_str("CONTROLS "); string(&s, field(&s, 0, b"scope"))?;
+        print_str("."); string(&s, name)?; print_str("."); string(&s, tag)?;
+        if j == 0 { print_str(".rejected\n"); }
+        else {
+            let probe = item(&s, probes, j-1);
+            let k = number(&s, item(&s, probe, 0))?;
+            if k == 0 || k > size { return None; }
+            print_str(".false_row_"); print_uint(k as u64); print_str("\n");
+        }
+    }
+    Some(true)
+}
+
+fn observation(s: &[u8]) -> Option<bool> uses env, fs, alloc, io {
+    let family = field(&s, 0, b"family");
+    if is_value(&s, family, b"\"SignedScale\"") { return signed_part(&s, b"SignedScale", 9); }
+    if is_value(&s, family, b"\"SignedSlice\"") { return signed_part(&s, b"SignedSlice", 7); }
+    if is_value(&s, family, b"\"DualSlice\"") { return signed_part(&s, b"DualSlice", 9); }
+    if is_value(&s, family, b"\"Control\"") || is_value(&s, family, b"\"Mutable\"") {
+        return emit(&s, b"Mutable", b"Mutable.Cases", true);
+    }
+    if is_value(&s, family, b"\"Tuple\"") || is_value(&s, family, b"\"Extended\"") {
+        return emit(&s, b"Extended", b"Bridge.EdgeCases", true);
+    }
+    if is_value(&s, family, b"\"Linear\"") { return emit(&s, b"Linear", b"Linear.Cases", true); }
+    if is_value(&s, family, b"\"Projection\"") { return emit(&s, b"Projection", b"Projection.Cases", false); }
+    if is_value(&s, family, b"\"Dynamic\"") { return emit(&s, b"Dynamic", b"Dynamic.Cases", false); }
+    if is_value(&s, family, b"\"Array\"") { return emit(&s, b"Array", b"ArrayCall.Cases", false); }
+    if is_value(&s, family, b"\"Cross\"") { return emit(&s, b"Cross", b"Cross.Cases", false); }
+    if is_value(&s, family, b"\"Multi\"") { return emit(&s, b"Multi", b"Multi.Cases", false); }
+    extra(&s, family)
+}
+
+fn plan_case(s: &[u8], row: usize) -> Option<bool> uses io {
+    let name = item(&s, row, 0);
+    let goals = field(&s, 0, b"goals");
+    let pos = if goals == s.len() { item(&s, row, 1) } else { goals };
+    let size = number(&s, pos)?;
+    let edits = item(&s, row, 3);
+    let scope = field(&s, 0, b"scope");
+    let theorems = field(&s, 0, b"theorems");
+    label(&s, name)?;
+    if count(&s, row)? != 4 || size == 0 { return None; }
+    print_str("MODULES "); string(&s, field(&s, 0, b"prefix"))?; string(&s, name)?; print_str("\n");
+    let m = count(&s, theorems)?;
+    for i in 0usize..m {
+        print_str("NAMES "); string(&s, scope)?; print_str("."); string(&s, name)?;
+        print_str("."); string(&s, item(&s, theorems, i))?; print_str("\n");
+    }
+    let n = count(&s, edits)?;
+    for i in 0usize..n {
+        let edit = item(&s, edits, i);
+        let tag = item(&s, edit, 0);
+        if goals < s.len() {
+            signed_controls(&s, name, tag, edit, size)?;
+            continue;
+        }
+        if is_value(&s, field(&s, 0, b"projection"), b"true") {
+            if count(&s, edit)? != 5 { return None; }
+            for j in 0usize..2 {
+                print_str("CONTROLS "); string(&s, scope)?; print_str("."); string(&s, name)?;
+                print_str("."); string(&s, tag)?;
+                if j == 0 { print_str(".false_row\n"); } else { print_str(".rejected\n"); }
+            }
+            continue;
+        }
+        let k = number(&s, item(&s, edit, 4))?;
+        label(&s, tag)?;
+        if count(&s, edit)? != 7 || k == 0 || k > size { return None; }
+        for j in 0usize..2 {
+            print_str("CONTROLS "); string(&s, scope)?; print_str("."); string(&s, name)?;
+            print_str("."); string(&s, tag)?;
+            if j == 0 { print_str(".false_row_"); print_uint(k as u64); }
+            else { print_str(".rejected"); }
+            print_str("\n");
+        }
+    }
+    Some(true)
+}
+
+fn plan(s: &[u8]) -> Option<bool> uses io {
+    let modules = field(&s, 0, b"modules");
+    let names = field(&s, 0, b"names");
+    let cases = field(&s, 0, b"cases");
+    let a = count(&s, modules)?;
+    let b = count(&s, names)?;
+    let c = count(&s, cases)?;
+    if c == 0 { return None; }
+    for i in 0usize..a {
+        print_str("MODULES "); string(&s, item(&s, modules, i))?; print_str("\n");
+    }
+    for i in 0usize..b {
+        print_str("NAMES "); string(&s, item(&s, names, i))?; print_str("\n");
+    }
+    for i in 0usize..c { plan_case(&s, item(&s, cases, i))?; }
+    if field(&s, 0, b"goals") < s.len() {
+        print_str("CONTROLS "); string(&s, field(&s, 0, b"scope"))?;
+        print_str(".Mixed.decode_controls\n");
+    }
+    Some(true)
+}
+
+fn changed(src: &[u8], needle: &[u8], new: &[u8], twice: bool) -> Option<bool> uses io {
+    let pos = find(&src, &needle, 0);
+    if needle.len() == 0 || pos >= src.len() || needle.len() > src.len()-pos { return None; }
+    let next = find(&src, &needle, pos+needle.len());
+    if twice {
+        if next >= src.len() || needle.len() > src.len()-next
+            || find(&src, &needle, next+needle.len()) != src.len() { return None; }
+    } else if next != src.len() { return None; }
+    print_bytes(&src[0..pos]); print_bytes(&new); print_bytes(&src[pos+needle.len()..src.len()]);
+    Some(true)
+}
+
+fn run() -> Option<bool> uses env, fs, alloc, io {
+    let mut mode = [0u8; 4096];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return None; }
+    let request = input(2)?;
+    let twice = equal(&mode[0..n as usize], b"--first-of-two");
+    if twice || equal(&mode[0..n as usize], b"--edit") {
+        let needle = input(3)?;
+        let replacement = input(4)?;
+        return changed(&request, &needle, &replacement, twice);
+    }
+    if equal(&mode[0..n as usize],b"--reserve-site") {
+        let site = input(3)?;
+        let text = reserve_site(&request,&site)?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    let s = compact(&request)?;
+    if equal(&mode[0..n as usize],b"--arithmetic") {
+        let text = arithmetic(&s)?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    if equal(&mode[0..n as usize],b"--chain") {
+        let text = render_case(&s)?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    if equal(&mode[0..n as usize],b"--worker") {
+        let raw = input(3)?;
+        let tree = input(4)?;
+        let definitions = input(5)?;
+        let text = worker(&s,&raw,&tree,&definitions)?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    if equal(&mode[0..n as usize],b"--reserve-plan") {
+        let text = reserve_plan(&s)?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    if equal(&mode[0..n as usize],b"--direct") {
+        let source = input(3)?;
+        let text = direct_proof(&s,&source)?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    if equal(&mode[0..n as usize],b"--core") {
+        let raw = input(3)?;
+        let tree = input(4)?;
+        let text = core_vc(&s,&raw,&tree)?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    if equal(&mode[0..n as usize],b"--terms") {
+        let text = quote_terms(&s)?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    if equal(&mode[0..n as usize], b"--plan") { return plan(&s); }
+    observation(&s)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(true) => 0,
+        _ => { eprint_bytes(b"invalid S1 evidence or counterexample\n"); 1 },
+    }
+}

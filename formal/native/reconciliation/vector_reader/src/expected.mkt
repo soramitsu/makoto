@@ -1,0 +1,419 @@
+// Build the reference transfers directly from the instruction family.
+// Neither the flattened C nor a transcript of its results is used here.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+
+fn wrap(a: &[u8], x: &[u8], b: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&a);
+    put(&mut out,&x);
+    put(&mut out,&b);
+    finish(out)
+}
+
+fn pair(op: &[u8], x: &[u8], y: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&op);
+    put(&mut out,b"\",");
+    put(&mut out,&x);
+    put(&mut out,b",");
+    put(&mut out,&y);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn event(t: &mut Trace, e: &[u8]) -> Option<()> uses alloc {
+    let value = copy(&e)?;
+    let room = vec_try_reserve(&mut t.events,1);
+    if !room { return None; }
+    vec_push(&mut t.events,value);
+    Some(())
+}
+
+fn test(t: &mut Trace, condition: &[u8], answer: bool) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut t.answers,1);
+    if !room { return None; }
+    vec_push(&mut t.answers,if answer { 1u8 } else { 0u8 });
+    let e = wrap(b"[\"test\",",&condition,b"]")?;
+    event(&mut t,&e)
+}
+
+fn invert(x: &[u8]) -> Option<Vec<u8>> uses alloc {
+    wrap(b"[\"&\",[\"wireNot\",",&x,b"],1]")
+}
+
+fn logical(k: usize, x: &[u8], y: &[u8], active: bool) -> Option<Vec<u8>> uses alloc {
+    if !active {
+        if k == 9 { return copy(&y); }
+        return copy(b"0");
+    }
+    if k == 2 { return pair(b"&",&x,&y); }
+    if k == 3 { let inv = invert(&y)?; return pair(b"&",&x,&inv); }
+    if k == 4 { return pair(b"wireXor",&x,&y); }
+    if k == 5 { let a = pair(b"&",&x,&y)?; return invert(&a); }
+    if k == 6 { let a = pair(b"|",&x,&y)?; return invert(&a); }
+    if k == 7 { let inv = invert(&y)?; return pair(b"|",&x,&inv); }
+    if k == 8 { return pair(b"|",&x,&y); }
+    if k == 9 { return copy(&x); }
+    None
+}
+
+fn logic_path(t: &mut Trace, k: usize, path: usize, active: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    if (k == 9 && path >= 2) || path >= 4 { return None; }
+    let a = b"[\"P_read\",[\"arg\",5],[\"DIV\",[\"arg\",0],8]]";
+    let b = b"[\"P_read\",[\"arg\",4],[\"DIV\",[\"arg\",0],8]]";
+    event(&mut t,&a)?;
+    event(&mut t,&b)?;
+    let enabled = if k == 9 { path == 1 } else { path >= 2 };
+    test(&mut t,&active,enabled)?;
+    let x = wrap(b"[\"zPredicateElement\",",&a,b",[\"lane\"],[\"arg\",2]]")?;
+    let y = wrap(b"[\"zPredicateElement\",",&b,b",[\"lane\"],[\"arg\",2]]")?;
+    logical(k,&x,&y,enabled)
+}
+
+fn read(t: &mut Trace, any: &[u8], left: bool, enabled: bool, wide: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    test(&mut t,&any,enabled)?;
+    let vector = if enabled {
+        let v = if left { copy(b"[\"Z_read\",[\"arg\",5],[\"arg\",0]]")? }
+                else { copy(b"[\"Z_read\",[\"arg\",4],[\"arg\",0]]")? };
+        event(&mut t,&v)?;
+        v
+    } else { copy(b"[\"Zeros\",[\"arg\",0]]")? };
+    if wide {
+        return wrap(b"[\"asl_Int\",[\"Elem_read\",",&vector,
+                    b",[\"DIV\",[\"*\",[\"lane\"],[\"arg\",2]],64],64],[\"arg\",7]]");
+    }
+    wrap(b"[\"asl_Int\",[\"Elem_read\",",&vector,b",[\"lane\"],[\"arg\",2]],[\"arg\",7]]")
+}
+
+fn relation(i: usize, x: &[u8], y: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return pair(b"eq_int",&x,&y); }
+    if i == 1 { return pair(b"zneq_int",&x,&y); }
+    if i == 2 { return pair(b"gteq",&x,&y); }
+    if i == 3 { return pair(b"lt",&x,&y); }
+    if i == 4 { return pair(b"gt",&x,&y); }
+    if i == 5 { return pair(b"lteq",&x,&y); }
+    copy(b"\"false\"")
+}
+
+fn tag(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"EQ"); }
+    if i == 1 { return copy(b"NE"); }
+    if i == 2 { return copy(b"GE"); }
+    if i == 3 { return copy(b"LT"); }
+    if i == 4 { return copy(b"GT"); }
+    if i == 5 { return copy(b"LE"); }
+    None
+}
+
+// Fourteen cases for each value of AnyActiveElement. The inactive
+// element takes no comparison. Six defined tags have two outcomes,
+// and the undefined tag always selects false.
+fn compare_path(t: &mut Trace, k: usize, path: usize, active: &[u8], mask: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let any = wrap(b"[\"AnyActiveElement\",",&mask,b",[\"arg\",2]]")?;
+    let left = read(&mut t,&any,true,path >= 14,false)?;
+    let right = if k == 10 { copy(b"[\"arg\",4]")? }
+                else { read(&mut t,&any,false,path >= 14,k == 12)? };
+    let sub = path%14;
+    test(&mut t,&active,sub != 0)?;
+    if sub == 0 { return copy(b"0"); }
+    // GT and LT occur in the opposite order in the branch chain.
+    let raw = (sub-1)/2;
+    let selected = if raw == 3 { 4usize } else if raw == 4 { 3usize } else { raw };
+    for i in 0usize..6usize {
+        let key = tag(i)?;
+        let cond = wrap(b"[\"neq\",\"",&key,b"\",[\"arg\",6]]")?;
+        test(&mut t,&cond,i != selected)?;
+        if selected == i { break; }
+    }
+    let q = relation(selected,&left,&right)?;
+    test(&mut t,&q,sub%2 == 0)?;
+    if sub%2 == 0 { return copy(b"1"); }
+    copy(b"0")
+}
+
+fn status(t: &mut Trace, mask: &[u8], value: &[u8]) -> Option<()> uses alloc {
+    let mut pred = writer();
+    put(&mut pred,b"[\"zPredTest\",");
+    put(&mut pred,&mask);
+    put(&mut pred,b",");
+    put(&mut pred,&value);
+    put(&mut pred,b",[\"arg\",2]]");
+    let bits = finish(pred)?;
+    let flags = b"NZCV";
+    for i in 0usize..4usize {
+        if i >= flags.len() { return None; }
+        let mut row = writer();
+        put(&mut row,b"[\"zPSTATE.z");
+        put(&mut row,&flags[i..i+1]);
+        put(&mut row,b"\",[\"&\",[\"safe_rshift\",\"UINT64_MAX\",[\"-\",64,1]],[\">>\",");
+        put(&mut row,&bits);
+        put(&mut row,b",");
+        number(&mut row,(3-i) as u64);
+        put(&mut row,b"]]]");
+        let code = finish(row)?;
+        event(&mut t,&code)?;
+    }
+    Some(())
+}
+
+fn write(t: &mut Trace, value: &[u8]) -> Option<()> uses alloc {
+    let code = wrap(b"[\"zP_set\",[\"arg\",1],[\"DIV\",[\"arg\",0],8],",&value,b"]")?;
+    event(&mut t,&code)
+}
+
+pub fn scenario(k: usize, path: usize) -> Option<Trace> {
+    if k > 13 || path >= 28 || ((k < 2 || k == 13) && path != 0) { return None; }
+    let mut t = Trace { answers: vec_new(), events: vec_new() };
+    event(&mut t,b"[\"zCheckSVEEnabled\",\"UNIT\"]")?;
+    test(&mut t,b"\"have_exception\"",k == 13)?;
+    if k == 13 { return Some(t); }
+    if k == 0 {
+        write(&mut t,b"[\"Zeros\",[\"DIV\",[\"arg\",0],8]]")?;
+        return Some(t);
+    }
+    let mask = b"[\"P_read\",[\"arg\",3],[\"DIV\",[\"arg\",0],8]]";
+    event(&mut t,&mask)?;
+    if k == 1 {
+        let rev = wrap(b"[\"Reverse\",",&mask,b",[\"DIV\",[\"arg\",2],8]]")?;
+        write(&mut t,&rev)?;
+        return Some(t);
+    }
+    let active = wrap(b"[\"ActivePredicateElement\",",&mask,b",[\"lane\"],[\"arg\",2]]")?;
+    let bit = if k < 10 { logic_path(&mut t,k,path,&active)? }
+              else { compare_path(&mut t,k,path,&active,&mask)? };
+    let lane = wrap(b"[\"ZeroExtend\",[\"width\",1,",&bit,b"],[\"DIV\",[\"arg\",2],8]]")?;
+    let update = wrap(b"[\"Elem_set\",[\"previous\"],[\"lane\"],[\"DIV\",[\"arg\",2],8],",&lane,b"]")?;
+    let value = wrap(b"[\"fold\",[\"undefined\",[\"DIV\",[\"arg\",0],8]],[\"DIV\",[\"arg\",0],[\"arg\",2]],",&update,b"]")?;
+    if k < 9 { test(&mut t,b"[\"arg\",6]",path%2 == 1)?; }
+    if k >= 10 || (k < 9 && path%2 == 1) { status(&mut t,&mask,&value)?; }
+    write(&mut t,&value)?;
+    Some(t)
+}
+
+// The single-loop vector cases use the same symbolic term language as
+// predicate writes. Constructors below express stride, load order and
+// partial accumulator updates independently of the generated C.
+fn ternary(op: &[u8], a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&op);
+    put(&mut out,b"\",");
+    put(&mut out,&a);
+    put(&mut out,b",");
+    put(&mut out,&b);
+    put(&mut out,b",");
+    put(&mut out,&c);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn z_read(t: &mut Trace, index: u64) -> Option<Vec<u8>> uses alloc {
+    let mut row = writer();
+    put(&mut row,b"[\"Z_read\",[\"arg\",");
+    number(&mut row,index);
+    put(&mut row,b"],[\"arg\",0]]");
+    let value = finish(row)?;
+    event(&mut t,&value)?;
+    Some(value)
+}
+
+fn elem(x: &[u8]) -> Option<Vec<u8>> uses alloc {
+    wrap(b"[\"Elem_read\",",&x,b",[\"lane\"],[\"arg\",2]]")
+}
+
+fn scalar(t: &mut Trace, register: &[u8], sp: bool) -> Option<Vec<u8>> uses alloc {
+    let q = pair(b"==",&register,b"31")?;
+    test(&mut t,&q,sp)?;
+    let value = if sp {
+        let v = copy(b"[\"SP_read\",\"UNIT\"]")?;
+        event(&mut t,&v)?;
+        v
+    } else {
+        let v = pair(b"X_read",&register,b"64")?;
+        event(&mut t,&v)?;
+        pair(b"CONVERT_OF:fbits:sbits",&v,b"\"true\"")?
+    };
+    let bits = pair(b"width",b"64",&value)?;
+    wrap(b"[\"slice\",",&bits,b",[\"-\",[\"arg\",2],1],0]")
+}
+
+fn update(x: &[u8]) -> Option<Vec<u8>> uses alloc {
+    wrap(b"[\"Elem_set\",[\"previous\"],[\"lane\"],[\"arg\",2],",&x,b"]")
+}
+
+fn fold(initial: &[u8], step: &[u8]) -> Option<Vec<u8>> uses alloc {
+    ternary(b"fold",&initial,b"[\"DIV\",[\"arg\",0],[\"arg\",2]]",&step)
+}
+
+fn divide(t: &mut Trace, k: usize, path: usize, any: &[u8], active: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let saved = z_read(&mut t,1)?;
+    test(&mut t,&any,path < 3)?;
+    let other = if path < 3 { z_read(&mut t,4)? } else { copy(b"[\"Zeros\",[\"arg\",0]]")? };
+    let a = elem(&saved)?;
+    test(&mut t,&active,path%3 != 2)?;
+    let mut value = copy(&a)?;
+    if path%3 != 2 {
+        let b = elem(&other)?;
+        let mut x = pair(b"asl_Int",&a,b"[\"arg\",5]")?;
+        let mut y = pair(b"asl_Int",&b,b"[\"arg\",5]")?;
+        if k == 6 {
+            let exchanged = x;
+            x = y;
+            y = exchanged;
+        }
+        let q = pair(b"==",&y,b"0")?;
+        test(&mut t,&q,path%3 == 0)?;
+        let quotient = if path%3 == 0 { copy(b"0")? }
+                       else {
+                           let u = wrap(b"[\"Real\",",&x,b"]")?;
+                           let v = wrap(b"[\"Real\",",&y,b"]")?;
+                           let exact = pair(b"/",&u,&v)?;
+                           wrap(b"[\"RoundTowardsZero\",",&exact,b"]")?
+                       };
+        value = wrap(b"[\"slice\",",&quotient,b",[\"-\",[\"arg\",2],1],0]")?;
+    }
+    let step = update(&value)?;
+    fold(b"[\"undefined\",[\"arg\",0]]",&step)
+}
+
+fn selected(t: &mut Trace, k: usize, path: usize, any: &[u8], active: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    let group = if k == 8 { 3usize } else { 2usize };
+    let enabled = path < group;
+    test(&mut t,&any,enabled)?;
+    let mut value = if k == 2 {
+        if enabled {
+            let v = copy(b"[\"V_read\",[\"arg\",4],[\"arg\",2]]")?;
+            event(&mut t,&v)?;
+            v
+        } else { copy(b"[\"Zeros\",[\"arg\",2]]")? }
+    } else {
+        let v = if enabled { z_read(&mut t,4)? } else { copy(b"[\"Zeros\",[\"arg\",0]]")? };
+        elem(&v)?
+    };
+    let saved = z_read(&mut t,1)?;
+    let live = if k == 8 { path%3 != 2 } else { path%2 == 0 };
+    test(&mut t,&active,live)?;
+    if !live { return fold(&saved,b"[\"previous\"]"); }
+    if k == 8 {
+        let hi = b"[\"-\",[\"arg\",5],1]";
+        let q = pair(b"<=",b"0",&hi)?;
+        test(&mut t,&q,path%3 == 0)?;
+        let guard = if path%3 == 0 { pair(b"<",&hi,b"[\"arg\",2]")? }
+                    else { copy(b"\"false\"")? };
+        let check = wrap(b"[\"assert\",",&guard,b"]")?;
+        event(&mut t,&check)?;
+        let selected = ternary(b"slice",&value,&hi,b"0")?;
+        value = ternary(b"Extend",&selected,b"[\"arg\",2]",b"[\"arg\",6]")?;
+    } else if k == 9 || k == 10 {
+        let approximation = if k == 9 { wrap(b"[\"UnsignedRecipEstimate\",",&value,b"]")? }
+                            else { wrap(b"[\"UnsignedRSqrtEstimate\",",&value,b"]")? };
+        let bits = pair(b"CONVERT_OF:fbits:sbits",&approximation,b"\"true\"")?;
+        value = pair(b"width",b"32",&bits)?;
+    } else if k != 2 { return None; }
+    let step = update(&value)?;
+    fold(&saved,&step)
+}
+
+fn masked(t: &mut Trace, k: usize, path: usize) -> Option<Vec<u8>> uses alloc {
+    let mask = b"[\"P_read\",[\"arg\",3],[\"DIV\",[\"arg\",0],8]]";
+    event(&mut t,&mask)?;
+    let count = b"[\"DIV\",[\"arg\",0],[\"arg\",2]]";
+    let any = pair(b"AnyActiveElement",&mask,b"[\"arg\",2]")?;
+    let active = ternary(b"ActivePredicateElement",&mask,b"[\"lane\"]",b"[\"arg\",2]")?;
+    if k == 0 {
+        let saved = z_read(&mut t,1)?;
+        let other = z_read(&mut t,5)?;
+        let mut last = pair(b"LastActiveElement",&mask,b"[\"arg\",2]")?;
+        let absent = pair(b"<",&last,b"0")?;
+        test(&mut t,&absent,path == 0)?;
+        if path == 0 { return Some(saved); }
+        test(&mut t,b"[\"not_bool\",[\"arg\",4]]",path < 3)?;
+        if path < 3 {
+            let successor = pair(b"+",&last,b"1")?;
+            let past = pair(b">=",&successor,&count)?;
+            test(&mut t,&past,path == 1)?;
+            last = if path == 1 { copy(b"0")? } else { successor };
+        }
+        let value = ternary(b"Elem_read",&other,&last,b"[\"arg\",2]")?;
+        let step = update(&value)?;
+        return fold(b"[\"undefined\",[\"arg\",0]]",&step);
+    }
+    if k == 1 {
+        let saved = z_read(&mut t,1)?;
+        test(&mut t,&any,path < 4)?;
+        if path == 4 { return Some(saved); }
+        let value = scalar(&mut t,b"[\"arg\",4]",path < 2)?;
+        test(&mut t,&active,path%2 == 0)?;
+        let step = if path%2 == 0 { update(&value)? } else { copy(b"[\"previous\"]")? };
+        return fold(&saved,&step);
+    }
+    if k == 6 || k == 7 { return divide(&mut t,k,path,&any,&active); }
+    selected(&mut t,k,path,&any,&active)
+}
+
+fn unmasked(t: &mut Trace, k: usize, path: usize) -> Option<Vec<u8>> uses alloc {
+    let undefined = b"[\"undefined\",[\"arg\",0]]";
+    if k == 11 {
+        let x = z_read(&mut t,1)?;
+        let y = z_read(&mut t,3)?;
+        event(&mut t,b"[\"assert\",[\">=\",[\"arg\",4],0]]")?;
+        let a = elem(&x)?;
+        let b = elem(&y)?;
+        let bits = pair(b"EOR",&a,&b)?;
+        let rotate = pair(b"ROR",&bits,b"[\"arg\",4]")?;
+        let step = update(&rotate)?;
+        return fold(&undefined,&step);
+    }
+    if k == 4 {
+        let value = scalar(&mut t,b"[\"arg\",3]",path == 0)?;
+        let step = update(&value)?;
+        return fold(&undefined,&step);
+    }
+    if k == 3 {
+        let v = z_read(&mut t,4)?;
+        let size = b"[\"DIV\",128,[\"arg\",2]]";
+        let product = pair(b"*",b"[\"lane\"]",&size)?;
+        let idx = pair(b"+",&product,b"[\"arg\",3]")?;
+        let element = ternary(b"Elem_read",&v,&idx,b"[\"arg\",2]")?;
+        let value = pair(b"replicate_bits",&element,&size)?;
+        let step = wrap(b"[\"Elem_set\",[\"previous\"],[\"lane\"],128,",&value,b"]")?;
+        return ternary(b"fold",&undefined,b"[\"DIV\",[\"arg\",0],128]",&step);
+    }
+    let mask = b"[\"P_read\",[\"arg\",4],[\"DIV\",[\"arg\",0],8]]";
+    event(&mut t,&mask)?;
+    if k == 5 { test(&mut t,b"[\"==\",[\"arg\",3],0]",path == 0)?; }
+    let init = if path == 0 { copy(b"[\"Zeros\",[\"arg\",0]]")? } else { z_read(&mut t,1)? };
+    let bit = wrap(b"[\"Bit\",[\"PredicateElement\",",&mask,b",[\"lane\"],[\"arg\",2]]]")?;
+    let idx = b"[\"+\",[\"*\",[\"DIV\",[\"arg\",0],[\"arg\",2]],[\"arg\",3]],[\"lane\"]]";
+    let step = ternary(b"bitUpdate",b"[\"previous\"]",&idx,&bit)?;
+    fold(&init,&step)
+}
+
+pub fn deferred(k: usize, path: usize) -> Option<Trace> {
+    if k >= 13 || path >= 6 { return None; }
+    let limits = [4usize,5,4,1,2,2,6,6,6,4,4,1,1];
+    if path >= limits[k] { return None; }
+    let mut t = Trace { answers: vec_new(), events: vec_new() };
+    event(&mut t,b"[\"zCheckSVEEnabled\",\"UNIT\"]")?;
+    test(&mut t,b"\"have_exception\"",false)?;
+    let value = if (k >= 3 && k <= 5) || k >= 11 { unmasked(&mut t,k,path)? }
+                else { masked(&mut t,k,path)? };
+    let output = wrap(b"[\"zZ_set\",[\"arg\",1],[\"arg\",0],",&value,b"]")?;
+    event(&mut t,&output)?;
+    Some(t)
+}

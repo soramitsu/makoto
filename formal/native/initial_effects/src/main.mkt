@@ -1,0 +1,174 @@
+// Produce separate source and instruction observations for the Lean replay.
+// Guard qualification also needs each tag's individual execution path.
+mod source;
+mod machine;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_matrix::unsigned_row;
+
+fn doc(index: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(index,67108864)?;
+    std::json_order::sorted_ascii(&raw)
+}
+
+fn family(d: &[u8], f: usize) -> usize {
+    let name = field(&d,f,b"name");
+    if !is_value(&d,field(&d,name,b"name"),b"\"new\"") { return 2; }
+    let owner = field(&d,name,b"module");
+    if is_value(&d,owner,b"\"sha2\"") { return 0; }
+    if is_value(&d,owner,b"\"sha512\"") { return 1; }
+    2
+}
+
+fn sample(report: &mut Writer, expected: &[u8], actual: &[u8], path: &[bool]) -> Option<()> uses alloc {
+    put(&mut report,b"[");
+    decimal_bytes(&mut report,&expected,false);
+    put(&mut report,b",");
+    decimal_bytes(&mut report,&actual,false);
+    put(&mut report,b",[");
+    let mut any = false;
+    for i in 0usize..path.len() {
+        if i >= path.len() { return None; }
+        if path[i] {
+            if any { put(&mut report,b","); }
+            number(&mut report,i as u64);
+            any = true;
+        }
+    }
+    put(&mut report,b"]]");
+    Some(())
+}
+
+fn constructor(core: &[u8], f: usize, types: &[usize], image: &[u8], view: &machine::View,
+               code: &[u8], base: u64, fid: u64, samples: bool, report: &mut Writer,
+               lean: &mut Writer) -> Option<()> uses alloc {
+    let count = source::tags(&core,f,&types)?;
+    let wide = family(&core,f) == 1;
+    if (wide && count != 4) || (!wide && count != 1) { return None; }
+    if samples {
+        if wide { put(&mut report,b"\"sha512\":["); } else { put(&mut report,b"\"sha2\":["); }
+    } else {
+        put(&mut lean,b"theorem initial");
+        number(&mut lean,fid);
+        put(&mut lean,b" : ([");
+    }
+    let mut results = writer();
+    let mut covered = [false;128];
+    for tag in 0usize..count {
+        let src = source::initial(&core,f,&types,tag)?;
+        let n = src.len();
+        if n > 256 { return None; }
+        let actual = machine::execute(&image,&view,&code,base,n,tag)?;
+        for j in 0usize..128 {
+            if j >= 128 { return None; }
+            if actual.seen[j] { covered[j] = true; }
+        }
+        if samples {
+            if tag > 0 { put(&mut report,b","); }
+            sample(&mut report,&src,&actual.bytes[0..n],&actual.seen)?;
+        } else {
+            if tag > 0 { put(&mut lean,b", "); put(&mut results,b", "); }
+            decimal_bytes(&mut lean,&src,true);
+            decimal_bytes(&mut results,&actual.bytes[0..n],true);
+        }
+    }
+    let mut total = 0usize;
+    for k in 0usize..128 {
+        if k >= 128 || total >= 128 { return None; }
+        if covered[k] { total = total+1; }
+    }
+    if total > 128 || total+1 != code.len()/4 { return None; }
+    if samples { put(&mut report,b"]"); return Some(()); }
+    let bytes = finish(results)?;
+    put(&mut lean,b"] : List (List UInt8)) = [");
+    put(&mut lean,&bytes);
+    put(&mut lean,b"] := rfl\n");
+    put(&mut report,b"{\"name\": \"");
+    if wide { put(&mut report,b"sha512"); } else { put(&mut report,b"sha2"); }
+    put(&mut report,b"::new\", \"reachable_words\": ");
+    number(&mut report,total as u64);
+    put(&mut report,b", \"domain\": \"each valid enum tag, disjoint indirect result slot and private stack, stable Darwin canary\"}");
+    Some(())
+}
+
+fn run(samples: bool) -> Option<()> uses io,env,fs,alloc {
+    let image = read_argument(2,67108864)?;
+    let core = doc(3)?;
+    let ranges = doc(4)?;
+    let index = doc(5)?;
+    let view = machine::locate(&image,&index)?;
+    let functions = array_offsets(&core,field(&core,0,b"fns"))?;
+    let types = array_offsets(&core,field(&core,0,b"types"))?;
+    let entries = array_offsets(&ranges,0)?;
+    let mut found = [false;2];
+    let mut report = writer();
+    let mut lean = writer();
+    if samples { put(&mut report,b"{"); }
+    else {
+        put(&mut report,b"[");
+        put(&mut lean,b"import Std\nset_option maxRecDepth 4000\n");
+    }
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = unsigned_row(&ranges,entries[i],4)?;
+        if row.len() != 4 { return None; }
+        let fid = row[0] as usize;
+        if fid >= functions.len() { return None; }
+        let f = functions[fid];
+        let k = family(&core,f);
+        if k >= 2 { continue; }
+        if found[k] { return None; }
+        if found[0] || found[1] {
+            if samples { put(&mut report,b","); } else { put(&mut report,b", "); }
+        }
+        found[k] = true;
+        let pos = row[2] as usize;
+        let size = row[3] as usize;
+        if pos > image.len() || size > image.len()-pos { return None; }
+        constructor(&core,f,&types,&image,&view,&image[pos..pos+size],row[1],row[0],
+                    samples,&mut report,&mut lean)?;
+    }
+    if !found[0] || !found[1] { return None; }
+    if samples { put(&mut report,b"}"); } else { put(&mut report,b"]\n"); }
+    let header = finish(report)?;
+    let body = finish(lean)?;
+    print_bytes(&header);
+    print_bytes(&body);
+    Some(())
+}
+
+fn dispatch() -> Option<()> uses io,env,fs,alloc {
+    let mode = std::file_args::path_argument(1)?;
+    let mut buf = [0u8;1];
+    if equal(&mode,b"source") {
+        let extra = os_arg(3,&mut buf);
+        if extra != -2 { return None; }
+        let d = doc(2)?;
+        let f = field(&d,0,b"fn");
+        let tag = unsigned(&d,field(&d,0,b"tag"))? as usize;
+        let types = array_offsets(&d,field(&d,0,b"types"))?;
+        let bytes = source::initial(&d,f,&types,tag)?;
+        print_bytes(&bytes);
+        return Some(());
+    }
+    let extra = os_arg(6,&mut buf);
+    if extra != -2 || (!equal(&mode,b"samples") && !equal(&mode,b"compare")) { return None; }
+    run(equal(&mode,b"samples"))
+}
+
+fn main() -> u8 uses io,env,fs,alloc {
+    match dispatch() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"invalid SHA constructor code, source effects or image projections\n"); 1 },
+    }
+}

@@ -1,9 +1,12 @@
 """Prove termination and effect confinement for no-argument, capability-free Core entries."""
 
+import argparse
 import hashlib
+import json
 import os
 import re
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +16,7 @@ from core_expr import Term, Terms, Unsupported, boolean, num
 from core_memory import Slice
 from core_source import WIDTHS, contract_domain, narrow_argument_domain
 from core_stack import PointerByte, Saved, StackPointer, stack_read, stack_write
+from macho import Image
 
 FORMAL = Path(__file__).resolve().parents[1] / "lean"
 CASES = {
@@ -400,3 +404,30 @@ def run(image, core, out, available_names, names=CASES, call_model=ClosedCalls):
     )
     subprocess.run(["lake", "env", "leanchecker", "ClosedNativeCandidate"], env=env, cwd=FORMAL, check=True)
     return rows
+
+
+def check_mutations(image, core):
+    with tempfile.TemporaryDirectory(prefix="closed-native-negatives-") as folder:
+        root = Path(folder)
+        candidate = root / "invalid.dylib"
+        for i, (case, data) in enumerate(image.controls("closed", image.entry_metadata(core))):
+            candidate.write_bytes(data)
+            try:
+                run(Image(candidate), core, root / str(i), CONTRACTS, {case["name"]})
+            except Unsupported as error:
+                print("Rejected", case["label"], str(error), flush=True)
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1 or "lean" not in error.cmd:
+                    raise
+                print("Rejected", case["label"], "(unprovable universal obligation)", flush=True)
+            else:
+                raise ValueError("accepted " + case["label"])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--core", type=Path, required=True)
+    parser.add_argument("--object", type=Path, required=True)
+    parser.add_argument("--mutations", action="store_true", required=True)
+    args = parser.parse_args()
+    check_mutations(Image(args.object), json.loads(args.core.read_bytes()))

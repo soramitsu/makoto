@@ -1,0 +1,164 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::member;
+use std::json::count;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::little_endian::load32;
+use std::source_text::replace_span;
+
+// Skip only source annotations. Each sum constructor has a single field.
+fn node(d: &[u8], at: usize) -> Option<usize> {
+    let mut p = at;
+    for i in 0usize..16 {
+        if p >= d.len() { return None; }
+        let next = field(&d, p, b"kind");
+        if next == d.len() { return Some(p); }
+        p = next;
+    }
+    None
+}
+
+fn child(d: &[u8], at: usize, key: &[u8]) -> Option<usize> {
+    let p = node(&d, at)?;
+    if p >= d.len() || d[p] != 123 { return None; }
+    let m = member(&d, p+1)?;
+    if m.next >= d.len() || d[m.next] != 125 || field(&d, p, &key) != m.value { return None; }
+    Some(m.value)
+}
+
+fn binary(d: &[u8], at: usize, op: &[u8]) -> Option<usize> {
+    let args = child(&d, at, b"Binary")?;
+    if count(&d, args)? != 3 || !is_value(&d, item(&d, args, 0), &op) { return None; }
+    Some(args)
+}
+
+fn local(d: &[u8], at: usize, cast: &[u8], id: u64) -> Option<bool> {
+    let x = child(&d, at, &cast)?;
+    if unsigned(&d, child(&d, x, b"Local")?)? != id { return None; }
+    Some(true)
+}
+
+fn bounds(d: &[u8], at: usize) -> Option<usize> {
+    let both = binary(&d, at, b"\"And\"")?;
+    let left = binary(&d, item(&d, both, 1), b"\"Le\"")?;
+    let right = binary(&d, item(&d, both, 2), b"\"Le\"")?;
+    local(&d, item(&d, left, 1), b"Lift", 1)?;
+    local(&d, item(&d, left, 2), b"Lift", 2)?;
+    local(&d, item(&d, right, 1), b"Lift", 2)?;
+    let len = child(&d, item(&d, right, 2), b"SeqLen")?;
+    local(&d, len, b"View", 0)?;
+    Some(item(&d, left, 0))
+}
+
+fn returned(d: &[u8], at: usize, expected: &[u8], arity: usize) -> Option<usize> uses alloc {
+    let eq = binary(&d, at, b"\"Eq\"")?;
+    let lhs = node(&d, item(&d, eq, 1))?;
+    if !is_value(&d, lhs, b"\"Result\"") { return None; }
+    let call = child(&d, item(&d, eq, 2), b"Call")?;
+    if count(&d, call)? != 2 { return None; }
+    let callee = unsigned(&d, item(&d, call, 0))?;
+    let names = array_offsets(&d, field(&d, 0, b"specs"))?;
+    let mut found = false;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let p = names[i];
+        if is_value(&d, field(&d, p, b"module"), b"\"simdutf8\"") &&
+           is_value(&d, field(&d, p, b"name"), &expected) {
+            if (i as u64) != callee || found { return None; }
+            found = true;
+        }
+    }
+    let args = item(&d, call, 1);
+    if !found || count(&d, args)? != arity { return None; }
+    local(&d, item(&d, args, 0), b"View", 0)?;
+    local(&d, item(&d, args, 1), b"Lift", 1)?;
+    local(&d, item(&d, args, 2), b"Lift", 2)?;
+    Some(args)
+}
+
+fn private_contract(d: &[u8]) -> Option<[usize;2]> uses alloc {
+    let pre = field(&d, 0, b"requires");
+    let post = field(&d, 0, b"ensures");
+    if count(&d, pre)? != 1 || count(&d, post)? != 1 { return None; }
+    let lower = bounds(&d, field(&d, item(&d, pre, 0), b"prop"))?;
+    let prop = field(&d, item(&d, post, 0), b"prop");
+    let implies = binary(&d, prop, b"\"Implies\"")?;
+    bounds(&d, item(&d, implies, 1))?;
+    let args = returned(&d, item(&d, implies, 2), b"\"scan\"", 4)?;
+    let initial = child(&d, item(&d, args, 3), b"Int")?;
+    if !is_value(&d, initial, b"\"0\"") { return None; }
+    Some([initial, lower])
+}
+
+fn rejected(d: &[u8], offset: usize, value: &[u8]) -> Option<bool> uses alloc {
+    let changed = replace_span(&d, offset, end(&d, offset), &value)?;
+    match private_contract(&changed) { Some(_) => None, None => Some(true), }
+}
+
+pub fn scanner(d: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    if code.len() < 0x520 || code.len()%4 != 0 { return None; }
+    let sites = private_contract(&d)?;
+    rejected(&d, sites[0], b"\"1\"")?;
+    rejected(&d, sites[1], b"\"Lt\"")?;
+    let offsets = [0x38usize,0x51c,0x34,0x24];
+    let masks = [32u32,32,32,1];
+    let mut out = writer();
+    put(&mut out, b"[[\"initial history\",\"inclusive start bound\"],[");
+    for i in 0usize..4 {
+        let pc = offsets[i];
+        if pc > code.len()-4 { return None; }
+        if i != 0 { put(&mut out, b","); }
+        if i == 0 { put(&mut out, b"[\"empty return\","); }
+        else if i == 1 { put(&mut out, b"[\"rejected return\","); }
+        else if i == 2 { put(&mut out, b"[\"nonempty skip branch\","); }
+        else { put(&mut out, b"[\"ordered range check\","); }
+        number(&mut out, pc as u64);
+        put(&mut out, b",");
+        number(&mut out, (load32(&code, pc) ^ masks[i]) as u64);
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]]");
+    finish(out)
+}
+
+pub fn validators(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let fns = field(&d, 0, b"functions");
+    if count(&d, fns)? != 2 { return None; }
+    let mut found = 0usize;
+    let mut out = writer();
+    put(&mut out, b"{");
+    for i in 0usize..2 {
+        let f = item(&d, fns, i);
+        let name = field(&d, f, b"name");
+        let ns = field(&d, name, b"module");
+        if !is_value(&d, field(&d, name, b"name"), b"\"valid_utf8\"") ||
+           !is_value(&d, field(&d, f, b"public"), b"true") ||
+           !is_value(&d, field(&d, f, b"ret"), b"\"Bool\"") { return None; }
+        if i == 1 { put(&mut out, b","); }
+        if is_value(&d, ns, b"\"simdutf8\"") {
+            found = found | 1;
+            put(&mut out, b"\"simdutf8::valid_utf8\":");
+        } else if is_value(&d, ns, b"\"payload\"") {
+            found = found | 2;
+            put(&mut out, b"\"payload::valid_utf8\":");
+        } else { return None; }
+        let claims = field(&d, f, b"ensures");
+        let n = count(&d, claims)?;
+        if n == 0 { return None; }
+        let clause = item(&d, claims, n-1);
+        if !is_value(&d, field(&d, clause, b"origin"), b"\"SpecFile\"") { return None; }
+        returned(&d, field(&d, clause, b"prop"), b"\"accepts\"", 3)?;
+        number(&mut out, n as u64);
+    }
+    if found != 3 { return None; }
+    put(&mut out, b"}");
+    finish(out)
+}

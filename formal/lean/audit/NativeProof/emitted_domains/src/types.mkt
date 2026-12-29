@@ -1,0 +1,293 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::only_member;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::decimal::digits;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::byte_fields::fresh_identifier;
+
+pub fn index(core: &[u8]) -> Option<Table> {
+    if core.len() == 0 { return None; }
+    let slots = array_offsets(&core,field(&core,0,b"types"))?;
+    let functions = array_offsets(&core,field(&core,0,b"spec_fns"))?;
+    Some(Table { types:slots, functions:functions })
+}
+
+pub fn id(core: &[u8], at: usize) -> Option<Vec<u8>> {
+    let name = string(&core,at)?;
+    if name.len() == 0 || (48 <= name[0] && name[0] <= 57) { return None; }
+    let span = std::byte_fields::identifier(&name,0)?;
+    if span.start != 0 || span.end != name.len() { return None; }
+    Some(name)
+}
+
+fn qualified(d: &[u8], at: usize, ty: bool) -> Option<Vec<u8>> uses alloc {
+    let q = field(&d,at,b"name");
+    let m = id(&d,field(&d,q,b"module"))?;
+    let n = id(&d,field(&d,q,b"name"))?;
+    if ty { return render_two(b"MakotoPkg.m_@0@.T_@1@",&m,&n); }
+    render_two(b"m_@0@.sf_@1@",&m,&n)
+}
+
+pub fn spec_name(core: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= core.len() { return None; }
+    qualified(&core,pos,false)
+}
+
+pub fn limits(word: &[u8]) -> Option<Word> {
+    if equal(&word,b"U8") { return Some(Word { bits:8, low:0, high:255 }); }
+    if equal(&word,b"U16") { return Some(Word { bits:16, low:0, high:65535 }); }
+    if equal(&word,b"U32") { return Some(Word { bits:32, low:0, high:4294967295 }); }
+    if equal(&word,b"U64") || equal(&word,b"Usize") { return Some(Word { bits:64, low:0, high:u64::MAX }); }
+    if equal(&word,b"I8") { return Some(Word { bits:8, low:-128, high:127 }); }
+    if equal(&word,b"I16") { return Some(Word { bits:16, low:-32768, high:32767 }); }
+    if equal(&word,b"I32") { return Some(Word { bits:32, low:-2147483648, high:2147483647 }); }
+    if equal(&word,b"I64") { return Some(Word { bits:64, low:i64::MIN, high:9223372036854775807 }); }
+    None
+}
+
+pub fn split(core: &[u8], pos: usize) -> Option<Kind> {
+    if pos >= core.len() { return None; }
+    if core[pos] == 34 {
+        let tag = string(&core,pos)?;
+        if !equal(&tag,b"Unit") && !equal(&tag,b"Bool") && !equal(&tag,b"MathInt") && !equal(&tag,b"MathNat") { return None; }
+        return Some(Kind { tag:tag, value:pos });
+    }
+    let member = only_member(&core,pos)?;
+    let tag = string(&core,member.key)?;
+    let v = member.value;
+    if equal(&tag,b"Int") {
+        let word = string(&core,v)?;
+        let checked = limits(&word)?;
+    } else if equal(&tag,b"Array") {
+        if count(&core,v)? != 2 || unsigned(&core,item(&core,v,1))? > 4294967295 { return None; }
+    } else if !equal(&tag,b"Struct") && !equal(&tag,b"Enum") && !equal(&tag,b"Seq")
+        && !equal(&tag,b"Slice") && !equal(&tag,b"Option") { return None; }
+    Some(Kind { tag:tag, value:v })
+}
+
+fn decl(d: &[u8], t: &Table, kind: &Kind) -> Option<usize> uses alloc {
+    let i = unsigned(&d,kind.value)? as usize;
+    if i >= t.types.len() { return None; }
+    let entry = only_member(&d,t.types[i])?;
+    let tag = string(&d,entry.key)?;
+    if !equal(&tag,&kind.tag) { return None; }
+    let name = qualified(&d,entry.value,true)?;
+    Some(entry.value)
+}
+
+pub fn fields(core: &[u8], t: &Table, ty: usize) -> Option<Vec<Field>> {
+    if ty >= core.len() { return None; }
+    let k = split(&core,ty)?;
+    if !equal(&k.tag,b"Struct") { return None; }
+    let entry = decl(&core,&t,&k)?;
+    let rows = array_offsets(&core,field(&core,entry,b"fields"))?;
+    let mut out: Vec<Field> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let n = id(&core,field(&core,rows[i],b"name"))?;
+        let name = concat(b"f_",&n)?;
+        let p = field(&core,rows[i],b"ty");
+        if p >= core.len() { return None; }
+        for j in 0usize..out.len() {
+            if j >= out.len() || equal(&name,&out[j].name) { return None; }
+        }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,Field { name:name, ty:p });
+    }
+    Some(out)
+}
+
+pub fn variant(core: &[u8], t: &Table, ty: usize, i: usize) -> Option<Vec<u8>> {
+    if ty >= core.len() { return None; }
+    let k = split(&core,ty)?;
+    if !equal(&k.tag,b"Enum") { return None; }
+    let entry = decl(&core,&t,&k)?;
+    let name = qualified(&core,entry,true)?;
+    let v = id(&core,item(&core,field(&core,entry,b"variants"),i))?;
+    render_two(b"@0@.v_@1@",&name,&v)
+}
+
+fn numeric(tag: &[u8]) -> bool {
+    equal(&tag,b"MathInt") || equal(&tag,b"MathNat") || equal(&tag,b"Int")
+}
+
+fn element(d: &[u8], k: &Kind) -> usize {
+    if equal(&k.tag,b"Array") { item(&d,k.value,0) } else { k.value }
+}
+
+fn data_type(d: &[u8], t: &Table, pos: usize, predicate: bool, fuel: usize)
+    -> Option<Vec<u8>> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let k = split(&d,pos)?;
+    if numeric(&k.tag) { return copy(b"Int"); }
+    if equal(&k.tag,b"Unit") { return copy(b"Unit"); }
+    if equal(&k.tag,b"Bool") {
+        if predicate { return copy(b"Prop"); }
+        return copy(b"Bool");
+    }
+    if equal(&k.tag,b"Struct") || equal(&k.tag,b"Enum") {
+        return qualified(&d,decl(&d,&t,&k)?,true);
+    }
+    let inner = data_type(&d,&t,element(&d,&k),false,fuel-1)?;
+    let constructor = if equal(&k.tag,b"Option") { copy(b"Option")? } else { copy(b"List")? };
+    if find(&inner,b" ",0) < inner.len() { return render_two(b"@0@ (@1@)",&constructor,&inner); }
+    render_two(b"@0@ @1@",&constructor,&inner)
+}
+
+pub fn carrier(core: &[u8], t: &Table, ty: usize, predicate: bool) -> Option<Vec<u8>> {
+    if ty >= core.len() { return None; }
+    data_type(&core,&t,ty,predicate,513)
+}
+
+fn extend(seen: &[usize], slot: usize) -> Option<Vec<usize>> uses alloc {
+    let mut next: Vec<usize> = vec_new();
+    for i in 0usize..seen.len() {
+        if seen[i] == slot { return None; }
+        let room = vec_try_reserve(&mut next,1);
+        if !room { return None; }
+        vec_push(&mut next,seen[i]);
+    }
+    let room = vec_try_reserve(&mut next,1);
+    if !room { return None; }
+    vec_push(&mut next,slot);
+    Some(next)
+}
+
+fn default_value(d: &[u8], t: &Table, ty: usize, seen: &[usize], fuel: usize)
+    -> Option<Vec<u8>> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let k = split(&d,ty)?;
+    if numeric(&k.tag) { return copy(b"(0 : Int)"); }
+    if equal(&k.tag,b"Bool") {
+        if seen.len() == 0 { return copy(b"False"); }
+        return copy(b"false");
+    }
+    if equal(&k.tag,b"Unit") { return copy(b"()"); }
+    if equal(&k.tag,b"Enum") { return variant(&d,&t,ty,0); }
+    let name = carrier(&d,&t,ty,false)?;
+    if equal(&k.tag,b"Struct") {
+        let next = extend(&seen,unsigned(&d,k.value)? as usize)?;
+        let entries = fields(&d,&t,ty)?;
+        let mut out = writer();
+        for i in 0usize..entries.len() {
+            if i >= entries.len() { return None; }
+            if i > 0 { put(&mut out,b", "); }
+            let value = default_value(&d,&t,entries[i].ty,&next,fuel-1)?;
+            put(&mut out,&entries[i].name);
+            put(&mut out,b" := ");
+            put(&mut out,&value);
+        }
+        let values = finish(out)?;
+        return render_two(b"({@0@} : @1@)",&values,&name);
+    }
+    if equal(&k.tag,b"Option") { return render_one(b"(none : @0@)",&name); }
+    render_one(b"([] : @0@)",&name)
+}
+
+pub fn fallback(core: &[u8], t: &Table, ty: usize) -> Option<Vec<u8>> {
+    if ty >= core.len() { return None; }
+    let seen: Vec<usize> = vec_new();
+    default_value(&core,&t,ty,&seen,513)
+}
+
+pub fn conjunction(parts: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if parts.len() == 0 { return Some(vec_new()); }
+    let mut tail: Vec<u8> = vec_new();
+    for step in 0usize..parts.len() {
+        if step >= parts.len() { return None; }
+        let i = parts.len()-1-step;
+        if i >= parts.len() { return None; }
+        if parts[i].len() > 0 {
+            if tail.len() == 0 { tail = copy(&parts[i])?; }
+            else { tail = render_two(b"(@0@ \xe2\x88\xa7 @1@)",&parts[i],&tail)?; }
+        }
+    }
+    Some(tail)
+}
+
+fn wf(d: &[u8], t: &Table, ty: usize, expr: &[u8], depth: usize, seen: &[usize], fuel: usize)
+    -> Option<Vec<u8>> uses alloc decreases fuel
+{
+    if fuel == 0 || depth == usize::MAX { return None; }
+    let k = split(&d,ty)?;
+    let x = render_one(b"(@0@)",&expr)?;
+    if equal(&k.tag,b"MathInt") || equal(&k.tag,b"Unit") || equal(&k.tag,b"Bool") || equal(&k.tag,b"Enum") {
+        let kind = carrier(&d,&t,ty,false)?;
+        return Some(vec_new());
+    }
+    if equal(&k.tag,b"Int") {
+        let word = string(&d,k.value)?;
+        let range = limits(&word)?;
+        let mut out = writer();
+        std::byte_writer::integer(&mut out,range.low);
+        let low = finish(out)?;
+        let high = digits(range.high)?;
+        return render_three(b"((@0@ : Int) \xe2\x89\xa4 @1@ \xe2\x88\xa7 @1@ \xe2\x89\xa4 (@2@ : Int))",&low,&x,&high);
+    }
+    if equal(&k.tag,b"MathNat") { return render_one(b"((0 : Int) \xe2\x89\xa4 @0@)",&x); }
+    if equal(&k.tag,b"Struct") {
+        let next = extend(&seen,unsigned(&d,k.value)? as usize)?;
+        let fields = fields(&d,&t,ty)?;
+        let mut parts: Vec<Vec<u8>> = vec_new();
+        for i in 0usize..fields.len() {
+            if i >= fields.len() { return None; }
+            let path = render_two(b"@0@.@1@",&x,&fields[i].name)?;
+            let term = wf(&d,&t,fields[i].ty,&path,depth,&next,fuel-1)?;
+            let room = vec_try_reserve(&mut parts,1);
+            if !room { return None; }
+            vec_push(&mut parts,term);
+        }
+        return conjunction(&parts);
+    }
+    let number = digits(depth as u64)?;
+    let stem = concat(b"mkWf",&number)?;
+    let binder = fresh_identifier(&expr,&stem)?;
+    let elem = element(&d,&k);
+    if equal(&k.tag,b"Option") {
+        let body = wf(&d,&t,elem,&binder,depth+1,&seen,fuel-1)?;
+        if body.len() == 0 { return Some(vec_new()); }
+        let values = [copy(&binder)?,carrier(&d,&t,elem,false)?,copy(&x)?,copy(&body)?];
+        return std::template::render(b"(\xe2\x88\x80 @0@ : @1@, @2@ = some @0@ \xe2\x86\x92 @3@)",&values);
+    }
+    let length = render_one(b"(Makoto.Seq.len @0@)",&x)?;
+    let stop = if equal(&k.tag,b"Array") {
+        let n = digits(unsigned(&d,item(&d,k.value,1))?)?;
+        render_one(b"(@0@ : Int)",&n)?
+    } else { copy(&length)? };
+    let term = render_two(b"Makoto.Seq.get @0@ @1@",&x,&binder)?;
+    let body = wf(&d,&t,elem,&term,depth+1,&seen,fuel-1)?;
+    let quant = if body.len() == 0 { copy(b"")? }
+        else { render_three(b"(\xe2\x88\x80 @0@ : Int, (0 : Int) \xe2\x89\xa4 @0@ \xe2\x86\x92 @0@ < @1@ \xe2\x86\x92 @2@)",&binder,&stop,&body)? };
+    if equal(&k.tag,b"Array") {
+        let terms = [render_two(b"(@0@ = @1@)",&length,&stop)?,quant];
+        return conjunction(&terms);
+    }
+    if equal(&k.tag,b"Slice") {
+        let cap = if std::json::is_value(&d,elem,b"{\"Int\":\"U8\"}") { copy(b"67108864")? } else { copy(b"65535")? };
+        let terms = [render_one(b"((0 : Int) \xe2\x89\xa4 @0@)",&length)?,render_two(b"(@0@ \xe2\x89\xa4 (@1@ : Int))",&length,&cap)?,quant];
+        return conjunction(&terms);
+    }
+    Some(quant)
+}
+
+pub fn domain(core: &[u8], t: &Table, ty: usize, expr: &[u8]) -> Option<Vec<u8>> {
+    if ty >= core.len() { return None; }
+    let seen: Vec<usize> = vec_new();
+    wf(&core,&t,ty,&expr,0,&seen,513)
+}

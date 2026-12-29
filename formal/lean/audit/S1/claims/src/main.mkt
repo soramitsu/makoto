@@ -1,0 +1,1144 @@
+mod proof_job;
+mod file_replay;
+// Supplemental proofs are generated from the original, already bound
+// claims. Keep their coverage separate from the general generator.
+mod ports;
+use ports::boundaries;
+use ports::declaration;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::json_value::array_offsets;
+use std::bytes::copy;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_order::sorted_ascii;
+use std::json_value::same;
+use std::json_string::decode;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::sha256::hex;
+use std::source_text::replace_all;
+use std::source_text::unique;
+
+fn get(path: &[u8]) -> Option<Vec<u8>> uses io, fs, alloc {
+    match read(&path, 134217728) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => { eprint_bytes(&path); eprint_bytes(b": failed to read\n"); None },
+    }
+}
+
+fn add(out: &mut Vec<u8>, data: &[u8]) -> Option<bool> uses alloc {
+    let ok = append(&mut out, &data);
+    if !ok { return None; }
+    Some(true)
+}
+
+fn part(s: &[u8], a: usize, b: usize) -> Option<Vec<u8>> uses alloc {
+    if a > b || b > s.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, &s[a..b])?;
+    Some(out)
+}
+
+fn argument(i: usize) -> Option<Vec<u8>> uses env, alloc {
+    let mut arg = [0u8;4096];
+    let n = os_arg(i, &mut arg);
+    if n <= 0 { return None; }
+    part(&arg, 0, n as usize)
+}
+
+fn input(i: usize) -> Option<Vec<u8>> uses env, io, fs, alloc {
+    let path = argument(i)?;
+    get(&path)
+}
+
+fn string(s: &[u8], start: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&s, start);
+    if start >= stop || stop > s.len() { return None; }
+    decode(&s[start..stop])
+}
+
+fn member(names: &[u8], name: &[u8]) -> bool {
+    let mut start = 0usize;
+    while start < names.len()
+        decreases names.len()-start
+    {
+        let stop = find(&names, b"\n", start);
+        if stop < start || stop >= names.len() { return false; }
+        if equal(&names[start..stop], &name) { return true; }
+        start = stop+1;
+    }
+    false
+}
+
+fn begins(s: &[u8], prefix: &[u8]) -> bool {
+    prefix.len() <= s.len() && equal(&s[0..prefix.len()], &prefix)
+}
+
+fn separate(out: &mut Vec<u8>, sep: &[u8], name: &[u8]) -> Option<bool> uses alloc {
+    if out.len() > 0 { add(&mut out, &sep)?; }
+    add(&mut out, &name)
+}
+
+fn numeric(s: &[u8], at: usize) -> Option<u64> {
+    let stop = end(&s, at);
+    if at >= stop || stop > s.len() { return None; }
+    parse_u64(&s[at..stop])
+}
+
+fn array_first(doc: &[u8], key: &[u8]) -> Option<usize> {
+    let at = field(&doc, 0, &key);
+    if at >= doc.len() || doc[at] != 91 { return None; }
+    Some(at+1)
+}
+
+fn array_next(doc: &[u8], pos: usize) -> Option<usize> {
+    let stop = end(&doc, pos);
+    if stop <= pos || stop >= doc.len() { return None; }
+    if doc[stop] == 93 { return Some(stop); }
+    if doc[stop] == 44 { return Some(stop+1); }
+    None
+}
+
+fn remember(names: &mut Vec<u8>, key: &[u8]) -> Option<bool> uses alloc {
+    if member(&names, &key) || find(&key, b"\n", 0) < key.len() { return None; }
+    add(&mut names, &key)?;
+    add(&mut names, b"\n")
+}
+
+fn unique_object(s: &[u8], object: usize) -> Option<bool> uses alloc {
+    if object >= s.len() { return None; }
+    let mut p = object+1;
+    let mut keys: Vec<u8> = vec_new();
+    while p < s.len()
+        decreases s.len()-p
+    {
+        if s[p] == 125 { return Some(true); }
+        let key = string(&s, p)?;
+        let canonical = encode(&key)?;
+        if member(&keys, &canonical) { return None; }
+        add(&mut keys, &canonical)?;
+        add(&mut keys, b"\n")?;
+        let sep = end(&s, p);
+        if sep <= p || sep >= s.len() || s[sep] != 58 { return None; }
+        let stop = end(&s, sep+1);
+        if stop <= sep || stop >= s.len() { return None; }
+        if s[stop] == 125 { return Some(true); }
+        if s[stop] != 44 { return None; }
+        p = stop+1;
+    }
+    None
+}
+
+fn document(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = compact(&raw)?;
+    let mut p = 0usize;
+    while p < data.len()
+        decreases data.len()-p
+    {
+        if data[p] == 34 {
+            let stop = end(&data, p);
+            if stop <= p || stop > data.len() { return None; }
+            p = stop;
+        } else {
+            if data[p] == 123 { unique_object(&data, p)?; }
+            p += 1;
+        }
+    }
+    Some(data)
+}
+
+fn digits(out: &mut Vec<u8>, n: usize) -> Option<bool> uses alloc {
+    let ok = append_decimal(&mut out, n as u64);
+    if !ok { return None; }
+    Some(true)
+}
+
+fn token(s: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&s, pos);
+    if pos >= stop { return None; }
+    part(&s, pos, stop)
+}
+
+fn key(s: &[u8], pos: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&s, field(&s, pos, &name))
+}
+
+fn emit(out: &mut Vec<u8>, value: &[u8]) -> Option<bool> uses alloc {
+    let quoted = encode(&value)?;
+    separate(&mut out, b",", &quoted)
+}
+
+fn subset(group: &[u8], full: &[u8]) -> Option<bool> {
+    let mut p = 0usize;
+    while p < group.len()
+        decreases group.len()-p
+    {
+        let stop = find(&group, b"\n", p);
+        if stop < p || stop >= group.len() || !member(&full, &group[p..stop]) { return None; }
+        p = stop+1;
+    }
+    Some(true)
+}
+
+fn collect(s: &[u8], label: &[u8], out: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let mut p = array_first(&s, &label)?;
+    while p < s.len()
+        decreases s.len()-p
+    {
+        if s[p] == 93 { return Some(true); }
+        let value = string(&s, p)?;
+        remember(&mut out, &value)?;
+        let next = array_next(&s, p)?;
+        if next <= p { return None; }
+        p = next;
+    }
+    None
+}
+
+fn truth(out: &mut Vec<u8>, flag: bool) -> Option<bool> uses alloc {
+    if flag { return add(&mut out, b"true"); }
+    add(&mut out, b"false")
+}
+
+// Every question needs a direct proof, even when the general generator
+// matches it. Each inventory must contain distinct identifiers.
+fn account(s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut general: Vec<u8> = vec_new();
+    let mut direct: Vec<u8> = vec_new();
+    let mut all: Vec<u8> = vec_new();
+    collect(&s, b"matched_ids", &mut general)?;
+    collect(&s, b"declaration_ids", &mut general)?;
+    collect(&s, b"direct", &mut direct)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut p = array_first(&s, b"rows")?;
+    while p < s.len()
+        decreases s.len()-p
+    {
+        if s[p] == 93 {
+            subset(&general, &all)?;
+            subset(&direct, &all)?;
+            let first = std::bytes::concat(b"[",&out)?;
+            return std::bytes::concat(&first,b"]");
+        }
+        let id = key(&s, p, b"id")?;
+        let digest = key(&s, p, b"goal")?;
+        remember(&mut all, &id)?;
+        let matched = member(&general, &id);
+        let proved = member(&direct, &id);
+        if !proved { return None; }
+        let quoted = encode(&id)?;
+        let goal = encode(&digest)?;
+        separate(&mut out, b",", b"{\"id\":")?;
+        add(&mut out, &quoted)?;
+        add(&mut out, b",\"goal\":")?;
+        add(&mut out, &goal)?;
+        add(&mut out, b",\"general\":")?;
+        truth(&mut out, matched)?;
+        add(&mut out, b",\"direct\":")?;
+        truth(&mut out, proved)?;
+        add(&mut out, b"}")?;
+        let next = array_next(&s, p)?;
+        if next <= p { return None; }
+        p = next;
+    }
+    None
+}
+
+// Ukehi prints parameter binders on the opening line. Subsequent
+// hypotheses have the form "  (hN : " at the start of their own line.
+fn binder(s: &[u8], start: usize, stop: usize) -> usize {
+    if start >= stop || stop > s.len() { return start; }
+    let mut p = start;
+    while p < stop
+        invariant stop <= s.len()
+        decreases stop-p
+    {
+        let c = s[p];
+        if c == 32 && stop-p >= 3 && s[p+1] == 58 && s[p+2] == 32 { return p; }
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c >= 48 && c <= 57 || c >= 128) {
+            return start;
+        }
+        p += 1;
+    }
+    start
+}
+
+fn intro(claim: &[u8], out: &mut Vec<u8>) -> Option<usize> uses alloc {
+    let mut names: Vec<u8> = vec_new();
+    let first = find(&claim, b"\n", 0);
+    if first > claim.len() { return None; }
+    let mut i = 0usize;
+    while i < first
+        invariant first <= claim.len()
+        decreases first-i
+    {
+        if claim[i] == 40 {
+            let stop = binder(&claim, i+1, first);
+            if stop > i+1 && stop <= first { separate(&mut names, b" ", &claim[i+1..stop])?; }
+        }
+        i += 1;
+    }
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < claim.len()
+        decreases claim.len()-pos
+    {
+        let stop = find(&claim, b"\n", pos);
+        if stop < pos || stop > claim.len() { return None; }
+        if stop-pos >= 8 && begins(&claim[pos..stop], b"  (h") {
+            let end = binder(&claim, pos+3, stop);
+            if end > pos+4 && end <= stop {
+                match parse_u64(&claim[pos+4..end]) {
+                    Some(_) => {
+                        separate(&mut names, b" ", &claim[pos+3..end])?;
+                        if count >= 1000000 { return None; }
+                        count += 1;
+                    },
+                    None => {},
+                }
+            }
+        }
+        if stop == claim.len() { pos = stop; } else { pos = stop+1; }
+    }
+    add(&mut out, b"  intro ")?;
+    add(&mut out, &names)?;
+    add(&mut out, b"\n")?;
+    Some(count)
+}
+
+fn ends(s: &[u8], suffix: &[u8]) -> bool {
+    s.len() >= suffix.len() && equal(&s[s.len()-suffix.len()..s.len()], &suffix)
+}
+
+fn contains(s: &[u8], piece: &[u8]) -> bool {
+    find(&s, &piece, 0) < s.len()
+}
+
+fn echo(owner: &[u8], id: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if equal(&owner, b"main::send_all") {
+        add(&mut out, b"subst_vars\n(try simp at *) <;> omega")?;
+    } else if (equal(&owner, b"main::connection_limit") || equal(&owner, b"main::listen_port"))
+              && !contains(&id, b"#s14.") {
+        if ends(&id, b"#s11.bounds.2") { add(&mut out, b"rw [h11, h5, h2.1]\n")?; }
+        add(&mut out, b"have length := digitWindow h15 h17 h18 h19 h20 h21 h22\nomega")?;
+    } else if ends(&id, b"#s5.overflow.1") {
+        add(&mut out, b"subst_vars\nsimp only [decide_eq_true_eq] at *\nomega")?;
+    } else if contains(&id, b"#s35.precondition.2") {
+        add(&mut out, b"rw [h74]\ndecide")?;
+    } else if contains(&id, b"#s44.") || contains(&id, b"#s45.") {
+        add(&mut out, b"have len := prefixLength x3_buf t10_0 (by omega) h59\nrw [h54, len] at h61\nrw [h72] at h73\nhave notFull := of_decide_eq_false h73\nsubst_vars\nomega")?;
+    } else {
+        add(&mut out, b"subst_vars\ntry simp only [decide_eq_true_eq, decide_eq_false_iff_not] at *\ntry dsimp only at *\nomega")?;
+    }
+    Some(out)
+}
+
+fn crypto(cfg: &[u8], s: &[u8], pos: usize, id: &[u8], kind: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    if equal(&kind, b"example") {
+        if equal(&id, b"main::@example5#d.example.1") || equal(&id, b"main::@example6#d.example.1") {
+            return key(&cfg, 0, b"examples");
+        }
+        add(&mut out, b"decide")?;
+    } else if equal(&kind, b"spec_fn") {
+        add(&mut out, b"exact h1")?;
+    } else {
+        let at = field(&cfg, field(&cfg, 0, b"tactics"), &id);
+        if at < cfg.len() { return string(&cfg, at); }
+        let class = key(&s, pos, b"class")?;
+        if equal(&class, b"precondition") { add(&mut out, b"decide")?; }
+        else { add(&mut out, b"omega")?; }
+    }
+    Some(out)
+}
+
+fn site_tactic(cfg: &[u8], id: &[u8], index: usize) -> Option<Vec<u8>> uses alloc {
+    let row = item(&cfg, field(&cfg, 0, b"sites"), index);
+    let expected = string(&cfg, item(&cfg, row, 0))?;
+    if !equal(&expected, &id) { return None; }
+    string(&cfg, item(&cfg, row, 1))
+}
+
+// Of the Echo statements, exactly the three Stats functions below
+// contribute obligations to this ordered comparison.
+fn stats(owner: &[u8]) -> bool {
+    equal(&owner, b"echo::empty_stats") || equal(&owner, b"echo::record")
+        || equal(&owner, b"echo::records_keep_sent_below_received")
+}
+
+fn tls(cfg: &[u8], s: &[u8], pos: usize, index: usize, count: usize) -> Option<Vec<u8>> uses alloc {
+    let id = key(&s, pos, b"id")?;
+    let kind = key(&s, pos, b"kind")?;
+    let owner = key(&s, pos, b"item")?;
+    let class = key(&s, pos, b"class")?;
+    let marker = find(&id, b"#", 0);
+    if marker >= id.len() || !equal(&owner, &id[0..marker]) { return None; }
+    let first = find(&id, b".", marker+1);
+    if first >= id.len() { return None; }
+    let stop = find(&id, b".", first+1);
+    if stop <= first || stop >= id.len() || !equal(&class, &id[first+1..stop]) { return None; }
+    if begins(&owner, b"main::@example") {
+        if !equal(&kind, b"example") { return None; }
+    } else if !equal(&kind, b"function") { return None; }
+    let template = site_tactic(&cfg, &id, index)?;
+    let mut last: Vec<u8> = vec_new();
+    let mut previous: Vec<u8> = vec_new();
+    digits(&mut last, count)?;
+    if count > 0 { digits(&mut previous, count-1)?; }
+    else if contains(&template, b"@previous@") { return None; }
+    let expanded = replace_all(&template, b"@last@", &last)?;
+    replace_all(&expanded, b"@previous@", &previous)
+}
+
+fn theorem(id: &[u8], index: usize, numbered: bool) -> Option<Vec<u8>> uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    if numbered {
+        add(&mut name, b"claim")?;
+        digits(&mut name, index)?;
+        return Some(name);
+    }
+    let at = find(&id, b"#", 0);
+    if at >= id.len() { return None; }
+    let start = if begins(&id, b"main::@") { 7usize } else { 6usize };
+    if start >= at { return None; }
+    add(&mut name, &id[start..at])?;
+    add(&mut name, b"_")?;
+    let loc = replace_all(&id[at+1..id.len()], b".", b"_")?;
+    add(&mut name, &loc)?;
+    Some(name)
+}
+fn tactic(mode: &[u8], cfg: &[u8], s: &[u8], pos: usize, index: usize, count: usize)
+    -> Option<Vec<u8>> uses alloc
+{
+    let id = key(&s, pos, b"id")?;
+    let owner = key(&s, pos, b"item")?;
+    let kind = key(&s, pos, b"kind")?;
+    if equal(&mode, b"tls") { return tls(&cfg, &s, pos, index, count); }
+    if equal(&mode, b"crypto") { return crypto(&cfg, &s, pos, &id, &kind); }
+    if !equal(&kind, b"function") { return None; }
+    if equal(&mode, b"stats") { return site_tactic(&cfg, &id, index); }
+    echo(&owner, &id)
+}
+
+fn statement(mode: &[u8], cfg: &[u8], s: &[u8], pos: usize, index: usize,
+             out: &mut Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let id = key(&s, pos, b"id")?;
+    let claim = key(&s, pos, b"raw")?;
+    let kind = key(&s, pos, b"kind")?;
+    let numbered = equal(&mode, b"echo") || equal(&mode, b"crypto");
+    let name = theorem(&id, index, numbered)?;
+    if numbered {
+        add(&mut out, b"-- ")?;
+        add(&mut out, &id)?;
+        add(&mut out, b"\n")?;
+    }
+    add(&mut out, b"theorem ")?;
+    add(&mut out, &name)?;
+    add(&mut out, b" :\n")?;
+    add(&mut out, &claim)?;
+    add(&mut out, b" := by\n")?;
+    let mut count = 0usize;
+    if !equal(&kind, b"example") { count = intro(&claim, &mut out)?; }
+    let body = tactic(&mode, &cfg, &s, pos, index, count)?;
+    let code = replace_all(&body, b"\n", b"\n  ")?;
+    add(&mut out, b"  ")?;
+    add(&mut out, &code)?;
+    add(&mut out, b"\n\n")?;
+    let mut full = key(&cfg, 0, b"namespace")?;
+    add(&mut full, b".")?;
+    add(&mut full, &name)?;
+    Some(full)
+}
+
+fn select_row(mode: &[u8], cfg: &[u8], owner: &[u8], counters: &mut [usize;6])
+    -> Option<bool> uses alloc
+{
+    if equal(&mode, b"stats") { return Some(stats(&owner)); }
+    if !equal(&mode, b"echo") { return Some(true); }
+    let counts = field(&cfg, 0, b"counts");
+    for i in 0usize..6 {
+        let pair = item(&cfg, counts, i);
+        let name = string(&cfg, item(&cfg, pair, 0))?;
+        if equal(&name, &owner) {
+            if counters[i] >= 53 { return None; }
+            counters[i] += 1;
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn exact(mode: &[u8], cfg: &[u8], s: &[u8], count: usize, counters: &[usize;6])
+    -> Option<bool> uses alloc
+{
+    if equal(&mode, b"stats") { return Some(count == 21); }
+    if equal(&mode, b"tls") { return Some(count == 119); }
+    if equal(&mode, b"crypto") {
+        let expected = key(&cfg, 0, b"core")?;
+        let observed = key(&s, 0, b"core")?;
+        return Some(count == 43 && equal(&expected, &observed));
+    }
+    let counts = field(&cfg, 0, b"counts");
+    for i in 0usize..6 {
+        let pair = item(&cfg, counts, i);
+        let size = numeric(&cfg, item(&cfg, pair, 1))?;
+        if size != counters[i] as u64 { return None; }
+    }
+    Some(count == 53)
+}
+
+fn finish(cfg: &[u8], number: usize, source: &[u8], modules: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let space = key(&cfg, 0, b"namespace")?;
+    let mut name = key(&cfg, 0, b"root")?;
+    if number != 0 { digits(&mut name, number)?; }
+    let mut full = part(&source, 0, source.len())?;
+    add(&mut full, b"end ")?;
+    add(&mut full, &space)?;
+    add(&mut full, b"\n")?;
+    let label = encode(&name)?;
+    let code = encode(&full)?;
+    separate(&mut modules, b",", &label)?;
+    add(&mut modules, b":")?;
+    add(&mut modules, &code)
+}
+
+fn targets(cfg: &[u8], label: &[u8], out: &mut Vec<u8>, seen: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let mut p = array_first(&cfg, &label)?;
+    while p < cfg.len()
+        decreases cfg.len()-p
+    {
+        if cfg[p] == 93 { return Some(true); }
+        let target = string(&cfg, p)?;
+        remember(&mut seen, &target)?;
+        emit(&mut out, &target)?;
+        let next = array_next(&cfg, p)?;
+        if next <= p { return None; }
+        p = next;
+    }
+    None
+}
+
+fn render(mode: &[u8], cfg: &[u8], s: &[u8]) -> Option<bool> uses io, alloc {
+    let mut ids: Vec<u8> = vec_new();
+    let mut selected: Vec<u8> = vec_new();
+    let mut goals: Vec<u8> = vec_new();
+    let mut conclusions: Vec<u8> = vec_new();
+    let mut modules: Vec<u8> = vec_new();
+    let mut counters = [0usize;6];
+    let mut count = 0usize;
+    let mut p = array_first(&s, b"rows")?;
+    let mut code = key(&cfg, 0, b"header")?;
+    let split = equal(&mode, b"tls");
+    targets(&cfg, b"initial", &mut goals, &mut conclusions)?;
+    while p < s.len()
+        decreases s.len()-p
+    {
+        if s[p] == 93 {
+            let ok = exact(&mode, &cfg, &s, count, &counters)?;
+            if !ok { return None; }
+            finish(&cfg, if split { 8usize } else { 0usize }, &code, &mut modules)?;
+            targets(&cfg, b"final", &mut goals, &mut conclusions)?;
+            let roots = token(&cfg, field(&cfg, 0, b"roots"))?;
+            let support = token(&cfg, field(&cfg, 0, b"support"))?;
+            let extra = token(&cfg, field(&cfg, 0, b"extra"))?;
+            print_str("{\"ids\":["); print_bytes(&ids);
+            print_str("],\"targets\":["); print_bytes(&goals);
+            print_str("],\"generated\":{"); print_bytes(&modules);
+            print_str("},\"support\":"); print_bytes(&support);
+            print_str(",\"roots\":"); print_bytes(&roots);
+            print_str(",\"extra\":"); print_bytes(&extra);
+            print_str("}\n");
+            return Some(true);
+        }
+        let owner = key(&s, p, b"item")?;
+        let chosen = select_row(&mode, &cfg, &owner, &mut counters)?;
+        if chosen {
+            if count >= 119 { return None; }
+            if split && count != 0 && count % 16 == 0 {
+                finish(&cfg, count / 16, &code, &mut modules)?;
+                code = key(&cfg, 0, b"header")?;
+            }
+            let id = key(&s, p, b"id")?;
+            remember(&mut selected, &id)?;
+            emit(&mut ids, &id)?;
+            let name = statement(&mode, &cfg, &s, p, count, &mut code)?;
+            remember(&mut conclusions, &name)?;
+            emit(&mut goals, &name)?;
+            count += 1;
+        }
+        let next = array_next(&s, p)?;
+        if next <= p { return None; }
+        p = next;
+    }
+    None
+}
+
+
+// The reviewed FILES module states each proposition explicitly. Extract
+// those precise bytes and repeat each as an independent type ascription.
+fn sha_tag(domain: &[u8], bytes: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut framed: Vec<u8> = vec_new();
+    add(&mut framed, &domain)?;
+    add(&mut framed, &bytes)?;
+    let digest = hex(&framed);
+    let mut tag: Vec<u8> = vec_new();
+    add(&mut tag, b"sha256:")?;
+    add(&mut tag, &digest)?;
+    Some(tag)
+}
+
+fn files_context(cfg: &[u8], s: &[u8], doc: usize, obs: usize) -> Option<bool> uses alloc {
+    let name = key(&s, obs, b"name")?;
+    if !equal(&name, b"files") || !is_value(&s, field(&s, obs, b"rules"), b"2") { return None; }
+    let expected = key(&cfg, 0, b"core")?;
+    let given = key(&s, obs, b"core")?;
+    let core = key(&s, 0, b"core")?;
+    let tagged = sha_tag(b"makoto.core.v1\0", &core)?;
+    if !equal(&given, &expected) || !equal(&given, &tagged) { return None; }
+    let data = document(&core)?;
+    if !is_value(&data, field(&data, 0, b"types"), b"[]") ||
+       !is_value(&data, field(&data, 0, b"spec_fns"), b"[]") { return None; }
+    let source = key(&s, 0, b"prelude")?;
+    let prelude = sha_tag(b"makoto.prelude.v1\0", &source)?;
+    let observed = key(&s, obs, b"prelude")?;
+    let library = key(&s, 0, b"v2")?;
+    let digest = hex(&library);
+    let v2 = key(&cfg, 0, b"v2")?;
+    let base = key(&cfg, 0, b"base")?;
+    let released = key(&s, doc, b"base")?;
+    if !equal(&prelude, &observed) || !equal(&digest, &v2) || !equal(&base, &released) { return None; }
+    Some(true)
+}
+
+fn files_row(s: &[u8], pos: usize, record: usize, expected: &[u8]) -> Option<bool> uses alloc {
+    let id = key(&s, pos, b"id")?;
+    if !equal(&expected, &id) { return None; }
+    let owner = key(&s, pos, b"item")?;
+    let class = key(&s, pos, b"class")?;
+    let kind = key(&s, pos, b"kind")?;
+    let hash = find(&id, b"#", 0);
+    if hash >= id.len() || !equal(&owner, &id[0..hash]) { return None; }
+    let first = find(&id, b".", hash+1);
+    if first >= id.len() { return None; }
+    let stop = find(&id, b".", first+1);
+    if stop <= first || stop >= id.len() || !equal(&class, &id[first+1..stop]) { return None; }
+    if contains(&id, b"@example") {
+        if !equal(&kind, b"example") { return None; }
+    } else if !equal(&kind, b"function") { return None; }
+    if !is_value(&s, field(&s, record, b"axioms"), b"[]")
+        || !is_value(&s, field(&s, record, b"depends_on"), b"[]") { return None; }
+    Some(true)
+}
+
+fn file_statement(source: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut marker: Vec<u8> = vec_new();
+    add(&mut marker, b"\ntheorem ")?;
+    add(&mut marker, &name)?;
+    add(&mut marker, b" :\n")?;
+    if !unique(&source, &marker) { return None; }
+    let at = find(&source, &marker, 0);
+    if at >= source.len() || marker.len() > source.len()-at { return None; }
+    let start = at+marker.len();
+    let stop = find(&source, b" := by\n", start);
+    if stop <= start || stop >= source.len() { return None; }
+    part(&source, start, stop)
+}
+
+fn files(cfg: &[u8], s: &[u8]) -> Option<bool> uses alloc, io {
+    let obs = field(&s, 0, b"observed");
+    let doc = field(&s, 0, b"ofuda");
+    files_context(&cfg, &s, doc, obs)?;
+    let rows = field(&s, obs, b"goals");
+    let records = field(&s, doc, b"obligations");
+    let sites = field(&cfg, 0, b"sites");
+    if item(&s, rows, 16) != s.len() || item(&s, records, 16) != s.len()
+        || item(&cfg, sites, 16) != cfg.len() { return None; }
+    let source = key(&s, 0, b"source")?;
+    let mut claims: Vec<u8> = vec_new();
+    let mut goals: Vec<u8> = vec_new();
+    let mut seen: Vec<u8> = vec_new();
+    let mut extra: Vec<u8> = vec_new();
+    targets(&cfg, b"initial", &mut goals, &mut seen)?;
+    for i in 0usize..16 {
+        let pair = item(&cfg, sites, i);
+        let name = string(&cfg, item(&cfg, pair, 0))?;
+        let id = string(&cfg, item(&cfg, pair, 1))?;
+        files_row(&s, item(&s, rows, i), item(&s, records, i), &id)?;
+        let claim = file_statement(&source, &name)?;
+        let mut target: Vec<u8> = vec_new();
+        add(&mut target, b"Makoto.S1.Files.Released.")?;
+        add(&mut target, &name)?;
+        remember(&mut seen, &target)?;
+        emit(&mut goals, &target)?;
+        add(&mut extra, b"\nexample :\n")?;
+        add(&mut extra, &claim)?;
+        add(&mut extra, b" := ")?;
+        add(&mut extra, &target)?;
+        add(&mut extra, b"\n")?;
+        let quoted = encode(&id)?;
+        let body = encode(&claim)?;
+        separate(&mut claims, b",", b"[")?;
+        add(&mut claims, &quoted)?;
+        add(&mut claims, b",")?;
+        add(&mut claims, &body)?;
+        add(&mut claims, b"]")?;
+    }
+    let audit = encode(&extra)?;
+    let roots = token(&cfg, field(&cfg, 0, b"roots"))?;
+    let support = token(&cfg, field(&cfg, 0, b"support"))?;
+    let defs = token(&cfg, field(&cfg, 0, b"definitions"))?;
+    print_str("{\"statements\":["); print_bytes(&claims);
+    print_str("],\"targets\":["); print_bytes(&goals);
+    print_str("],\"support\":"); print_bytes(&support);
+    print_str(",\"roots\":"); print_bytes(&roots);
+    print_str(",\"definitions\":"); print_bytes(&defs);
+    print_str(",\"audit_tail\":"); print_bytes(&audit);
+    print_str("}\n");
+    Some(true)
+}
+
+// Supplemental Gate and Echo obligations. Bind the templates to the
+// original owner and site, then prove just the complement of prior work.
+fn site_body(cfg: &[u8], group: &[u8], site: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let choices = array_offsets(&cfg,field(&cfg,0,&group))?;
+    for i in 0usize..choices.len() {
+        if i >= choices.len() { return None; }
+        let pair = array_offsets(&cfg,choices[i])?;
+        if pair.len() != 2 { return None; }
+        let allowed = array_offsets(&cfg,pair[0])?;
+        for j in 0usize..allowed.len() {
+            if j >= allowed.len() { return None; }
+            let name = string(&cfg,allowed[j])?;
+            if equal(&name,&site) {
+                if pair.len() != 2 { return None; }
+                return string(&cfg,pair[1]);
+            }
+        }
+    }
+    key(&cfg,0,b"arithmetic")
+}
+
+fn value_tactic(cfg: &[u8], owner: &[u8], site: &[u8], steps: &[u8], gate: bool, example_row: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    if gate {
+        if equal(&owner,b"selection::accepts") { return copy(b"intros; subst_vars; simp"); }
+        return copy(b"decide");
+    }
+    if example_row {
+        let port = equal(&owner,b"echo::@example5") || equal(&owner,b"echo::@example6");
+        if port && equal(&site,b"d.example.2") { return copy(b"simp [portValue,portCorrect]"); }
+        if port || begins(&owner,b"lines::") { return key(&cfg,0,b"lineExample"); }
+        return copy(b"first | decide | simp [Makoto.Seq.len] <;> omega");
+    }
+    if equal(&owner,b"main::parses_ports") || equal(&owner,b"echo::port_boundaries") { return copy(&steps); }
+    if equal(&owner,b"echo::parse_port") { return site_body(&cfg,b"parse",&site); }
+    if equal(&owner,b"lines::frame") { return site_body(&cfg,b"frame",&site); }
+    if equal(&owner,b"main::shifting_keeps_the_next_line_and_partial_tail") {
+        if equal(&site,b"s2.assert.1") || equal(&site,b"s4.assert.1") {
+            return site_body(&cfg,b"tail",&site);
+        }
+        return site_body(&cfg,b"shift",&site);
+    }
+    if equal(&owner,b"main::shift") { return site_body(&cfg,b"shift",&site); }
+    key(&cfg,0,b"arithmetic")
+}
+
+struct Values {
+    literals: Pool,
+    claims: Vec<u8>,
+    ids: Vec<u8>,
+    count: usize,
+    gate: bool,
+    direct: bool,
+}
+
+fn value_statement(s: &[u8], pos: usize, cfg: &[u8], id: &[u8], state: &mut Values) -> Option<()> uses alloc {
+    let owner = key(&s,pos,b"item")?;
+    let kind = key(&s,pos,b"kind")?;
+    let claim = key(&s,pos,b"raw")?;
+    let split = owner.len();
+    if split >= id.len() || id[split] != 35 || id.len()-split < 2 || !equal(&owner,&id[0..split]) { return None; }
+    let example_row = equal(&kind,b"example");
+    let calls = boundaries(&claim)?;
+    for i in 0usize..calls.literals.len() {
+        if i >= calls.literals.len() { return None; }
+        let slot = intern(&mut state.literals,&calls.literals[i]);
+        slot?;
+    }
+    let body = value_tactic(&cfg,&owner,&id[split+1..id.len()],&calls.steps,state.gate,example_row)?;
+    let indented = replace_all(&body,b"\n",b"\n  ")?;
+    if !state.direct {
+        add(&mut state.claims,b"\n-- ")?;
+        add(&mut state.claims,&id)?;
+        add(&mut state.claims,b"\n")?;
+    }
+    add(&mut state.claims,b"theorem claim")?;
+    let index = state.count;
+    digits(&mut state.claims,index)?;
+    add(&mut state.claims,b" :\n")?;
+    add(&mut state.claims,&claim)?;
+    add(&mut state.claims,b" := by\n")?;
+    if !state.gate && !example_row { intro(&claim,&mut state.claims)?; }
+    add(&mut state.claims,b"  ")?;
+    add(&mut state.claims,&indented)?;
+    add(&mut state.claims,b"\n")?;
+    emit(&mut state.ids,&id)?;
+    if index == usize::MAX { return None; }
+    state.count = index+1;
+    Some(())
+}
+
+fn value_source(cfg: &[u8], state: &Values, suffix: &[u8]) -> Option<()> uses alloc, io {
+    let mut source: Vec<u8> = vec_new();
+    let mut targets: Vec<u8> = vec_new();
+    if state.gate {
+        add(&mut source,b"import MakotoPkg.Defs\n")?;
+    } else {
+        add(&mut source,b"import EchoValues\nopen MakotoPkg.m_echo\n")?;
+    }
+    add(&mut source,b"namespace Makoto.S1.WindowsValues")?;
+    add(&mut source,&suffix)?;
+    add(&mut source,b"\nset_option autoImplicit false\nset_option linter.unusedVariables false\n")?;
+    add(&mut source,b"set_option maxHeartbeats 2000000\nset_option linter.unusedSimpArgs false\n")?;
+    let n = size(&state.literals);
+    if state.direct {
+        if n != 0 { return None; }
+    } else if state.gate {
+        if state.count != 6 || n != 0 { return None; }
+    } else if state.count != 159 || n != 20 { return None; }
+    for i in 0usize..n {
+        let literal = entry(&state.literals,i)?;
+        let decl = declaration(&cfg,&literal)?;
+        emit(&mut targets,&decl.name)?;
+        add(&mut source,b"\n")?;
+        add(&mut source,&decl.source)?;
+    }
+    for i in 0usize..state.count {
+        let mut name = copy(b"claim")?;
+        digits(&mut name,i)?;
+        emit(&mut targets,&name)?;
+    }
+    add(&mut source,&state.claims)?;
+    if !state.direct { add(&mut source,b"\n")?; }
+    add(&mut source,b"end Makoto.S1.WindowsValues")?;
+    add(&mut source,&suffix)?;
+    add(&mut source,b"\n")?;
+    let value = encode(&source)?;
+    print_str("{\"source\":"); print_bytes(&value);
+    print_str(",\"targets\":["); print_bytes(&targets);
+    print_str("],\"ids\":["); print_bytes(&state.ids); print_str("]}\n");
+    Some(())
+}
+
+fn values(cfg: &[u8], s: &[u8], direct: bool) -> Option<bool> uses alloc, io {
+    let package = key(&s,0,b"package")?;
+    let gate = equal(&package,b"gate");
+    if !gate && !equal(&package,b"echo") { return None; }
+    if direct != (field(&s,0,b"suffix") < s.len()) { return None; }
+    let mut suffix: Vec<u8> = vec_new();
+    let mut prior: Vec<u8> = vec_new();
+    if direct {
+        suffix = key(&s,0,b"suffix")?;
+        if gate || (suffix.len() != 0 && !equal(&suffix,b".Shift") && !equal(&suffix,b".Frame")) { return None; }
+    } else {
+        collect(&s,b"prior",&mut prior)?;
+    }
+    let mut state = Values { literals:pool(), claims:vec_new(), ids:vec_new(), count:0, gate:gate, direct:direct };
+    let mut seen: Vec<u8> = vec_new();
+    let offsets = array_offsets(&s,field(&s,0,b"rows"))?;
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let pos = offsets[i];
+        let id = key(&s,pos,b"id")?;
+        remember(&mut seen,&id)?;
+        if member(&prior,&id) { continue; }
+        let result_row = value_statement(&s,pos,&cfg,&id,&mut state);
+        result_row?;
+    }
+    subset(&prior,&seen)?;
+    value_source(&cfg,&state,&suffix)?;
+    Some(true)
+}
+
+// Compare canonical JSON values, preserving the order of observed IDs.
+// A null report carries no mode. A false mode is a recorded decision.
+fn comparison(raw: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    let doc = sorted_ascii(&raw)?;
+    let report = field(&doc,0,b"report");
+    if is_value(&doc,report,b"null") { return copy(b"null"); }
+    let mode = field(&doc,report,b"host_questions");
+    let active = is_value(&doc,mode,b"true");
+    if (!active && !is_value(&doc,mode,b"false"))
+        || !is_value(&doc,field(&doc,report,b"declarations"),b"true") {
+        eprint_bytes(b"invalid comparison mode\n");
+        return None;
+    }
+    let name = key(&doc,0,b"name")?;
+    let packages = field(&doc,report,b"packages");
+    let supplied = field(&doc,packages,&name);
+    let current = field(&doc,0,b"compared");
+    if !matches(&doc,supplied,current,b"core")
+        || !matches(&doc,supplied,current,b"matched_ids")
+        || !matches(&doc,supplied,current,b"declaration_ids")
+        || !matches(&doc,supplied,current,b"refused")
+        || !matches(&doc,supplied,current,b"accepted") {
+        eprint_bytes(b"stale comparison\n");
+        return None;
+    }
+    if active { return copy(b"true"); }
+    copy(b"false")
+}
+
+fn matches(doc: &[u8], old_row: usize, new_row: usize, name: &[u8]) -> bool {
+    same(&doc,field(&doc,old_row,&name),field(&doc,new_row,&name))
+}
+
+// Compare every service against the same report. Keep its mode separate
+// from direct proof coverage, including when no comparison was supplied.
+struct Totals {
+    build: Vec<u8>,
+    mode: Vec<u8>,
+    seen: usize,
+    missing: usize,
+    packages: Vec<u8>,
+    log: Vec<u8>,
+}
+
+fn capture(dir: &[u8], name: &[u8], ext: &[u8]) -> Option<Vec<u8>> uses alloc, fs, io {
+    let file = std::bytes::concat(&name,&ext)?;
+    let path = match std::path::join(&dir,&file) { Ok(v) => v, Err(_) => { return None; }, };
+    let input_data = get(&path)?;
+    let data = compact(&input_data)?;
+    if !std::json_object::unique_names(&data) { return None; }
+    Some(data)
+}
+
+fn version(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let target = key(&doc,field(&doc,0,b"codegen"),b"target")?;
+    let build = key(&doc,field(&doc,0,b"toolchain"),b"build")?;
+    if target.len() == 0 || build.len() == 0 { return None; }
+    let mut entries: Vec<u8> = vec_new();
+    emit(&mut entries,&target)?;
+    emit(&mut entries,&build)?;
+    let start = std::bytes::concat(b"[",&entries)?;
+    std::bytes::concat(&start,b"]")
+}
+
+fn transfer(out: &mut Vec<u8>, name: &[u8], doc: &[u8], label: &[u8]) -> Option<()> uses alloc {
+    let value = token(&doc,field(&doc,0,&label))?;
+    std::json_members::add(&mut out,&name,&value,false)
+}
+
+fn checked_mode(name: &[u8], compared: &[u8], report: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    let mut request: Vec<u8> = vec_new();
+    std::json_members::add(&mut request,b"name",&name,true)?;
+    std::json_members::add(&mut request,b"report",&report,false)?;
+    std::json_members::add(&mut request,b"compared",&compared,false)?;
+    let data = std::json_members::object(&request)?;
+    comparison(&data)
+}
+
+fn service_record(t: &mut Totals, dir: &[u8], name: &[u8], report: &[u8]) -> Option<()> uses fs, alloc, io {
+    let rows = capture(&dir,&name,b".ukehi")?;
+    let doc = capture(&dir,&name,b".ofuda")?;
+    let compared = capture(&dir,&name,b".cmp")?;
+    let ids = capture(&dir,&name,b".ids")?;
+    let build = version(&doc)?;
+    let mode = checked_mode(&name,&compared,&report)?;
+    if t.build.len() == 0 {
+        t.build = build;
+        t.mode = mode;
+    } else if !equal(&t.build,&build) || !equal(&t.mode,&mode) { return None; }
+    let core = key(&doc,0,b"core")?;
+    let recorded = key(&rows,0,b"name")?;
+    let first = key(&rows,0,b"core")?;
+    let second = key(&compared,0,b"core")?;
+    if !equal(&recorded,&name) || !equal(&core,&first) || !equal(&core,&second) { return None; }
+
+    let mut payload: Vec<u8> = vec_new();
+    transfer(&mut payload,b"rows",&rows,b"goals")?;
+    transfer(&mut payload,b"matched_ids",&compared,b"matched_ids")?;
+    transfer(&mut payload,b"declaration_ids",&compared,b"declaration_ids")?;
+    std::json_members::add(&mut payload,b"direct",&ids,false)?;
+    let input_doc = std::json_members::object(&payload)?;
+    let questions = account(&input_doc)?;
+    let entries = array_offsets(&questions,0)?;
+    let count = entries.len();
+    if count == 0 || t.seen > usize::MAX-count { return None; }
+    let mut gaps = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if is_value(&questions,field(&questions,entries[i],b"general"),b"false") {
+            if gaps == usize::MAX { return None; }
+            gaps += 1;
+        }
+    }
+    if t.missing > usize::MAX-gaps { return None; }
+    t.missing += gaps;
+    t.seen += count;
+    let mut result_row: Vec<u8> = vec_new();
+    transfer(&mut result_row,b"core",&doc,b"core")?;
+    transfer(&mut result_row,b"base",&doc,b"base")?;
+    std::json_members::add(&mut result_row,b"questions",&questions,false)?;
+    transfer(&mut result_row,b"refused",&compared,b"refused")?;
+    transfer(&mut result_row,b"accepted",&compared,b"accepted")?;
+    let row = std::json_members::ordered_object(&result_row)?;
+    std::json_members::add(&mut t.packages,&name,&row,false)?;
+    add(&mut t.log,&name)?;
+    add(&mut t.log,b" covered ")?;
+    digits(&mut t.log,gaps)?;
+    add(&mut t.log,b" generator omissions in ")?;
+    digits(&mut t.log,count)?;
+    add(&mut t.log,b" direct proofs.\n")?;
+    Some(())
+}
+
+fn coverage(dir: &[u8], raw: &[u8], path: &[u8]) -> Option<Vec<u8>> uses fs, alloc, io {
+    let report = compact(&raw)?;
+    if !std::json_object::unique_names(&report) { return None; }
+    let mut t = Totals { build:vec_new(), mode:vec_new(), seen:0, missing:0, packages:vec_new(), log:vec_new() };
+    service_record(&mut t,&dir,b"gate",&report)?;
+    service_record(&mut t,&dir,b"files",&report)?;
+    service_record(&mut t,&dir,b"echo",&report)?;
+    service_record(&mut t,&dir,b"crypto",&report)?;
+    service_record(&mut t,&dir,b"tls",&report)?;
+    let packages = std::json_members::ordered_object(&t.packages)?;
+    let mut fields: Vec<u8> = vec_new();
+    std::json_members::add(&mut fields,b"compiler",&t.build,false)?;
+    std::json_members::add(&mut fields,b"host_questions",&t.mode,false)?;
+    std::json_members::add(&mut fields,b"packages",&packages,false)?;
+    let ascii = std::json_members::ordered_object(&fields)?;
+    let formatted = std::json_text::indented(&ascii,2)?;
+    let data = std::bytes::concat(&formatted,b"\n")?;
+    if equal(&t.mode,b"true") { add(&mut t.log,b"Host")?; }
+    else if equal(&t.mode,b"false") { add(&mut t.log,b"Ordinary")?; }
+    else { add(&mut t.log,b"Supplied")?; }
+    let seen = t.seen;
+    let gaps = t.missing;
+    if gaps > seen { return None; }
+    add(&mut t.log,b" comparison ")?;
+    digits(&mut t.log,seen-gaps)?;
+    add(&mut t.log,b"/")?;
+    digits(&mut t.log,seen)?;
+    add(&mut t.log,b". Direct proofs ")?;
+    digits(&mut t.log,seen)?;
+    add(&mut t.log,b"/")?;
+    digits(&mut t.log,seen)?;
+    add(&mut t.log,b", covering ")?;
+    digits(&mut t.log,gaps)?;
+    add(&mut t.log,b" generator omissions.\n")?;
+    let output = copy(&t.log)?;
+    match std::fs::write_new(&path,&data) { Ok(_) => {}, Err(_) => { return None; }, }
+    Some(output)
+}
+
+fn run() -> Option<bool> uses env, fs, alloc, io {
+    let mode = argument(1)?;
+    let raw = input(2)?;
+    if equal(&mode,b"coverage") {
+        let dir = argument(3)?;
+        let path = argument(4)?;
+        let log = coverage(&dir,&raw,&path)?;
+        print_bytes(&log);
+        return Some(true);
+    }
+    if equal(&mode,b"printer") {
+        if !unique(&raw,b"fn carrier(") || !unique(&raw,b"fn check(") { return None; }
+        let text = std::source_text::section(&raw,b"fn carrier(",b"fn check(")?;
+        print_bytes(&text);
+        return Some(true);
+    }
+    if equal(&mode,b"job-request") || equal(&mode,b"job-values") {
+        let observed = input(3)?;
+        let prior = if equal(&mode,b"job-values") { input(4)? } else { vec_new() };
+        let request = proof_job::request(&raw,&observed,&prior)?;
+        print_bytes(&request);
+        return Some(true);
+    }
+    if equal(&mode,b"job-stage") {
+        let dir = argument(3)?;
+        let kind = argument(4)?;
+        let exact = input(5)?;
+        let ids = proof_job::stage(&dir,&kind,&raw,&exact)?;
+        print_bytes(&ids);
+        return Some(true);
+    }
+    if equal(&mode,b"job-parents") {
+        let names = proof_job::parents(&raw)?;
+        print_bytes(&names);
+        print_str("\n");
+        return Some(true);
+    }
+    if equal(&mode,b"job-combine") {
+        let second = input(3)?;
+        let joined = proof_job::combine(&raw,&second)?;
+        print_bytes(&joined);
+        return Some(true);
+    }
+    if equal(&mode,b"files-input") {
+        let rows = input(3)?;
+        let packet = input(4)?;
+        let prelude = input(5)?;
+        let v2 = input(6)?;
+        let source = input(7)?;
+        let request = file_replay::payload(&raw,&rows,&packet,&prelude,&v2,&source)?;
+        print_bytes(&request);
+        return Some(true);
+    }
+    if equal(&mode,b"files-field") || equal(&mode,b"files-change") {
+        let name = argument(3)?;
+        let output = if equal(&mode,b"files-field") { file_replay::extract(&name,&raw)? }
+                     else { file_replay::change(&name,&raw)? };
+        print_bytes(&output);
+        return Some(true);
+    }
+    if equal(&mode,b"files-weaken") {
+        let source = input(3)?;
+        let n = argument(4)?;
+        let altered = file_replay::weaken(&raw,&source,&n)?;
+        print_bytes(&altered);
+        return Some(true);
+    }
+    if equal(&mode,b"comparison") {
+        let verdict = comparison(&raw)?;
+        print_bytes(&verdict); print_str("\n");
+        return Some(true);
+    }
+    let payload = document(&raw)?;
+    if equal(&mode,b"account") {
+        let rows = account(&payload)?;
+        print_bytes(&rows); print_str("\n");
+        return Some(true);
+    }
+    let config = input(3)?;
+    let plans = document(&config)?;
+    let direct = equal(&mode,b"value_rows");
+    if direct || equal(&mode,b"values") {
+        let cfg = token(&plans,field(&plans,0,b"values"))?;
+        return values(&cfg,&payload,direct);
+    }
+    let cfg = token(&plans, field(&plans, 0, &mode))?;
+    if equal(&mode, b"files") { return files(&cfg, &payload); }
+    render(&mode, &cfg, &payload)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(true) => 0,
+        _ => { eprint_bytes(b"invalid S1 claim inventory, release identity or proof plan\n"); 1 },
+    }
+}

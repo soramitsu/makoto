@@ -1,0 +1,681 @@
+// Transport per trial: solver index, calls, independent COCO evaluation
+// count, duration in ns, optimum, then (raw objective, elapsed ns) pairs.
+// Every field is a little-endian word. Floating values are binary64 bits.
+use std::binary_io::read_le;
+use std::binary64::sub;
+use std::binary64::div;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::sha256::hex;
+use std::fs::read;
+use std::mt19937::seed;
+use std::mt19937::shuffle;
+
+const SIGN: u64 = 0x8000000000000000;
+const INF: u64 = 0x7ff0000000000000;
+
+fn valid(x: u64) -> bool {
+    (x & 0x7fffffffffffffff) < INF
+}
+
+// On equal values, keep the later observation as minimum.accumulate does.
+fn minimum(x: u64, y: u64) -> u64 {
+    if (x | y) & 0x7fffffffffffffff == 0 {
+        return y;
+    }
+    if x >= SIGN {
+        if y < x {
+            return x;
+        }
+    } else if y < SIGN && x < y {
+        return x;
+    }
+    y
+}
+
+fn column(n: u64)
+    uses io
+{
+    print_uint(n);
+    print_str(",");
+}
+
+fn decimal(bits: u64) -> bool
+    uses io
+{
+    let mut text = [0u8; 24];
+    let n = json_float::shortest(bits, &mut text, 0);
+    if n == 0 || n > 24 {
+        return false;
+    }
+    // Python's scientific notation starts at exponent -5, with at least
+    // two exponent digits. The library uses fixed form through -5.
+    let start = if bits >= SIGN { 1usize } else { 0usize };
+    if n >= start + 7
+        && text[start] == 48
+        && text[start + 1] == 46
+        && text[start + 2] == 48
+        && text[start + 3] == 48
+        && text[start + 4] == 48
+        && text[start + 5] == 48 {
+        if start == 1 {
+            print_str("-");
+        }
+        print_bytes(&text[start + 6..start + 7]);
+        if n > start + 7 {
+            print_str(".");
+            print_bytes(&text[start + 7..n]);
+        }
+        print_str("e-05");
+    } else if n >= 4 && text[n - 3] == 101 && text[n - 2] == 45 {
+        print_bytes(&text[0..n - 1]);
+        print_str("0");
+        print_bytes(&text[n - 1..n]);
+    } else {
+        print_bytes(&text[0..n]);
+    }
+    true
+}
+
+fn solver(id: u64)
+    uses io
+{
+    if id == 0 {
+        print_str("Makoto,");
+    } else if id == 1 {
+        print_str("AMM,");
+    } else if id == 2 {
+        print_str("L-SRTDE,");
+    } else if id == 3 {
+        print_str("diag-CMA,");
+    } else if id == 4 {
+        print_str("Subplex,");
+    } else {
+        print_str("Random,");
+    }
+}
+
+struct Measurement {
+    budget: u64,
+    calls: u64,
+    initial: u64,
+    optimum: u64,
+    best: u64,
+    duration: u64,
+    gaps: [u64; 5],
+    hits: [u64; 3],
+    micros: [u64; 3],
+}
+
+fn observe(budget: u64, id: u64, keep: bool, trace: &mut Vec<u64>) -> Option<Measurement>
+    uses io, alloc
+{
+    let actual = read_le(8)?;
+    let calls = read_le(8)?;
+    let charged = read_le(8)?;
+    let duration = read_le(8)?;
+    let optimum = read_le(8)?;
+    if actual != id || calls == 0 || calls > budget || charged != calls || !valid(optimum) {
+        return None;
+    }
+    let levels = [0x3fe0000000000000u64, 0x3fb999999999999a, 0x3f847ae147ae147b];
+    let points = [64u64, 128, 256, 512, 1024];
+    let mut hits = [0u64; 3];
+    let mut micros = [0u64; 3];
+    let mut gaps = [0u64; 5];
+    let mut initial = 0u64;
+    let mut baseline = 0u64;
+    let mut best = 0u64;
+    let mut previous = 0u64;
+    let mut k = 0u64;
+    while k < calls
+        decreases calls - k
+    {
+        let observation = read_le(8)?;
+        let elapsed = read_le(8)?;
+        if !valid(observation) || elapsed < previous || elapsed > duration {
+            return None;
+        }
+        previous = elapsed;
+        if k == 0 {
+            initial = observation;
+            baseline = sub(initial, optimum)?;
+            if baseline == 0 || baseline >= SIGN {
+                return None;
+            }
+            best = initial;
+        } else {
+            best = minimum(best, observation);
+        }
+        if keep {
+            let room = vec_try_reserve(&mut trace, 1);
+            if !room {
+                return None;
+            }
+            vec_push(&mut trace, best);
+        }
+        k += 1;
+        let distance = sub(best, optimum)?;
+        let gap = div(distance, baseline)?;
+        for j in 0usize..5 {
+            if k == points[j] || (k == calls && k < points[j]) {
+                gaps[j] = gap;
+            }
+        }
+        for j in 0usize..3 {
+            if hits[j] == 0 && (gap >= SIGN || gap <= levels[j]) {
+                hits[j] = k;
+                micros[j] = elapsed / 1000;
+            }
+        }
+    }
+    Some(Measurement {
+        budget: budget,
+        calls: calls,
+        initial: initial,
+        optimum: optimum,
+        best: best,
+        duration: duration,
+        gaps: gaps,
+        hits: hits,
+        micros: micros,
+    })
+}
+
+fn output(record: &Measurement) -> bool
+    uses io
+{
+    let points = [64u64, 128, 256, 512, 1024];
+    column(record.budget);
+    column(record.calls);
+    if !decimal(record.initial) {
+        return false;
+    }
+    print_str(",");
+    if !decimal(record.optimum) {
+        return false;
+    }
+    print_str(",");
+    if !decimal(record.best) {
+        return false;
+    }
+    print_str(",");
+    print_uint(record.duration / 1000);
+    for j in 0usize..5 {
+        print_str(",");
+        if points[j] <= record.budget && !decimal(record.gaps[j]) {
+            return false;
+        }
+    }
+    for j in 0usize..3 {
+        print_str(",");
+        if record.hits[j] > 0 {
+            column(record.hits[j]);
+            print_uint(record.micros[j]);
+        } else {
+            print_str(",");
+        }
+    }
+    true
+}
+
+fn trial(budget: u64, id: u64) -> Option<u64>
+    uses io, alloc
+{
+    let mut empty: Vec<u64> = vec_new();
+    let observed = observe(budget, id, false, &mut empty);
+    let record = observed?;
+    if !output(&record) {
+        return None;
+    }
+    println();
+    Some(record.initial)
+}
+
+fn report() -> Option<u64>
+    uses env, io, alloc
+{
+    let d = argument(2, 640)?;
+    let f = argument(3, 24)?;
+    let instance = argument(4, 15)?;
+    let seed = argument(5, 64002415)?;
+    let budget = argument(6, 2048)?;
+    if d == 0 || f == 0 || instance == 0 || seed != d * 100000 + f * 100 + instance {
+        return None;
+    }
+    let mut seen = [false; 6];
+    let mut f0 = 0u64;
+    for k in 0usize..6 {
+        let id = argument(7 + k, 5)?;
+        if id >= 6 || seen[id as usize] {
+            return None;
+        }
+        seen[id as usize] = true;
+        column(d);
+        column(f);
+        column(instance);
+        column(seed);
+        solver(id);
+        let start = trial(budget, id)?;
+        if k > 0 && f0 != start && ((f0 | start) & 0x7fffffffffffffff) != 0 {
+            return None;
+        }
+        f0 = start;
+    }
+    Some(f0)
+}
+
+fn source() -> u8
+    uses fs, env, alloc, io
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(2, &mut path);
+    if n <= 0 {
+        return 2;
+    }
+    let data = match read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return 1;
+        },
+    };
+    let digest = hex(&data);
+    print_bytes(&digest);
+    println();
+    0
+}
+
+// The first side is shuffled just once. Each subsequent pair reverses it.
+fn first_side(key: u64) -> Option<u64> {
+    if key > 4294967295 {
+        return None;
+    }
+    let mut order = [0u32, 1];
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, key as u32);
+    let ok = shuffle(&mut state, &mut cursor, &mut order);
+    if !ok || order[0] > 1 {
+        return None;
+    }
+    Some(order[0] as u64)
+}
+
+fn paired_row(
+    d: u64,
+    f: u64,
+    instance: u64,
+    key: u64,
+    record: &Measurement,
+    version: u64,
+    rep: u64,
+    better: u64,
+    worse: u64,
+) -> bool
+    uses io
+{
+    column(d);
+    column(f);
+    column(instance);
+    column(key);
+    solver(0);
+    if !output(&record) {
+        return false;
+    }
+    if version == 0 {
+        print_str(",previous,");
+    } else {
+        print_str(",current,");
+    }
+    column(rep);
+    column(better);
+    print_uint(worse);
+    println();
+    true
+}
+
+fn paired(plan: bool) -> Option<u64>
+    uses env, io, alloc
+{
+    let d = argument(2, 640)?;
+    let f = argument(3, 24)?;
+    let instance = argument(4, 4294967295)?;
+    let repeats = argument(5, 4294967295)?;
+    let scaled = argument(6, 1)?;
+    let cap = argument(7, 4294967295)?;
+    if d != 3
+        && d != 5
+        && d != 10
+        && d != 20
+        && d != 40
+        && d != 80
+        && d != 160
+        && d != 320
+        && d != 640 {
+        return None;
+    }
+    if f == 0 || instance == 0 || repeats == 0 || cap == 0 {
+        return None;
+    }
+    let budget = if scaled == 1 { 16 * d / 5 } else { cap };
+    let key = d * 100000 + f * 100 + instance;
+    let side = first_side(key)?;
+    if side > 1 {
+        return None;
+    }
+    if plan {
+        print_uint(key);
+        print_str(" ");
+        print_uint(budget);
+        print_str(" ");
+        print_uint(side);
+        println();
+        return Some(0);
+    }
+    let mut start = 0u64;
+    let mut optimum = 0u64;
+    for i in 0usize..repeats as usize {
+        let which = side ^ ((i as u64) % 2);
+        let mut left: Vec<u64> = vec_new();
+        let mut right: Vec<u64> = vec_new();
+        let one = observe(budget, which, true, &mut left);
+        let a = one?;
+        let two = observe(budget, which ^ 1, true, &mut right);
+        let b = two?;
+        if i == 0 {
+            start = a.initial;
+            optimum = a.optimum;
+        }
+        if a.initial != start
+            || b.initial != start
+            || a.optimum != optimum
+            || b.optimum != optimum
+            || left.len() != right.len()
+            || left.len() != budget as usize {
+            return None;
+        }
+        let mut better = 0u64;
+        let mut worse = 0u64;
+        for k in 0usize..left.len()
+            invariant better <= k as u64 && worse <= k as u64
+        {
+            if k >= left.len() || k >= right.len() {
+                return None;
+            }
+            let previous = if which == 0 { left[k] } else { right[k] };
+            let current = if which == 1 { left[k] } else { right[k] };
+            if previous != current && ((previous | current) & 0x7fffffffffffffff) != 0 {
+                if minimum(previous, current) == current {
+                    better += 1;
+                } else {
+                    worse += 1;
+                }
+            }
+        }
+        if !paired_row(d, f, instance, key, &a, which, i as u64 + 1, better, worse) {
+            return None;
+        }
+        if !paired_row(d, f, instance, key, &b, which ^ 1, i as u64 + 1, better, worse) {
+            return None;
+        }
+    }
+    Some(start)
+}
+
+fn main() -> u8
+    uses env, io, fs, alloc
+{
+    let mode = match argument(1, 8) {
+        Some(m) => m,
+        None => {
+            return 2;
+        },
+    };
+    if mode == 0 || mode == 6 {
+        print_str(
+            "d,f,instance,seed,solver,budget,calls,f0,fopt,best,duration_us,gap64,gap128,gap256,gap512,gap1024,n50,us50,n90,us90,n99,us99",
+        );
+        if mode == 6 {
+            print_str(",version,repeat,better_prefixes,worse_prefixes");
+        }
+        println();
+        return 0;
+    }
+    if mode == 3 {
+        return source();
+    }
+    let answer = if mode == 7 || mode == 8 {
+        plan(mode == 8)
+    } else if mode == 4 || mode == 5 {
+        paired(mode == 4)
+    } else if mode == 1 {
+        report()
+    } else {
+        let budget = match argument(2, 4294967295) {
+            Some(n) => n,
+            None => {
+                return 2;
+            },
+        };
+        trial(budget, 0)
+    };
+    match answer {
+        None => {
+            eprint_bytes(b"Invalid solver observations or case plan.\n");
+            return 1;
+        },
+        Some(_) => {},
+    }
+    if mode == 4 || mode == 7 || mode == 8 {
+        return 0;
+    }
+    match read_byte() {
+        Some(_) => 1,
+        None => 0,
+    }
+}
+
+// Keep the original descending, duplicate-free Cartesian product. COCO
+// permits sparse instance sets far larger than a single suite can hold.
+fn selection(start: usize, n: usize, kind: usize) -> Option<Vec<u64>>
+    uses env, alloc
+{
+    if n == 0 || n > 4294967295 || start > 17179869184 {
+        return None;
+    }
+    let mut values: Vec<u64> = vec_new();
+    for i in 0usize..n {
+        let x = argument(start + i, 4294967295)?;
+        if x == 0 {
+            return None;
+        }
+        if kind == 0
+            && x != 3
+            && x != 5
+            && x != 10
+            && x != 20
+            && x != 40
+            && x != 80
+            && x != 160
+            && x != 320
+            && x != 640 {
+            return None;
+        }
+        if kind == 1 && x > 24 {
+            return None;
+        }
+        let mut j = values.len();
+        while j > 0
+            invariant j <= values.len()
+            decreases j
+        {
+            if values[j - 1] >= x {
+                break;
+            }
+            j -= 1;
+        }
+        if j == 0 || values[j - 1] != x {
+            let room = vec_try_reserve(&mut values, 1);
+            if !room {
+                return None;
+            }
+            vec_push(&mut values, x);
+            let mut k = values.len();
+            if k == 0 {
+                return None;
+            }
+            k -= 1;
+            while k > j
+                decreases k - j
+            {
+                if k >= values.len() {
+                    return None;
+                }
+                values[k] = values[k - 1];
+                k -= 1;
+            }
+            if j >= values.len() {
+                return None;
+            }
+            values[j] = x;
+        }
+    }
+    Some(values)
+}
+
+// The restored studies share these inclusive range selectors with their
+// archive readers. Reject overlapping or unsorted ranges before scheduling.
+fn expand(index: usize) -> Option<Vec<u64>>
+    uses env, alloc
+{
+    let mut bytes = [0u8; 4096];
+    let n = os_arg(index, &mut bytes);
+    if n <= 0 || n > 4096 {
+        return None;
+    }
+    let mut values: Vec<u64> = vec_new();
+    let mut start = 0usize;
+    let mut first = 0u64;
+    let mut last = 0u64;
+    for i in 0usize..n as usize
+        invariant start <= i
+    {
+        let c = bytes[i];
+        if c == 44 || c == 45 || i + 1 == n as usize {
+            if i + 1 == n as usize && (c == 44 || c == 45) {
+                return None;
+            }
+            let end = if c == 44 || c == 45 { i } else { i + 1 };
+            let x = parse_u64(&bytes[start..end])?;
+            if x <= last || x > 4294967295 {
+                return None;
+            }
+            if c == 45 {
+                if first != 0 {
+                    return None;
+                }
+                first = x;
+            } else {
+                if first == 0 {
+                    first = x;
+                }
+                if first > x || x - first > 65535 {
+                    return None;
+                }
+                for v in first as usize..x as usize + 1 {
+                    if index == 5
+                        && v != 3
+                        && v != 5
+                        && v != 10
+                        && v != 20
+                        && v != 40
+                        && v != 80
+                        && v != 160
+                        && v != 320
+                        && v != 640 {
+                        return None;
+                    }
+                    if index == 6 && v > 24 {
+                        return None;
+                    }
+                    let room = vec_try_reserve(&mut values, 1);
+                    if !room {
+                        return None;
+                    }
+                    vec_push(&mut values, v as u64);
+                }
+                last = x;
+                first = 0;
+            }
+            start = i + 1;
+        }
+    }
+    let size = values.len();
+    for k in 0usize..size / 2 {
+        if size != values.len() || k >= size {
+            return None;
+        }
+        let tmp = values[k];
+        values[k] = values[size - 1 - k];
+        values[size - 1 - k] = tmp;
+    }
+    Some(values)
+}
+
+fn plan(study: bool) -> Option<u64>
+    uses io, env, alloc
+{
+    let repeats = argument(2, 4294967295)?;
+    let scaled = argument(3, 1)?;
+    let cap = argument(4, 4294967295)?;
+    if repeats == 0 || cap == 0 {
+        return None;
+    }
+    let nd = if study { 0usize } else { argument(5, 4294967295)? as usize };
+    let nf = if study { 0usize } else { argument(6, 4294967295)? as usize };
+    let ni = if study { 0usize } else { argument(7, 4294967295)? as usize };
+    if nd > 4294967295 || nf > 4294967295 {
+        return None;
+    }
+    let ds = if study { expand(5)? } else { selection(8, nd, 0)? };
+    let fs = if study { expand(6)? } else { selection(8 + nd, nf, 1)? };
+    let ids = if study { expand(7)? } else { selection(8 + nd + nf, ni, 2)? };
+    if ds.len() == 0 || fs.len() == 0 || ids.len() == 0 {
+        return None;
+    }
+    if ds[0] >= 20 && ds[ds.len() - 1] < 20 {
+        return None;
+    }
+    for a in 0usize..ds.len() {
+        if a >= ds.len() || ds[a] > 640 {
+            return None;
+        }
+        let d = ds[a];
+        let budget = if scaled == 1 { 16 * d / 5 } else { cap };
+        for b in 0usize..fs.len() {
+            if b >= fs.len() || fs[b] > 24 {
+                return None;
+            }
+            let f = fs[b];
+            for c in 0usize..ids.len() {
+                if c >= ids.len() || ids[c] > 4294967295 {
+                    return None;
+                }
+                let instance = ids[c];
+                let key = d * 100000 + f * 100 + instance;
+                let side = first_side(key)?;
+                column(d);
+                column(f);
+                column(instance);
+                column(repeats);
+                column(scaled);
+                column(cap);
+                column(key);
+                column(budget);
+                print_uint(side);
+                println();
+            }
+        }
+    }
+    Some(0)
+}

@@ -1,0 +1,1012 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::unicode::printable;
+use std::utf8::scalars;
+
+const INT: u8 = 1;
+const BYTES: u8 = 2;
+const PAIR: u8 = 3;
+const FLAG: u8 = 4;
+const OPT: u8 = 5;
+const PROP: u8 = 6;
+
+fn literal(out: &mut Writer, data: &[u8]) -> Option<()> uses alloc {
+    let points = scalars(&data)?;
+    for i in 0usize..points.len() {
+        if i >= points.len() || (points[i] != 10 && !printable(points[i])) { return None; }
+    }
+    let text = encode(&data)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn identifier(name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    for i in 0usize..name.len() {
+        let b = name[i];
+        if !(b == 95 || 65 <= b && b <= 90 || 97 <= b && b <= 122
+            || i > 0 && 48 <= b && b <= 57) { return false; }
+    }
+    true
+}
+
+fn integer(out: &mut Writer, n: &[u8], signed: bool, project: bool) -> Option<()> uses alloc {
+    if n.len() == 0 { return None; }
+    let negative = n[0] == 45;
+    if negative && (!signed || n.len() < 2) { return None; }
+    let start = if negative { 1usize } else { 0usize };
+    if start >= n.len() || n[start] == 48 && n.len() != 1 { return None; }
+    for i in start..n.len() {
+        if i >= n.len() || n[i] < 48 || n[i] > 57 { return None; }
+    }
+    if project && negative {
+        put(&mut out,b"(.negSucc (");
+        put(&mut out,&n[start..n.len()]);
+        put(&mut out,b" - 1))");
+    } else if negative {
+        put(&mut out,b"(.int (");
+        put(&mut out,&n);
+        put(&mut out,b"))");
+    } else {
+        if project { put(&mut out,b"(.num "); } else { put(&mut out,b"(.int "); }
+        put(&mut out,&n);
+        put(&mut out,b")");
+    }
+    Some(())
+}
+
+fn scalar_arity(name: &[u8]) -> Option<usize> {
+    if equal(&name,b"not") || equal(&name,b"decide") || equal(&name,b"bnot")
+        || equal(&name,b"neg") { return Some(1); }
+    if equal(&name,b"add") || equal(&name,b"sub") || equal(&name,b"mul")
+        || equal(&name,b"eq") || equal(&name,b"ne") || equal(&name,b"le")
+        || equal(&name,b"lt") || equal(&name,b"ge") || equal(&name,b"gt")
+        || equal(&name,b"and") || equal(&name,b"or") || equal(&name,b"imp")
+        || equal(&name,b"iff") { return Some(2); }
+    if equal(&name,b"ite") { return Some(3); }
+    None
+}
+
+fn scalar(out: &mut Writer, doc: &[u8], pos: usize, width: usize, signed: bool,
+          legacy: bool, fuel: usize)
+    -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let op = string(&doc,item(&doc,pos,0))?;
+    let n = count(&doc,pos)?;
+    let arg = item(&doc,pos,1);
+    if n == 2 && equal(&op,b"int") {
+        let x = string(&doc,arg)?;
+        integer(&mut out,&x,signed,false)?;
+        return Some(());
+    }
+    put(&mut out,b"(.");
+    put(&mut out,&op);
+    if n == 2 && equal(&op,b"var") {
+        let id = unsigned(&doc,arg)?;
+        if id >= width as u64 { return None; }
+        put(&mut out,b" ");
+        number(&mut out,id);
+    } else if n == 2 && (equal(&op,b"bool") || equal(&op,b"truth")) {
+        if boolean(&doc,arg)? { put(&mut out,b" true"); } else { put(&mut out,b" false"); }
+    } else {
+        if n == 0 || n-1 != scalar_arity(&op)? { return None; }
+        for i in 1usize..n {
+            put(&mut out,b" ");
+            // The earlier CoreVC printer delegated the entire conditional
+            // to the unsigned grammar, including both branches.
+            let child_signed = signed && !(legacy && equal(&op,b"ite"));
+            scalar(&mut out,&doc,item(&doc,pos,i),width,child_signed,legacy,fuel-1)?;
+        }
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn carrier(doc: &[u8], pos: usize, project: bool) -> Option<u8> {
+    if is_value(&doc,pos,b"\"Int\"") { return Some(INT); }
+    if is_value(&doc,pos,b"\"Bool\"") { return Some(FLAG); }
+    if project {
+        if is_value(&doc,pos,b"[\"list\",\"Int\"]") { return Some(BYTES); }
+        if is_value(&doc,pos,b"[\"option\",\"Int\"]") { return Some(OPT); }
+        if is_value(&doc,pos,b"[\"named\",\"main\",\"Pair\"]") { return Some(PAIR); }
+    }
+    None
+}
+
+fn variable(out: &mut Writer, kind: u8, i: usize) -> Option<()> uses alloc {
+    if kind == INT { put(&mut out,b"(.iv "); }
+    else if kind == BYTES { put(&mut out,b"(.bv "); }
+    else if kind == FLAG { put(&mut out,b"(.fv "); }
+    else if kind == PAIR { put(&mut out,b"(.pv "); }
+    else if kind == OPT { put(&mut out,b"(.ov "); }
+    else { return None; }
+    number(&mut out,i as u64);
+    put(&mut out,b")");
+    Some(())
+}
+
+fn equality(out: &mut Writer, kind: u8) -> Option<()> uses alloc {
+    if kind == INT { put(&mut out,b"(.eq "); }
+    else if kind == BYTES { put(&mut out,b"(.bytesEq "); }
+    else if kind == FLAG { put(&mut out,b"(.flagEq "); }
+    else if kind == PAIR { put(&mut out,b"(.pairEq "); }
+    else if kind == OPT { put(&mut out,b"(.optEq "); }
+    else { return None; }
+    Some(())
+}
+
+fn comparison(out: &mut Writer, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    if is_value(&doc,pos,b"\"lt\"") { put(&mut out,b"(.flagLt "); }
+    else if is_value(&doc,pos,b"\"le\"") { put(&mut out,b"(.flagLe "); }
+    else if is_value(&doc,pos,b"\"gt\"") { put(&mut out,b"(.flagGt "); }
+    else if is_value(&doc,pos,b"\"ge\"") { put(&mut out,b"(.flagGe "); }
+    else if is_value(&doc,pos,b"\"eq\"") { put(&mut out,b"(.flagIntEq "); }
+    else if is_value(&doc,pos,b"\"ne\"") { put(&mut out,b"(.flagIntNe "); }
+    else { return None; }
+    Some(())
+}
+
+struct Application {
+    output: u8,
+    inputs: [u8;4],
+    arity: usize,
+}
+
+fn function_type(out: &mut Writer, name: &[u8], signed: bool) -> Option<Application> uses alloc {
+    if equal(&name,b"some") {
+        put(&mut out,b"(.present");
+        return Some(Application { output: OPT, inputs: [INT,0,0,0], arity: 1 });
+    }
+    if equal(&name,b"Option.isSome") {
+        put(&mut out,b"(.isSome");
+        return Some(Application { output: FLAG, inputs: [OPT,0,0,0], arity: 1 });
+    }
+    if equal(&name,b"Makoto.Seq.len") {
+        put(&mut out,b"(.len");
+        return Some(Application { output: INT, inputs: [BYTES,0,0,0], arity: 1 });
+    }
+    if equal(&name,b"Makoto.Seq.get") {
+        put(&mut out,b"(.get");
+        return Some(Application { output: INT, inputs: [BYTES,INT,0,0], arity: 2 });
+    }
+    if signed && (equal(&name,b"Int.tdiv") || equal(&name,b"Int.tmod")) {
+        if equal(&name,b"Int.tdiv") { put(&mut out,b"(.tdiv"); } else { put(&mut out,b"(.tmod"); }
+        return Some(Application { output: INT, inputs: [INT,INT,0,0], arity: 2 });
+    }
+    if equal(&name,b"Makoto.V2.list_splice") {
+        put(&mut out,b"(.splice");
+        return Some(Application { output: BYTES, inputs: [BYTES,INT,INT,BYTES], arity: 4 });
+    }
+    if equal(&name,b"Makoto.Seq.update") { put(&mut out,b"(.update"); }
+    else if equal(&name,b"Makoto.V2.list_set") { put(&mut out,b"(.listSet"); }
+    else if equal(&name,b"Makoto.V2.list_slice") { put(&mut out,b"(.slice"); }
+    else { return None; }
+    Some(Application { output: BYTES, inputs: [BYTES,INT,INT,0], arity: 3 })
+}
+
+// Return the inferred carrier. Bound variables are admitted only under
+// the element quantifier. The option pattern checks its binder separately.
+fn projection(out: &mut Writer, doc: &[u8], pos: usize, types: &[u8], inner: bool,
+              signed: bool, fuel: usize) -> Option<u8> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let n = count(&doc,pos)?;
+    let op = string(&doc,item(&doc,pos,0))?;
+    let a = item(&doc,pos,1);
+    let b = item(&doc,pos,2);
+    let c = item(&doc,pos,3);
+    if n == 2 && equal(&op,b"var") {
+        let i = unsigned(&doc,a)? as usize;
+        if inner && i == types.len() { put(&mut out,b".bound"); return Some(INT); }
+        if i >= types.len() { return None; }
+        variable(&mut out,types[i],i)?;
+        return Some(types[i]);
+    }
+    if n == 2 && equal(&op,b"int") {
+        let x = string(&doc,a)?;
+        integer(&mut out,&x,signed,true)?;
+        return Some(INT);
+    }
+    if n == 2 && equal(&op,b"bool") {
+        if boolean(&doc,a)? { put(&mut out,b"(.flag true)"); }
+        else { put(&mut out,b"(.flag false)"); }
+        return Some(FLAG);
+    }
+    if n == 2 && (equal(&op,b"not") || equal(&op,b"bnot")) {
+        let flag = equal(&op,b"bnot");
+        if flag { put(&mut out,b"(.bnot "); } else { put(&mut out,b"(.pnot "); }
+        let actual = projection(&mut out,&doc,a,&types,inner,signed,fuel-1)?;
+        if (flag && actual != FLAG) || (!flag && actual != PROP) { return None; }
+        put(&mut out,b")");
+        return Some(actual);
+    }
+    if n == 3 && equal(&op,b"app") {
+        let name = string(&doc,a)?;
+        let app = function_type(&mut out,&name,signed)?;
+        let args = array_offsets(&doc,b)?;
+        if args.len() != app.arity { return None; }
+        for i in 0usize..args.len() {
+            if i >= args.len() || i >= 4 { return None; }
+            put(&mut out,b" ");
+            let actual = projection(&mut out,&doc,args[i],&types,inner,signed,fuel-1)?;
+            if actual != app.inputs[i] { return None; }
+        }
+        put(&mut out,b")");
+        return Some(app.output);
+    }
+    if n == 2 && equal(&op,b"decide") {
+        if count(&doc,a)? != 3 { return None; }
+        comparison(&mut out,&doc,item(&doc,a,0))?;
+        let left = projection(&mut out,&doc,item(&doc,a,1),&types,inner,signed,fuel-1)?;
+        put(&mut out,b" ");
+        let right = projection(&mut out,&doc,item(&doc,a,2),&types,inner,signed,fuel-1)?;
+        if left != INT || right != INT { return None; }
+        put(&mut out,b")");
+        return Some(FLAG);
+    }
+    let update = n == 4 && equal(&op,b"update");
+    if update || n == 3 && equal(&op,b"proj") {
+        if update { put(&mut out,b"(.put "); } else { put(&mut out,b"(.field "); }
+        let root = projection(&mut out,&doc,a,&types,inner,signed,fuel-1)?;
+        if root != PAIR { return None; }
+        if is_value(&doc,b,b"\"f_left\"") { put(&mut out,b" false"); }
+        else if is_value(&doc,b,b"\"f_right\"") { put(&mut out,b" true"); }
+        else { return None; }
+        if update {
+            put(&mut out,b" ");
+            let value = projection(&mut out,&doc,c,&types,inner,signed,fuel-1)?;
+            if value != INT { return None; }
+        }
+        put(&mut out,b")");
+        return Some(if update { PAIR } else { INT });
+    }
+    if !inner && n == 5 && equal(&op,b"optionMatch") {
+        let var = item(&doc,c,1);
+        if !is_value(&doc,b,b"\"b0_b\"") || !is_value(&doc,item(&doc,pos,4),b"[\"truth\",true]")
+            || count(&doc,c)? != 3 || !is_value(&doc,item(&doc,c,0),b"\"eq\"")
+            || count(&doc,var)? != 2 || !is_value(&doc,item(&doc,var,0),b"\"var\"")
+            || unsigned(&doc,item(&doc,var,1))? != types.len() as u64 { return None; }
+        put(&mut out,b"(.payload ");
+        let value = projection(&mut out,&doc,a,&types,false,signed,fuel-1)?;
+        put(&mut out,b" ");
+        let expected = projection(&mut out,&doc,item(&doc,c,2),&types,false,signed,fuel-1)?;
+        if value != OPT || expected != INT { return None; }
+        put(&mut out,b")");
+        return Some(PROP);
+    }
+    if !inner && n == 4 && equal(&op,b"forall") {
+        if !is_value(&doc,a,b"\"w0\"") || !is_value(&doc,b,b"\"Int\"") { return None; }
+        put(&mut out,b"(.every ");
+        let body = projection(&mut out,&doc,c,&types,true,signed,fuel-1)?;
+        if body != PROP { return None; }
+        put(&mut out,b")");
+        return Some(PROP);
+    }
+    if n != 3 { return None; }
+    if equal(&op,b"eq") {
+        let mut lhs = writer();
+        let first = projection(&mut lhs,&doc,a,&types,inner,signed,fuel-1)?;
+        equality(&mut out,first)?;
+        let text = finish(lhs)?;
+        put(&mut out,&text);
+        put(&mut out,b" ");
+        let second = projection(&mut out,&doc,b,&types,inner,signed,fuel-1)?;
+        if first != second { return None; }
+        put(&mut out,b")");
+        return Some(PROP);
+    }
+    let arithmetic = equal(&op,b"add") || equal(&op,b"sub") || equal(&op,b"mul");
+    let logical = equal(&op,b"and") || equal(&op,b"or") || equal(&op,b"imp");
+    if !arithmetic && !logical && !equal(&op,b"lt") && !equal(&op,b"le")
+        && !equal(&op,b"gt") && !equal(&op,b"ne") { return None; }
+    let expected = if logical { PROP } else { INT };
+    put(&mut out,b"(.");
+    put(&mut out,&op);
+    put(&mut out,b" ");
+    let left = projection(&mut out,&doc,a,&types,inner,signed,fuel-1)?;
+    put(&mut out,b" ");
+    let right = projection(&mut out,&doc,b,&types,inner,signed,fuel-1)?;
+    if left != expected || right != expected { return None; }
+    put(&mut out,b")");
+    Some(if arithmetic { INT } else { PROP })
+}
+
+struct Scope {
+    kinds: Vec<u8>,
+    declarations: Vec<u8>,
+    project: bool,
+    signed: bool,
+}
+
+fn scope(doc: &[u8], row: usize, project: bool, signed: bool) -> Option<Scope> uses alloc {
+    let names = array_offsets(&doc,field(&doc,row,b"binders"))?;
+    let carriers = array_offsets(&doc,field(&doc,row,b"carriers"))?;
+    if names.len() != carriers.len() { return None; }
+    let mut seen = pool();
+    let mut kinds: Vec<u8> = vec_new();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= carriers.len() { return None; }
+        let name = string(&doc,names[i])?;
+        if !identifier(&name) { return None; }
+        if project {
+            let id = intern(&mut seen,&name)?;
+            if id != i || equal(&name,b"w0") || equal(&name,b"b0_b") { return None; }
+        }
+        let kind = carrier(&doc,carriers[i],project)?;
+        let ok = vec_try_reserve(&mut kinds,1);
+        if !ok { return None; }
+        vec_push(&mut kinds,kind);
+        if i != 0 { put(&mut out,b", "); }
+        put(&mut out,b"(\"");
+        put(&mut out,&name);
+        put(&mut out,b"\", .");
+        if kind == INT { put(&mut out,b"int"); }
+        else if kind == BYTES { put(&mut out,b"bytes"); }
+        else if kind == PAIR { put(&mut out,b"pair"); }
+        else if kind == OPT { put(&mut out,b"opt"); }
+        else if project { put(&mut out,b"flag"); }
+        else { put(&mut out,b"bool"); }
+        put(&mut out,b")");
+    }
+    put(&mut out,b"]");
+    Some(Scope { kinds: kinds, declarations: finish(out)?, project: project, signed: signed })
+}
+
+fn proposition(doc: &[u8], pos: usize, env: &Scope, legacy: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if env.project {
+        let kind = projection(&mut out,&doc,pos,&env.kinds,false,env.signed,512)?;
+        if kind != PROP { return None; }
+    } else {
+        scalar(&mut out,&doc,pos,env.kinds.len(),env.signed,legacy,512)?;
+    }
+    finish(out)
+}
+
+fn head(out: &mut Writer, doc: &[u8], row: usize) -> Option<()> uses alloc {
+    let name = string(&doc,field(&doc,row,b"id"))?;
+    let class = string(&doc,field(&doc,row,b"class"))?;
+    put(&mut out,b"⟨");
+    literal(&mut out,&name)?;
+    put(&mut out,b", ");
+    literal(&mut out,&class)?;
+    put(&mut out,b", ");
+    Some(())
+}
+
+fn row(out: &mut Writer, doc: &[u8], pos: usize, project: bool, signed: bool,
+       legacy: bool, just_hyps: bool)
+    -> Option<()> uses alloc
+{
+    let env = scope(&doc,pos,project,signed)?;
+    if !just_hyps {
+        head(&mut out,&doc,pos)?;
+        put(&mut out,&env.declarations);
+        put(&mut out,b", ");
+    }
+    let hyps = array_offsets(&doc,field(&doc,pos,b"hyps"))?;
+    put(&mut out,b"[");
+    for i in 0usize..hyps.len() {
+        if i >= hyps.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        let text = proposition(&doc,hyps[i],&env,legacy)?;
+        if just_hyps {
+            let encoded = encode(&text)?;
+            put(&mut out,&encoded);
+        } else { put(&mut out,&text); }
+    }
+    put(&mut out,b"]");
+    if !just_hyps {
+        let claim = proposition(&doc,field(&doc,pos,b"claim"),&env,legacy)?;
+        put(&mut out,b", ");
+        put(&mut out,&claim);
+        put(&mut out,b"⟩");
+    }
+    Some(())
+}
+
+// Preserve the original line endings. LF is the only permitted control
+// character, including in the final, possibly unterminated statement.
+fn lines(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let stop = find(&text,b"\n",pos);
+        if stop < pos || stop > text.len() { return None; }
+        let next = if stop < text.len() { stop+1 } else { stop };
+        if next <= pos || next > text.len() { return None; }
+        if pos > 0 { put(&mut out,b", "); }
+        literal(&mut out,&text[pos..next])?;
+        pos = next;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn rows(doc: &[u8], info: usize) -> Option<Vec<usize>> uses alloc {
+    if !is_value(&doc,field(&doc,info,b"rules"),b"2") { return None; }
+    let entries = array_offsets(&doc,field(&doc,info,b"goals"))?;
+    let mut seen = pool();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&doc,field(&doc,entries[i],b"id"))?;
+        let n = intern(&mut seen,&name)?;
+        if n != i { return None; }
+    }
+    Some(entries)
+}
+
+fn inventory(doc: &[u8], info: usize, project: bool, signed: bool, legacy: bool, just_hyps: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let entries = if legacy {
+        if !is_value(&doc,field(&doc,info,b"rules"),b"2") { return None; }
+        array_offsets(&doc,field(&doc,info,b"goals"))?
+    } else { rows(&doc,info)? };
+    let mut out = writer();
+    if !just_hyps { put(&mut out,b"⟨2, "); }
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        row(&mut out,&doc,entries[i],project,signed,legacy,just_hyps)?;
+    }
+    put(&mut out,b"]");
+    if just_hyps { return finish(out); }
+    put(&mut out,b", [");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        let text = string(&doc,field(&doc,entries[i],b"statement"))?;
+        lines(&mut out,&text)?;
+    }
+    put(&mut out,b"]⟩");
+    finish(out)
+}
+
+// Match the append structure of ProjectionPrint as well as the literal
+// statement bytes. Each accumulated expression has a corresponding raw
+// spelling. Neither may be replaced by a token copied from the claim.
+struct Spelling {
+    text: Writer,
+    expr: Writer,
+}
+
+fn piece(s: &mut Spelling, text: &[u8]) -> Option<()> uses alloc {
+    put(&mut s.text,&text);
+    literal(&mut s.expr,&text)?;
+    Some(())
+}
+
+fn plus(s: &mut Spelling) uses alloc {
+    put(&mut s.expr,b" ++ ");
+}
+
+fn operator(s: &mut Spelling, name: &[u8]) -> Option<()> uses alloc {
+    if equal(&name,b"le") { piece(&mut s,b" ≤ ")?; }
+    else if equal(&name,b"lt") { piece(&mut s,b" < ")?; }
+    else if equal(&name,b"gt") { piece(&mut s,b" > ")?; }
+    else if equal(&name,b"ge") { piece(&mut s,b" ≥ ")?; }
+    else if equal(&name,b"eq") { piece(&mut s,b" = ")?; }
+    else if equal(&name,b"ne") { piece(&mut s,b" ≠ ")?; }
+    else if equal(&name,b"and") { piece(&mut s,b" ∧ ")?; }
+    else if equal(&name,b"imp") { piece(&mut s,b" → ")?; }
+    else if equal(&name,b"or") { piece(&mut s,b" ∨ ")?; }
+    else if equal(&name,b"sub") { piece(&mut s,b" - ")?; }
+    else if equal(&name,b"add") { piece(&mut s,b" + ")?; }
+    else if equal(&name,b"mul") { piece(&mut s,b" * ")?; }
+    else { return None; }
+    Some(())
+}
+
+fn fragment(s: &mut Spelling, doc: &[u8], pos: usize, names: &[usize],
+            extra: usize, atom: bool, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let op = string(&doc,item(&doc,pos,0))?;
+    let a = item(&doc,pos,1);
+    let b = item(&doc,pos,2);
+    let c = item(&doc,pos,3);
+    let n = count(&doc,pos)?;
+    if n == 2 && equal(&op,b"var") {
+        let i = unsigned(&doc,a)? as usize;
+        if i > names.len() { return None; }
+        let at = if i < names.len() { names[i] } else { extra };
+        let key = string(&doc,at)?;
+        piece(&mut s,&key)?;
+        return Some(());
+    }
+    if n == 2 && equal(&op,b"bool") {
+        if boolean(&doc,a)? { piece(&mut s,b"true")?; } else { piece(&mut s,b"false")?; }
+        return Some(());
+    }
+    if n == 2 && equal(&op,b"int") {
+        let number_text = string(&doc,a)?;
+        put(&mut s.expr,b"(");
+        piece(&mut s,b"(")?;
+        plus(&mut s);
+        piece(&mut s,&number_text)?;
+        plus(&mut s);
+        piece(&mut s,b" : Int)")?;
+        put(&mut s.expr,b")");
+        return Some(());
+    }
+    if atom {
+        put(&mut s.expr,b"(");
+        piece(&mut s,b"(")?;
+        plus(&mut s);
+    }
+    put(&mut s.expr,b"(");
+    if n == 4 && equal(&op,b"forall") {
+        if !is_value(&doc,a,b"\"w0\"") || !is_value(&doc,b,b"\"Int\"") { return None; }
+        piece(&mut s,b"∀ w0 : Int, ")?;
+        plus(&mut s);
+        fragment(&mut s,&doc,c,&names,a,false,fuel-1)?;
+    } else if n == 5 && equal(&op,b"optionMatch") {
+        if !is_value(&doc,b,b"\"b0_b\"") { return None; }
+        piece(&mut s,b"match ")?;
+        plus(&mut s);
+        fragment(&mut s,&doc,a,&names,extra,true,fuel-1)?;
+        plus(&mut s);
+        piece(&mut s,b" with | some b0_b => (b0_b = ")?;
+        plus(&mut s);
+        fragment(&mut s,&doc,item(&doc,c,2),&names,extra,true,fuel-1)?;
+        plus(&mut s);
+        piece(&mut s,b") | none => True")?;
+    } else if n == 3 && equal(&op,b"app") {
+        let name = string(&doc,a)?;
+        let mut prefix = writer();
+        put(&mut prefix,&name);
+        put(&mut prefix,b" ");
+        let head_text = finish(prefix)?;
+        piece(&mut s,&head_text)?;
+        let args = array_offsets(&doc,b)?;
+        if args.len() == 0 { return None; }
+        for i in 0usize..args.len() {
+            if i >= args.len() { return None; }
+            if i > 0 { plus(&mut s); piece(&mut s,b" ")?; }
+            plus(&mut s);
+            fragment(&mut s,&doc,args[i],&names,extra,true,fuel-1)?;
+        }
+    } else if n == 2 && equal(&op,b"decide") {
+        let relation = string(&doc,item(&doc,a,0))?;
+        piece(&mut s,b"decide (")?;
+        plus(&mut s);
+        fragment(&mut s,&doc,item(&doc,a,1),&names,extra,true,fuel-1)?;
+        plus(&mut s);
+        operator(&mut s,&relation)?;
+        plus(&mut s);
+        fragment(&mut s,&doc,item(&doc,a,2),&names,extra,true,fuel-1)?;
+        plus(&mut s);
+        piece(&mut s,b")")?;
+    } else if n == 2 && (equal(&op,b"not") || equal(&op,b"bnot")) {
+        if equal(&op,b"not") { piece(&mut s,b"¬")?; } else { piece(&mut s,b"!")?; }
+        plus(&mut s);
+        fragment(&mut s,&doc,a,&names,extra,true,fuel-1)?;
+    } else if n == 3 {
+        fragment(&mut s,&doc,a,&names,extra,true,fuel-1)?;
+        plus(&mut s);
+        operator(&mut s,&op)?;
+        plus(&mut s);
+        fragment(&mut s,&doc,b,&names,extra,true,fuel-1)?;
+    } else { return None; }
+    put(&mut s.expr,b")");
+    if atom {
+        plus(&mut s);
+        piece(&mut s,b")")?;
+        put(&mut s.expr,b")");
+    }
+    Some(())
+}
+
+fn header_chars(text: &[u8], carrier: bool) -> bool {
+    if text.len() == 0 { return false; }
+    for i in 0usize..text.len() {
+        let x = text[i];
+        if !(x == 95 || 65 <= x && x <= 90 || 97 <= x && x <= 122 || 48 <= x && x <= 57
+            || carrier && (x == 46 || x == 32)) { return false; }
+    }
+    true
+}
+
+fn title(s: &mut Spelling, text: &[u8]) -> Option<()> uses alloc {
+    put(&mut s.expr,b"(");
+    piece(&mut s,b"∀")?;
+    plus(&mut s);
+    put(&mut s.expr,b"String.join [");
+    let mut p = 3usize;
+    let mut first = true;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        if text[p] == 44 { break; }
+        if text.len()-p <= 2 || text[p] != 32 || text[p+1] != 40 { return None; }
+        let begin = p+2;
+        let stop = find(&text,b" : ",begin);
+        if stop <= begin || stop > text.len() || text.len()-stop <= 3
+            || !header_chars(&text[begin..stop],false) { return None; }
+        let after = stop+3;
+        let end = find(&text,b")",after);
+        if end <= after || end >= text.len() || !header_chars(&text[after..end],true) { return None; }
+        if !first { put(&mut s.expr,b", "); }
+        first = false;
+        put(&mut s.expr,b"(");
+        piece(&mut s,b" (")?;
+        plus(&mut s);
+        piece(&mut s,&text[begin..stop])?;
+        plus(&mut s);
+        piece(&mut s,b" : ")?;
+        plus(&mut s);
+        piece(&mut s,&text[after..end])?;
+        plus(&mut s);
+        piece(&mut s,b")")?;
+        put(&mut s.expr,b")");
+        p = end+1;
+    }
+    put(&mut s.expr,b"]");
+    plus(&mut s);
+    piece(&mut s,b",\n")?;
+    put(&mut s.expr,b")");
+    Some(())
+}
+
+// A case and all its edits share one intern table. Only new typed
+// declarations are returned. The caller can supply the table again
+// for the next edit without trusting the assigned term numbers.
+struct Definitions {
+    ids: Pool,
+    labels: Writer,
+    declarations: Writer,
+    added: bool,
+    emit_labels: bool,
+}
+
+fn definitions(emit_labels: bool) -> Definitions uses alloc {
+    Definitions { ids: pool(), labels: writer(), declarations: writer(), added: false,
+                  emit_labels: emit_labels }
+}
+
+fn share(d: &mut Definitions, ty: &[u8], body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut key = writer();
+    put(&mut key,&ty);
+    put(&mut key,b"\0");
+    put(&mut key,&body);
+    let text = finish(key)?;
+    let prior = size(&d.ids);
+    let id = intern(&mut d.ids,&text)?;
+    let mut name = writer();
+    put(&mut name,b"term");
+    number(&mut name,id as u64);
+    let label = finish(name)?;
+    if id == prior {
+        if d.added {
+            if d.emit_labels { put(&mut d.labels,b","); }
+            put(&mut d.declarations,b"\n");
+        }
+        d.added = true;
+        if d.emit_labels {
+            let raw = encode(&text)?;
+            put(&mut d.labels,&raw);
+        }
+        put(&mut d.declarations,b"private def ");
+        put(&mut d.declarations,&label);
+        put(&mut d.declarations,b" : ");
+        put(&mut d.declarations,&ty);
+        put(&mut d.declarations,b" := ");
+        put(&mut d.declarations,&body);
+    }
+    Some(label)
+}
+
+fn chain_row(d: &mut Definitions, doc: &[u8], pos: usize, signed: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let env = scope(&doc,pos,true,signed)?;
+    let names = array_offsets(&doc,field(&doc,pos,b"binders"))?;
+    let hyps = array_offsets(&doc,field(&doc,pos,b"hyps"))?;
+    let vs = share(&mut d,b"List Decl",&env.declarations)?;
+    let mut premises = writer();
+    put(&mut premises,b"[");
+    for i in 0usize..hyps.len() {
+        if i >= hyps.len() { return None; }
+        let body = proposition(&doc,hyps[i],&env,false)?;
+        let name = share(&mut d,b"E .prop",&body)?;
+        if i > 0 { put(&mut premises,b", "); }
+        put(&mut premises,&name);
+    }
+    put(&mut premises,b"]");
+    let hs = finish(premises)?;
+    let claim = field(&doc,pos,b"claim");
+    let last_term = proposition(&doc,claim,&env,false)?;
+    let expected = string(&doc,field(&doc,pos,b"statement"))?;
+    let mut s = Spelling { text: writer(), expr: writer() };
+    title(&mut s,&expected)?;
+    let first = take(&mut s.expr)?;
+    let title_name = share(&mut d,b"String",&first)?;
+    let mut lines = writer();
+    put(&mut lines,b"[");
+    for i in 0usize..hyps.len() {
+        if i >= hyps.len() { return None; }
+        let mut index = writer();
+        number(&mut index,(i+1) as u64);
+        let num = finish(index)?;
+        put(&mut s.expr,b"(");
+        piece(&mut s,b"  (h")?;
+        plus(&mut s);
+        piece(&mut s,&num)?;
+        plus(&mut s);
+        piece(&mut s,b" : ")?;
+        plus(&mut s);
+        fragment(&mut s,&doc,hyps[i],&names,doc.len(),false,512)?;
+        plus(&mut s);
+        piece(&mut s,b") →\n")?;
+        put(&mut s.expr,b")");
+        let text = take(&mut s.expr)?;
+        let key = share(&mut d,b"String",&text)?;
+        if i > 0 { put(&mut lines,b", "); }
+        put(&mut lines,&key);
+    }
+    put(&mut lines,b"]");
+    let chunks = finish(lines)?;
+    put(&mut s.expr,b"(");
+    piece(&mut s,b"  ")?;
+    plus(&mut s);
+    fragment(&mut s,&doc,claim,&names,doc.len(),false,512)?;
+    put(&mut s.expr,b")");
+    let actual = take(&mut s.text)?;
+    if !equal(&actual,&expected) { return None; }
+    let tail = take(&mut s.expr)?;
+    let last = share(&mut d,b"String",&tail)?;
+
+    let mut body = writer();
+    put(&mut body,b"⟨");
+    put(&mut body,&vs);
+    put(&mut body,b", ");
+    put(&mut body,&title_name);
+    put(&mut body,b", (by decide +kernel), (by core_refl)⟩");
+    let scope_body = take(&mut body)?;
+    let binders = share(&mut d,b"Binders",&scope_body)?;
+    put(&mut body,b"⟨");
+    put(&mut body,&binders);
+    put(&mut body,b", ");
+    put(&mut body,&hs);
+    put(&mut body,b", ");
+    put(&mut body,&chunks);
+    put(&mut body,b", (by decide +kernel), (by core_refl)⟩");
+    let context = take(&mut body)?;
+    let assumptions = share(&mut d,b"Premises",&context)?;
+    let id = string(&doc,field(&doc,pos,b"id"))?;
+    let class = string(&doc,field(&doc,pos,b"class"))?;
+    put(&mut body,b"proveRow ");
+    literal(&mut body,&id)?;
+    put(&mut body,b" ");
+    literal(&mut body,&class)?;
+    put(&mut body,b" ");
+    put(&mut body,&assumptions);
+    put(&mut body,b" ");
+    put(&mut body,&last_term);
+    put(&mut body,b" ");
+    put(&mut body,&last);
+    put(&mut body,b" (by decide +kernel) (by core_refl)");
+    let evidence = finish(body)?;
+    let name = share(&mut d,b"Evidence",&evidence)?;
+    Some(name)
+}
+
+fn references(d: &mut Definitions, doc: &[u8], info: usize, signed: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let entries = rows(&doc,info)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        let row_name = chain_row(&mut d,&doc,entries[i],signed)?;
+        put(&mut out,&row_name);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn projection_row(doc: &[u8], pos: usize, signed: bool) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let mut out = writer();
+    row(&mut out,&doc,pos,true,signed,false,false)?;
+    finish(out)
+}
+
+pub fn shared_rows(doc: &[u8], observations: &[usize], signed: bool) -> Option<Shared> {
+    let mut d = definitions(false);
+    let mut entries: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..observations.len() {
+        if i >= observations.len() { return None; }
+        let info = field(&doc,observations[i],b"info");
+        let value = references(&mut d,&doc,info,signed)?;
+        let ready = vec_try_reserve(&mut entries,1);
+        if !ready { return None; }
+        vec_push(&mut entries,value);
+    }
+    if entries.len() != observations.len() { return None; }
+    let declarations = take(&mut d.declarations)?;
+    Some(Shared { declarations: declarations, entries: entries })
+}
+
+fn chain(doc: &[u8], info: usize, signed: bool) -> Option<Vec<u8>> uses alloc {
+    let previous = array_offsets(&doc,field(&doc,0,b"labels"))?;
+    let mut d = definitions(true);
+    for i in 0usize..previous.len() {
+        if i >= previous.len() { return None; }
+        let key = string(&doc,previous[i])?;
+        let id = intern(&mut d.ids,&key)?;
+        if id != i { return None; }
+    }
+    let list = references(&mut d,&doc,info,signed)?;
+    let mut out = writer();
+    put(&mut out,b"{\"rows\":\"");
+    put(&mut out,&list);
+    let labels = take(&mut d.labels)?;
+    let text = take(&mut d.declarations)?;
+    let decls = encode(&text)?;
+    put(&mut out,b"\",\"labels\":[");
+    put(&mut out,&labels);
+    put(&mut out,b"],\"declarations\":");
+    put(&mut out,&decls);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+pub fn quote_terms(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let mode = string(&doc,field(&doc,0,b"mode"))?;
+    let signed = boolean(&doc,field(&doc,0,b"signed"))?;
+    let project = boolean(&doc,field(&doc,0,b"projection"))?;
+    let data = field(&doc,0,b"data");
+    let legacy = !project && (equal(&mode,b"core-row") || equal(&mode,b"core-inventory"));
+    if equal(&mode,b"chain") && project { return chain(&doc,data,signed); }
+    if equal(&mode,b"inventory") || equal(&mode,b"hyps") || legacy && equal(&mode,b"core-inventory") {
+        return inventory(&doc,data,project,signed,legacy,equal(&mode,b"hyps"));
+    }
+    let mut out = writer();
+    if equal(&mode,b"row") || legacy && equal(&mode,b"core-row") {
+        row(&mut out,&doc,data,project,signed,legacy,false)?;
+    } else if equal(&mode,b"term") && !project {
+        let width = unsigned(&doc,field(&doc,0,b"width"))?;
+        scalar(&mut out,&doc,data,width as usize,signed,false,512)?;
+    } else { return None; }
+    finish(out)
+}
+
+pub fn core_goal(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let mut out = writer();
+    row(&mut out,&doc,pos,false,true,true,false)?;
+    finish(out)
+}
+
+pub fn core_inventory(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    inventory(&doc,pos,false,true,true,false)
+}
+
+pub fn statement_lines(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    lines(&mut out,&text)?;
+    let s = finish(out)?;
+    if s.len() < 2 { return None; }
+    Some(s)
+}
+
+pub fn flow_inventory(doc: &[u8], info: usize) -> Option<Vec<u8>> {
+    if info >= doc.len() { return None; }
+    inventory(&doc,info,false,false,false,false)
+}
+
+fn straight(out: &mut Writer, doc: &[u8], pos: usize, extended: bool, fuel: usize)
+    -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let op = string(&doc,item(&doc,pos,0))?;
+    let n = count(&doc,pos)?;
+    let arg = item(&doc,pos,1);
+    if n == 2 && equal(&op,b"int") {
+        let x = string(&doc,arg)?;
+        return integer(&mut out,&x,false,false);
+    }
+    put(&mut out,b"(.");
+    if n == 2 && equal(&op,b"var") {
+        let id = unsigned(&doc,arg)?;
+        if !extended && id >= 3 { return None; }
+        put(&mut out,b"var ");
+        number(&mut out,id);
+    } else if n == 2 && equal(&op,b"not") {
+        put(&mut out,b"neg ");
+        straight(&mut out,&doc,arg,extended,fuel-1)?;
+    } else {
+        if n != 3 { return None; }
+        if extended && (equal(&op,b"add") || equal(&op,b"sub") || equal(&op,b"mul")) {
+            put(&mut out,b"arith .");
+            put(&mut out,&op);
+        } else if equal(&op,b"and") { put(&mut out,b"both"); }
+        else if equal(&op,b"add") || equal(&op,b"le") || equal(&op,b"eq") { put(&mut out,&op); }
+        else { return None; }
+        put(&mut out,b" ");
+        straight(&mut out,&doc,arg,extended,fuel-1)?;
+        put(&mut out,b" ");
+        straight(&mut out,&doc,item(&doc,pos,2),extended,fuel-1)?;
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+pub fn straight_inventory(doc: &[u8], info: usize, extended: bool) -> Option<Vec<u8>> {
+    if info >= doc.len() { return None; }
+    let entries = rows(&doc,info)?;
+    let mut out = writer();
+    let mut statements = writer();
+    put(&mut out,b"⟨2, [");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let pos = entries[i];
+        if i > 0 { put(&mut out,b", "); put(&mut statements,b", "); }
+        let id = string(&doc,field(&doc,pos,b"id"))?;
+        let class = string(&doc,field(&doc,pos,b"class"))?;
+        let binders = array_offsets(&doc,field(&doc,pos,b"binders"))?;
+        let hyps = array_offsets(&doc,field(&doc,pos,b"hyps"))?;
+        put(&mut out,b"⟨");
+        literal(&mut out,&id)?;
+        put(&mut out,b", ");
+        literal(&mut out,&class)?;
+        put(&mut out,b", [");
+        for j in 0usize..binders.len() {
+            if j >= binders.len() { return None; }
+            if j > 0 { put(&mut out,b", "); }
+            let name = string(&doc,binders[j])?;
+            literal(&mut out,&name)?;
+        }
+        put(&mut out,b"], [");
+        for j in 0usize..hyps.len() {
+            if j >= hyps.len() { return None; }
+            if j > 0 { put(&mut out,b", "); }
+            straight(&mut out,&doc,hyps[j],extended,512)?;
+        }
+        put(&mut out,b"], ");
+        straight(&mut out,&doc,field(&doc,pos,b"claim"),extended,512)?;
+        put(&mut out,b"⟩");
+        let text = string(&doc,field(&doc,pos,b"statement"))?;
+        literal(&mut statements,&text)?;
+    }
+    put(&mut out,b"], [");
+    let texts = finish(statements)?;
+    put(&mut out,&texts);
+    put(&mut out,b"]⟩");
+    finish(out)
+}

@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
-from benchmark import FUNCTIONS, HERE, U8, U16, calibrated, compile_library
+from batch_abi import FUNCTIONS, HERE, U8, U16, calibrated, compile_library
 
 
 def verify(makotoc, path, module, tolerance):

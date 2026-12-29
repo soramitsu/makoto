@@ -1,0 +1,205 @@
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::template::render;
+
+fn add(args: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut args,1);
+    if !room { return None; }
+    vec_push(&mut args,value);
+    Some(())
+}
+
+fn index(pc: u64, base: u64, length: usize) -> Option<usize> {
+    if pc < base || pc > 0xffffffff || pc%4 != 0 { return None; }
+    let at = ((pc-base)/4) as usize;
+    if at >= length { return None; }
+    Some(at)
+}
+
+fn contains(d: &[u8], paths: &[usize], name: &[u8]) -> Option<bool> uses alloc {
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        let path = string(&d,paths[i])?;
+        if equal(&path,&name) { return Some(true); }
+    }
+    Some(false)
+}
+
+// Use fixed-width hexadecimal for address order. NUL separators preserve
+// lexical ordering even when one SSA name is a prefix of another.
+fn events(d: &[u8], base: u64, reached: &[bool], paths: &[usize]) -> Option<Vec<Key>> uses alloc {
+    let offsets = array_offsets(&d,field(&d,0,b"events"))?;
+    let mut keys: Vec<Key> = vec_new();
+    let mut pool: Vec<u8> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let row = offsets[i];
+        let pc = unsigned(&d,item(&d,row,0))?;
+        let at = index(pc,base,reached.len())?;
+        if at >= reached.len() || !reached[at] { return None; }
+        let mut key = writer();
+        hexadecimal(&mut key,pc,8);
+        for j in 2usize..5usize {
+            let text = string(&d,item(&d,row,j))?;
+            if text.len() == 0 || find(&text,b"\x00",0) != text.len() { return None; }
+            if j == 2 && !contains(&d,&paths,&text)? { return None; }
+            put(&mut key,&text);
+            put(&mut key,b"\x00");
+        }
+        let data = finish(key)?;
+        let start = pool.len();
+        let ok = append(&mut pool,&data);
+        if !ok { return None; }
+        let room = vec_try_reserve(&mut keys,1);
+        if !room { return None; }
+        vec_push(&mut keys,Key {start:start,end:pool.len(),value:row});
+    }
+    let unique = sort_unique(&pool,&mut keys);
+    if !unique { return None; }
+    Some(keys)
+}
+
+fn spans(report: &mut Writer, d: &[u8], rows: &[Key]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut last = 0u64;
+    let mut previous: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i].value;
+        let pc = unsigned(&d,item(&d,row,0))?;
+        let callee = string(&d,item(&d,row,1))?;
+        if i == 0 || last != pc {
+            if callee.len() == 0 { return None; }
+            if i != 0 { put(&mut report,b","); }
+            put(&mut report,b"[");
+            number(&mut report,pc);
+            put(&mut report,b",");
+            let name = encode(&callee)?;
+            put(&mut report,&name);
+            put(&mut report,b"]");
+            previous = callee;
+            last = pc;
+        } else if !equal(&previous,&callee) { return None; }
+        let selected = string(&d,item(&d,row,2))?;
+        let addr = string(&d,item(&d,row,3))?;
+        let width = string(&d,item(&d,row,4))?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"(");
+        put(&mut out,&selected);
+        put(&mut out,b",(");
+        put(&mut out,&addr);
+        put(&mut out,b",");
+        put(&mut out,&width);
+        put(&mut out,b"))");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn instruction_table(d: &[u8], rows: &[usize], base: u64, length: usize) -> Option<Vec<bool>> uses alloc {
+    let mut used: Vec<bool> = vec_new();
+    for i in 0usize..length {
+        let room = vec_try_reserve(&mut used,1);
+        if !room { return None; }
+        vec_push(&mut used,false);
+    }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let at = index(unsigned(&d,rows[i])?,base,length)?;
+        if at >= used.len() || used[at] { return None; }
+        used[at] = true;
+    }
+    Some(used)
+}
+
+fn excluded(d: &[u8], base: u64, used: &[bool]) -> Option<Vec<u8>> uses alloc {
+    let sites = array_offsets(&d,field(&d,0,b"indirect"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut previous = 0u64;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let pc = unsigned(&d,sites[i])?;
+        let at = index(pc,base,used.len())?;
+        if at >= used.len() || used[at] || (i != 0 && pc <= previous) { return None; }
+        if i != 0 { put(&mut out,b","); }
+        number(&mut out,pc);
+        previous = pc;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn frame_source(d: &[u8], fields: &[u8], args: &[u8], lets: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let base = unsigned(&d,field(&d,0,b"start"))?;
+    let size = unsigned(&d,field(&d,0,b"words"))?;
+    if base > 0xffffffff || base%4 != 0 || size == 0 || size > 16777216 { return None; }
+    let expected = field(&d,0,b"expected");
+    let words = array_offsets(&d,field(&d,0,b"reached"))?;
+    let paths = array_offsets(&d,field(&d,0,b"paths"))?;
+    if words.len() as u64 != unsigned(&d,item(&d,expected,0))? ||
+       paths.len() as u64 != unsigned(&d,item(&d,expected,1))? { return None; }
+    if words.len() == 0 || paths.len() == 0 { return None; }
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        let name = string(&d,paths[i])?;
+        if name.len() == 0 || contains(&d,&paths[0..i],&name)? { return None; }
+    }
+    let reached = instruction_table(&d,&words,base,size as usize)?;
+    let stores = excluded(&d,base,&reached)?;
+    let rows = events(&d,base,&reached,&paths)?;
+    let mut report = writer();
+    put(&mut report,b"{\"start\":");
+    number(&mut report,base);
+    put(&mut report,b",\"reachable_words\":");
+    number(&mut report,words.len() as u64);
+    put(&mut report,b",\"symbolic_paths\":");
+    number(&mut report,paths.len() as u64);
+    put(&mut report,b",\"indirect_store_pcs\":");
+    put(&mut report,&stores);
+    put(&mut report,b",\"source_unreachable_stores\":");
+    put(&mut report,&stores);
+    put(&mut report,b",\"callee_windows\":[");
+    let windows = spans(&mut report,&d,&rows)?;
+    put(&mut report,b"]}");
+    let inventory = finish(report)?;
+    let roots = array_offsets(&d,field(&d,0,b"roots"))?;
+    if roots.len() != 2 { return None; }
+    let mut values: Vec<Vec<u8>> = vec_new();
+    add(&mut values,string(&d,field(&d,0,b"model"))?)?;
+    add(&mut values,string(&d,field(&d,0,b"any_order"))?)?;
+    add(&mut values,copy(&fields)?)?;
+    add(&mut values,copy(&args)?)?;
+    add(&mut values,copy(&lets)?)?;
+    add(&mut values,string(&d,roots[0])?)?;
+    add(&mut values,string(&d,roots[1])?)?;
+    add(&mut values,windows)?;
+    let template = string(&d,field(&d,0,b"template"))?;
+    let source = render(&template,&values)?;
+    let text = encode(&source)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&text);
+    put(&mut out,b",");
+    put(&mut out,&inventory);
+    put(&mut out,b"]");
+    finish(out)
+}

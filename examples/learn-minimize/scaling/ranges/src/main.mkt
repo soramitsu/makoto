@@ -1,0 +1,697 @@
+use std::bytes::equal;
+use std::csv::field;
+use std::decimal::parse_u128;
+use std::fs::read;
+
+// One slot per family, width, shift, solver and target. Unsupported
+// single-axis mixed-width combinations stay empty.
+const SIZE: usize = 16128;
+
+struct Observation {
+    initial: u128,
+    best: u128,
+    calls: u64,
+    hit: bool,
+}
+
+fn column(value: &[u8]) -> usize {
+    if equal(&value, b"family") {
+        return 0;
+    }
+    if equal(&value, b"bits") {
+        return 1;
+    }
+    if equal(&value, b"instance") {
+        return 2;
+    }
+    if equal(&value, b"solver") {
+        return 3;
+    }
+    if equal(&value, b"target_pct") {
+        return 4;
+    }
+    if equal(&value, b"initial") {
+        return 5;
+    }
+    if equal(&value, b"at_most") {
+        return 6;
+    }
+    if equal(&value, b"budget") {
+        return 7;
+    }
+    if equal(&value, b"calls") {
+        return 8;
+    }
+    if equal(&value, b"first_hit") {
+        return 9;
+    }
+    if equal(&value, b"best") {
+        return 10;
+    }
+    11
+}
+
+fn family(value: &[u8]) -> usize {
+    if equal(&value, b"all") {
+        return 0;
+    }
+    if equal(&value, b"distance") {
+        return 1;
+    }
+    if equal(&value, b"needle") {
+        return 2;
+    }
+    if equal(&value, b"ridge8") {
+        return 3;
+    }
+    if equal(&value, b"terraces8") {
+        return 4;
+    }
+    if equal(&value, b"wells") {
+        return 5;
+    }
+    if equal(&value, b"wells8") {
+        return 6;
+    }
+    7
+}
+
+fn width(value: &[u8]) -> usize {
+    if equal(&value, b"all") {
+        return 0;
+    }
+    if equal(&value, b"8") {
+        return 1;
+    }
+    if equal(&value, b"16") {
+        return 2;
+    }
+    if equal(&value, b"32") {
+        return 3;
+    }
+    if equal(&value, b"48") {
+        return 4;
+    }
+    if equal(&value, b"64") {
+        return 5;
+    }
+    if equal(&value, b"128") {
+        return 6;
+    }
+    if equal(&value, b"mixed") {
+        return 7;
+    }
+    8
+}
+
+fn print_family(id: usize)
+    uses io
+{
+    if id == 0 {
+        print_str("all");
+        return;
+    }
+    if id == 1 {
+        print_str("distance");
+        return;
+    }
+    if id == 2 {
+        print_str("needle");
+        return;
+    }
+    if id == 3 {
+        print_str("ridge8");
+        return;
+    }
+    if id == 4 {
+        print_str("terraces8");
+        return;
+    }
+    if id == 5 {
+        print_str("wells");
+        return;
+    }
+    if id == 6 {
+        print_str("wells8");
+        return;
+    }
+}
+
+fn print_width(id: usize)
+    uses io
+{
+    if id == 0 {
+        print_str("all");
+        return;
+    }
+    if id == 1 {
+        print_str("8");
+        return;
+    }
+    if id == 2 {
+        print_str("16");
+        return;
+    }
+    if id == 3 {
+        print_str("32");
+        return;
+    }
+    if id == 4 {
+        print_str("48");
+        return;
+    }
+    if id == 5 {
+        print_str("64");
+        return;
+    }
+    if id == 6 {
+        print_str("128");
+        return;
+    }
+    if id == 7 {
+        print_str("mixed");
+        return;
+    }
+}
+
+fn header(data: &[u8], order: &mut [usize; 11]) -> usize {
+    let mut seen = [false; 11];
+    let mut pos = 0usize;
+    for i in 0usize..11 {
+        let c = match field(&data, pos) {
+            Some(x) => x,
+            None => {
+                return 0;
+            },
+        };
+        if c.start > c.end || c.end > data.len() || c.last != (i == 10) {
+            return 0;
+        }
+        let k = column(&data[c.start..c.end]);
+        if k >= 11 || seen[k] {
+            return 0;
+        }
+        seen[k] = true;
+        order[i] = k;
+        pos = c.next;
+    }
+    pos
+}
+
+fn value(key: usize, token: &[u8]) -> Option<u128> {
+    if key == 0 {
+        return Some(family(&token) as u128);
+    }
+    if key == 1 {
+        return Some(width(&token) as u128);
+    }
+    if key == 3 {
+        if equal(&token, b"Makoto") {
+            return Some(0u128);
+        }
+        if equal(&token, b"Random") {
+            return Some(1u128);
+        }
+        return None;
+    }
+    if key == 9 && token.len() == 0 {
+        return Some(0u128);
+    }
+    parse_u128(&token)
+}
+
+// Divide before comparing so all 128-bit initial costs are representable.
+fn ceiling(initial: u128, t: usize) -> u128 {
+    if t == 0 { initial / 2 } else if t == 1 { initial / 10 } else { initial / 100 }
+}
+
+fn supported(f: usize, w: usize) -> bool {
+    w != 7 || f == 3 || f == 4 || f == 6
+}
+
+fn load(data: &[u8], pos: usize, order: &[usize; 11], rows: &mut [Observation]) -> usize {
+    let mut fields = [0u128; 11];
+    let mut cursor = pos;
+    let mut hit = false;
+    for i in 0usize..11 {
+        let c = match field(&data, cursor) {
+            Some(x) => x,
+            None => {
+                return 0;
+            },
+        };
+        let k = order[i];
+        if k >= 11 || c.start > c.end || c.end > data.len() || c.last != (i == 10) {
+            return 0;
+        }
+        if k == 9 {
+            hit = c.start < c.end;
+        }
+        fields[k] = match value(k, &data[c.start..c.end]) {
+            Some(x) => x,
+            None => {
+                return 0;
+            },
+        };
+        cursor = c.next;
+    }
+    if fields[0] < 1
+        || fields[0] > 6
+        || fields[1] < 1
+        || fields[1] > 7
+        || fields[2] < 1
+        || fields[2] > 64
+        || fields[3] > 1 {
+        return 0;
+    }
+    let f = fields[0] as usize;
+    let w = fields[1] as usize;
+    let instance = fields[2] as usize;
+    let policy = fields[3] as usize;
+    if !supported(f, w) {
+        return 0;
+    }
+    let t = if fields[4] == 50 {
+        0usize
+    } else if fields[4] == 90 {
+        1usize
+    } else if fields[4] == 99 {
+        2usize
+    } else {
+        return 0;
+    };
+    let group = (f - 1) * 7 + w - 1;
+    if group >= 42 || instance == 0 || instance > 64 {
+        return 0;
+    }
+    let case_id = group * 64 + instance - 1;
+    if case_id >= 2688 || policy > 1 || t > 2 {
+        return 0;
+    }
+    let index = case_id * 6 + policy * 3 + t;
+    if index >= rows.len() || rows[index].calls != 0 {
+        return 0;
+    }
+    let initial = fields[5];
+    let best = fields[10];
+    let calls = fields[8];
+    if initial == 0
+        || best > initial
+        || fields[6] != ceiling(initial, t)
+        || fields[7] != 256
+        || calls == 0
+        || calls > 256 {
+        return 0;
+    }
+    if hit != (best <= fields[6]) || (hit && fields[9] != calls) || (!hit && calls != 256) {
+        return 0;
+    }
+    rows[index] = Observation { initial: initial, best: best, calls: calls as u64, hit: hit };
+    cursor
+}
+
+fn consistent(rows: &[Observation]) -> bool {
+    for case_id in 0usize..2688 {
+        let f = case_id / 448 + 1;
+        let w = (case_id / 64) % 7 + 1;
+        if supported(f, w) {
+            let start = case_id * 6;
+            if start >= rows.len() {
+                return false;
+            }
+            let initial = rows[start].initial;
+            if initial == 0 {
+                return false;
+            }
+            for solver in 0usize..2 {
+                let mut previous = initial;
+                let mut calls = 1u64;
+                for t in 0usize..3 {
+                    let index = start + solver * 3 + t;
+                    if index >= rows.len() {
+                        return false;
+                    }
+                    let n = rows[index].calls;
+                    let best = rows[index].best;
+                    if rows[index].initial != initial
+                        || n < calls
+                        || best > previous
+                        || (n == calls && best != previous)
+                        || (n > calls && previous <= ceiling(initial, t)) {
+                        return false;
+                    }
+                    previous = best;
+                    calls = n;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn comma(n: u64)
+    uses io
+{
+    print_str(",");
+    print_uint(n);
+}
+
+fn report(rows: &[Observation], family_id: usize, width_id: usize, t: usize, solver: usize) -> bool
+    uses io
+{
+    if t > 2 || solver > 1 {
+        return false;
+    }
+    let mut total = 0u64;
+    let mut cases = 0u64;
+    let mut hits = 0u64;
+    let mut short = 0u64;
+    let mut middle = 0u64;
+    for i in 0usize..2688
+        invariant total <= 256 * (i as u64)
+        invariant hits <= cases && cases <= i as u64
+        invariant short <= i as u64 && middle <= i as u64
+    {
+        let f = i / 448 + 1;
+        let w = (i / 64) % 7 + 1;
+        if (family_id == 0 || f == family_id)
+            && (width_id == 0 || w == width_id)
+            && supported(f, w) {
+            let index = i * 6 + solver * 3 + t;
+            if index >= rows.len() {
+                return false;
+            }
+            let calls = rows[index].calls;
+            if calls > 256 {
+                return false;
+            }
+            total += calls;
+            cases += 1;
+            if rows[index].hit {
+                hits += 1;
+                if calls <= 16 {
+                    short += 1;
+                }
+                if calls <= 64 {
+                    middle += 1;
+                }
+            }
+        }
+    }
+    if cases == 0 {
+        return true;
+    }
+    print_family(family_id);
+    print_str(",");
+    print_width(width_id);
+    let targets = [50u64, 90, 99];
+    comma(targets[t]);
+    if solver == 0 {
+        print_str(",Makoto");
+    } else {
+        print_str(",Random");
+    }
+    comma(cases);
+    comma(short);
+    comma(middle);
+    comma(hits);
+    comma(cases - hits);
+    let integral = 100 * total / cases;
+    let r = 100 * total % cases;
+    if r >= cases || r > 2688 {
+        return false;
+    }
+    let rounded = if 2 * r > cases || (2 * r == cases && integral % 2 == 1) {
+        integral +% 1
+    } else {
+        integral
+    };
+    comma(rounded / 100);
+    print_str(".");
+    print_uint((rounded / 10) % 10);
+    print_uint(rounded % 10);
+    println();
+    true
+}
+
+fn matrix(data: &[u8]) -> Option<Vec<Observation>>
+    uses alloc
+{
+    let mut order = [0usize; 11];
+    let mut pos = header(&data, &mut order);
+    if pos == 0 {
+        return None;
+    }
+    let mut rows: Vec<Observation> = vec_new();
+    let room = vec_try_reserve(&mut rows, SIZE);
+    if !room {
+        return None;
+    }
+    for i in 0usize..SIZE
+        invariant capacity(rows) >= SIZE
+    {
+        if rows.len() >= SIZE {
+            return None;
+        }
+        vec_push(&mut rows, Observation { initial: 0, best: 0, calls: 0, hit: false });
+    }
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        if data[pos] == 10 || data[pos] == 13 {
+            pos += 1;
+            continue;
+        }
+        let next = load(&data, pos, &order, &mut rows);
+        if next <= pos {
+            return None;
+        }
+        pos = next;
+    }
+    if !consistent(&rows) {
+        return None;
+    }
+    Some(rows)
+}
+
+fn integer(n: u64, width: usize, right: bool)
+    uses io
+{
+    let digits = if n < 10 {
+        1usize
+    } else if n < 100 {
+        2usize
+    } else if n < 1000 {
+        3usize
+    } else {
+        4usize
+    };
+    if right && width > digits {
+        for j in digits..width {
+            print_str(" ");
+        }
+    }
+    print_uint(n);
+    if !right && width > digits {
+        for j in digits..width {
+            print_str(" ");
+        }
+    }
+}
+
+fn mean(sum: u64, n: u64, right: bool)
+    uses io
+{
+    if n == 0 || n > 2688 || sum > 688128 {
+        return;
+    }
+    let q = 100 * sum / n;
+    let r = 100 * sum % n;
+    if r >= n {
+        return;
+    }
+    let hundredths = if 2 * r > n || (2 * r == n && q % 2 == 1) { q +% 1 } else { q };
+    let units = hundredths / 100;
+    if right {
+        integer(units, 4, true);
+    } else {
+        print_uint(units);
+    }
+    print_str(".");
+    print_uint(hundredths / 10 % 10);
+    print_uint(hundredths % 10);
+    if !right {
+        print_str(" ");
+        if units < 100 {
+            print_str(" ");
+        }
+        if units < 10 {
+            print_str(" ");
+        }
+    }
+}
+
+// The Random policy is the control. Every observation must be paired
+// with the same shift, incumbent and call count before comparing Makoto.
+fn region(previous: &[Observation], current: &[Observation], f: usize, t: usize) -> bool
+    uses io
+{
+    if f > 6 || t > 2 {
+        return false;
+    }
+    let mut n = 0u64;
+    let mut first = 0u64;
+    let mut second = 0u64;
+    let mut earlier = 0u64;
+    let mut later = 0u64;
+    let mut a = 0u64;
+    let mut b = 0u64;
+    let mut lost = 0u64;
+    for i in 0usize..2688
+        invariant n <= i as u64
+        invariant first <= 256 * (i as u64) && second <= 256 * (i as u64)
+        invariant earlier <= i as u64 && later <= i as u64
+        invariant a <= i as u64 && b <= i as u64 && lost <= i as u64
+    {
+        let family_id = i / 448 + 1;
+        if (f == 0 || f == family_id) && supported(family_id, (i / 64) % 7 + 1) {
+            let index = 6 * i + t;
+            if index + 3 >= previous.len() || index + 3 >= current.len() {
+                return false;
+            }
+            let random = index + 3;
+            if previous[random].initial != current[random].initial
+                || previous[random].best != current[random].best
+                || previous[random].calls != current[random].calls
+                || previous[random].hit != current[random].hit {
+                return false;
+            }
+            let x = previous[index].calls;
+            let y = current[index].calls;
+            if x > 256 || y > 256 {
+                return false;
+            }
+            n += 1;
+            first += x;
+            second += y;
+            if previous[index].hit {
+                a += 1;
+                if !current[index].hit {
+                    lost += 1;
+                }
+            }
+            if current[index].hit {
+                b += 1;
+            }
+            if y < x {
+                earlier += 1;
+            }
+            if y > x {
+                later += 1;
+            }
+        }
+    }
+    let lengths = [3usize, 8, 6, 6, 9, 5, 6];
+    for j in lengths[f]..10usize {
+        print_str(" ");
+    }
+    print_family(f);
+    print_str(" ");
+    let targets = [50u64, 90, 99];
+    print_uint(targets[t]);
+    print_str("% n=");
+    integer(n, 5, false);
+    integer(a, 5, true);
+    print_str(" / ");
+    integer(b, 5, false);
+    mean(first, n, true);
+    print_str(" / ");
+    mean(second, n, false);
+    print_str(" ");
+    integer(lost, 3, true);
+    print_str(" lost ");
+    integer(earlier, 4, true);
+    print_str(" sooner ");
+    integer(later, 4, true);
+    print_str(" later");
+    println();
+    true
+}
+
+fn run(data: &[u8]) -> bool
+    uses env, fs, alloc, io
+{
+    let rows = match matrix(&data) {
+        Some(x) => x,
+        None => {
+            return false;
+        },
+    };
+    let mut file = [0u8; 4096];
+    let n = os_arg(2, &mut file);
+    if n > 0 {
+        let raw = match read(&file[0..n as usize], 67108864) {
+            Ok(v) => v,
+            Err(_) => {
+                return false;
+            },
+        };
+        let current = match matrix(&raw) {
+            Some(x) => x,
+            None => {
+                return false;
+            },
+        };
+        print_str("Integer ranges, 256 calls: hits and mean calls, previous / current");
+        println();
+        let order = [1usize, 5, 2, 3, 4, 6, 0];
+        for k in 0usize..7 {
+            for t in 0usize..3 {
+                if !region(&rows, &current, order[k], t) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if n != -2 {
+        return false;
+    }
+    print_str("family,bits,target_pct,solver,cases,hits16,hits64,hits256,misses,mean_calls");
+    println();
+    for f in 0usize..7 {
+        for w in 0usize..8 {
+            for t in 0usize..3 {
+                for solver in 0usize..2 {
+                    let ok = report(&rows, f, w, t, solver);
+                    if !ok {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn main() -> u8
+    uses io, fs, alloc, env
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(1, &mut path);
+    if n <= 0 {
+        return 2;
+    }
+    let data = match read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return 1;
+        },
+    };
+    let ok = run(&data);
+    if !ok {
+        eprint_bytes(b"invalid or incomplete integer range matrix\n");
+        return 1;
+    }
+    0
+}

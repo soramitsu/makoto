@@ -1,0 +1,124 @@
+use sha2::Sha256;
+
+/// Incremental HMAC-SHA-256 state for a single message.
+pub struct HmacSha256 {
+    inner: Sha256,
+    outer_pad: [u8; 64],
+}
+
+// RFC 2104 section 2: the key block is the key itself, zero-filled to the
+// 64-byte SHA-256 block, or the key's SHA-256 digest when the key is longer.
+// The digest is passed separately so that each definition's result is well
+// formed from its own arguments.
+
+/// SHA-256 of a key longer than one block, or SHA-256 of the empty string for
+/// a shorter key, whose key block does not depend on this digest.
+pub spec fn block_digest(key: Seq<u8>) -> [u8; 32] {
+    sha2::finished(if key.len() > 64 { sha2::appended(sha2::initial(), key) } else { sha2::initial() })
+}
+
+/// Byte i of the key block.
+pub spec fn key_byte(key: Seq<u8>, digest: [u8; 32], i: int) -> u8
+    requires 0 <= i < 64
+{
+    if key.len() > 64 {
+        if i < 32 { digest[i] } else { 0 }
+    } else {
+        if i < key.len() { key[i] } else { 0 }
+    }
+}
+
+/// The first n bytes of the key block XOR a pad byte, then zeros.
+pub spec fn padded(key: Seq<u8>, digest: [u8; 32], pad: u8, n: int) -> [u8; 64]
+    requires 0 <= n <= 64
+    decreases n
+{
+    if n == 0 {
+        [0u8; 64]
+    } else {
+        padded(key, digest, pad, n - 1).update(n - 1, key_byte(key, digest, n - 1) ^ pad)
+    }
+}
+
+/// HMAC-SHA-256 of a complete message under a key, given the key's
+/// block_digest. Contracts pass block_digest(key) for the digest.
+pub spec fn keyed_mac(key: Seq<u8>, digest: [u8; 32], message: Seq<u8>) -> [u8; 32] {
+    sha2::finished(
+        sha2::appended(
+            sha2::appended(sha2::initial(), padded(key, digest, 0x5c, 64)),
+            sha2::finished(sha2::appended(sha2::appended(sha2::initial(), padded(key, digest, 0x36, 64)), message)),
+        ),
+    )
+}
+
+/// SHA-256(outer pad || SHA-256(inner pad || message)).
+pub spec fn mac(ctx: HmacSha256) -> [u8; 32] {
+    sha2::finished(
+        sha2::appended(sha2::appended(sha2::initial(), ctx.outer_pad), sha2::finished(ctx.inner)),
+    )
+}
+
+/// Start a new message. Keys longer than a SHA-256 block are hashed first.
+pub fn new(key: &[u8]) -> HmacSha256
+    ensures result.inner == sha2::appended(sha2::initial(), padded(key, block_digest(key), 0x36, 64))
+    ensures result.outer_pad == padded(key, block_digest(key), 0x5c, 64);
+
+/// Append bytes in order, including across SHA-256 block boundaries.
+pub fn update(ctx: &mut HmacSha256, message: &[u8])
+    ensures ctx.inner == sha2::appended(old(ctx).inner, message)
+    ensures ctx.outer_pad == old(ctx).outer_pad;
+
+/// Compute the current full tag without consuming the prefix.
+pub fn finalize(ctx: &HmacSha256) -> [u8; 32]
+    ensures result == mac(ctx);
+
+/// Compute a full tag for a complete message.
+pub fn authenticate(key: &[u8], message: &[u8]) -> [u8; 32]
+    ensures result == keyed_mac(key, block_digest(key), message);
+
+/// Compare a supplied full tag to the tag of the current prefix. Every byte
+/// is examined; only the public length can end the comparison early.
+pub fn verify(ctx: &HmacSha256, tag: &[u8]) -> bool
+    ensures result ==> tag.len() == 32
+    ensures result <==> tag == mac(ctx);
+
+/// Compare two byte strings without a data-dependent branch or early exit.
+/// The lengths are treated as public: unequal lengths return false at once.
+pub fn tags_equal(expected: &[u8], supplied: &[u8]) -> bool
+    ensures result <==> expected == supplied;
+
+example new(b"") == HmacSha256 {
+    inner: sha2::appended(sha2::initial(), [0x36u8; 64]),
+    outer_pad: [0x5cu8; 64],
+};
+example new(b"") != HmacSha256 { inner: sha2::initial(), outer_pad: [0x36u8; 64] };
+example update(
+    HmacSha256 { inner: sha2::initial(), outer_pad: [0x5cu8; 64] } => HmacSha256 {
+        inner: sha2::appended(sha2::initial(), b"abc"),
+        outer_pad: [0x5cu8; 64],
+    },
+    b"abc",
+);
+example update(
+    HmacSha256 { inner: sha2::initial(), outer_pad: [0x5cu8; 64] } => HmacSha256 {
+        inner: sha2::initial(),
+        outer_pad: [0x36u8; 64],
+    },
+    b"",
+) != ();
+// SHA-256(0x5c repeated 64 times || SHA-256 of the empty string).
+example finalize(HmacSha256 { inner: sha2::initial(), outer_pad: [0x5cu8; 64] }) == [
+    0x77, 0xd4, 0x7d, 0xad, 0x86, 0xee, 0xe8, 0x51, 0x5a, 0xd2, 0x50, 0x83, 0x0c, 0xd1, 0xab, 0x24,
+    0x54, 0x70, 0xe0, 0x3c, 0x6c, 0x91, 0x95, 0x39, 0xea, 0xc9, 0xc9, 0x7d, 0x16, 0x5d, 0x92, 0xfd,
+];
+example finalize(HmacSha256 { inner: sha2::initial(), outer_pad: [0x5cu8; 64] }) != [0u8; 32];
+// RFC 4231 test case 2.
+example authenticate(b"Jefe", b"what do ya want for nothing?") == [
+    0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
+    0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43,
+];
+example authenticate(b"Jefe", b"what do ya want for nothing?") != [0u8; 32];
+example verify(HmacSha256 { inner: sha2::initial(), outer_pad: [0x5cu8; 64] }, [0u8; 31]) == false;
+example verify(HmacSha256 { inner: sha2::initial(), outer_pad: [0x5cu8; 64] }, [0u8; 33]) != true;
+example tags_equal(b"tag", b"tag") == true;
+example tags_equal(b"tag", b"taG") != true;

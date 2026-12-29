@@ -1,6 +1,6 @@
 # Integer arguments used by narrowed expressions
 
-The [argument qualification](effect_arguments.py) checks the complete
+The [argument qualification](binding_tables/README.md) checks the complete
 `formals.json` request list from the conversion range pass. It covers
 721 positions on 662 ordered call sites using 216 operand programs.
 The site number, program index and argument position are zero-based.
@@ -27,7 +27,7 @@ decoder reaching a call and its ordinary decoder entry premises.
 It produces the invocation for both evaluators and proves the
 interval for every requested position at that site.
 
-The [input generator](effect_argument_rows.py) instantiates 38
+The [input generator](binding_tables/src/main.mkt) instantiates 38
 different formulas. One formula occurs with two parameter names,
 giving 39 pairs of name and formula. The [index proof](EffectArgumentIndex.lean)
 checks the complete correspondence of site and program numbers with
@@ -63,7 +63,7 @@ root use the Lean 4.30.0 binary directory and a new output directory.
 ```sh
 ulimit -S -s 65520
 d=formal/native/reconciliation
-python3.12 -OBS "$d/effect_arguments.py" --selectors "$selectorsdir" \
+python3.12 -OBS "$d/operand_proofs.py" --run-arguments --selectors "$selectorsdir" \
   --ranges "$rangesdir" --lean-bin "$leanbin" --jobs 2 --out "$argumentsdir"
 ```
 

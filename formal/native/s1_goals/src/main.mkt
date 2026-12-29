@@ -1,0 +1,124 @@
+mod service;
+mod draw;
+mod audit;
+mod controls;
+mod subset;
+mod transfer;
+use subset::subset;
+use transfer::change;
+use transfer::rejected;
+use controls::controls;
+use audit::compare;
+use audit::release;
+use draw::bind;
+use service::statements;
+use std::bytes::equal;
+use std::file_args::read_argument;
+
+fn run() -> Option<()> uses io, fs, env, alloc {
+    let mut mode = [0u8; 32];
+    let mut package = [0u8; 512];
+
+    let op = os_arg(1,&mut mode);
+    if op <= 0 { return None; }
+    if equal(&mode[0..op as usize],b"--controls") {
+        let data = read_argument(2,1048576)?;
+        if !controls(&data) { return None; }
+        print_str("S1 goal comparison controls passed (6 accepted, 38 refused).\n");
+        return Some(());
+    }
+    if equal(&mode[0..op as usize],b"--check-control") {
+        let first = read_argument(2,268435456)?;
+        let second = read_argument(3,268435456)?;
+        if !rejected(&first,&second) { return None; }
+        print_str("ok");
+        return Some(());
+    }
+    if equal(&mode[0..op as usize],b"--statement-inventory") {
+        let rows = read_argument(2,67108864)?;
+        let exact = read_argument(3,67108864)?;
+        let mut extra = [0u8;1];
+        let more = os_arg(4,&mut extra);
+        if more != -2 { return None; }
+        let response = service::inventory(&rows,&exact)?;
+        print_bytes(&response);
+        return Some(());
+    }
+    let controls_on = equal(&mode[0..op as usize],b"--draw-controls");
+    if controls_on || equal(&mode[0..op as usize],b"--draw") {
+        let core = read_argument(2,67108864)?;
+        let transcript = read_argument(3,67108864)?;
+        let ofuda = read_argument(4,67108864)?;
+        let prelude = read_argument(5,67108864)?;
+        let text = read_argument(6,67108864)?;
+        let mut extra = [0u8;1];
+        let trailing = os_arg(7,&mut extra);
+        if trailing != -2 { return None; }
+        let response = bind(&core,&transcript,&ofuda,&prelude,&text,controls_on)?;
+        print_bytes(&response);
+        return Some(());
+    }
+    let n = os_arg(2,&mut package);
+    if n <= 0 { return None; }
+    let edits = equal(&mode[0..op as usize],b"--statement-controls");
+    if edits || equal(&mode[0..op as usize],b"--statements") {
+        let core = read_argument(3,67108864)?;
+        let rows = read_argument(4,67108864)?;
+        let exact = read_argument(5,67108864)?;
+        let doc = read_argument(6,67108864)?;
+        let prelude = read_argument(7,67108864)?;
+        let mut extra = [0u8;1];
+        let mut trailing = 8usize;
+        let ids: Vec<u8> = if edits {
+            trailing = 9;
+            read_argument(8,67108864)?
+        } else { vec_new() };
+        let more = os_arg(trailing,&mut extra);
+        if more != -2 || edits && ids.len() == 0 { return None; }
+        let output = statements(&package[0..n as usize],&core,&rows,&exact,&doc,&prelude,&ids)?;
+        print_bytes(&output);
+        return Some(());
+    }
+    let first = read_argument(3,268435456)?;
+    if equal(&mode[0..op as usize],b"--print-control") {
+        let changed = change(&package[0..n as usize],&first)?;
+        print_bytes(&changed);
+        return Some(());
+    }
+    let second = read_argument(4,268435456)?;
+    if equal(&mode[0..op as usize],b"--subset") {
+        let matched = read_argument(5,268435456)?;
+        let row = subset(&package[0..n as usize],&first,&second,&matched)?;
+        print_bytes(&row);
+        return Some(());
+    }
+    if equal(&mode[0..op as usize],b"--release") {
+        if !release(&package[0..n as usize],&first,&second) { return None; }
+        print_str("ok");
+        return Some(());
+    }
+    let inventory = equal(&mode[0..op as usize],b"--inventory");
+    let side = inventory || equal(&mode[0..op as usize],b"--declarations");
+    if !side && !equal(&mode[0..op as usize],b"--compare") { return None; }
+    let actual = read_argument(5,268435456)?;
+    if inventory {
+        let packet = read_argument(6,268435456)?;
+        let mut unused = [0u8;1];
+        let extra = os_arg(7,&mut unused);
+        if extra != -2 || !release(&package[0..n as usize],&second,&packet) { return None; }
+    }
+    let report = compare(&package[0..n as usize],&first,&second,&actual,side,true)?;
+    if inventory {
+        let refused = std::json::field(&report,0,b"refused");
+        if !std::json::is_value(&report,refused,b"{}") { return None; }
+    }
+    print_bytes(&report);
+    Some(())
+}
+
+fn main() -> u8 uses io, fs, env, alloc {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"inconsistent S1 Core, Ukehi transcript, observation or Ofuda\n"); 1 },
+    }
+}

@@ -1,0 +1,480 @@
+use std::big_bits::to_le_bytes;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_fields::separated;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::hex::parse_uint;
+use std::little_endian::load64;
+use std::utf8::valid;
+
+struct Trial {
+    mode: u64,
+    code: u64,
+    width: usize,
+    op: u64,
+    rt: usize,
+}
+
+// Ordinals enumerate the Cartesian product in the measured order.
+// The last eight words of each mode use paired registers.
+fn trial(index: usize) -> Option<Trial> {
+    if index >= 528 { return None; }
+    let i = (index%264) as u64;
+    let mode = if index < 264 { 0u64 } else { 4u64 };
+    if i < 256 {
+        let size = i/64;
+        let op = (i/8)%8;
+        let rt = if i%2 == 0 { 4usize } else { 31usize };
+        if size > 3 || op > 7 { return None; }
+        let order = (i/2)%4;
+        let code = 0x38220020u64 | (size << 30) | (order << 22) | (op << 12) | (rt as u64);
+        let widths = [1usize,2,4,8];
+        return Some(Trial { mode: mode, code: code, width: widths[size as usize], op: op, rt: rt });
+    }
+    let op = if i < 260 { 1u64 } else { 3u64 };
+    let code = 0x19250024u64 | ((i%4) << 22) | (op << 12);
+    Some(Trial { mode: mode, code: code, width: 16, op: op, rt: 4 })
+}
+
+fn initial(address: u64) -> Option<u64> {
+    if !(address >= 4160 && address < 4176) &&
+       !(address >= 0x80000040 && address < 0x80000050) { return None; }
+    if address >= 0x80000050 { return None; }
+    Some((address*139+address/257+31)%255+1)
+}
+
+fn entry(out: &mut Writer, code: u64) uses alloc {
+    put(&mut out,b"__DecodeA64 2 i4096 b32:");
+    hexadecimal(&mut out,code,0);
+}
+
+fn comma(out: &mut Writer, n: usize) uses alloc {
+    if n > 0 { put(&mut out,b","); }
+}
+
+fn corpus() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..528 {
+        let t = trial(i)?;
+        comma(&mut out,i);
+        put(&mut out,b"[");
+        number(&mut out,t.mode);
+        put(&mut out,b",");
+        number(&mut out,t.code);
+        put(&mut out,b",");
+        number(&mut out,t.width as u64);
+        put(&mut out,b",");
+        number(&mut out,t.op);
+        put(&mut out,b",");
+        number(&mut out,t.rt as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n[[");
+    for i in 0usize..528 {
+        let t = trial(i)?;
+        comma(&mut out,i);
+        put(&mut out,b"[");
+        number(&mut out,t.mode);
+        put(&mut out,b",[0,");
+        number(&mut out,t.code);
+        for extra in 0usize..31 { put(&mut out,b",0"); }
+        put(&mut out,b"],\"");
+        entry(&mut out,t.code);
+        put(&mut out,b"\"]");
+    }
+    put(&mut out,b"],[");
+    for i in 0usize..528 {
+        comma(&mut out,i);
+        put(&mut out,b"[");
+        number(&mut out,i as u64);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],[");
+    for i in 0usize..32 {
+        let base = if i < 16 { 4160u64 } else { 0x80000040u64 };
+        let address = base + (i%16) as u64;
+        comma(&mut out,i);
+        put(&mut out,b"[");
+        number(&mut out,address);
+        put(&mut out,b",");
+        number(&mut out,initial(address)?);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]]\n");
+    finish(out)
+}
+
+fn driver(text: &[u8], invoke: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = find(&text,b"static void invoke(",0);
+    let body = find(&text,b"sail_int number[32];",start);
+    let end = find(&text,b"    if(!have_exception && result!=UNIT)",start);
+    if start >= body || body >= end || end >= text.len() { return None; }
+    let mut out = writer();
+    put(&mut out,&text[0..start]);
+    put(&mut out,b"extern unit z__DecodeA64(sail_int,uint64_t);\n");
+    put(&mut out,&text[start..body]);
+    put(&mut out,&invoke);
+    put(&mut out,&text[end..text.len()]);
+    finish(out)
+}
+
+#[derive(Copy)]
+struct Pattern {
+    mask: u64,
+    bits: u64,
+    count: u64,
+}
+
+fn slot(id: usize) -> u64 {
+    if id < 24 { return (525+id) as u64; }
+    if id == 24 { return 595; }
+    668
+}
+
+fn pattern(fields: &[u8]) -> Option<Pattern> {
+    let mut pos = 0usize;
+    let mut mask = 0u64;
+    let mut bits = 0u64;
+    for i in 0usize..32 {
+        let part = separated(&fields,pos,44)?;
+        let mut a = part.start;
+        let end = part.end;
+        if i != 0 {
+            if a >= end || fields[a] != 32 { return None; }
+            a += 1;
+        }
+        if a >= end || end > fields.len() || (i == 31) != (end == fields.len()) { return None; }
+        if mask > 0x7fffffff || bits > 0x7fffffff { return None; }
+        mask *= 2;
+        bits *= 2;
+        if !equal(&fields[a..end],b"_") {
+            mask += 1;
+            if equal(&fields[a..end],b"bitone") { bits += 1; }
+            else if !equal(&fields[a..end],b"bitzero") { return None; }
+        }
+        pos = part.next;
+    }
+    Some(Pattern { mask: mask, bits: bits, count: 0 })
+}
+
+fn patterns(text: &[u8]) -> Option<[Pattern;26]> {
+    let mut slots = [Pattern { mask: 0, bits: 0, count: 0 };26];
+    let mut present = [false;26];
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let row = line(&text,pos)?;
+        pos = row.next;
+        if !starts_with(&text[row.start..row.end],b"function clause __DecodeA64_LoadStore ((pc, ([") { continue; }
+        let bracket = find(&text,b"[",row.start);
+        let close = find(&text,b"] as __opcode)) if SEE < ",row.start);
+        if bracket >= close || close >= row.end { continue; }
+        let angle = find(&text,b"< ",close);
+        let end = find(&text,b") = {\n    SEE = ",close);
+        if angle >= end || end >= row.end || angle+2 >= end { continue; }
+        let n = match parse_u64(&text[angle+2..end]) { Some(i) => i, None => { continue; }, };
+        let index = if n >= 525 && n <= 548 { (n-525) as usize } else {
+            if n == 595 { 24usize } else { if n == 668 { 25usize } else { continue; } }
+        };
+        if index >= 26 || present[index] { return None; }
+        let next = line(&text,pos)?;
+        let start = find(&text,b"= ",pos);
+        let semi = find(&text,b";",pos);
+        if start >= semi || start+2 >= semi || semi > next.end ||
+           !equal(&text[angle+2..end],&text[start+2..semi]) { return None; }
+        slots[index] = pattern(&text[bracket+1..close])?;
+        present[index] = true;
+    }
+    for i in 0usize..26 {
+        if !present[i] { return None; }
+    }
+    Some(slots)
+}
+
+// Recover the register seeds independently of the endpoint deltas.
+// Other register classes are opaque and may contain spaces.
+struct Registers {
+    mode: u64,
+    values: [u64;31],
+}
+
+fn registers(text: &[u8]) -> Option<Registers> uses alloc {
+    let id = word(&text,0)?;
+    let mode = parse_u64(&text[id.start..id.end])?;
+    if !ends_with(&text,b" .") { return None; }
+    let mut pos = id.end;
+    let mut values = [0u64;31];
+    let mut present = [false;31];
+    let mut see = false;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        if text.len() < 2 || pos == text.len()-2 { break; }
+        if text.len()-pos < 5 || !starts_with(&text[pos..text.len()],b" reg ") { return None; }
+        let name = word(&text,pos+5)?;
+        let stop = find(&text,b" reg ",name.end);
+        let end = if stop == text.len() { text.len()-2 } else { stop };
+        if end <= pos || name.end >= end { return None; }
+        pos = end;
+        let start = name.end+1;
+        if equal(&text[name.start..name.end],b"SEE") {
+            if see || !equal(&text[start..end],b"i0") { return None; }
+            see = true;
+        }
+        if text[name.start] != 82 || name.end-name.start < 2 { continue; }
+        let i = match parse_u64(&text[name.start+1..name.end]) {
+            Some(x) => x as usize,
+            None => { continue; },
+        };
+        if i >= 31 { continue; }
+        if present[i] { return None; }
+        let a = if starts_with(&text[start..end],b"b64:") && end-start >= 4 { start+4 } else { start };
+        if a >= end { return None; }
+        let encoded = to_le_bytes(parse_uint(&text[a..end])?,8)?;
+        if encoded.len() != 8 { return None; }
+        values[i] = load64(&encoded,0);
+        present[i] = true;
+    }
+    if !see { return None; }
+    for i in 0usize..31 {
+        if !present[i] { return None; }
+    }
+    Some(Registers { mode: mode, values: values })
+}
+
+fn seeds(data: &[u8]) -> Option<[[u64;31];2]> uses alloc {
+    let mut values = [[0u64;31];2];
+    let mut found = [false;2];
+    let mut pos = 0usize;
+    while pos < data.len()
+        decreases data.len()-pos
+    {
+        let row = line(&data,pos)?;
+        let bank = registers(&data[pos..row.end])?;
+        if bank.mode == 0 || bank.mode == 4 {
+            let i = if bank.mode == 0 { 0usize } else { 1usize };
+            if i >= 2 || found[i] { return None; }
+            values[i] = bank.values;
+            found[i] = true;
+        }
+        pos = row.next;
+    }
+    if !found[0] || !found[1] { return None; }
+    Some(values)
+}
+
+fn decode(slots: &mut [Pattern;26], code: u64) -> Option<u64> {
+    let mut chosen = 26usize;
+    for i in 0usize..26 {
+        if code & slots[i].mask == slots[i].bits {
+            if chosen != 26 { return None; }
+            chosen = i;
+        }
+    }
+    if chosen >= 26 || slots[chosen].count == u64::MAX { return None; }
+    slots[chosen].count += 1;
+    Some(slot(chosen))
+}
+
+// The sign-bit flip orders equal-width two's-complement words as
+// unsigned integers. Only addition can carry out of the selected width.
+fn apply(op: u64, a: u128, b: u128, sign: u128, mask: u128) -> Option<u128> {
+    if op == 0 { return Some((a +% b) & mask); }
+    if op == 1 { return Some(a ^ (a & b)); }
+    if op == 2 { return Some(a ^ b); }
+    if op == 3 { return Some(a | b); }
+    if op == 4 { return Some(if (a ^ sign) >= (b ^ sign) { a } else { b }); }
+    if op == 5 { return Some(if (a ^ sign) <= (b ^ sign) { a } else { b }); }
+    if op == 6 { return Some(if a >= b { a } else { b }); }
+    if op == 7 { return Some(if a <= b { a } else { b }); }
+    None
+}
+
+fn access(out: &mut Writer, store: bool, address: u64, byte: u64) uses alloc {
+    if store { put(&mut out,b",[\"W\","); } else { put(&mut out,b"[\"R\","); }
+    number(&mut out,address);
+    put(&mut out,b",");
+    number(&mut out,byte);
+    put(&mut out,b"]");
+}
+
+fn predict(out: &mut Writer, t: &Trial, regs: &[u64;31]) -> Option<u128> uses alloc {
+    let n = t.width;
+    let addr = regs[1];
+    if n == 0 || n > 16 || addr > u64::MAX-16 { return None; }
+    let sign = 1u128 <<% ((n*8-1) as u32);
+    let mask = sign | (sign -% 1);
+    let mut a = 0u128;
+    put(&mut out,b"[");
+    for j in 0usize..n {
+        if j >= n || n > 16 { return None; }
+        let p = addr+((n-1-j) as u64);
+        let byte = initial(p)?;
+        comma(&mut out,j);
+        access(&mut out,false,p,byte);
+        a = (a <<% 8) | (byte as u128);
+    }
+    let b = if n == 16 { (regs[4] as u128) | ((regs[5] as u128) <<% 64) } else {
+        (regs[2] as u128) & mask
+    };
+    let mut v = apply(t.op,a,b,sign,mask)?;
+    for j in 0usize..n {
+        if j >= 16 { return None; }
+        access(&mut out,true,addr+j as u64,(v%256) as u64);
+        v = v >> 8;
+    }
+    put(&mut out,b"]");
+    Some(a)
+}
+
+fn endpoint(out: &mut Writer, i: usize, t: &Trial, regs: &[u64;31], a: u128, id: u64) -> Option<()> uses alloc {
+    number(&mut out,i as u64);
+    put(&mut out,b" ");
+    number(&mut out,t.mode);
+    put(&mut out,b" 0 ");
+    entry(&mut out,t.code);
+    put(&mut out,b" end -1");
+    if t.rt != 31 {
+        if t.rt >= 31 { return None; }
+        let words = if t.width == 16 { 2usize } else { 1usize };
+        let mut bits = a;
+        for j in 0usize..words {
+            if j >= 2 || t.rt >= 31 || t.rt+j >= 31 { return None; }
+            let k = t.rt+j;
+            let value = (bits%0x10000000000000000) as u64;
+            if regs[k] != value {
+                put(&mut out,b" reg R");
+                number(&mut out,k as u64);
+                put(&mut out,b" b64:");
+                hexadecimal(&mut out,value,0);
+            }
+            bits = bits >> 64;
+        }
+    }
+    put(&mut out,b" reg SEE i");
+    number(&mut out,id);
+    put(&mut out,b" .\n");
+    Some(())
+}
+
+fn stats(out: &mut Writer, slots: &[Pattern;26], counts: bool) -> Option<()> uses alloc {
+    put(&mut out,b"{");
+    for i in 0usize..26 {
+        if slots[i].count == 0 { return None; }
+        comma(&mut out,i);
+        put(&mut out,b"\"");
+        number(&mut out,slot(i));
+        put(&mut out,b"\":");
+        if counts {
+            number(&mut out,slots[i].count);
+        } else {
+            put(&mut out,b"[");
+            number(&mut out,slots[i].mask);
+            put(&mut out,b",");
+            number(&mut out,slots[i].bits);
+            put(&mut out,b"]");
+        }
+    }
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn prediction(text: &[u8], initial_bank: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !valid(&text) || !valid(&initial_bank) { return None; }
+    let mut slots = patterns(&text)?;
+    let banks = seeds(&initial_bank)?;
+    let mut rows = writer();
+    let mut bank = writer();
+    put(&mut rows,b"[");
+    for i in 0usize..528 {
+        let t = trial(i)?;
+        let id = decode(&mut slots,t.code)?;
+        let k = if t.mode == 0 { 0usize } else { 1usize };
+        if k >= 2 { return None; }
+        comma(&mut rows,i);
+        let a = predict(&mut rows,&t,&banks[k])?;
+        endpoint(&mut bank,i,&t,&banks[k],a,id)?;
+    }
+    put(&mut rows,b"]\n");
+    let mut out = writer();
+    put(&mut out,b"[");
+    stats(&mut out,&slots,false)?;
+    put(&mut out,b",");
+    stats(&mut out,&slots,true)?;
+    put(&mut out,b"]\n");
+    let ram = finish(rows)?;
+    let endpoints = finish(bank)?;
+    put(&mut out,&ram);
+    put(&mut out,&endpoints);
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    if equal(&mode,b"corpus") { return corpus(); }
+    let data = read_argument(2,64*1024*1024)?;
+    if equal(&mode,b"verdicts") { return verdicts(&data); }
+    let side = read_argument(3,1024*1024)?;
+    if equal(&mode,b"driver") { return driver(&data,&side); }
+    if equal(&mode,b"predict") { return prediction(&data,&side); }
+    None
+}
+
+fn main() -> u8 uses io,env,fs,alloc {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid atomic trial\n"); 1 },
+    }
+}
+// The independent Sail plugin writes one row per endpoint. Reject
+// missing rows, reordered IDs, extra tokens and exhausted counters.
+fn verdicts(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut sums = [0u64;4];
+    let mut pos = 0usize;
+    for i in 0usize..528 {
+        let row = line(&data,pos)?;
+        pos = row.next;
+        let id = word(&data,row.start)?;
+        if id.end > row.end || parse_u64(&data[id.start..id.end])? != i as u64 { return None; }
+        let mut offset = id.next;
+        for j in 0usize..4 {
+            let field = word(&data,offset)?;
+            if field.end > row.end { return None; }
+            let n = parse_u64(&data[field.start..field.end])?;
+            let before = sums[j];
+            if (j == 0 && n == 0) || before > u64::MAX - n { return None; }
+            sums[j] = before + n;
+            offset = field.next;
+        }
+        let outcome = word(&data,offset)?;
+        if outcome.end > row.end || !equal(&data[outcome.start..outcome.end],b"ok") { return None; }
+        match word(&data,outcome.next) {
+            Some(extra) => { if extra.start < row.end { return None; } },
+            None => {},
+        }
+    }
+    if pos != data.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"steps\":"); number(&mut out,sums[0]);
+    put(&mut out,b",\"calls\":"); number(&mut out,sums[1]);
+    put(&mut out,b",\"reads\":"); number(&mut out,sums[2]);
+    put(&mut out,b",\"writes\":"); number(&mut out,sums[3]);
+    put(&mut out,b"}\n");
+    finish(out)
+}
+

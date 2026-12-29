@@ -1,0 +1,751 @@
+mod arithmetic;
+mod paths;
+use arithmetic::arity;
+use arithmetic::evaluate;
+use paths::requests;
+
+// Decode positional instruction fields in declaration order. The two
+// language readers then supply independent guarded execution requests.
+use std::big_bits::bit_length;
+use std::bigint::parse;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::bytes::copy;
+use std::source_text::replace_first;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::end;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_string::encode_ascii;
+
+fn num(out: &mut Writer, n: usize) uses alloc { number(&mut out,n as u64); }
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let bytes = encode_ascii(&text)?;
+    put(&mut out,&bytes);
+    Some(())
+}
+
+fn raw(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&doc,pos);
+    if pos >= stop || stop > doc.len() { return None; }
+    copy(&doc[pos..stop])
+}
+
+fn contents(out: &mut Writer, data: &Pool) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    let n = size(&data);
+    for i in 0usize..n {
+        if i > 0 { put(&mut out,b","); }
+        let row = entry(&data,i)?;
+        put(&mut out,&row);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+struct Mask {
+    tag: usize,
+    mask: u64,
+    value: u64,
+    fields: usize,
+}
+
+fn rules(doc: &[u8], pos: usize) -> Option<Vec<Mask>> uses alloc {
+    let groups = array_offsets(&doc,pos)?;
+    let mut masks: Vec<Mask> = vec_new();
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let rows = array_offsets(&doc,groups[i])?;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let row = array_offsets(&doc,rows[j])?;
+            if row.len() != 4 { return None; }
+            let m = Mask { tag: unsigned(&doc,row[0])? as usize, mask: unsigned(&doc,row[1])?,
+                           value: unsigned(&doc,row[2])?, fields: row[3] };
+            let room = vec_try_reserve(&mut masks,1);
+            if !room { return None; }
+            vec_push(&mut masks,m);
+        }
+    }
+    Some(masks)
+}
+
+fn first(masks: &[Mask], word: u64) -> Option<usize> {
+    for i in 0usize..masks.len() {
+        if (word & masks[i].mask) == masks[i].value { return Some(i); }
+    }
+    None
+}
+
+fn select(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let packet = array_offsets(&doc,0)?;
+    if packet.len() != 2 { return None; }
+    let sites = array_offsets(&doc,packet[0])?;
+    let masks = rules(&doc,packet[1])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let row = array_offsets(&doc,sites[i])?;
+        if row.len() != 2 { return None; }
+        let word = unsigned(&doc,row[1])?;
+        if word > 4294967295 { return None; }
+        let k = first(&masks,word)?;
+        if k >= masks.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        put_json(&mut out,&doc,row[0])?;
+        put(&mut out,b",");
+        number(&mut out,word);
+        put(&mut out,b",");
+        num(&mut out,masks[k].tag);
+        put(&mut out,b",");
+        put_json(&mut out,&doc,masks[k].fields)?;
+        put(&mut out,b",[");
+        let fields = array_offsets(&doc,masks[k].fields)?;
+        for j in 0usize..fields.len() {
+            if j >= fields.len() { return None; }
+            let field = array_offsets(&doc,fields[j])?;
+            if field.len() != 2 { return None; }
+            let low = unsigned(&doc,field[0])?;
+            let n = unsigned(&doc,field[1])?;
+            if low > 32 || n == 0 || n > 32-low { return None; }
+            let mask = u64::MAX >> ((64-n) as u32);
+            if j > 0 { put(&mut out,b","); }
+            number(&mut out,(word >> (low as u32)) & mask);
+        }
+        put(&mut out,b"]]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn natural(doc: &[u8], pos: usize) -> Option<BigUint> uses alloc {
+    let value = raw(&doc,pos)?;
+    if value.len() > 78 { return None; }
+    let n = parse(&value)?;
+    if bit_length(n) > 256 { return None; }
+    Some(n)
+}
+
+fn instantiate(doc: &[u8], pos: usize, args: &[usize], fuel: usize)
+    -> Option<BigUint> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let term = array_offsets(&doc,pos)?;
+    if term.len() < 2 { return None; }
+    let op = string(&doc,term[0])?;
+    if equal(&op,b"arg") && term.len() == 2 {
+        let i = unsigned(&doc,term[1])? as usize;
+        if i >= args.len() { return None; }
+        return natural(&doc,args[i]);
+    }
+    if equal(&op,b"lit") && term.len() == 2 { return natural(&doc,term[1]); }
+    if term.len()-1 != arity(&op) || term.len() > 4 { return None; }
+    let mut values = [0 as BigUint;3];
+    for j in 1usize..term.len() {
+        if j >= term.len() || j == 0 || j > 3 { return None; }
+        values[j-1] = instantiate(&doc,term[j],&args,fuel-1)?;
+    }
+    let v = evaluate(&op,values[0],values[1],values[2])?;
+    if bit_length(v) > 256 { return None; }
+    Some(v)
+}
+
+fn key(tag: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    hexadecimal(&mut out,tag,16);
+    finish(out)
+}
+
+fn satisfied(doc: &[u8], clauses: usize, inputs: &[usize]) -> Option<bool> uses alloc {
+    let guards = array_offsets(&doc,clauses)?;
+    for i in 0usize..guards.len() {
+        if i >= guards.len() { return None; }
+        let row = array_offsets(&doc,guards[i])?;
+        if row.len() != 2 { return None; }
+        let predicted = instantiate(&doc,row[0],&inputs,256)?;
+        let actual = natural(&doc,row[1])?;
+        if actual > 1 { return None; }
+        if predicted != actual { return Some(false); }
+    }
+    Some(true)
+}
+
+// Run all guards, even after the first match, so an overlapping
+// specialization cannot hide another result for the same input.
+fn verify_side(doc: &[u8], cases: usize, inputs: &[usize], target: usize, values: &[usize])
+    -> Option<u8> uses alloc
+{
+    let forms = array_offsets(&doc,cases)?;
+    let mut matched = false;
+    let mut ambiguous = false;
+    for i in 0usize..forms.len() {
+        if i >= forms.len() { return None; }
+        let row = array_offsets(&doc,forms[i])?;
+        if row.len() != 3 { return None; }
+        if !satisfied(&doc,row[0],&inputs)? { continue; }
+        if !same(&doc,row[1],target) { return Some(2); }
+        let terms = array_offsets(&doc,row[2])?;
+        if terms.len() != values.len() { return Some(2); }
+        for j in 0usize..terms.len() {
+            if j >= terms.len() || j >= values.len() { return None; }
+            let n = instantiate(&doc,terms[j],&inputs,256)?;
+            if n != natural(&doc,values[j])? { return Some(2); }
+        }
+        if matched { ambiguous = true; }
+        matched = true;
+    }
+    if !matched || ambiguous { return Some(1); }
+    Some(0)
+}
+
+struct Programs {
+    tags: Pool,
+    rows: Vec<usize>,
+}
+
+fn programs(doc: &[u8], pos: usize) -> Option<Programs> uses alloc {
+    let entries = array_offsets(&doc,pos)?;
+    let mut tags = pool();
+    let mut rows: Vec<usize> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let entry = array_offsets(&doc,entries[i])?;
+        if entry.len() != 4 { return None; }
+        let tag = unsigned(&doc,entry[0])?;
+        let name = key(tag)?;
+        let id = intern(&mut tags,&name)?;
+        if id != i { return None; }
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,entries[i]);
+    }
+    Some(Programs { tags: tags, rows: rows })
+}
+
+fn verify(doc: &[u8]) -> Option<u8> uses alloc {
+    let packet = array_offsets(&doc,0)?;
+    if packet.len() != 2 { return None; }
+    let table = programs(&doc,packet[0])?;
+    let requests = array_offsets(&doc,packet[1])?;
+    for i in 0usize..requests.len() {
+        if i >= requests.len() { return None; }
+        let row = array_offsets(&doc,requests[i])?;
+        if row.len() != 6 { return None; }
+        let tag = unsigned(&doc,row[2])?;
+        let name = key(tag)?;
+        let id = locate(&table.tags,&name)?;
+        if id >= table.rows.len() { return None; }
+        let code = array_offsets(&doc,table.rows[id])?;
+        if code.len() != 4 { return None; }
+        let args = array_offsets(&doc,row[3])?;
+        if unsigned(&doc,code[1])? != args.len() as u64 { return None; }
+        let values = array_offsets(&doc,row[5])?;
+        let a = verify_side(&doc,code[2],&args,row[4],&values)?;
+        if a != 0 { return Some(a); }
+        let b = verify_side(&doc,code[3],&args,row[4],&values)?;
+        if b != 0 { return Some(b); }
+    }
+    Some(0)
+}
+
+// Emit only checked positional terms. No original source spelling becomes
+// a Lean identifier or a tactic.
+fn binary(out: &mut Writer, op: &[u8]) -> Option<()> uses alloc {
+    if equal(&op,b"==") { put(&mut out,b" = "); }
+    else if equal(&op,b"!=") { put(&mut out,b" \xe2\x89\xa0 "); }
+    else if equal(&op,b">") { put(&mut out,b" > "); }
+    else if equal(&op,b"<") { put(&mut out,b" < "); }
+    else if equal(&op,b"+") { put(&mut out,b" + "); }
+    else if equal(&op,b"-") { put(&mut out,b" - "); }
+    else if equal(&op,b"*") { put(&mut out,b" * "); }
+    else if equal(&op,b"div") { put(&mut out,b" / "); }
+    else if equal(&op,b">>") { put(&mut out,b" >>> "); }
+    else if equal(&op,b"<<") { put(&mut out,b" <<< "); }
+    else if equal(&op,b"&") { put(&mut out,b" &&& "); }
+    else if equal(&op,b"|") { put(&mut out,b" ||| "); }
+    else { return None; }
+    Some(())
+}
+
+fn lean(doc: &[u8], pos: usize, out: &mut Writer, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let row = array_offsets(&doc,pos)?;
+    if row.len() < 2 { return None; }
+    let op = string(&doc,row[0])?;
+    if equal(&op,b"arg") || equal(&op,b"lit") {
+        if row.len() != 2 { return None; }
+        let n = natural(&doc,row[1])?;
+        if equal(&op,b"arg") { put(&mut out,b"_x"); }
+        return put_json(&mut out,&doc,row[1]);
+    }
+    if row.len()-1 != arity(&op) { return None; }
+    let decision = equal(&op,b"==") || equal(&op,b"!=") || equal(&op,b">") ||
+                   equal(&op,b"<") || equal(&op,b"not");
+    if decision { put(&mut out,b"(decide ("); } else { put(&mut out,b"("); }
+    if equal(&op,b"high") { put(&mut out,b"Nat.log2 "); }
+    let prefix = equal(&op,b"bit") || equal(&op,b"b64");
+    if equal(&op,b"bit") { put(&mut out,b"setBit "); }
+    if equal(&op,b"b64") { put(&mut out,b"signed64 "); }
+    lean(&doc,row[1],&mut out,fuel-1)?;
+    if equal(&op,b"not") { put(&mut out,b" = 0"); }
+    for j in 2usize..row.len() {
+        if j >= row.len() { return None; }
+        if prefix { put(&mut out,b" "); } else { binary(&mut out,&op)?; }
+        lean(&doc,row[j],&mut out,fuel-1)?;
+    }
+    if decision { put(&mut out,b")).toNat"); } else { put(&mut out,b")"); }
+    Some(())
+}
+
+fn emit_case(doc: &[u8], pos: usize, out: &mut Writer) -> Option<()> uses alloc {
+    let form = array_offsets(&doc,pos)?;
+    if form.len() != 3 { return None; }
+    let guards = array_offsets(&doc,form[0])?;
+    let target = unsigned(&doc,form[1])?;
+    let outputs = array_offsets(&doc,form[2])?;
+    put(&mut out,b"    if ");
+    if guards.len() == 0 { put(&mut out,b"true"); }
+    for i in 0usize..guards.len() {
+        if i >= guards.len() { return None; }
+        if i != 0 { put(&mut out,b" &&\n       "); }
+        let pair = array_offsets(&doc,guards[i])?;
+        if pair.len() != 2 { return None; }
+        let bit = unsigned(&doc,pair[1])?;
+        if bit > 1 { return None; }
+        put(&mut out,b"(");
+        lean(&doc,pair[0],&mut out,256)?;
+        put(&mut out,b" == ");
+        number(&mut out,bit);
+        put(&mut out,b")");
+    }
+    put(&mut out,b" then\n      some (");
+    number(&mut out,target);
+    put(&mut out,b",[");
+    for i in 0usize..outputs.len() {
+        if i >= outputs.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        lean(&doc,outputs[i],&mut out,256)?;
+    }
+    put(&mut out,b"]) else\n");
+    Some(())
+}
+
+fn definition(doc: &[u8], pos: usize, name: &[u8], side: usize, out: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let tag = unsigned(&doc,item(&doc,pos,0))?;
+    let count = unsigned(&doc,item(&doc,pos,1))? as usize;
+    if count > 32 { return None; }
+    let forms = array_offsets(&doc,item(&doc,pos,side))?;
+    put(&mut out,b"def ");
+    put(&mut out,&name);
+    number(&mut out,tag);
+    put(&mut out,b" : List Nat \xe2\x86\x92 Option Call\n  | [");
+    for i in 0usize..count {
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"_x");
+        num(&mut out,i);
+    }
+    put(&mut out,b"] =>\n");
+    for i in 0usize..forms.len() {
+        if i >= forms.len() { return None; }
+        emit_case(&doc,forms[i],&mut out)?;
+    }
+    put(&mut out,b"    none\n  | _ => none\n\n");
+    Some(())
+}
+
+fn dispatch(doc: &[u8], p: &Programs, order: &[usize], name: &[u8], out: &mut Writer)
+    -> Option<()> uses alloc
+{
+    put(&mut out,b"def ");
+    put(&mut out,&name);
+    put(&mut out,b" : Call \xe2\x86\x92 Option Call\n");
+    for i in 0usize..order.len() {
+        let j = order[i];
+        if j >= p.rows.len() { return None; }
+        let tag = unsigned(&doc,item(&doc,p.rows[j],0))?;
+        put(&mut out,b"  | (");
+        number(&mut out,tag);
+        put(&mut out,b",xs) => ");
+        put(&mut out,&name);
+        number(&mut out,tag);
+        put(&mut out,b" xs\n");
+    }
+    put(&mut out,b"  | _ => none\n");
+    Some(())
+}
+
+fn render(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let p = programs(&doc,0)?;
+    let order = ordered(&p.tags)?;
+    let mut out = writer();
+    let mut functions = writer();
+    put(&mut out,b"{");
+    let mut text = writer();
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let j = order[i];
+        if j >= p.rows.len() { return None; }
+        if i%8 == 0 {
+            let block = i/8;
+            let mut name = writer();
+            put(&mut name,b"BodyBlock");
+            if block < 10 { put(&mut name,b"0"); }
+            num(&mut name,block);
+            let label = finish(name)?;
+            quote(&mut out,&label)?;
+            put(&mut out,b":");
+            put(&mut functions,b"import ");
+            put(&mut functions,&label);
+            put(&mut functions,b"\n");
+            put(&mut text,b"import BodyPrimitives\nnamespace NiuePay.Body\nopen SailFields (Call)\n");
+            put(&mut text,b"set_option maxRecDepth 16384\nset_option maxHeartbeats 10000000\n");
+        }
+        definition(&doc,p.rows[j],b"source",2,&mut text)?;
+        definition(&doc,p.rows[j],b"generated",3,&mut text)?;
+        if i%8 == 7 || i+1 == order.len() {
+            put(&mut text,b"end NiuePay.Body\n");
+            let body = take(&mut text)?;
+            quote(&mut out,&body)?;
+            put(&mut out,b",");
+        }
+    }
+    put(&mut functions,b"namespace NiuePay.Body\nopen SailFields (Call)\n");
+    put(&mut functions,b"set_option maxRecDepth 65536\nset_option maxHeartbeats 30000000\n");
+    dispatch(&doc,&p,&order,b"source",&mut functions)?;
+    dispatch(&doc,&p,&order,b"generated",&mut functions)?;
+    put(&mut functions,b"end NiuePay.Body\n");
+    let module = finish(functions)?;
+    put(&mut out,b"\"BodyFunctions\":");
+    quote(&mut out,&module)?;
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+// One-based execution codes are fixed by BodyPlan, independently of the
+// order in which a trajectory first encounters those routines.
+fn bindings(doc: &[u8], pos: usize) -> Option<Pool> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    let mut names = pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&doc,rows[i])?;
+        let k = intern(&mut names,&name)?;
+        if i != k { return None; }
+    }
+    Some(names)
+}
+
+fn formula(doc: &[u8], row: &[usize], target: usize) -> Option<Vec<u8>> uses alloc {
+    if row.len() != 4 { return None; }
+    let conditions = array_offsets(&doc,row[1])?;
+    let mut guards = pool();
+    for i in 0usize..conditions.len() {
+        if i >= conditions.len() { return None; }
+        let pair = raw(&doc,conditions[i])?;
+        let k = intern(&mut guards,&pair)?;
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    contents(&mut out,&guards)?;
+    put(&mut out,b",");
+    num(&mut out,target);
+    put(&mut out,b",");
+    put_json(&mut out,&doc,row[2])?;
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn single(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = array_offsets(&doc,0)?;
+    if data.len() != 2 { return None; }
+    let targets = bindings(&doc,data[0])?;
+    let row = array_offsets(&doc,data[1])?;
+    if row.len() != 4 { return None; }
+    let name = string(&doc,row[0])?;
+    let id = locate(&targets,&name)?;
+    if id == usize::MAX { return None; }
+    formula(&doc,&row,id+1)
+}
+
+struct Group {
+    tag: u64,
+    count: usize,
+    source: Pool,
+    generated: Pool,
+}
+
+fn add(group: &mut Group, count: usize, a: &[u8], b: &[u8]) -> Option<()> uses alloc {
+    if size(&group.source) == 0 { group.count = count; }
+    if group.count != count { return None; }
+    let x = intern(&mut group.source,&a)?;
+    let y = intern(&mut group.generated,&b)?;
+    Some(())
+}
+
+fn package(tags: &Pool, groups: &[Group], requests: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let order = ordered(&tags)?;
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let j = order[i];
+        if j >= groups.len() || size(&groups[j].source) == 0 { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,groups[j].tag);
+        put(&mut out,b",");
+        num(&mut out,groups[j].count);
+        put(&mut out,b",");
+        contents(&mut out,&groups[j].source)?;
+        put(&mut out,b",");
+        contents(&mut out,&groups[j].generated)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],[");
+    put(&mut out,&requests);
+    put(&mut out,b"]]\n");
+    finish(out)
+}
+
+// Retain the first occurrence of each distinct guard with its polarity.
+// The host supplies both readers' terms and observed arguments. Reevaluate
+// every collected path on all requests for that tag before publishing.
+fn collect(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = array_offsets(&doc,0)?;
+    if data.len() != 3 { return None; }
+    let targets = bindings(&doc,data[0])?;
+    let mut seen = pool();
+    let bodies = array_offsets(&doc,data[1])?;
+    let requests = array_offsets(&doc,data[2])?;
+    let mut tags = pool();
+    let mut groups: Vec<Group> = vec_new();
+    for i in 0usize..bodies.len() {
+        if i >= bodies.len() { return None; }
+        let tag = unsigned(&doc,bodies[i])?;
+        let k = key(tag)?;
+        let id = intern(&mut tags,&k)?;
+        if id != i { return None; }
+        let group = Group { tag: tag, count: 0, source: pool(), generated: pool() };
+        let room = vec_try_reserve(&mut groups,1);
+        if !room { return None; }
+        vec_push(&mut groups,group);
+    }
+    let mut out = writer();
+    for i in 0usize..requests.len() {
+        if i >= requests.len() { return None; }
+        let row = array_offsets(&doc,requests[i])?;
+        if row.len() != 6 { return None; }
+        let tag = unsigned(&doc,row[2])?;
+        let k = key(tag)?;
+        let id = locate(&tags,&k)?;
+        if id >= groups.len() { return None; }
+        let args = array_offsets(&doc,row[3])?;
+        let a = array_offsets(&doc,row[4])?;
+        let b = array_offsets(&doc,row[5])?;
+        if a.len() != 4 || b.len() != 4 { return None; }
+        if !same(&doc,a[0],b[0]) || !same(&doc,a[3],b[3]) { return None; }
+        let values = a[3];
+        let name = string(&doc,a[0])?;
+        let t = locate(&targets,&name)?;
+        if t == usize::MAX { return None; }
+        let visited = intern(&mut seen,&name)?;
+        let left = formula(&doc,&a,t+1)?;
+        let right = formula(&doc,&b,t+1)?;
+        add(&mut groups[id],args.len(),&left,&right)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for j in 0usize..4usize {
+            if j >= row.len() { return None; }
+            put_json(&mut out,&doc,row[j])?;
+            put(&mut out,b",");
+        }
+        num(&mut out,t+1);
+        put(&mut out,b",");
+        put_json(&mut out,&doc,values)?;
+        put(&mut out,b"]");
+    }
+    if size(&seen) != size(&targets) { return None; }
+    let bytes = finish(out)?;
+    package(&tags,&groups,&bytes)
+}
+
+// Mutation controls must run on the first matching observed call. Some
+// edits only affect a request with a particular flag or memory direction.
+fn argument_list(doc: &[u8], requests: &[usize], execution: bool, tag: u64, selector: usize)
+    -> Option<usize> uses alloc
+{
+    let guard = array_offsets(&doc,selector)?;
+    if guard.len() != 0 && (!execution || guard.len() != 2) { return None; }
+    let k = if execution { 4usize } else { 2usize };
+    for i in 0usize..requests.len() {
+        let req = array_offsets(&doc,requests[i])?;
+        if req.len() != 6 || k >= 5 { return None; }
+        if unsigned(&doc,req[k])? != tag { continue; }
+        let args = req[k+1];
+        if guard.len() == 0 { return Some(args); }
+        if guard.len() != 2 { return None; }
+        let index = unsigned(&doc,guard[0])? as usize;
+        let operands = array_offsets(&doc,args)?;
+        if index >= operands.len() { return None; }
+        if same(&doc,operands[index],guard[1]) { return Some(args); }
+    }
+    None
+}
+
+fn last_fields(masks: &[Mask], tag: u64) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    for i in 0usize..masks.len() {
+        if masks[i].tag as u64 == tag { found = Some(masks[i].fields); }
+    }
+    found
+}
+
+fn edited(doc: &[u8], definitions: usize, tag: u64, edit: &[usize], out: &mut Writer)
+    -> Option<()> uses alloc
+{
+    if edit.len() != 7 { return None; }
+    let side = unsigned(&doc,edit[2])? as usize;
+    let before = string(&doc,edit[3])?;
+    let after = string(&doc,edit[4])?;
+    if side > 1 || equal(&before,&after) { return None; }
+    let rows = array_offsets(&doc,definitions)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 2 { return None; }
+        if unsigned(&doc,row[0])? != tag { continue; }
+        let pair = array_offsets(&doc,row[1])?;
+        if pair.len() != 2 { return None; }
+        put(&mut out,b"[");
+        for j in 0usize..2usize {
+            if j >= pair.len() { return None; }
+            if j > 0 { put(&mut out,b","); }
+            if j == side {
+                let text = string(&doc,pair[j])?;
+                let changed = replace_first(&text,&before,&after)?;
+                quote(&mut out,&changed)?;
+            } else { put_json(&mut out,&doc,pair[j])?; }
+        }
+        put(&mut out,b"]");
+        return Some(());
+    }
+    None
+}
+
+fn controls(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 6 { return None; }
+    let edits = array_offsets(&doc,rows[0])?;
+    let targets = array_offsets(&doc,rows[1])?;
+    let masks = rules(&doc,rows[4])?;
+    let requests = array_offsets(&doc,rows[5])?;
+    if edits.len() != 22 || targets.len() != 35 { return None; }
+    let mut out = writer();
+    let mut labels = pool();
+    put(&mut out,b"[");
+    for i in 0usize..edits.len() {
+        if i >= edits.len() || rows.len() != 6 { return None; }
+        let edit = array_offsets(&doc,edits[i])?;
+        if edit.len() != 7 { return None; }
+        let mode = string(&doc,edit[0])?;
+        let execution = equal(&mode,b"execution");
+        if !execution && !equal(&mode,b"decoder") { return None; }
+        let table = if execution { rows[3] } else { rows[2] };
+        let tag = unsigned(&doc,edit[1])?;
+        let label = string(&doc,edit[5])?;
+        let id = intern(&mut labels,&label)?;
+        if id != i || label.len() == 0 { return None; }
+        let args = argument_list(&doc,&requests,execution,tag,edit[6])?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        quote(&mut out,&label)?;
+        put(&mut out,b",");
+        quote(&mut out,&mode)?;
+        put(&mut out,b",");
+        edited(&doc,table,tag,&edit,&mut out)?;
+        put(&mut out,b",");
+        if execution {
+            let t = tag as usize;
+            if t == 0 || t > targets.len() { return None; }
+            put_json(&mut out,&doc,targets[t-1])?;
+        } else {
+            let fields = last_fields(&masks,tag)?;
+            put_json(&mut out,&doc,fields)?;
+        }
+        put(&mut out,b",");
+        put_json(&mut out,&doc,args)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn checked(doc: &[u8]) -> Option<()> uses alloc,io {
+    match verify(&doc)? {
+        0 => { return Some(()); },
+        1 => { eprint_bytes(b"missing or ambiguous path\n"); },
+        2 => { eprint_bytes(b"shadowed request\n"); },
+        _ => (),
+    }
+    None
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let bytes = read_argument(2,256*1024*1024)?;
+    let doc = compact(&bytes)?;
+    if equal(&mode,b"paths") { return requests(&doc); }
+    if equal(&mode,b"select") { return select(&doc); }
+    if equal(&mode,b"controls") { return controls(&doc); }
+    if equal(&mode,b"render") { return render(&doc); }
+    if equal(&mode,b"formula") { return single(&doc); }
+    if equal(&mode,b"collect") {
+        let data = collect(&doc)?;
+        checked(&data)?;
+        return Some(data);
+    }
+    if equal(&mode,b"term") {
+        let mut out = writer();
+        lean(&doc,0,&mut out,256)?;
+        return finish(out);
+    }
+    if equal(&mode,b"verify") {
+        checked(&doc)?;
+        return copy(b"true\n");
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid decoder formula, request or guard table\n"); 1 },
+    }
+}

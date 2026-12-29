@@ -1,0 +1,507 @@
+// Check the normalized, reached C definitions directly before the build.
+// Operands come from local_probes/sites.tsv. The separate reviewed rules
+// fix the emitter statements, neighboring operations and visitation order.
+mod control;
+use control::mutate;
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::byte_fields::separated;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::decimal::canonical_u64;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::end;
+use std::json::count;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::json_value::array_offsets;
+
+struct Rules {
+    emitters: [usize;13], markers: [usize;17], order: [usize;11],
+}
+
+fn read_rules(r: &[u8]) -> Option<Rules> {
+    let mut rules = Rules { emitters: [0usize;13], markers: [0usize;17], order: [0usize;11] };
+    let mut p = 0usize;
+    for i in 0usize..41 {
+        let row = line(&r,p)?;
+        if end(&r,p) != row.end { return None; }
+        let n = count(&r,p)?;
+        if i < 13 {
+            if n < 4 { return None; }
+            rules.emitters[i] = p;
+        } else if i < 30 {
+            if n != 3 { return None; }
+            rules.markers[i-13] = p;
+        } else {
+            if n != 2 { return None; }
+            rules.order[i-30] = p;
+        }
+        p = row.next;
+    }
+    if p != r.len() { return None; }
+    Some(rules)
+}
+
+fn definition(d: &[u8], functions: &[usize], r: &[u8], name: usize) -> Option<usize> {
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let entry = functions[i];
+        if same_encoded(&d,item(&d,entry,0),&r,name) { return Some(entry); }
+    }
+    None
+}
+
+fn head(d: &[u8], p: usize, op: &[u8]) -> bool {
+    is_value(&d,item(&d,p,0),&op)
+}
+
+fn call(d: &[u8], p: usize, name: &[u8]) -> bool {
+    head(&d,p,b"\"call\"") && is_value(&d,item(&d,p,1),&name)
+}
+
+// A checked expression has a complete failure arm, including a diagnostic
+// on stderr and exit(1). Only the spelling of the assertion may vary.
+fn checked(d: &[u8], stmt: usize) -> Option<usize> uses alloc {
+    let block = item(&d,stmt,1);
+    let branch = item(&d,block,1);
+    let guard = item(&d,branch,1);
+    let reject = item(&d,branch,2);
+    let print = item(&d,reject,1);
+    let stream = item(&d,print,2);
+    if !head(&d,stmt,b"\"DoStmt\"") || count(&d,stmt)? != 3 ||
+       !is_value(&d,item(&d,stmt,2),b"0") ||
+       !head(&d,block,b"\"CompoundStmt\"") || count(&d,block)? != 2 ||
+       !head(&d,branch,b"\"IfStmt\"") || count(&d,branch)? != 3 ||
+       !head(&d,guard,b"\"!\"") || count(&d,guard)? != 2 ||
+       !head(&d,reject,b"\"CompoundStmt\"") || count(&d,reject)? != 3 ||
+       !is_value(&d,item(&d,reject,2),b"[\"call\",\"exit\",1]") ||
+       !call(&d,print,b"\"output_fprintf\"") || count(&d,print)? != 7 ||
+       (!is_value(&d,stream,b"\"__stderrp\"") && !is_value(&d,stream,b"\"stderr\"")) ||
+       !is_value(&d,item(&d,print,4),b"\"row\"") { return None; }
+    let source_line = unsigned(&d,item(&d,print,5))?;
+    let source_text = string(&d,item(&d,print,6))?;
+    Some(item(&d,guard,1))
+}
+
+fn signatures(s: &Rules, r: &[u8], d: &[u8], functions: &[usize], err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    for i in 0usize..13 {
+        let rule = s.emitters[i];
+        let name = item(&r,rule,0);
+        let params = item(&r,rule,2);
+        let entry = definition(&d,&functions,&r,name)?;
+        if !is_value(&r,params,b"null") && !same_encoded(&r,params,&d,item(&d,entry,1)) {
+            let fn_name = string(&r,name)?;
+            put(&mut err,b"wrong probe parameters in ");
+            put(&mut err,&fn_name);
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn message(err: &mut Writer, r: &[u8], at: usize) -> Option<()> uses alloc {
+    let reason = string(&r,at)?;
+    put(&mut err,&reason);
+    None
+}
+
+fn emitter(r: &[u8], rule: usize, d: &[u8], functions: &[usize], err: &mut Writer)
+    -> Option<()> uses alloc
+{
+    let entry = definition(&d,&functions,&r,item(&r,rule,0))?;
+    let body = item(&d,entry,2);
+    let n = count(&r,rule)?;
+    let why = item(&r,rule,1);
+    if n < 4 || count(&d,body)? != n-2 {
+        let failure = message(&mut err,&r,why);
+        return failure;
+    }
+    for i in 3usize..n {
+        let op = item(&d,body,i-2);
+        let expected = item(&r,rule,i);
+        if is_value(&r,expected,b"null") { continue; }
+        if head(&r,expected,b"\"check\"") {
+            match checked(&d,op) {
+                Some(actual) => {
+                    if !same_encoded(&r,item(&r,expected,1),&d,actual) {
+                        let failure = message(&mut err,&r,item(&r,expected,2));
+                        return failure;
+                    }
+                },
+                None => { put(&mut err,b"missing observer check"); return None; },
+            }
+        } else if !same_encoded(&r,expected,&d,op) {
+            // The last step of every reviewed close clears its handle.
+            if head(&r,expected,b"\"=\"") && i == n-1 {
+                put(&mut err,b"changed close");
+                return None;
+            }
+            let failure = message(&mut err,&r,why);
+            return failure;
+        }
+    }
+    Some(())
+}
+
+// Turn a descriptor spelling such as *x or v13.u.v0.f0.value into
+// the exact member tree used under both the address and sizeof operators.
+fn object(expr: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    let first = separated(&expr,0,46)?;
+    if first.end == 0 || first.end > expr.len() { return None; }
+    for i in 0usize..expr.len() {
+        if i >= expr.len() { return None; }
+        if expr[i] == 46 { put(&mut w,b"[\".\","); }
+    }
+    if expr[0] == 42 {
+        let name = encode(&expr[1..first.end])?;
+        put(&mut w,b"[\"*\",");
+        put(&mut w,&name);
+        put(&mut w,b"]");
+    } else {
+        let name = encode(&expr[0..first.end])?;
+        put(&mut w,&name);
+    }
+    let mut p = first.next;
+    while p < expr.len()
+        decreases expr.len()-p
+    {
+        let col = separated(&expr,p,46)?;
+        if col.end <= p || col.end > expr.len() || col.next <= p || col.next > expr.len() { return None; }
+        let field = encode(&expr[p..col.end])?;
+        put(&mut w,b",");
+        put(&mut w,&field);
+        put(&mut w,b"]");
+        p = col.next;
+    }
+    finish(w)
+}
+
+struct Inventory {
+    local_count: usize, callers: [usize;42], local: [usize;42], seen: [bool;42],
+    protected: [bool;5], guards: usize, order: [usize;11],
+    order_ok: bool, guard_error: u8, positions: [usize;17], marker_count: usize,
+    previous: [usize;17], following: [usize;17], top: [bool;17], starts: [bool;17],
+}
+
+fn inventory() -> Inventory {
+    Inventory { local_count: 0, callers: [0usize;42], local: [0usize;42], seen: [false;42],
+        protected: [false;5], guards: 0, order: [0usize;11],
+        order_ok: true, guard_error: 0, positions: [0usize;17], marker_count: 0,
+        previous: [0usize;17], following: [0usize;17], top: [false;17], starts: [false;17] }
+}
+
+fn sample(t: &mut Inventory, s: &Rules, r: &[u8], d: &[u8], name: usize, op: usize)
+    -> Option<()>
+{
+    if t.local_count >= 42 { return None; }
+    let i = t.local_count;
+    t.callers[i] = name;
+    t.local[i] = op;
+    t.local_count += 1;
+    for j in 0usize..11 {
+        let row = s.order[j];
+        if !same_encoded(&r,item(&r,row,0),&d,name) { continue; }
+        let ids = item(&r,row,1);
+        let position = t.order[j];
+        if position >= 42 { return None; }
+        t.order[j] = position+1;
+        if !same_encoded(&r,item(&r,ids,position),&d,item(&d,op,2)) { t.order_ok = false; }
+        return Some(());
+    }
+    t.order_ok = false;
+    Some(())
+}
+
+fn match_sample(t: &mut Inventory, fields: &[u8], d: &[u8]) -> Option<()> uses alloc {
+    let f = column(&fields,0,9)?;
+    let k = column(&fields,3,9)?;
+    let e = column(&fields,4,9)?;
+    if f.end > fields.len() || k.start > k.end || k.end > fields.len() ||
+       e.start >= e.end || e.end > fields.len() { return None; }
+    let function = encode(&fields[0..f.end])?;
+    let site = canonical_u64(&fields[k.start..k.end])?;
+    let target = object(&fields[e.start..e.end])?;
+    let mut w = writer();
+    put(&mut w,b"[\"call\",\"local_sample\",");
+    number(&mut w,site);
+    put(&mut w,b",[\"&\",");
+    put(&mut w,&target);
+    put(&mut w,b"],[\"sizeof\",");
+    put(&mut w,&target);
+    put(&mut w,b"]]");
+    let expected = finish(w)?;
+    let mut found = false;
+    for j in 0usize..42 {
+        if !t.seen[j] && is_value(&d,t.callers[j],&function) && is_value(&d,t.local[j],&expected) {
+            found = true;
+            t.seen[j] = true;
+            break;
+        }
+    }
+    if !found { return None; }
+    Some(())
+}
+
+fn operands(t: &mut Inventory, sites: &[u8], d: &[u8]) -> Option<()> uses alloc {
+    if t.local_count != 42 { return None; }
+    let mut p = 0usize;
+    for i in 0usize..42 {
+        let row = line(&sites,p)?;
+        if row.end < p || row.end > sites.len() { return None; }
+        match_sample(&mut t,&sites[p..row.end],&d)?;
+        p = row.next;
+    }
+    if p != sites.len() { return None; }
+    Some(())
+}
+
+fn protected(t: &mut Inventory, d: &[u8], stmt: usize) -> Option<()> {
+    if t.guard_error != 0 { return Some(()); }
+    let op = item(&d,stmt,2);
+    if !call(&d,op,b"\"local_sample\"") { return Some(()); }
+    if count(&d,stmt)? != 3 { t.guard_error = 1; return Some(()); }
+    let condition = item(&d,stmt,1);
+    let site = unsigned(&d,item(&d,op,2))?;
+    let mut slot = 0usize;
+    if site == 23 || site == 24 {
+        if site == 24 { slot = 1; }
+        let expected = if site == 23 { 7u64 } else { 9u64 };
+        if !call(&d,condition,b"\"local_guard\"") || unsigned(&d,item(&d,condition,2))? != expected {
+            t.guard_error = 2;
+            return Some(());
+        }
+    } else {
+        if site < 39 || site > 41 || !is_value(&d,condition,b"[\"<=\",\"row\",[\"enum\",\"ROWS\"]]") {
+            t.guard_error = 3;
+            return Some(());
+        }
+        slot = (site-37) as usize;
+    }
+    if slot >= 5 { return None; }
+    if !t.protected[slot] {
+        if t.guards >= 5 { return None; }
+        t.protected[slot] = true;
+        t.guards += 1;
+    }
+    Some(())
+}
+
+fn marker(t: &mut Inventory, s: &Rules, r: &[u8], d: &[u8], name: usize, op: usize,
+          block: bool, prev: usize, next: usize, top: bool)
+{
+    let callee = item(&d,op,1);
+    let mut watched = false;
+    for i in 0usize..17 {
+        let rule = s.markers[i];
+        let required = item(&r,rule,1);
+        if !same_encoded(&r,item(&r,required,1),&d,callee) { continue; }
+        watched = true;
+        if !same_encoded(&r,item(&r,rule,0),&d,name) ||
+           !same_encoded(&r,required,&d,op) || t.positions[i] != 0 { continue; }
+        if t.marker_count >= 17 { t.marker_count = 18; return; }
+        t.marker_count += 1;
+        t.positions[i] = op;
+        if block {
+            t.previous[i] = prev;
+            t.following[i] = next;
+            t.top[i] = top;
+            t.starts[i] = top && prev == 0;
+        }
+        return;
+    }
+    if watched { t.marker_count = 18; }
+}
+
+// Visit both arms, including nested call arguments. Only actual sibling
+// statements in a CompoundStmt can establish observation timing.
+fn walk(t: &mut Inventory, s: &Rules, r: &[u8], d: &[u8], name: usize, body: usize,
+        p: usize, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let nodes = array_offsets(&d,p)?;
+    if nodes.len() == 0 { return Some(()); }
+    let block = is_value(&d,nodes[0],b"\"CompoundStmt\"");
+    for i in 0usize..nodes.len() {
+        if i >= nodes.len() { return None; }
+        let q = nodes[i];
+        if q >= d.len() || d[q] != 91 { continue; }
+        if head(&d,q,b"\"call\"") {
+            if call(&d,q,b"\"local_sample\"") {
+                sample(&mut t,&s,&r,&d,name,q)?;
+            } else {
+                let prior = if i > 1 { nodes[i-1] } else { 0usize };
+                let after = if i+1 < nodes.len() { nodes[i+1] } else { 0usize };
+                marker(&mut t,&s,&r,&d,name,q,block,prior,after,body == p);
+            }
+        }
+        if block && head(&d,q,b"\"IfStmt\"") { protected(&mut t,&d,q)?; }
+        walk(&mut t,&s,&r,&d,name,body,q,fuel-1)?;
+    }
+    Some(())
+}
+
+fn assignment(d: &[u8], p: usize, target: usize, fn_name: &[u8]) -> bool {
+    p > 0 && head(&d,p,b"\"=\"") && same(&d,item(&d,p,1),target) && call(&d,item(&d,p,2),&fn_name)
+}
+
+fn placement(t: &Inventory, s: &Rules, r: &[u8], d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    if t.marker_count != 17 {
+        put(&mut err,b"missing or changed header or search probe");
+        return None;
+    }
+    for i in 0usize..17 {
+        let mode = item(&r,s.markers[i],2);
+        if is_value(&r,mode,b"\"start\"") && !t.starts[i] {
+            put(&mut err,b"late search entry"); return None;
+        }
+    }
+    for i in 0usize..17 {
+        let op = t.positions[i];
+        let before = t.previous[i];
+        let after = t.following[i];
+        let mode = item(&r,s.markers[i],2);
+        if is_value(&r,mode,b"null") || is_value(&r,mode,b"\"start\"") { continue; }
+        if is_value(&r,mode,b"\"result\"") {
+            if !t.top[i] || !assignment(&d,before,item(&d,op,2),b"\"mk_fn27\"") ||
+               !is_value(&d,after,b"[\"call\",\"transfer_search\"]") {
+                put(&mut err,b"delayed search result"); return None;
+            }
+        } else if is_value(&r,mode,b"\"reserve\"") {
+            let data = item(&d,item(&d,op,3),1);
+            if !assignment(&d,before,data,b"\"mk_vec_grow\"") {
+                put(&mut err,b"delayed pointer observation"); return None;
+            }
+        } else if is_value(&r,mode,b"\"candidate\"") {
+            if after == 0 || !head(&d,after,b"\"=\"") ||
+               !is_value(&d,item(&d,after,1),b"\"v10\"") ||
+               !call(&d,item(&d,after,2),b"\"mk_fn26\"") {
+                put(&mut err,b"early candidate observation"); return None;
+            }
+        } else if before == 0 || !same_encoded(&r,mode,&d,before) {
+            put(&mut err,b"delayed header observation"); return None;
+        }
+    }
+    Some(())
+}
+
+fn collect(t: &mut Inventory, s: &Rules, r: &[u8], sites: &[u8], d: &[u8], functions: &[usize])
+    -> Option<()> uses alloc
+{
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let f = functions[i];
+        if !is_value(&d,item(&d,f,3),b"true") { continue; }
+        let body = item(&d,f,2);
+        walk(&mut t,&s,&r,&d,item(&d,f,0),body,body,256)?;
+    }
+    operands(&mut t,&sites,&d)?;
+    Some(())
+}
+
+fn check(s: &Rules, r: &[u8], sites: &[u8], d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    let functions = array_offsets(&d,0)?;
+    signatures(&s,&r,&d,&functions,&mut err)?;
+    let mut t = inventory();
+    let found = collect(&mut t,&s,&r,&sites,&d,&functions);
+    match found {
+        Some(_) => {},
+        None => { put(&mut err,b"wrong local probe operands"); return None; },
+    }
+    if !t.order_ok { put(&mut err,b"local probe order"); return None; }
+    for i in 0usize..11 {
+        if count(&r,item(&r,s.order[i],1))? != t.order[i] {
+            put(&mut err,b"local probe order"); return None;
+        }
+    }
+    if t.guard_error == 1 { put(&mut err,b"unexpected local alternative"); return None; }
+    if t.guard_error == 2 { put(&mut err,b"unguarded option sample"); return None; }
+    if t.guard_error == 3 { put(&mut err,b"unexpected local condition"); return None; }
+    if t.guards != 5 { put(&mut err,b"missing local guard"); return None; }
+    emitter(&r,s.emitters[0],&d,&functions,&mut err)?;
+    placement(&t,&s,&r,&d,&mut err)?;
+    for i in 1usize..13 {
+        emitter(&r,s.emitters[i],&d,&functions,&mut err)?;
+    }
+    Some(())
+}
+
+fn rejection(i: usize, message: &[u8]) -> bool {
+    if i == 0 { return equal(&message,b"unexpected local condition"); }
+    if i == 1 { return equal(&message,b"missing local guard"); }
+    if i <= 4 { return equal(&message,b"wrong local probe operands"); }
+    if i == 5 { return equal(&message,b"missing or changed header or search probe"); }
+    if i == 6 { return equal(&message,b"delayed search result"); }
+    if i == 7 { return equal(&message,b"delayed header observation"); }
+    if i == 8 { return equal(&message,b"changed local image"); }
+    i == 9 && equal(&message,b"changed comparison inputs")
+}
+
+fn controls(s: &Rules, r: &[u8], sites: &[u8], d: &[u8], err: &mut Writer) -> Option<()> uses alloc {
+    for i in 0usize..10 {
+        let changed = mutate(&d,i)?;
+        let mut rejection_text = writer();
+        let tested = check(&s,&r,&sites,&changed,&mut rejection_text);
+        match tested {
+            Some(_) => { put(&mut err,b"accepted altered probe tree"); return None; },
+            None => {
+                let reason = finish(rejection_text)?;
+                if !rejection(i,&reason) {
+                    put(&mut err,b"unexpected probe rejection: ");
+                    put(&mut err,&reason);
+                    return None;
+                }
+            },
+        }
+    }
+    Some(())
+}
+
+fn arg(mode: &[u8]) -> bool uses env {
+    let mut name = [0u8;32];
+    let n = os_arg(1,&mut name);
+    n > 0 && n <= 32 && equal(&name[0..n as usize],&mode)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let sites = read_argument(2,65536)?;
+    let rules = read_argument(3,65536)?;
+    let s = read_rules(&rules)?;
+    let d = read_argument(4,2097152)?;
+    check(&s,&rules,&sites,&d,&mut err)?;
+    let mut w = writer();
+    if arg(b"controls") {
+        controls(&s,&rules,&sites,&d,&mut err)?;
+        number(&mut w,10);
+    } else if arg(b"check") { number(&mut w,0); }
+    else { return None; }
+    finish(w)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => { eprint_bytes(&msg); eprint_bytes(b"\n"); },
+                None => {},
+            }
+            1
+        },
+    }
+}

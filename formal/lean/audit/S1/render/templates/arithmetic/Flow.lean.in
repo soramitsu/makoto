@@ -1,0 +1,48 @@
+import FlowExtended
+namespace Makoto.S1.Bridge
+open NativeProof.CoreJson Windows
+set_option maxRecDepth 50000
+set_option maxHeartbeats 100000000
+
+def config : Config := {}
+def flowBytes : CoreBytes.Bytes := (@1@, 0x@2@)
+private def witness : J := @0@
+def observed : Inventory := @3@
+
+private theorem encoded : CoreBytes.encode 64 witness = some flowBytes := by decide +kernel
+private theorem recovered : decodeFlow witness = some (table config) := by core_refl
+private theorem exactTerms : emitted config = observed.goals := by core_refl
+private theorem printed : observed.wellFormed = true := by decide +kernel
+
+theorem observed_valid : Valid observed.goals := by
+  unfold observed
+  flow_valid
+
+theorem observed_checked : Checked flowBytes observed config :=
+  from_bytes encoded recovered (by simp [Config.safe,config,wf]) exactTerms printed observed_valid
+
+theorem observed_general :
+    ∀ ds, CoreBytes.Projected flowBytes decodeFlow ds → Correct (program ds) :=
+  Total.released observed_checked.source Total.default_allowed
+    observed_checked.matchesGoals observed_valid
+
+theorem observed_extended :
+    ∀ ds, CoreBytes.Projected flowBytes decodeFlow ds → Correct (program ds) :=
+  Extended.released observed_checked.source (by core_refl) ⟨by core_refl,printed⟩ observed_valid
+
+theorem observed_table :
+    ∃ p, CoreBytes.Projected flowBytes Schema.decode p ∧
+      ∀ q, CoreBytes.Projected flowBytes Schema.decode q →
+        ∃ t, interpret q = some t ∧ t.length = q.fns.length ∧ Matches t observed ∧
+          Forward.AllGoals (program t) ∧ Correct (program t) :=
+  observed_checked.exact
+
+theorem observed_result {ds : Table} (read : CoreBytes.Projected flowBytes decodeFlow ds)
+    (x : Int) (lo : 0 ≤ x) (hi : x ≤ 100) :
+    let p := program ds
+    Terminates p (p.lookup 6).body (initial [x]) ∧
+    (∃ t g, Run p (p.lookup 6).body (initial [x]) t (.ret 0) g ∧ g) ∧
+    ∀ v, (∃ t g, Run p (p.lookup 6).body (initial [x]) t (.ret v) g) ↔ v = 0 :=
+  observed_checked.returns read x ⟨lo,by omega⟩ hi
+
+end Makoto.S1.Bridge

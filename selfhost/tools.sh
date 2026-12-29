@@ -34,6 +34,88 @@ MANIFEST
     done
 }
 
+prepare_verifier() {
+    kernel=$here/../crates/kamotsu/src/native_proof/kernel.mkt
+    [ "$(tail -n 1 "$kernel")" = 'fn main() {}' ]
+    prepare derive proof_frames stream_proof proof_stream renderer resolver standard manifest symbols emit abstracted buffers algebra integers optional receipts intro focused observed projection selection countdown focus component ranges lower branches body declarations examples binding quantified claim logic reduce statement variant witness inventory bundle digest files number tokens lex compiler statements expr storage scan modules
+    sed '$d' "$kernel" >> "$root/src/branches.mkt"
+    cat "$here/tools/logic_trace.mkt" >> "$root/src/logic.mkt"
+    cat "$here/tools/logic_trace.spec.mkt" >> "$root/src/logic.spec.mkt"
+    sed '$d' "$kernel" >> "$root/src/focus.mkt"
+}
+
+# Project the rules reachable from these public entry points. Build the
+# selector from Makoto on every clean assembly. Preparing it in a subshell
+# leaves the producer as the active package for the rest of the build.
+prepare_record_rules() (
+    dest=$root/src
+    prepare share files tokens lex
+    sh "$here/input.sh" "$root/src" files tokens lex > "$tmp/share.input"
+    "$seed" < "$tmp/share.input" > "$tmp/share.c"
+    if [ -n "$rule_verifier" ]; then
+        "$rule_verifier" source-binary-build-v1 "$root" "$here/source-pinned/share.binary" > "$tmp/verified-share.c"
+        cmp "$tmp/verified-share.c" "$tmp/share.c"
+    fi
+    "${CC:-cc}" -std=c11 -O2 -Werror=return-type "$tmp/share.c" -o "$tmp/select-rules"
+    set -- scalar_projection extended_formula positive_consequences structural_bounds \
+        ground_model initial_case wide_check selected_case option_fields_case \
+        choice_ground choice_symbolic storage_ranges storage_traces choice_declarations
+    rules=$here/tools/abstracted
+    "$tmp/select-rules" "$rules.mkt" --implementation "$@" > "$dest/abstracted.mkt"
+    "$tmp/select-rules" "$rules.mkt" "$rules.spec.mkt" "$@" > "$dest/abstracted.spec.mkt"
+)
+
+# Only the producer needs these search helpers. Its checker receives
+# the original statement and the complete serialized evidence.
+prepare_producer() {
+    kernel=$here/../crates/kamotsu/src/native_proof/kernel.mkt
+    [ "$(tail -n 1 "$kernel")" = 'fn main() {}' ]
+    prepare reissue optional examples number tokens lex proof_frames stream_proof proof_stream pruned_candidates search receipts focused observed intro component countdown focus selection projection branches lower ranges binding claim logic reduce statement variant witness bundle digest files
+    prepare_record_rules
+    sed '$d' "$kernel" >> "$root/src/branches.mkt"
+    cat "$here/tools/logic_trace.mkt" >> "$root/src/logic.mkt"
+    cat "$here/tools/logic_trace.spec.mkt" >> "$root/src/logic.spec.mkt"
+    sed '$d' "$kernel" >> "$root/src/focus.mkt"
+    extensions=$here/tools/producer
+    cat "$extensions/imports.mkt" "$root/src/focused.mkt" > "$tmp/with-imports"
+    mv "$tmp/with-imports" "$root/src/focused.mkt"
+    cat "$extensions/prefix-imports.mkt" "$root/src/search.mkt" > "$tmp/with-imports"
+    mv "$tmp/with-imports" "$root/src/search.mkt"
+    for module in branches focus focused search logic; do
+        for suffix in mkt spec.mkt; do
+            cat "$extensions/$module.$suffix" >> "$root/src/$module.$suffix"
+        done
+    done
+}
+
+# Recreate individual source packages after the temporary tool-build
+# directory has been removed. Preparing the producer builds the rule
+# selector with the seed. The other preparation modes only copy source.
+if [ "${4:-}" = --prepare-verifier ] && [ "$#" = 4 ]; then
+    prepare_verifier
+    exit 0
+fi
+if [ "${4:-}" = --prepare-release-id ] && [ "$#" = 4 ]; then
+    prepare release_id digest files
+    exit 0
+fi
+if [ "${4:-}" = --prepare-producer ]; then
+    rule_verifier=
+    if [ "$#" = 5 ] && [ -n "$5" ]; then
+        rule_verifier=$5
+    elif [ "$#" != 4 ]; then
+        exit 2
+    fi
+    prepare_producer
+    exit 0
+fi
+package_only=false
+if [ "$#" = 4 ] && [ "$4" = --prepare-package ]; then
+    package_only=true
+elif [ "$#" != 3 ]; then
+    exit 2
+fi
+
 host_build() {
     "${CC:-cc}" -std=c11 -Werror=return-type -O2 "$1" -o "$2"
 }
@@ -41,8 +123,9 @@ host_build() {
 # The only manually framed tool is the first package driver. Check its
 # independently discovered input and recompile it before installing it.
 set -- compiler statements expr storage scan modules symbols tokens number emit lex
-prepare package catalog tree resolver manifest digest files "$@"
-"$here/input.sh" "$root/src" catalog tree resolver manifest digest files "$@" > "$tmp/initial"
+prepare package catalog tree resolver standard manifest digest files "$@"
+if [ "$package_only" = true ]; then exit 0; fi
+"$here/input.sh" "$root/src" catalog tree resolver standard manifest digest files "$@" > "$tmp/initial"
 "$seed" < "$tmp/initial" > "$tmp/package.c"
 host_build "$tmp/package.c" "$out/makoto-package"
 mv "$out/makoto-package" "$tmp/first"
@@ -77,23 +160,27 @@ cp -R "$pkg/src" "$pkg/Kamotsu.toml" "$root/"
 sed 's/::compile;/::compile_checked;/;s/return compile(/return compile_checked(/' \
     "$pkg/src/main.mkt" > "$root/src/main.mkt"
 build_tool checked
+prepare release_id digest files
+build_tool release-id
 prepare integrity inventory bundle digest files lex
 build_tool integrity
 prepare claims binding claim logic reduce statement variant witness inventory bundle digest files lex
 build_tool claims
 prepare regenerate examples binding claim logic reduce statement variant witness inventory bundle digest files number tokens lex
 build_tool examples
-kernel=$here/../crates/kamotsu/src/native_proof/kernel.mkt
-[ "$(tail -n 1 "$kernel")" = 'fn main() {}' ]
-prepare derive optional receipts component ranges lower branches body declarations examples binding quantified claim logic reduce statement variant witness inventory bundle digest files number tokens lex
-sed '$d' "$kernel" >> "$root/src/branches.mkt"
+prepare_verifier
 build_tool derive
+rule_verifier=$out/makoto-derive
+prepare_producer
+build_tool reissue
+prepare legacy renderer resolver standard manifest digest files symbols tokens number emit lex
+build_tool models
 prepare replay witness
 sed '$d' "$kernel" >> "$root/src/main.mkt"
 build_tool replay
 for item in graph direct prove audit source; do
     if [ "$item" = source ]; then
-        prepare source execution ordering formula truncation sequence affine goals search branches witness resolver manifest digest files "$@"
+        prepare source execution ordering formula truncation sequence affine goals search branches witness resolver standard manifest digest files "$@"
     elif [ "$item" = audit ]; then
         prepare audit records search branches binding claim logic reduce statement variant witness inventory bundle digest files lex
     elif [ "$item" = prove ]; then

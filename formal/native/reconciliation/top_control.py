@@ -36,6 +36,10 @@ def checked(path, pin):
     return raw
 
 
+def depth_plan():
+    return json.loads(checked(HERE/"top_depth.json", "273c0f96efd4fe475ead75c35a25853c49132020f62a7c66d2812fc786c0888a"))
+
+
 def source(text, name):
     matches = list(re.finditer(r"^function "+re.escape(name)+r"\b", text, re.M))
     require(len(matches)==1,"expected one definition "+name)
@@ -312,10 +316,9 @@ PREFIX = "NiuePay.TopControl."
 
 def kernel(lean_bin,out,negatives,extra,corrected=False):
     import top_correction
-    import top_depth
     lean_bin = lean_bin.resolve()
     env = dict(os.environ,LEAN_PATH=str(out),LEAN_NUM_THREADS="1")
-    fixes = top_correction.THEOREMS + top_depth.THEOREMS if corrected else []
+    fixes = top_correction.THEOREMS + depth_plan()["theorems"] if corrected else []
     names = [PREFIX+n for n in PROOF_NAMES+fixes+extra]
     modules = ["TopControl","TopWrappers","TopPaths"]
     if corrected:
@@ -389,7 +392,7 @@ def compile_packet(args):
     (out/"TopWrappers.lean").write_text(lean)
     for filename in ("TopControl.lean","TopPaths.lean","top_control.py","decode_syntax.py",
                      "top_reader.py","top_lower.py","top_native.py","top_probe.h",
-                     "TopRepair.lean","top_correction.py","top_depth.py","TopDepth.lean"):
+                     "TopRepair.lean","top_correction.py","top_depth.json","TopDepth.lean"):
         shutil.copyfile(HERE/filename,out/filename)
     write_json(out/"trees.json",dag)
     write_json(out/"bindings.json",signatures)

@@ -10,7 +10,6 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 
 from echo_clients import exercise
@@ -167,8 +166,7 @@ def qualify(tool, system, arch, name, expected, tmp, observer=None):
                 and all(verified[k] == built["release"][k] for k in ("artifact", "ofuda")), str(verified))
         if name == "echo":
             if observer and baseline is None:
-                subprocess.run([sys.executable, "-B", ROOT / "formal/lean/audit/NativeProof/echo_delivery.py",
-                                "--observer", observer, "--package", package, "--ofuda", cert], check=True)
+                audit_delivery(tool, observer, package, cert)
             exercise(binary, env)
         else:
             native = subprocess.run([binary], cwd=package, env=env, input=b"", check=True,
@@ -193,12 +191,46 @@ def qualify(tool, system, arch, name, expected, tmp, observer=None):
     return cert
 
 
+def build_audit(tool, work, name):
+    source = ROOT / "formal/lean/audit/NativeProof" / name
+    stage = work / name
+    shutil.copytree(source / "src", stage / "src")
+    shutil.copyfile(source / "Kamotsu.toml", stage / "Kamotsu.toml")
+    subprocess.run([tool, "--package", stage, "build"], check=True)
+    return stage / "target/debug" / (name + (".exe" if os.name == "nt" else ""))
+
+
+def audit_delivery(tool, observer, package, cert):
+    """Run the Core observer and native delivery audit without a shell on Windows."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        program = work / "echo.json"
+        with program.open("xb") as output:
+            subprocess.run([observer.resolve(), package.resolve()], stdout=output, check=True)
+        audit = build_audit(tool, work, "echo_audit")
+        subprocess.run([audit, "delivery", program, cert], check=True)
+
+
+def audit_receipts(tool, work, receipts):
+    """Run the native wire audit with the same compiler, including on Windows."""
+    source = ROOT / "formal/lean/audit/NativeProof"
+    schema = build_audit(tool, work, "evidence_schema")
+    reader = build_audit(tool, work, "evidence_wire")
+    for mode in ("schema", "coverage"):
+        with (work / mode).open("xb") as output:
+            subprocess.run([schema, mode, ROOT, source / "evidence_schema"], stdout=output, check=True)
+    inputs = [work / "schema", work / "coverage"]
+    subprocess.run([reader, "controls", *inputs, source / "evidence_wire/edits.json"], check=True)
+    for cert in receipts:
+        subprocess.run([reader, "archive", *inputs, cert, cert.with_suffix(".evidence"), cert.name],
+                       check=True)
+
+
 def check_releases(tool, system, machine, observer, *, package=None):
     selected = PACKAGES if package is None else {package: PACKAGES[package]}
+    tool = tool.resolve()
     with tempfile.TemporaryDirectory() as tmp:
-        reader = ROOT / "formal/lean/audit/NativeProof/evidence_wire.py"
-        audit = [sys.executable, "-X", "utf8", "-B", reader, "--controls"]
-        for name, count in selected.items():
-            cert = qualify(tool.resolve(), system, machine, name, count, Path(tmp), observer)
-            audit.extend(["--ofuda", cert])
-        subprocess.run(audit, check=True)
+        work = Path(tmp)
+        receipts = [qualify(tool, system, machine, name, count, work, observer)
+                    for name, count in selected.items()]
+        audit_receipts(tool, work, receipts)

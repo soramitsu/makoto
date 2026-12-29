@@ -260,20 +260,20 @@ best costs tied on the other 23 functions at 640D across
 
 ## Reproduce
 
-Run from `examples/learn-minimize/scaling`. The [archive audit](../crossing.py)
-needs only the Python standard library. Live replay rebuilds both
+Run from `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
+needs Kamotsu, gzip and shell utilities. Live replay rebuilds both
 versions, verifies the history behind each change and the first
 changed probes, and compares every best cost through 4,096 calls on
 the four instances. These measurements used Python 3.12.16 and rustc
 1.95.0 on an Apple M2 Ultra.
 
 ```sh
-python3 -S crossing.py
+./study.sh crossing
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 unset PYTHONPATH
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -290,13 +290,14 @@ patch -d "$src" -p1 < range14/previous.patch
 patch -d "$src" -p1 < reconsider/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < crossing/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R crossing fourlate ninth "$runner/"
-python "$runner/crossing.py" --replay "$old"
+"$runner/study.sh" crossing --replay "$old"
 ```
 
 For the input control, run
-`python "$runner/overhead.py" --previous "$old" --check-inputs`.
+`"$runner/overhead.sh" --previous "$old" --check-inputs`.
 To regenerate the 76 data files, run `bash crossing/reproduce.sh`
 from the same directory with the environment active. The
 [script](reproduce.sh) creates temporary copies and applies the

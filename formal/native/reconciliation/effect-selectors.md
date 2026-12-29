@@ -1,6 +1,6 @@
 # Reached DUPQ and XAR operands
 
-The [selector supplement](effect_selectors.py) closes the last operand
+The [selector supplement](operand_audit/src/main.mkt) closes the last operand
 domain premise of the [deferred vector transfers](effect-remaining.md).
 It adds proofs for the same two targets and 125 argument positions
 already in that inventory.
@@ -63,7 +63,7 @@ a new output directory. Run from the repository root with Lean 4.30.0.
 ```sh
 ulimit -S -s 65520
 d=formal/native/reconciliation
-python3.12 -OBS "$d/effect_selectors.py" --extension "$extensiondir" \
+python3.12 -OBS "$d/operand_proofs.py" --run-selectors --extension "$extensiondir" \
   --lean-bin "$leanbin" --jobs 2 --out "$selectorsdir"
 ```
 

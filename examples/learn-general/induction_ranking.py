@@ -54,7 +54,7 @@ FLAGS = {
 ENV = dict(os.environ, KAMOTSU_EVIDENCE_CACHE="off")
 
 
-def fixture(package, case):
+def fixture(package, case, width=8):
     src = package / "src"
     src.mkdir(parents=True)
     (package / "Kamotsu.toml").write_text(
@@ -62,13 +62,14 @@ def fixture(package, case):
         '[toolchain]\nmakoto = "0.1.0"\nproof_profile = "makoto-linear/3"\n'
         '[library]\nmodules = ["pair"]\n'
     )
-    ty = "u16" if case == "wide" else "u8"
+    word = f"u{width}"
+    ty = "u16" if case == "wide" else word
     (src / "pair.mkt").write_text(
-        f"pub fn read(x: u8, y: u8) -> {ty} {{ {CASES[case][0]} }}\n"
-        f"pub fn preview(x: u8, y: u8) -> {ty} {{ read(x, y) }}\n"
+        f"pub fn read(x: {word}, y: {word}) -> {ty} {{ {CASES[case][0]} }}\n"
+        f"pub fn preview(x: {word}, y: {word}) -> {ty} {{ read(x, y) }}\n"
     )
     (src / "pair.spec.mkt").write_text("".join(
-        f"pub fn {fn}(x: u8, y: u8) -> {ty}\n    ensures x == 0 && y == 0 ==> result == 0;\n"
+        f"pub fn {fn}(x: {word}, y: {word}) -> {ty}\n    ensures x == 0 && y == 0 ==> result == 0;\n"
         f"example {fn}(0, 0) admits 0;\nexample {fn}(0, 0) forbids 1;\n"
         for fn in ("read", "preview")
     ))

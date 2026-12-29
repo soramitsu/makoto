@@ -1,0 +1,813 @@
+mod assembly;
+use assembly::machine;
+use assembly::imports;
+use assembly::edit_word;
+mod entry;
+use entry::initialize;
+use std::sha256::hex;
+use std::little_endian::load32;
+use std::json::field;
+use std::json::is_value;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::item;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::little_endian::load64;
+use std::source_text::replace_unique;
+use std::bytes::find;
+
+struct Buffer {
+    data: Vec<u8>,
+    ok: bool,
+}
+
+fn buffer() -> Buffer
+    uses alloc
+{
+    Buffer { data: vec_new(), ok: true }
+}
+
+fn put(out: &mut Buffer, text: &[u8])
+    uses alloc
+{
+    let done = append(&mut out.data, &text);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn number(out: &mut Buffer, n: u64)
+    uses alloc
+{
+    let done = append_decimal(&mut out.data, n);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn num(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    parse_u64(&d[p..q])
+}
+
+fn field_num(d: &[u8], row: usize, index: usize) -> Option<u64> {
+    num(&d, item(&d, row, index))
+}
+fn text(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    decode(&d[p..q])
+}
+fn literal(out: &mut Buffer, word: u64)
+    uses alloc
+{
+    put(&mut out, b"0x");
+    let digits = b"0123456789abcdef";
+    let mut started = false;
+    for j in 0usize..16 {
+        let shift = 4 * (15 - j);
+        let i = ((word >> (shift as u32)) % 16) as usize;
+        if started || i != 0 || j == 15 {
+            if i >= 16 {
+                out.ok = false;
+                return;
+            }
+            put(&mut out, &digits[i..i + 1]);
+            started = true;
+        }
+    }
+}
+
+fn words(out: &mut Buffer, code: &[u8], start: usize, stop: usize, flip: usize) -> Option<bool>
+    uses alloc
+{
+    if stop <= start || stop > code.len() / 4 {
+        return None;
+    }
+    put(&mut out, b"[");
+    for pc in start..stop {
+        if pc > usize::MAX / 4 {
+            return None;
+        }
+        if pc > start {
+            put(&mut out, b",");
+        }
+        let value = load32(&code, pc * 4);
+        literal(&mut out, (if pc == flip { value ^ 1 } else { value }) as u64);
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+// blocks.json fixes each audited window, pending byte count, remaining-byte
+// interval, temporary constraint, load width, abstract operations, pointer
+// advance and conditional successors. The independent Lean project/step
+// proofs check these against the actual instructions.
+fn pc_at(d: &[u8], i: usize) -> Option<u64> {
+    if i == 19 {
+        return Some(973);
+    }
+    let pc = field_num(&d, item(&d, 0, i), 0)?;
+    if pc < 675 || pc >= 973 || (i == 0 && pc != 675) {
+        return None;
+    }
+    Some(pc)
+}
+fn arm(out: &mut Buffer, pc: u64)
+    uses alloc
+{
+    put(&mut out, b"\n  | ");
+    number(&mut out, pc);
+    put(&mut out, b" => ");
+}
+fn rows(out: &mut Buffer, d: &[u8], code: &[u8]) -> Option<bool>
+    uses alloc
+{
+    if item(&d, 0, 19) != d.len() {
+        return None;
+    }
+    put(&mut out, b"def raw : Nat \xE2\x86\x92 Option (List Nat)");
+    for i in 0usize..19 {
+        let pc = pc_at(&d, i)?;
+        let stop = pc_at(&d, i + 1)?;
+        arm(&mut out, pc);
+        put(&mut out, b"some ");
+        words(&mut out, &code, pc as usize, stop as usize, usize::MAX)?;
+    }
+    put(&mut out, b"\n  | _ => none\ndef rows : Nat \xE2\x86\x92 Option (Nat \xC3\x97 Row)");
+    for i in 0usize..19 {
+        let pc = pc_at(&d, i)?;
+        let stop = pc_at(&d, i + 1)?;
+        let row = item(&d, 0, i);
+        let ops = text(&d, item(&d, row, 6))?;
+        arm(&mut out, pc);
+        put(&mut out, b"some (");
+        number(&mut out, stop);
+        put(&mut out, b",\xE2\x9F\xA8");
+        put(&mut out, &ops);
+        put(&mut out, b",");
+        number(&mut out, field_num(&d, row, 7)?);
+        put(&mut out, b",(List.range ");
+        number(&mut out, field_num(&d, row, 5)?);
+        put(&mut out, b").map (");
+        number(&mut out, field_num(&d, row, 1)?);
+        put(&mut out, b"+\xC2\xB7)\xE2\x9F\xA9)");
+    }
+    put(
+        &mut out,
+        b"\n  | _ => none\ndef inv (pc n : Nat) (s : State) : Prop :=\n  s.ptr+s.left=n \xE2\x88\xA7 n<2^64 \xE2\x88\xA7 match pc with",
+    );
+    for i in 0usize..19 {
+        let row = item(&d, 0, i);
+        let lo = field_num(&d, row, 2)?;
+        let high = item(&d, row, 3);
+        let tmp = field_num(&d, row, 4)?;
+        let bounded = !is_value(&d, high, b"null");
+        arm(&mut out, pc_at(&d, i)?);
+        if lo != 0 {
+            number(&mut out, lo);
+            put(&mut out, b"\xE2\x89\xA4s.left");
+        }
+        if bounded {
+            if lo != 0 {
+                put(&mut out, b" \xE2\x88\xA7 ");
+            }
+            put(&mut out, b"s.left\xE2\x89\xA4");
+            number(&mut out, num(&d, high)?);
+        }
+        if tmp != 0 {
+            if bounded || lo != 0 {
+                put(&mut out, b" \xE2\x88\xA7 ");
+            }
+            put(&mut out, b"s.tmp=some (s.left-");
+            number(&mut out, tmp);
+            put(&mut out, b")");
+        } else if !bounded && lo == 0 {
+            put(&mut out, b"True");
+        }
+    }
+    put(
+        &mut out,
+        b"\n  | 973 => s.left<16 \xE2\x88\xA7 True\n  | _ => False\ndef debt (p : Nat) : Nat := if p=683 \xE2\x88\xA8 p=863 then 112 else 0",
+    );
+    for i in 0usize..19 {
+        let pc = pc_at(&d, i)?;
+        let stop = pc_at(&d, i + 1)?;
+        if stop <= pc {
+            return None;
+        }
+        put(&mut out, b"\ntheorem raw");
+        number(&mut out, pc);
+        put(&mut out, b" : (raw ");
+        number(&mut out, pc);
+        put(&mut out, b").bind (project ");
+        number(&mut out, pc);
+        put(&mut out, b") = ((rows ");
+        number(&mut out, pc);
+        put(&mut out, b").map Prod.snd) \xE2\x88\xA7\n    (raw ");
+        number(&mut out, pc);
+        put(&mut out, b").get!.length = ");
+        number(&mut out, stop - pc);
+        put(&mut out, b" := by decide +kernel");
+    }
+    Some(true)
+}
+
+fn edit(
+    out: &mut Buffer,
+    code: &[u8],
+    pc: usize,
+    at: usize,
+    mask: u32,
+    label: &[u8],
+) -> Option<bool>
+    uses alloc
+{
+    if pc > at || at >= code.len() / 4 {
+        return None;
+    }
+    let word = load32(&code, at * 4) ^ mask;
+    put(&mut out, b"\n/-- A changed ");
+    put(&mut out, &label);
+    put(&mut out, b" must fail the original projection. -/\ntheorem changed");
+    number(&mut out, at as u64);
+    put(&mut out, b" : project ");
+    number(&mut out, pc as u64);
+    put(&mut out, b" ((raw ");
+    number(&mut out, pc as u64);
+    put(&mut out, b").get!.set ");
+    number(&mut out, (at - pc) as u64);
+    put(&mut out, b" ");
+    literal(&mut out, word as u64);
+    put(&mut out, b") \xE2\x89\xA0\n    ((rows ");
+    number(&mut out, pc as u64);
+    put(&mut out, b").map Prod.snd) := by decide +kernel");
+    Some(true)
+}
+
+fn split_cases(out: &mut Buffer)
+    uses alloc
+{
+    put(&mut out, b"\n  rcases reachable valid openPC with rfl");
+    for i in 1usize..19 {
+        put(&mut out, b" | rfl");
+    }
+}
+fn laws(out: &mut Buffer, d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    for i in 0usize..19 {
+        let row = item(&d, 0, i);
+        let p = pc_at(&d, i)?;
+        let stop = pc_at(&d, i + 1)?;
+        let ops = text(&d, item(&d, row, 6))?;
+        let moved = field_num(&d, row, 7)?;
+        let threshold = field_num(&d, row, 8)?;
+        if i > 0 {
+            put(&mut out, b"\n");
+        }
+        put(&mut out, b"theorem step");
+        number(&mut out, p);
+        put(&mut out, b" (n : Nat) (s : State) (ok : inv ");
+        number(&mut out, p);
+        put(&mut out, b" n s) : law ");
+        number(&mut out, p);
+        put(
+            &mut out,
+            b" n s := by\n  obtain \xE2\x9F\xA8ptr,left,tmp\xE2\x9F\xA9 := s\n  obtain \xE2\x9F\xA8total,lim,bounds\xE2\x9F\xA9 := ok\n  try dsimp only at total bounds\n  try simp only [inv] at bounds",
+        );
+        if threshold != 0 {
+            put(&mut out, b"\n  by_cases below : left<");
+            number(&mut out, threshold);
+        }
+        let cases: usize = if threshold == 0 { 1 } else { 2 };
+        for j in 0usize..cases {
+            let target = if threshold != 0 {
+                field_num(&d, row, 9 + j)?
+            } else if p == 862 {
+                865u64
+            } else {
+                stop
+            };
+            put(&mut out, b"\n  ");
+            if threshold != 0 {
+                put(&mut out, b"\xC2\xB7 ");
+            }
+            put(&mut out, b"refine \xE2\x9F\xA8");
+            number(&mut out, target);
+            put(&mut out, b",\xE2\x9F\xA8ptr+");
+            number(&mut out, moved);
+            put(&mut out, b",left-");
+            number(&mut out, moved);
+            put(&mut out, b",");
+            if p == 675 {
+                put(&mut out, b"some (subWord left 112)");
+            } else if p == 914 {
+                put(&mut out, b"some (subWord left 32)");
+            } else if find(&ops, b".forget", 0) < ops.len() {
+                put(&mut out, b"none");
+            } else {
+                put(&mut out, b"tmp");
+            }
+            put(
+                &mut out,
+                b"\xE2\x9F\xA9,_,_,_,_,?_,rfl,by decide,rfl,by decide +kernel,?_,?_,?_,?_\xE2\x9F\xA9",
+            );
+            for k in 0usize..3 {
+                put(&mut out, b"\n  ");
+                if threshold != 0 {
+                    put(&mut out, b"  ");
+                }
+                if k == 0 {
+                    put(
+                        &mut out,
+                        b"all_goals simp_all [step,rows,execOps,flag,subWord,inv,used,amount,debt,measure]",
+                    );
+                } else if k == 1 {
+                    put(&mut out, b"all_goals repeat' first | split | split at *");
+                } else {
+                    put(&mut out, b"all_goals (try simp_all) <;> omega");
+                }
+            }
+        }
+    }
+    put(
+        &mut out,
+        b"\ntheorem reachable {p n s} (valid : inv p n s) (openPC : p\xE2\x89\xA0CrcLaneImage.readExit) :\n    ",
+    );
+    for i in 0usize..19 {
+        if i > 0 {
+            put(&mut out, b" \xE2\x88\xA8 ");
+        }
+        put(&mut out, b"p=");
+        number(&mut out, pc_at(&d, i)?);
+    }
+    put(
+        &mut out,
+        b" := by\n  have domain := valid.2.2\n  unfold CrcLaneImage.readExit at openPC\n  split at domain <;> simp_all\ntheorem rawAt {p n s} (valid : inv p n s) (openPC : p\xE2\x89\xA0CrcLaneImage.readExit) :\n    (raw p).bind (project p) = (rows p).map Prod.snd := by",
+    );
+    split_cases(&mut out);
+    for i in 0usize..19 {
+        put(&mut out, b"\n  \xC2\xB7 exact raw");
+        number(&mut out, pc_at(&d, i)?);
+        put(&mut out, b".1");
+    }
+    put(
+        &mut out,
+        b"\ntheorem fallThrough {p n s r fall ws} (valid : inv p n s) (openPC : p\xE2\x89\xA0CrcLaneImage.readExit)\n    (code : raw p=some ws) (row : rows p=some (fall,r)) : fall=p+ws.length := by",
+    );
+    split_cases(&mut out);
+    for i in 0usize..19 {
+        put(
+            &mut out,
+            b"\n  \xC2\xB7 simp only [raw,rows,Option.some.injEq,Prod.mk.injEq] at code row\n    rw [\xE2\x86\x90row.1,\xE2\x86\x90code]; rfl",
+        );
+    }
+    put(
+        &mut out,
+        b"\ntheorem laws {p n s} (valid : inv p n s) (openPC : p\xE2\x89\xA0CrcLaneImage.readExit) : law p n s := by",
+    );
+    split_cases(&mut out);
+    for i in 0usize..19 {
+        put(&mut out, b"\n  \xC2\xB7 exact step");
+        number(&mut out, pc_at(&d, i)?);
+        put(&mut out, b" n s valid");
+    }
+    Some(true)
+}
+
+fn schedule(code: &[u8], d: &[u8], template: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut generated = buffer();
+    let mut proofs = buffer();
+    rows(&mut generated, &d, &code)?;
+    edit(&mut generated, &code, 675, 676, 0xb, b"branch condition")?;
+    edit(&mut generated, &code, 701, 774, 0x400, b"remaining count")?;
+    edit(&mut generated, &code, 822, 822, 0x8000, b"SIMD pair offset")?;
+    edit(&mut generated, &code, 953, 953, 0x20, b"source base")?;
+    edit(&mut generated, &code, 934, 938, 0x8000, b"post-index stride")?;
+    laws(&mut proofs, &d)?;
+    if !generated.ok || !proofs.ok {
+        return None;
+    }
+    let stage = replace_unique(&template, b"GENERATED", &generated.data)?;
+    replace_unique(&stage, b"LAWS", &proofs.data)
+}
+
+fn chunk(
+    out: &mut Buffer,
+    code: &[u8],
+    name: &[u8],
+    var: &[u8],
+    lo: usize,
+    hi: usize,
+    controls: bool,
+) -> Option<bool>
+    uses alloc
+{
+    if !controls {
+        put(&mut out, b"\ndef raw");
+        put(&mut out, &name);
+        put(&mut out, b" : List Nat := ");
+        return words(&mut out, &code, lo, hi, usize::MAX);
+    }
+    if hi < lo {
+        return None;
+    }
+    for pc in lo..hi {
+        put(&mut out, b"\ntheorem operand");
+        number(&mut out, pc as u64);
+        put(&mut out, b" : ");
+        words(&mut out, &code, lo, hi, pc)?;
+        put(&mut out, b" \xE2\x89\xA0 ");
+        put(&mut out, &var);
+        put(&mut out, b"Code := by decide +kernel");
+    }
+    Some(true)
+}
+
+fn suffix(
+    code: &[u8],
+    addresses: &[u8],
+    template: &[u8],
+    table: &[u8],
+    controls: bool,
+) -> Option<Vec<u8>>
+    uses alloc
+{
+    if table.len() != 2048 {
+        return None;
+    }
+    let mut out = buffer();
+    if controls {
+        put(&mut out, b"import CrcReadSuffix\nnamespace Norito.Release.CrcReadSuffix");
+    } else {
+        put(&mut out, b"def helperBase : Nat := ");
+        number(&mut out, field_num(&addresses, 0, 0)?);
+        put(&mut out, b"\ndef tableBase : Nat := ");
+        number(&mut out, field_num(&addresses, 0, 1)?);
+    }
+    chunk(&mut out, &code, b"Entry", b"entry", 973, 976, controls)?;
+    chunk(&mut out, &code, b"Body", b"body", 976, 984, controls)?;
+    chunk(&mut out, &code, b"Exit", b"exit", 111, 115, controls)?;
+    if controls {
+        let tests = [0usize, 1, 128, 255];
+        for k in 0usize..4 {
+            let i = tests[k];
+            if i >= 256 {
+                return None;
+            }
+            let altered = load64(&table, 8 * i) ^ (1u64 << ((8 * (i % 8)) as u32));
+            put(&mut out, b"\ntheorem table");
+            number(&mut out, i as u64);
+            put(&mut out, b" : (");
+            literal(&mut out, altered);
+            put(&mut out, b" : Makoto.Crc64.Word) \xE2\x89\xA0 Makoto.Crc64.advance 8 ((");
+            number(&mut out, i as u64);
+            put(&mut out, b" : Byte).setWidth 64) := by decide +kernel");
+        }
+        put(&mut out, b"\nend Norito.Release.CrcReadSuffix\n");
+        if !out.ok {
+            return None;
+        }
+        let text = mem_replace(&mut out.data, vec_new());
+        return Some(text);
+    }
+    put(&mut out, b"\ndef tableWords : Array Word := #[");
+    for i in 0usize..256 {
+        if i != 0 {
+            put(&mut out, b",");
+        }
+        literal(&mut out, load64(&table, 8 * i));
+    }
+    put(&mut out, b"]\ndef table (b : Byte) : Word := tableWords[b.toNat]!");
+    if !out.ok {
+        return None;
+    }
+    replace_unique(&template, b"GENERATED_IMAGE", &out.data)
+}
+
+// Each phase uses the same projection functions as the standalone fixtures.
+// The final join regenerates every archived import from the selected image.
+fn file(root: &[u8], path: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let name = match std::path::join(&root,&path) {
+        Ok(p) => p,
+        Err(_) => { return None; },
+    };
+    match read(&name,67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn module_source(out: &mut Buffer, owner: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    if data.len() == 0 { return None; }
+    let source = std::json_string::encode(&data)?;
+    if out.data.len() > 0 { put(&mut out,b","); }
+    put(&mut out,b"[\"");
+    put(&mut out,&owner);
+    put(&mut out,b"\",\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",");
+    put(&mut out,&source);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn model(out: &mut Buffer, root: &[u8], name: &[u8], path: &[u8]) -> Option<()> uses fs, alloc {
+    let source = file(&root,&path)?;
+    module_source(&mut out,b"wide",&name,&source)
+}
+
+fn projections() -> Option<Vec<u8>> uses alloc, env, fs {
+    let mut trailing = [0u8;1];
+    let extra = os_arg(7,&mut trailing);
+    if extra != -2 { return None; }
+    let code = input(2)?;
+    let metadata = input(3)?;
+    let facts = std::json_object::checked(&metadata)?;
+    let root = std::file_args::path_argument(6)?;
+    let phase = field(&facts,0,b"phase");
+    let full = is_value(&facts,phase,b"\"machine\"");
+    let first = is_value(&facts,phase,b"\"schedule\"");
+    let lane = is_value(&facts,phase,b"\"lane_tail\"");
+    let wide = is_value(&facts,phase,b"\"wide\"");
+    let scalar = is_value(&facts,phase,b"\"entry\"");
+    let tail = is_value(&facts,phase,b"\"suffix\"");
+    if code.len() != 3936 || (!first && !lane && !wide && !scalar && !tail && !full) { return None; }
+    let mut out = buffer();
+    let mut modules = buffer();
+    put(&mut out,b"{\"detail\":");
+    if first || lane || wide || full {
+        let raw = file(&root,b"crc_schedule/blocks.json")?;
+        let data = compact(&raw)?;
+        let template = file(&root,b"crc_read_schedule.lean.inc")?;
+        let table = schedule(&code,&data,&template)?;
+        module_source(&mut modules,b"wide",b"CrcReadSchedule",&table)?;
+    }
+    if lane || wide || full {
+        model(&mut modules,&root,b"CrcReadLaneTail",b"crc_read_lane_tail.lean.inc")?;
+    }
+    if wide || full {
+        model(&mut modules,&root,b"CrcReadWide",b"crc_read_wide.lean.inc")?;
+        model(&mut modules,&root,b"DecodedWide",b"crc_read_wide_decoded.lean.inc")?;
+        model(&mut modules,&root,b"CrcWideTransfers",b"crc_read_wide_blocks.lean.inc")?;
+        model(&mut modules,&root,b"CrcWideResult",b"crc_read_wide_result.lean.inc")?;
+    }
+    if scalar || full {
+        let forms = input(4)?;
+        let start = field(&facts,0,b"trace");
+        let stop = end(&facts,start);
+        if start >= stop || stop > facts.len() { return None; }
+        let template = file(&root,b"crc_read_entry.lean.inc")?;
+        let unit = initialize(&code,&facts[start..stop],&template,&forms)?;
+        let cut = find(&unit,b"\n",0);
+        if cut >= unit.len() { return None; }
+        put(&mut out,&unit[0..cut]);
+        module_source(&mut modules,b"entry",b"CrcReadEntry",&unit[cut+1..unit.len()])?;
+    } else { put(&mut out,b"{}"); }
+    if tail || full {
+        let table = input(5)?;
+        let start = field(&facts,0,b"addresses");
+        let stop = end(&facts,start);
+        if start >= stop || stop > facts.len() { return None; }
+        let model_text = file(&root,b"crc_read_suffix.lean.inc")?;
+        let source = suffix(&code,&facts[start..stop],&model_text,&table,false)?;
+        module_source(&mut modules,b"suffix",b"CrcReadSuffix",&source)?;
+        if tail {
+            let changes = suffix(&code,&facts[start..stop],&model_text,&table,true)?;
+            let controls = std::json_string::encode(&changes)?;
+            put(&mut out,b",\"controls\":");
+            put(&mut out,&controls);
+        }
+    }
+    if full {
+        let assignment = file(&root,b"prepared_assign.lean.inc")?;
+        let caller = text(&facts,field(&facts,0,b"caller"))?;
+        module_source(&mut modules,b"assignment",b"PreparedAssign",&assignment)?;
+        module_source(&mut modules,b"caller",b"PreparedCrcCall",&caller)?;
+    }
+    put(&mut out,b",\"modules\":[");
+    put(&mut out,&modules.data);
+    put(&mut out,b"]}");
+    if !modules.ok || !out.ok { return None; }
+    std::bytes::copy(&out.data)
+}
+
+fn run() -> Option<Vec<u8>>
+    uses alloc, env, fs, io
+{
+    let mut cmd = [0u8; 24];
+    let n = os_arg(1, &mut cmd);
+    if n <= 0 {
+        return None;
+    }
+    let mut extra = [0u8; 1];
+    if equal(&cmd[0..n as usize],b"projections") { return projections(); }
+    let audit = equal(&cmd[0..n as usize],b"imports");
+    let change = equal(&cmd[0..n as usize],b"edit");
+    if audit || change {
+        let excess = os_arg(if audit { 3 } else { 4 },&mut extra);
+        if excess != -2 { return None; }
+        let first = input(2)?;
+        if audit { return imports(&first); }
+        let row = input(3)?;
+        return edit_word(&first,&row);
+    }
+    let is_schedule = equal(&cmd[0..n as usize], b"schedule");
+    let more = os_arg(if is_schedule { 5 } else { 6 }, &mut extra);
+    if more != -2 {
+        return None;
+    }
+    let code = input(2)?;
+    if code.len() % 4 != 0 {
+        return None;
+    }
+    let rows = input(3)?;
+    if equal(&cmd[0..n as usize],b"machine") {
+        let template = input(4)?;
+        let image = input(5)?;
+        return machine(&code,&rows,&template,&image);
+    }
+    let d = compact(&rows)?;
+    let template = input(4)?;
+    if equal(&cmd[0..n as usize], b"entry") {
+        let forms = input(5)?;
+        return initialize(&code,&d,&template,&forms);
+    }
+    if equal(&cmd[0..n as usize], b"bind") {
+        let image = input(5)?;
+        return bind(&code, &d, &template, &image);
+    }
+    if is_schedule {
+        return schedule(&code, &d, &template);
+    }
+    let controls = equal(&cmd[0..n as usize], b"controls");
+    if !controls && !equal(&cmd[0..n as usize], b"suffix") {
+        return None;
+    }
+    let table = input(5)?;
+    suffix(&code, &d, &template, &table, controls)
+}
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    match run() {
+        Some(data) => {
+            print_bytes(&data);
+            0
+        },
+        None => { 1 },
+    }
+}
+
+// A later stage must be about the same linked helper as each of its
+// prerequisite receipts. Compare raw-image and symbol digests independently
+// of the host's compiled-module closure check.
+fn same(d: &[u8], i: usize, j: usize) -> bool {
+    let stop = end(&d, i);
+    i < stop && stop <= d.len() && is_value(&d, j, &d[i..stop])
+}
+fn digest_is(d: &[u8], i: usize, wanted: &[u8]) -> bool {
+    i < d.len()
+        && d.len() - i >= 66
+        && d[i] == 34
+        && d[i + 65] == 34
+        && equal(&d[i + 1..i + 65], &wanted)
+}
+fn pin(out: &mut Buffer, key: &[u8], digest: &[u8])
+    uses alloc
+{
+    put(&mut out, b",\"");
+    put(&mut out, &key);
+    put(&mut out, b"\":\"");
+    put(&mut out, &digest);
+    put(&mut out, b"\"");
+}
+fn receipt(out: &mut Buffer, d: &[u8], pos: usize, key: &[u8]) -> Option<bool>
+    uses alloc
+{
+    if pos >= d.len() || d.len() - pos < 66 || d[pos] != 34 || d[pos + 65] != 34 {
+        return None;
+    }
+    for k in 0usize..64 {
+        let c = d[pos + 1 + k];
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+            return None;
+        }
+    }
+    pin(&mut out, &key, &d[pos + 1..pos + 65]);
+    Some(true)
+}
+fn bind(code: &[u8], d: &[u8], profiles: &[u8], image: &[u8]) -> Option<Vec<u8>>
+    uses alloc, io
+{
+    let phase = text(&d, field(&d, 0, b"phase"))?;
+    let first = equal(&phase, b"schedule");
+    let lane = equal(&phase, b"lane_tail");
+    let wide = equal(&phase, b"wide");
+    let tail = equal(&phase, b"suffix");
+    let initial = equal(&phase,b"entry");
+    if !first && !lane && !wide && !tail && !initial {
+        return None;
+    }
+    let raw = hex(&image);
+    let body = hex(&code);
+    let frame = field(&d, 0, b"frame");
+    let prior = field(&d, 0, b"prior");
+    let entry = if initial { field(&d,0,b"schedule") } else { field(&d,0,b"entry") };
+    let frame_pin = field(&d, 0, b"frame_pin");
+    let prior_pin = field(&d, 0, b"prior_pin");
+    let frame_ok = digest_is(&d, field(&d, frame, b"image_sha256"), &raw);
+    let matches = digest_is(&d, field(&d, prior, b"image_sha256"), &raw)
+        && digest_is(&d, field(&d, prior, b"helper_sha256"), &body);
+    if !frame_ok
+        || (!first && !matches)
+        || ((tail || initial)
+            && (!digest_is(&d, field(&d, entry, b"image_sha256"), &raw)
+                || !digest_is(&d, field(&d, entry, b"helper_sha256"), &body))) {
+        if first {
+            eprint_bytes(b"different CRC helper image\n");
+        } else if tail || initial {
+            eprint_bytes(b"different CRC machine inputs\n");
+        } else {
+            eprint_bytes(b"different CRC helper\n");
+        }
+        return None;
+    }
+    if (!first && !same(&d, frame_pin, field(&d, prior, b"frame_receipt_sha256")))
+        || (initial && !same(&d,field(&d,0,b"schedule_pin"),field(&d,prior,b"schedule_receipt_sha256")))
+        || (tail
+            && (!same(&d, frame_pin, field(&d, entry, b"frame_receipt_sha256"))
+                || !same(&d, prior_pin, field(&d, entry, b"lane_receipt_sha256")))) {
+        if wide {
+            eprint_bytes(b"different prepared-frame receipt\n");
+        } else if tail || initial {
+            eprint_bytes(b"different prerequisite receipts\n");
+        } else {
+            eprint_bytes(b"different frame receipt\n");
+        }
+        return None;
+    }
+    let records = compact(&profiles)?;
+    let start = field(&records, 0, &phase);
+    let stop = end(&records, start);
+    if start >= stop
+        || stop > records.len()
+        || records[start] != 123
+        || records[stop - 1] != 125
+        || stop - start < 3 {
+        return None;
+    }
+    let mut out = buffer();
+    put(&mut out, &records[start..stop - 1]);
+    pin(&mut out, b"image_sha256", &raw);
+    pin(&mut out, b"helper_sha256", &body);
+    receipt(&mut out, &d, frame_pin, b"frame_receipt_sha256")?;
+    if lane {
+        receipt(&mut out, &d, prior_pin, b"schedule_receipt_sha256")?;
+    }
+    if wide {
+        receipt(&mut out, &d, prior_pin, b"tail_receipt_sha256")?;
+    }
+    if initial || tail {
+        receipt(&mut out, &d, prior_pin, b"lane_receipt_sha256")?;
+    }
+    if tail {
+        receipt(&mut out, &d, field(&d, 0, b"entry_pin"), b"entry_receipt_sha256")?;
+        receipt(&mut out, &d, field(&d, 0, b"table_pin"), b"crc_table_sha256")?;
+    }
+    put(&mut out, b"}\n");
+    if !out.ok {
+        return None;
+    }
+    let result_bytes = mem_replace(&mut out.data, vec_new());
+    Some(result_bytes)
+}

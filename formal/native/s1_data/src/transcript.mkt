@@ -1,0 +1,190 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_members::add_value;
+use std::decimal::canonical_u64;
+
+fn files_match(stats: &[u8], files: &[u8]) -> Option<()> uses alloc {
+    let entries = member_offsets(&files,0)?;
+    let mut corpus: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let name = string(&files,entries[i].key)?;
+        if starts_with(&name,b"corpus/") {
+            if name.len() <= 7 { return None; }
+            add_value(&mut corpus,&name[7..name.len()],&files,entries[i].value)?;
+        }
+    }
+    let table = storage::sorted(&corpus)?;
+    if !std::json_value::same_encoded(&table,0,&stats,field(&stats,0,b"files")) { return None; }
+    Some(())
+}
+
+// The Lean VM prints a line for each generated package followed by a
+// sorted list of reasons for refusing to construct a question.
+fn batch(line: &[u8], expected: u64) -> Option<u64> {
+    let mid = b" obligations, ";
+    let tail = b" with a question";
+    let a = find(&line,&mid,0);
+    if a >= line.len() || mid.len() > line.len()-a || tail.len() > line.len()-a-mid.len() ||
+        !ends_with(&line,&tail) { return None; }
+    let total = canonical_u64(&line[0..a])?;
+    let asked = canonical_u64(&line[a+mid.len()..line.len()-tail.len()])?;
+    if total != expected || asked > total { return None; }
+    Some(asked)
+}
+
+fn reason(text: &[u8]) -> bool {
+    if text.len() == 0 { return false; }
+    for i in 0usize..text.len() {
+        let c = text[i];
+        if c != 32 && (c < 97 || c > 122) { return false; }
+    }
+    true
+}
+
+fn corpus(stats: &[u8], report: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let batches = field(&stats,0,b"batches");
+    let programs = std::json_object::index(&stats,batches)?;
+    let lines = array_offsets(&report,field(&report,0,b"corpus"))?;
+    let mut total = 0u64;
+    let mut questions = 0u64;
+    let mut refused = 0u64;
+    let mut seen = std::byte_pool::pool();
+    let mut reasons = std::byte_pool::pool();
+    let mut counts = writer();
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let line = string(&report,lines[i])?;
+        let split = find(&line,b": ",0);
+        if split == 0 || split >= line.len() || line.len()-split <= 2 { return None; }
+        let key = copy(&line[0..split])?;
+        let value = copy(&line[split+2..line.len()])?;
+        if starts_with(&key,b"refused for ") {
+            if key.len() <= 12 || !reason(&key[12..key.len()]) { return None; }
+            let ordinal = std::byte_pool::size(&reasons);
+            let index = std::byte_pool::intern(&mut reasons,&key)?;
+            if index != ordinal { return None; }
+            let n = canonical_u64(&value)?;
+            if n > u64::MAX-refused { return None; }
+            refused += n;
+            if ordinal > 0 { put(&mut counts,b", "); }
+            number(&mut counts,n);
+            put(&mut counts,b" for ");
+            put(&mut counts,&key[12..key.len()]);
+        } else {
+            let ordinal = std::byte_pool::size(&seen);
+            let index = std::byte_pool::intern(&mut seen,&key)?;
+            if index != ordinal { return None; }
+            let p = std::json_object::get(&programs,&key)?;
+            let n = unsigned(&stats,field(&stats,p,b"obligations"))?;
+            let asked = batch(&value,n)?;
+            if n > u64::MAX-total || asked > u64::MAX-questions { return None; }
+            total += n;
+            questions += asked;
+        }
+    }
+    if std::byte_pool::size(&seen) != programs.keys.len() || total < questions || total-questions != refused {
+        return None;
+    }
+    let details = finish(counts)?;
+    put(&mut out,b"Corpus: ");
+    number(&mut out,questions);
+    put(&mut out,b" of ");
+    number(&mut out,total);
+    put(&mut out,b" obligations have a question. Refused: ");
+    if details.len() == 0 { put(&mut out,b"none"); }
+    else { put(&mut out,&details); }
+    put(&mut out,b".\n");
+    Some(())
+}
+
+fn replay(report: &[u8], digests: &[u8]) -> Option<()> uses alloc {
+    let replayed = field(&report,0,b"proof");
+    let table = std::json_object::index(&report,replayed)?;
+    let names = member_offsets(&digests,0)?;
+    if names.len() > usize::MAX-2 || table.keys.len() != names.len()+2 { return None; }
+    let _e = std::json_object::get(&table,b"DataCertEvidence")?;
+    let _m = std::json_object::get(&table,b"DataCertMatched")?;
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let module = string(&digests,names[i].key)?;
+        if equal(&module,b"DataCertEvidence") || equal(&module,b"DataCertMatched") { return None; }
+        let _p = std::json_object::get(&table,&module)?;
+    }
+    let rows = member_offsets(&report,replayed)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let messages = array_offsets(&report,rows[i].value)?;
+        for j in 0usize..messages.len() {
+            if j >= messages.len() { return None; }
+            let text = string(&report,messages[j])?;
+            if find(&text,b"sorryAx",0) < text.len() || find(&text,b"error:",0) < text.len() { return None; }
+        }
+    }
+    Some(())
+}
+
+fn audit(report: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let rows = array_offsets(&report,field(&report,0,b"audit"))?;
+    if rows.len() != 2 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let line = string(&report,rows[i])?;
+        let tail = b" theorem declarations.";
+        if !starts_with(&line,b"Audited ") || !ends_with(&line,&tail) || line.len() <= 8 ||
+            tail.len() >= line.len()-8 { return None; }
+        let _n = canonical_u64(&line[8..line.len()-tail.len()])?;
+        put(&mut out,&line);
+        put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+fn coverage(report: &[u8], name: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let at = field(&report,field(&report,0,b"coverage"),&name);
+    let n = unsigned(&report,field(&report,at,b"obligations"))?;
+    let accepted = unsigned(&report,field(&report,field(&report,at,b"selectors"),b"direct"))?;
+    put(&mut out,&name);
+    put(&mut out,b": ");
+    number(&mut out,n);
+    put(&mut out,b" obligations, ");
+    number(&mut out,accepted);
+    put(&mut out,b" with an accepted direct certificate.\n");
+    Some(())
+}
+
+pub fn summary(job: &[u8], report: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let stats = storage::document(&job,b"stats")?;
+    let files = storage::document(&job,b"files.json")?;
+    let digests = storage::document(&job,b"digests")?;
+    replay(&report,&digests)?;
+    files_match(&stats,&files)?;
+    let mut out = writer();
+    audit(&report,&mut out)?;
+    coverage(&report,b"steps",&mut out)?;
+    coverage(&report,b"product",&mut out)?;
+    coverage(&report,b"chain",&mut out)?;
+    corpus(&stats,&report,&mut out)?;
+    number(&mut out,count(&report,field(&report,0,b"rejected"))? as u64);
+    put(&mut out,b" changed proofs, ");
+    number(&mut out,count(&report,field(&report,0,b"changed"))? as u64);
+    put(&mut out,b" changed files and ");
+    number(&mut out,count(&report,field(&report,0,b"linked"))? as u64);
+    put(&mut out,b" changed links rejected.\n");
+    finish(out)
+}

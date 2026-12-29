@@ -1,0 +1,64 @@
+use std::bytes::ends_with;
+use std::json_members::add;
+
+fn path(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&folder,&name) {
+        Ok(file) => Some(file),
+        Err(_) => None,
+    }
+}
+
+pub fn load(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 || name.len() == 0 { return None; }
+    let file = path(&folder,&name)?;
+    match std::fs::read(&file,67108864) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+pub fn save(folder: &[u8], name: &[u8], data: &[u8]) -> Option<()> {
+    if folder.len() == 0 || name.len() == 0 { return None; }
+    let file = path(&folder,&name)?;
+    match std::fs::write_new(&file,&data) {
+        Ok(_) => Some(()),
+        Err(_) => None,
+    }
+}
+
+pub fn templates(folder: &[u8], chain: bool) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let names = match std::directory::names(&folder,256) {
+        Ok(all) => all,
+        Err(_) => { return None; },
+    };
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        if !ends_with(&names[i],b".lean.in") { continue; }
+        let name = std::bytes::copy(&names[i])?;
+        if name.len() <= 8 { return None; }
+        let contents = load(&folder,&name)?;
+        add(&mut members,&name[0..name.len()-8],&contents,true)?;
+    }
+    if chain {
+        let option = load(&folder,b"../OptionByte.lean.in")?;
+        add(&mut members,b"OptionByte",&option,true)?;
+    }
+    let doc = std::json_members::object(&members)?;
+    if doc.len() <= 2 { return None; }
+    Some(doc)
+}
+
+pub fn value(doc: &[u8], at: usize) -> Option<Vec<u8>> {
+    let limit = std::json::end(&doc,at);
+    if at >= limit || limit > doc.len() { return None; }
+    std::bytes::copy(&doc[at..limit])
+}
+
+pub fn packet(fields: &[u8]) -> Option<Vec<u8>> {
+    let doc = std::template::render_one(b"{@0@}",&fields)?;
+    let out = std::json_object::checked(&doc)?;
+    if out.len() < 2 { return None; }
+    Some(out)
+}

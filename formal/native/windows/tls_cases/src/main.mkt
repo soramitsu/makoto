@@ -1,0 +1,199 @@
+// The host runs the independent C and Lean tools. This driver compares
+// their decisions with each mode, input bit and terminal retry history.
+mod retry;
+mod probe;
+mod binding;
+use binding::object;
+use binding::layout;
+use std::makoto_digest::v1;
+use retry::checked;
+use retry::controls;
+use retry::replay;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::source_text::replace_unique;
+
+fn admit(mode: usize, bits: usize) -> bool {
+    let auth = bits & 32 != 0;
+    let peer = bits & 16 != 0;
+    let valid = bits & 8 != 0;
+    let offered = bits & 4 != 0;
+    let selected = bits & 2 != 0;
+    let negotiated = offered && selected && bits & 1 != 0;
+    if mode == 0 { return peer && negotiated; }
+    if mode == 1 || mode == 2 { return peer && valid && (!selected || negotiated); }
+    (!auth || peer && valid) && (negotiated || !offered && !selected)
+}
+
+fn expected() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for mode in 0usize..4 {
+        for bits in 0usize..64 {
+            let accepted = admit(mode,bits);
+            for i in 0usize..31 {
+                if accepted { put(&mut out,b"SFCCTT"); }
+                else { put(&mut out,b"FFCCTT"); }
+            }
+        }
+    }
+    finish(out)
+}
+
+fn boolean(out: &mut Writer, bit: bool) uses alloc {
+    if bit { put(&mut out,b"true"); }
+    else { put(&mut out,b"false"); }
+}
+
+fn histories(model: &[u8], observed: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if observed.len() != 256 { return None; }
+    let mut out = writer();
+    put(&mut out,&model);
+    put(&mut out,b"\nopen Windows.Tls\n");
+    for mode in 0usize..4 {
+        for bits in 0usize..64 {
+            let bit = observed[mode*64+bits];
+            if (bit != 48 && bit != 49) || (bit == 49) != admit(mode,bits) { return None; }
+            put(&mut out,b"example : admit .");
+            if mode == 0 { put(&mut out,b"unauthenticated"); }
+            if mode == 1 { put(&mut out,b"verified"); }
+            if mode == 2 { put(&mut out,b"client"); }
+            if mode == 3 { put(&mut out,b"server"); }
+            put(&mut out,b" \xe2\x9f\xa8");
+            for i in 0usize..6 {
+                if i > 0 { put(&mut out,b", "); }
+                boolean(&mut out,(bits >> ((5-i) as u32)) & 1 != 0);
+            }
+            put(&mut out,b"\xe2\x9f\xa9 = ");
+            boolean(&mut out,bit == 49);
+            put(&mut out,b" := rfl\n");
+        }
+    }
+    put(&mut out,b"#print axioms Windows.Tls.active_iff\n#print axioms Windows.Tls.ready_prefix\n#print axioms Windows.Tls.stop_after_wait\n");
+    put(&mut out,b"#print axioms Windows.Tls.stop_after_error\n#print axioms Windows.Tls.terminal\n#print axioms Windows.Tls.require_client_certificate\n#print axioms Windows.Tls.require_protocol\n");
+    finish(out)
+}
+
+fn machine(model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&model);
+    put(&mut out,b"\n#print axioms Windows.Tls.Retry.Machine.checked\n\n#print axioms Windows.Tls.Retry.Machine.supported\n");
+    put(&mut out,b"\n#print axioms Windows.Tls.Retry.Machine.one\n\n#print axioms Windows.Tls.Retry.Machine.correspondence\n");
+    finish(out)
+}
+
+fn arity(n: usize) -> bool uses env requires n < usize::MAX {
+    let mut extra = [0u8;1];
+    let end = os_arg(n+1,&mut extra);
+    end == -2
+}
+
+fn architecture() -> Option<bool> uses env, alloc {
+    let arch = path_argument(2)?;
+    if equal(&arch,b"x86_64") { return Some(false); }
+    if equal(&arch,b"aarch64") { return Some(true); }
+    None
+}
+
+fn binding(arm: bool, mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let lock = read_argument(3,4194304)?;
+    let source = read_argument(4,4194304)?;
+    let header = read_argument(5,4194304)?;
+    let pin = object(arm,&lock,&source,&header)?;
+    if equal(&mode,b"layout") || equal(&mode,b"probe") {
+        let obj = read_argument(6,67108864)?;
+        let sha = v1(b"tool",&obj)?;
+        if !equal(&pin,&sha) { return None; }
+        let checked_obj = checked(&obj,arm)?;
+        if !equal(&checked_obj,b"ok\n") { return None; }
+        let structure = layout(&source)?;
+        if equal(&mode,b"layout") { return Some(structure); }
+        let root = path_argument(7)?;
+        let headers = path_argument(8)?;
+        let includes = path_argument(9)?;
+        let program = path_argument(10)?;
+        return probe::stage(&root,&headers,&includes,&program,&obj,&structure);
+    }
+    let traces = expected()?;
+    if !equal(&mode,b"verify") {
+        let actual = read_argument(6,47616)?;
+        if !equal(&traces,&actual) { return None; }
+    }
+    let provider = v1(b"tool",&lock)?;
+    let mut out = writer();
+    put(&mut out,b"{\"arch\": \"");
+    if arm { put(&mut out,b"aarch64"); }
+    else { put(&mut out,b"x86_64"); }
+    put(&mut out,b"\", \"object\": \"");
+    put(&mut out,&pin);
+    put(&mut out,b"\", \"provider\": \"");
+    put(&mut out,&provider);
+    put(&mut out,b"\", \"schema\": \"makoto.windows.tls-traces.v1\", \"traces\": \"");
+    put(&mut out,&traces);
+    put(&mut out,b"\"}");
+    let report = finish(out)?;
+    if equal(&mode,b"verify") {
+        let observed = read_argument(6,4194304)?;
+        let actual = std::json_order::sorted_ascii(&observed)?;
+        let reference = std::json_order::sorted_ascii(&report)?;
+        if !equal(&actual,&reference) { return None; }
+    }
+    if equal(&mode,b"publish") {
+        let output = read_argument(7,0)?;
+        let error = read_argument(8,4194304)?;
+        let status = path_argument(9)?;
+        if !probe::rejected(&status,&output,&error) { return None; }
+        let dest = path_argument(10)?;
+        match std::fs::write_new(&dest,&report) {
+            Ok(_) => {},
+            Err(_) => { return None; },
+        }
+    }
+    Some(report)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mode = path_argument(1)?;
+    let basic = equal(&mode,b"report") || equal(&mode,b"layout") || equal(&mode,b"verify");
+    let live = equal(&mode,b"probe") || equal(&mode,b"publish");
+    if (basic && arity(6)) || (live && arity(10)) {
+        let arm = architecture()?;
+        return binding(arm,&mode);
+    }
+    if equal(&mode,b"expected") && arity(1) { return expected(); }
+    if equal(&mode,b"changed") && arity(2) {
+        let obj = read_argument(2,67108864)?;
+        return replace_unique(&obj,b"org.openssl.winstore:\0",b"org.openssl.winstorX:\0");
+    }
+    if equal(&mode,b"machine") && arity(2) {
+        let data = read_argument(2,1048576)?;
+        return machine(&data);
+    }
+    if equal(&mode,b"retry") && arity(2) {
+        let data = read_argument(2,1048576)?;
+        return replay(&data);
+    }
+    if equal(&mode,b"histories") && arity(3) {
+        let data = read_argument(2,1048576)?;
+        let observed = read_argument(3,256)?;
+        return histories(&data,&observed);
+    }
+    if (equal(&mode,b"check") || equal(&mode,b"controls")) && arity(3) {
+        let arm = architecture()?;
+        let obj = read_argument(3,67108864)?;
+        if equal(&mode,b"controls") { return controls(&obj,arm); }
+        return checked(&obj,arm);
+    }
+    None
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"Invalid TLS object, provider binding or history\n"); 1 },
+    }
+}

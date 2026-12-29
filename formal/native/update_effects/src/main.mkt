@@ -1,0 +1,201 @@
+// Select the signed update bodies in declaration order. The launcher
+// resolves their calls through core_tables before comparing either pin.
+mod machine;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_matrix::unsigned_row;
+use std::file_args::read_argument;
+
+fn doc(i: usize) -> Option<Vec<u8>> uses alloc,fs,env {
+    let bytes = read_argument(i,67108864)?;
+    std::json_order::sorted_ascii(&bytes)
+}
+
+// Slots 0..2 are updates, 3..4 are their respective compressors.
+fn role(d: &[u8], f: usize) -> usize {
+    let name = field(&d,f,b"name");
+    let owner = field(&d,name,b"module");
+    let wide = is_value(&d,owner,b"\"sha512\"");
+    if !wide && !is_value(&d,owner,b"\"sha2\"") { return 5; }
+    let label = field(&d,name,b"name");
+    if is_value(&d,label,b"\"update\"") { return if wide { 1 } else { 0 }; }
+    if is_value(&d,label,b"\"update_prefix\"") { return if wide { 2 } else { 6 }; }
+    if is_value(&d,label,b"\"compress\"") { return if wide { 4 } else { 3 }; }
+    5
+}
+
+fn select(d: &[u8], fns: &[usize]) -> Option<[usize;5]> {
+    let mut ids = [fns.len();5];
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let k = role(&d,fns[i]);
+        if k == 5 { continue; }
+        if k >= 5 || ids[k] != fns.len() { return None; }
+        ids[k] = i;
+    }
+    for i in 0usize..5 {
+        if i >= 5 || (i != 2 && ids[i] == fns.len()) { return None; }
+    }
+    Some(ids)
+}
+
+fn fragment(d: &[u8], fns: &[usize], ids: &[usize;5]) -> Option<()> uses io,alloc {
+    let mut body = writer();
+    put(&mut body,b"[");
+    let mut any = false;
+    for i in 0usize..fns.len() {
+        if i != ids[0] && i != ids[1] && i != ids[2] { continue; }
+        if i >= fns.len() { return None; }
+        if any { put(&mut body,b","); }
+        put_json(&mut body,&d,fns[i])?;
+        any = true;
+    }
+    put(&mut body,b"]");
+    let data = finish(body)?;
+    print_bytes(&data);
+    Some(())
+}
+
+fn pinned(digest: &[u8], prefix: bool) -> bool {
+    if prefix { return equal(&digest,b"fe5503c7a7389d92a83d178ee852fb4f1eb308ee3cfb4d20d7141ccf2b4b9444"); }
+    equal(&digest,b"d704630104afc493f5d2329fea35898169873e7774e7c282f3c0b1271d055056")
+}
+
+fn failure(d: &[u8]) -> Option<u64> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"imports"))?;
+    let mut dest = 0u64;
+    let mut found = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if is_value(&d,item(&d,rows[i],1),b"\"___stack_chk_fail\"") {
+            if found { return None; }
+            dest = unsigned(&d,item(&d,rows[i],0))?;
+            found = true;
+        }
+    }
+    if !found { return None; }
+    Some(dest)
+}
+
+fn guard(image: &[u8], d: &[u8]) -> Option<u64> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"patches"))?;
+    let mut guard = 0u64;
+    let mut found = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let entry = array_offsets(&d,rows[i])?;
+        if entry.len() == 1 { continue; }
+        if entry.len() != 5 { return None; }
+        let lo = unsigned(&d,entry[1])? as usize;
+        let hi = unsigned(&d,entry[2])? as usize;
+        if lo > hi || hi > image.len() { return None; }
+        if !equal(&image[lo..hi],b"___stack_chk_guard") { continue; }
+        if found || unsigned(&d,entry[3])? != 1 || unsigned(&d,entry[4])? != 0 { return None; }
+        guard = unsigned(&d,entry[0])?;
+        found = true;
+    }
+    if !found { return None; }
+    Some(guard)
+}
+
+fn locate(image: &[u8], d: &[u8], ids: &[usize;5], n: usize) -> Option<[[u64;3];5]> uses alloc {
+    let rows = array_offsets(&d,0)?;
+    let mut entries = [[0u64;3];5];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = unsigned_row(&d,rows[i],4)?;
+        if row.len() != 4 || row[0] >= n as u64 { return None; }
+        let fid = row[0] as usize;
+        for k in 0usize..5 {
+            if k >= 5 || row.len() != 4 { return None; }
+            if ids[k] != fid { continue; }
+            if entries[k][2] != 0 || row[3] == 0 || row[2] > image.len() as u64 ||
+               row[3] > (image.len() as u64)-row[2] { return None; }
+            entries[k] = [row[1],row[2],row[3]];
+        }
+    }
+    for k in 0usize..5 {
+        if k >= 5 || (ids[k] < n && entries[k][2] == 0) { return None; }
+    }
+    Some(entries)
+}
+
+fn record(out: &mut Writer, k: usize, n: usize) uses alloc {
+    put(&mut out,b"{\"name\": \"");
+    if k == 0 { put(&mut out,b"sha2"); } else { put(&mut out,b"sha512"); }
+    put(&mut out,b"::update");
+    if k == 2 { put(&mut out,b"_prefix"); }
+    put(&mut out,b"\", \"reachable_words\": ");
+    number(&mut out,n as u64);
+    put(&mut out,b", \"requires_entries\": [\"");
+    if k == 0 { put(&mut out,b"sha2"); } else { put(&mut out,b"sha512"); }
+    put(&mut out,b"::compress\"], \"domain\": \"arbitrary valid context, read-only slice and private stack, stable Darwin canary\"}");
+}
+
+fn dispatch() -> Option<()> uses io,alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    let core = doc(2)?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let ids = select(&core,&fns)?;
+    let mut buf = [0u8;1];
+    if equal(&mode,b"fragment") {
+        let extra = os_arg(3,&mut buf);
+        if extra != -2 { return None; }
+        return fragment(&core,&fns,&ids);
+    }
+    let extra = os_arg(8,&mut buf);
+    if extra != -2 || !equal(&mode,b"compare") { return None; }
+    let digest = read_argument(3,128)?;
+    if !pinned(&digest,ids[2] != fns.len()) {
+        eprint_bytes(b"review Core update transitions\n");
+        return None;
+    }
+    let image = read_argument(4,67108864)?;
+    let ranges = doc(5)?;
+    let index = doc(6)?;
+    let link = doc(7)?;
+    let got = guard(&image,&index)?;
+    let target = failure(&link)?;
+    let entries = locate(&image,&ranges,&ids,fns.len())?;
+    let mut any = false;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let k = role(&core,fns[i]);
+        if k >= 3 { continue; }
+        let row = entries[k];
+        let pos = row[1] as usize;
+        let size = row[2] as usize;
+        if pos > image.len() || size > image.len()-pos { return None; }
+        let plan = machine::Plan {
+            base: row[0], compress: if k == 0 { entries[3][0] } else { entries[4][0] },
+            guard: got, failure: target, width: if k == 0 { 64 } else { 128 }, prefix: k == 2,
+        };
+        let n = machine::verify(&image[pos..pos+size],&plan)?;
+        if any { put(&mut out,b", "); }
+        record(&mut out,k,n);
+        any = true;
+    }
+    put(&mut out,b"]\n");
+    let report = finish(out)?;
+    print_bytes(&report);
+    Some(())
+}
+
+fn main() -> u8 uses io,alloc,env,fs {
+    match dispatch() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"invalid SHA update inputs or unexpected instruction\n"); 1 },
+    }
+}

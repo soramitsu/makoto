@@ -256,7 +256,42 @@ fn ex_vec_domain(s: &[u8], value: usize, dst: &mut Vec<u8>) -> bool uses alloc {
     return __mkc_test_4765;
 }
 
+// Parse the magnitude as u64. In particular, the magnitude of i64::MIN
+// does not fit in the positive half of i64. The sign is an explicit token.
+fn signed_example(s: &[u8], value: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let minus = at(&s, value, b"-");
+    let mut p = value;
+    if minus { p = next(&s, value); }
+    if p >= s.len() || (number_type(&s, p) != 9 && number_type(&s, p) != 18) { return false; }
+    let n = number_value(&s, p);
+    if n > 9223372036854775808u64 || (!minus && n == 9223372036854775808u64) { return false; }
+    if !minus || n == 0 { return ex_int(&mut dst, n); }
+    let open = out_text(&mut dst, b"(-");
+    if !open { return false; }
+    let written = put_decimal(&mut dst, n);
+    if !written { return false; }
+    return out_text(&mut dst, b" : Int)");
+}
+
+fn signed_domain(s: &[u8], value: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let low = out_text(&mut dst, b"((-9223372036854775808 : Int) $ ");
+    if !low { return false; }
+    let first = signed_example(&s, value, &mut dst);
+    if !first { return false; }
+    let both = out_text(&mut dst, b") & (");
+    if !both { return false; }
+    let second = signed_example(&s, value, &mut dst);
+    if !second { return false; }
+    return out_text(&mut dst, b" $ (9223372036854775807 : Int))");
+}
+
+fn example_type(s: &[u8], p: usize) -> u64 {
+    if at(&s, p, b"i64") { return 6; }
+    return ex_kind(&s, p);
+}
+
 fn ex_bound(s: &[u8], ty: u64, value: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    if ty == 6 { return signed_domain(&s, value, &mut dst); }
     if ty == 16 || ty == 17 { return ex_vec_domain(&s, value, &mut dst); }
     let mut __mkc_test_5590: bool = false;
     let __mkc_call_5594 = out_text(&mut dst, b"((0 : Int) $ ");
@@ -447,6 +482,32 @@ pub fn symbolic(env: &[u8], i: usize, dst: &mut Vec<u8>) -> bool {
     return __mkc_test_9464;
 }
 
+// Only elements participate in sequence length and indexing. Parenthesize
+// projected record literals while leaving symbolic receivers ungrouped.
+fn example_elements(s: &[u8], env: &[u8], value: usize, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut grouped = true;
+    if value >= s.len() {
+        let offset = value - s.len();
+        if offset >= env.len() { return false; }
+        grouped = env[offset] == 40;
+    }
+    if grouped {
+        let open = out_byte(&mut dst, 40);
+        if !open { return false; }
+    }
+    if value < s.len() {
+        let literal = ex_vector(&s, value, &mut dst);
+        if !literal { return false; }
+    } else {
+        let name = symbolic(&env, value - s.len(), &mut dst);
+        if !name { return false; }
+    }
+    let projected = out_text(&mut dst, b".elems");
+    if !projected { return false; }
+    if grouped { return out_byte(&mut dst, 41); }
+    return true;
+}
+
 fn argument_text(s: &[u8], env: &[u8], value: usize, ty: u64, dst: &mut Vec<u8>) -> bool uses alloc {
     if value >= s.len() { return symbolic(&env, value - s.len(), &mut dst); }
     if ty == 2 {
@@ -454,6 +515,7 @@ fn argument_text(s: &[u8], env: &[u8], value: usize, ty: u64, dst: &mut Vec<u8>)
         if value >= finish { return false; }
         return append_bytes(&mut dst, &s[value..finish]);
     }
+    if ty == 6 { return signed_example(&s, value, &mut dst); }
     if ty < 7 { return ex_int(&mut dst, number_value(&s, value)); }
     return ex_list(&s, value, ty == 7, &mut dst);
 }
@@ -590,7 +652,7 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
         return 2;
     }
     let mut p: usize = first;
-    let mut best: usize = 7;
+    let mut best: usize = 8;
     let mut op: usize = limit;
     while p < limit && best > 1
         decreases limit - p
@@ -598,17 +660,42 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
         let prior: usize = p;
         if opener(&s, p) { p = closing(&s, p); }
         else {
-            let rank: usize = ex_rank(&s, p);
+            // In a mathematical expression multiplication binds tighter
+            // than addition, and the conversion to int binds first.
+            let mut rank: usize = ex_rank(&s, p);
+            if rank == 6 { rank = 7; }
+            else if at(&s, p, b"*") { rank = 6; }
             if rank > 0 && rank <= best { best = rank; op = p; }
         }
         p = next(&s, p);
         if p <= prior || p > limit { return 0; }
     }
-    if best == 6 {
-        if !at(&s, next(&s, op), b"int") || next(&s, next(&s, op)) != limit { return 0; }
+    if best == 7 {
+        let cast = next(&s, op);
+        if next(&s, cast) != limit { return 0; }
+        // A sequence length is a usize, whose entire domain fits u64.
+        // Do not erase arbitrary machine casts on integer expressions.
+        if at(&s, cast, b"u64") {
+            // An entry-state length has the same usize domain. Require
+            // the complete old(name) receiver before the method call.
+            let mut dot = second;
+            if at(&s, first, b"old") {
+                let name = next(&s, second);
+                let end_name = next(&s, name);
+                if !at(&s, second, b"(") || !ident(&s, name) || !at(&s, end_name, b")") { return 0; }
+                dot = next(&s, end_name);
+            } else if !ident(&s, first) { return 0; }
+            let method = next(&s, dot);
+            let open = next(&s, method);
+            let close = next(&s, open);
+            if !at(&s, dot, b".") || !at(&s, method, b"len")
+                || !at(&s, open, b"(") || !at(&s, close, b")") || next(&s, close) != op { return 0; }
+            return rendered(&s, &ctx, &env, first, op, nested, depth - 1, &mut dst);
+        }
+        if !at(&s, cast, b"int") { return 0; }
         return rendered(&s, &ctx, &env, first, op, nested, depth - 1, &mut dst);
     }
-    if best < 6 {
+    if best < 7 {
         let mut __mkc_test_13215: bool = false;
         __mkc_test_13215 = nested;
         if __mkc_test_13215 {
@@ -641,7 +728,7 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
             __mkc_test_13567 = !__mkc_call_13581;
         }
         if __mkc_test_13567 { return 0; }
-        if best == 5 { return 1; }
+        if best >= 5 { return 1; }
         return 2;
     }
     if at(&s, first, b"!") {
@@ -692,14 +779,27 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
         if !at(&s, closed, b")") { return 0; }
         tail = next(&s, closed);
     }
-    if ctx.len() != 128 || ctx[0] > 128 { return 0; }
-    let mut i: usize = 4;
-    while i < ctx[0] as usize
-        decreases ctx[0] as usize - i
+    // Proposal arguments occupy 128 words. Declaration and loop
+    // contexts have room for 64 bindings plus the profile marker.
+    if (ctx.len() != 128 && ctx.len() != 208) || ctx[0] > ctx.len() as u64 { return 0; }
+    // Post-call array bindings use the same names and type tags as the
+    // inputs. Read current values from the end and old values from the
+    // beginning, including lengths used inside casts and indexed reads.
+    let limit_slot = ctx[0] as usize;
+    if limit_slot < 4 || (limit_slot - 4) % 3 != 0 { return 0; }
+    let mut cursor: usize = 4;
+    while cursor < limit_slot
+        decreases limit_slot - cursor
     {
-        if i > 125 { return 0; }
+        let mut i = cursor;
+        if !initial_value { i = limit_slot - cursor + 1; }
+        if i > 205 || i + 3 > ctx.len() { return 0; }
         let name: usize = ctx[i] as usize;
-        if initial_value == (ctx[i + 1] == 16) && ((name == s.len() && at(&s, reference, b"result"))
+        // Unlike vector loans, mutable arrays use the same type tag
+        // for both versions. The forward scan selects the entry value.
+        let tag = ctx[i + 1];
+        let old_array = initial_value && (tag == 19 || (tag >= 128 && tag % 16 >= 8));
+        if (initial_value == (tag == 16) || old_array) && ((name == s.len() && at(&s, reference, b"result"))
             || (name < s.len() && same_token(&s, name, reference))) {
             let ty: u64 = ctx[i + 1];
             let value: usize = ctx[i + 2] as usize;
@@ -741,8 +841,11 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
                 if __mkc_test_15292 { return 0; }
                 return 1;
             }
-            if ty < 16 && at(&s, second, b"[") {
-                let close_index: usize = closing(&s, second);
+            // Only the two vector slots distinguish old and current
+            // bindings here. Let model_term resolve mutable arrays
+            // against the most recent binding in the full context.
+            if ty <= 17 && at(&s, tail, b"[") {
+                let close_index: usize = closing(&s, tail);
                 let mut __mkc_test_15541: bool = false;
                 __mkc_test_15541 = next(&s, close_index) != limit;
                 if !__mkc_test_15541 {
@@ -750,7 +853,12 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
                     __mkc_test_15541 = !__mkc_call_15579;
                 }
                 if !__mkc_test_15541 {
-                    let __mkc_call_15643 = argument_text(&s, &env, value, ty, &mut dst);
+                    let mut __mkc_call_15643 = false;
+                    if ty == 16 || ty == 17 {
+                        __mkc_call_15643 = example_elements(&s, &env, value, &mut dst);
+                    } else {
+                        __mkc_call_15643 = argument_text(&s, &env, value, ty, &mut dst);
+                    }
                     __mkc_test_15541 = !__mkc_call_15643;
                 }
                 if !__mkc_test_15541 {
@@ -759,7 +867,7 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
                 }
                 if __mkc_test_15541 { return 0; }
                 let mut __mkc_test_15745: bool = false;
-                let __mkc_call_15748 = rendered(&s, &ctx, &env, next(&s, second), close_index, true, depth - 1, &mut dst);
+                let __mkc_call_15748 = rendered(&s, &ctx, &env, next(&s, tail), close_index, true, depth - 1, &mut dst);
                 __mkc_test_15745 = __mkc_call_15748 != 1;
                 if !__mkc_test_15745 {
                     let __mkc_call_15860 = out_byte(&mut dst, 41);
@@ -772,30 +880,13 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
             let args: usize = next(&s, len);
             if !at(&s, tail, b".") || !at(&s, len, b"len") || !at(&s, args, b"(")
                 || !at(&s, next(&s, args), b")") || next(&s, next(&s, args)) != limit { return 0; }
-            if ty >= 16 {
-                // The symbolic environment contains the vector name.
-                // Concrete examples continue to use their literal elements.
-                if value >= s.len() {
-                    let begin_len: bool = out_text(&mut dst, b"(Makoto.Seq.len ");
-                    if !begin_len { return 0; }
-                    let vector_name: bool = symbolic(&env, value - s.len(), &mut dst);
-                    if !vector_name { return 0; }
-                    let end_len: bool = out_text(&mut dst, b".elems)");
-                    if !end_len { return 0; }
-                    return 1;
-                }
-                let mut __mkc_test_16251: bool = false;
-                let __mkc_call_16255 = out_text(&mut dst, b"(Makoto.Seq.len (");
-                __mkc_test_16251 = !__mkc_call_16255;
-                if !__mkc_test_16251 {
-                    let __mkc_call_16300 = ex_vector(&s, value, &mut dst);
-                    __mkc_test_16251 = !__mkc_call_16300;
-                }
-                if !__mkc_test_16251 {
-                    let __mkc_call_16355 = out_text(&mut dst, b".elems))");
-                    __mkc_test_16251 = !__mkc_call_16355;
-                }
-                if __mkc_test_16251 { return 0; }
+            if ty == 16 || ty == 17 {
+                let prefix = out_text(&mut dst, b"(Makoto.Seq.len ");
+                if !prefix { return 0; }
+                let elems = example_elements(&s, &env, value, &mut dst);
+                if !elems { return 0; }
+                let close = out_byte(&mut dst, 41);
+                if !close { return 0; }
                 return 1;
             }
             let mut __mkc_test_16453: bool = false;
@@ -812,7 +903,7 @@ pub fn rendered(s: &[u8], ctx: &[u64], env: &[u8], first: usize, limit: usize, n
             if __mkc_test_16453 { return 0; }
             return 1;
         }
-        i += 3;
+        cursor += 3;
     }
     return 0;
 }
@@ -915,7 +1006,7 @@ fn ex_args(s: &[u8], table: &mut [u64; 128], decl: usize, call: usize, semi: usi
         let colon: usize = next(&s, pos);
         if !ident(&s, name) || at(&s, name, b"result") || !at(&s, colon, b":") { return false; }
         let param: usize = next(&s, colon);
-        let ty: u64 = ex_kind(&s, param);
+        let ty: u64 = example_type(&s, param);
         let mut __mkc_test_19671: bool = false;
         let __mkc_call_19675 = ex_binding(&s, &mut table, name, ty, arg);
         __mkc_test_19671 = !__mkc_call_19675;
@@ -929,6 +1020,7 @@ fn ex_args(s: &[u8], table: &mut [u64; 128], decl: usize, call: usize, semi: usi
             arg = next(&s, arrow);
             if !at(&s, arg, b"[") { return false; }
         } else if ty >= 7 { pos = next(&s, closing(&s, pos)); }
+        if ty == 6 && at(&s, arg, b"-") { arg = next(&s, arg); }
         if at(&s, arg, b"[") { arg = closing(&s, arg); }
         arg = next(&s, arg);
         if at(&s, pos, b",") {
@@ -943,7 +1035,7 @@ fn ex_args(s: &[u8], table: &mut [u64; 128], decl: usize, call: usize, semi: usi
     arg = next(&s, arg);
     if at(&s, pos, b"->") {
         pos = next(&s, pos);
-        let result_type: u64 = ex_kind(&s, pos);
+        let result_type: u64 = example_type(&s, pos);
         if result_type >= 7 { return false; }
         if at(&s, arg, b"forbids") { table[2] = 1; }
         else if !at(&s, arg, b"admits") { return false; }
@@ -953,6 +1045,7 @@ fn ex_args(s: &[u8], table: &mut [u64; 128], decl: usize, call: usize, semi: usi
         __mkc_test_20903 = !__mkc_call_20907;
         if __mkc_test_20903 { return false; }
         arg = next(&s, value);
+        if result_type == 6 && at(&s, value, b"-") { arg = next(&s, arg); }
         pos = next(&s, pos);
     }
     if arg != semi { return false; }
@@ -1043,10 +1136,11 @@ fn ex_one(s: &[u8], name: &[u8], call: usize, semi: usize, index: u64, dst: &mut
     while p < call
         decreases call - p
     {
-        if at(&s, p, b"pub") {
-            let word: usize = next(&s, p);
-            let pos: usize = next(&s, word);
-            if at(&s, word, b"fn") && same_token(&s, call, pos) {
+        // Examples refer to declarations in the same companion. Both
+        // public and private names participate in the uniqueness check.
+        if at(&s, p, b"fn") {
+            let pos: usize = next(&s, p);
+            if same_token(&s, call, pos) {
                 if decl != 0 { return 0; }
                 decl = pos;
             }
@@ -1164,7 +1258,11 @@ pub fn ex_module(s: &[u8], name: &[u8], dst: &mut Vec<u8>) -> usize {
             }
             if proofs > 18446744073709551615usize - n { return 0; }
             proofs += n;
-        } else if !at(&s, start, b"pub") && !at(&s, start, b"fn") { return 0; }
+        } else {
+            let mut word = start;
+            if at(&s, word, b"pub") { word = next(&s, word); }
+            if !at(&s, word, b"fn") || !ident(&s, next(&s, word)) { return 0; }
+        }
         p = next(&s, p);
         if p <= start { return 0; }
     }

@@ -1,0 +1,291 @@
+use bulk::goals;
+use prefix::run_prefix;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+
+// The two linked functions have different register assignments, compare
+// sites and return paths. Offsets are in bytes relative to the entry.
+struct Image {
+    base: u64,
+    text: bool,
+    code: [u64;256],
+    n: usize,
+    memcpy: u64,
+}
+
+fn load(d: &[u8], text: bool) -> Option<Image> uses alloc {
+    let pc = unsigned(&d, field(&d, 0, b"pc"))?;
+    let target = unsigned(&d, field(&d, 0, b"memcpy"))?;
+    let rows = array_offsets(&d, field(&d, 0, b"code"))?;
+    if pc > 0xffffffff || pc % 4 != 0 || rows.len() > 256 { return None; }
+    let mut code = [0u64;256];
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= code.len() { return None; }
+        let w = unsigned(&d, rows[i])?;
+        if w > 0xffffffff { return None; }
+        code[i] = w;
+    }
+    Some(Image { base: pc, text: text, code: code, n: rows.len(), memcpy: target })
+}
+
+// Each block describes consecutive admitted instructions. A mismatch is
+// reported at its first offset. Mark positions even when a loop revisits
+// them so that coverage counts instruction words only once.
+fn block(m: &Image, seen: &mut [bool;256], pc: usize, words: &[u64]) -> Option<usize> {
+    if pc >= 1024 || pc % 4 != 0 || words.len() > 256 { return Some(pc); }
+    for i in 0usize..words.len() {
+        if i >= 256 { return Some(pc); }
+        let k = pc/4+i;
+        if k >= 256 || k >= m.n || m.code[k] != words[i] { return Some(4*k); }
+        seen[k] = true;
+    }
+    None
+}
+
+// Each result identifies either the first unsupported instruction or a
+// rejected operand. Success leaves the next test or proof free to proceed.
+fn preflight(m: &Image, seen: &mut [bool;256]) -> Option<usize> {
+    if m.text {
+        // Text.used is at offset 65536. LSR #16 bounds the source and
+        // the fixed path writes the two low bytes followed by six zeros.
+        let setup = [
+            0xa9be4ff4u64,0xa9017bfd,0x910043fd,0xf9400408,0x52a00029,0xf8696873,0x2a0203ea,0xb40001ca,
+            0x52800029,0xf102027f,0x540000c3,0xaa1303eb,0xd34efd6c,0xd347fd6b,0x91000529,0xb5ffffac,
+            0xd350fe6b,0xf100017f,0xfa410100,0x540000e2,0x1400000a,0x52800109,0xd350fe6b,0xf100017f,
+            0xfa410100,0x540000a3,0xcb01010b,0xeb090169,0xfa492262,0x540000c9,0xd2800000,0xd2800001,
+            0xa9417bfd,0xa8c24ff4,0xd65f03c0,0xf9400009];
+        let first = block(&m, &mut seen, 0, &setup);
+        if first != None { return first; }
+        let fixed = [0xf100217fu64,0x54fffbe3,0x8b01012a,0x39000153,0xd348fe6b,
+            0x3900054b,0xb800215f,0x79000d5f,0x91002034,0x1400000d];
+        return block(&m, &mut seen, 0xf8, &fixed);
+    }
+    // X2 and X19 carry the slice length. Each CCMP checks capacity before
+    // the first store (cursor, prefix width, then remaining payload).
+    let setup = [
+        0xa9be4ff4u64,0xa9017bfd,0x910043fd,0xaa0203e9,0xaa0103e8,0xf940040a,0xf9400473,0xaa1303e2,
+        0x340001a9,0x5280002b,0xf102027f,0x540000c3,0xaa0203ec,0xd34efd8d,0xd347fd8c,0x9100056b,
+        0xb5ffffad,0xeb08014c,0xfa4c2162,0x540000c9,0x14000009,0x5280010b,0xeb08014c,0xfa4c2162,
+        0x540000a8,0x8b08016b,0xeb0b014b,0xfa4b2262,0x540000c9,0xd2800000,0xd2800001,
+        0xa9417bfd,0xa8c24ff4,0xd65f03c0,0xf940000b,0xf9400061];
+    block(&m, &mut seen, 0, &setup)
+}
+
+fn memcpy(m: &Image, seen: &mut [bool;256], pc: usize) -> Option<usize> {
+    if pc >= 1024 || pc/4 >= m.n || m.base > 0xffffffff { return Some(pc); }
+    let word = m.code[pc/4];
+    if word >> 26 != 37 { return Some(pc); }
+    let off = word & 0x3ffffff;
+    let mut target = m.base + (pc as u64) + off*4;
+    if off >= 0x2000000 {
+        if target < 0x10000000 { return Some(pc); }
+        target -= 0x10000000;
+    }
+    if target != m.memcpy { return Some(pc); }
+    seen[pc/4] = true;
+    let tail = [0x8b130281u64,0x52800020,0xa9417bfd,0xa8c24ff4,0xd65f03c0];
+    block(&m, &mut seen, pc+4, &tail)
+}
+
+// Empty input takes CBZ around all data accesses. Otherwise the two SUBs
+// and CSEL produce the absolute address difference. The final HS branch
+// goes to the resolved memcpy stub under the disjointness hypothesis.
+fn copy_path(m: &Image, seen: &mut [bool;256]) -> Option<usize> {
+    if m.text {
+        let dispatch = [0xeb14010au64,0xb40002d3,0x540002a3,0xeb0a027f,
+            0x54000268,0x8b140120,0xeb03001f,0x540004e0,0xcb00006a,0xeb03000b,0x9a8a816a,0xeb13015f,0x540004e2];
+        let begin = block(&m, &mut seen, 0x150, &dispatch);
+        if begin != None { return begin; }
+        let empty = [0xb40002f3u64];
+        let check = block(&m, &mut seen, 0x1ac, &empty);
+        if check != None { return check; }
+        let restore = [0x8b130281u64,0x52800020,0xa9417bfd,0xa8c24ff4,
+            0xd65f03c0,0xaa0303e1,0xaa1303e2];
+        let done = block(&m, &mut seen, 0x208, &restore);
+        if done != None { return done; }
+        return memcpy(&m, &mut seen, 0x224);
+    }
+    let dispatch = [0xeb140148u64,0xb4000282,0x54000263,0xeb08027f,0x54000228,
+        0x8b140160,0xeb01001f,0x540003e0,0xcb000028,0xeb010009,0x9a888128,0xeb13011f,0x54000322];
+    let begin = block(&m, &mut seen, 0x13c, &dispatch);
+    if begin != None { return begin; }
+    let empty = [0xb4000222u64];
+    let check = block(&m, &mut seen, 0x190, &empty);
+    if check != None { return check; }
+    memcpy(&m, &mut seen, 0x1d0)
+}
+
+fn check_image(m: &Image, seen: &mut [bool;256], out: &mut Writer, copies: bool) -> Option<usize> uses alloc {
+    let head = preflight(&m, &mut seen);
+    if head != None { return head; }
+    if m.text {
+        let selector = [0xb400034au64];
+        let tag = block(&m, &mut seen, 0x90, &selector);
+        if tag != None { return tag; }
+    }
+    let n = if m.text { 3usize } else { 11usize };
+    put(&mut out, b"{\"prefix\":[");
+    for i in 0usize..n {
+        if i >= 11 || m.n > 256 { return Some(1024); }
+        let k = if m.text { i+1 } else { i };
+        let result_row = run_prefix(&m.code[0..m.n], &mut seen, m.text, k);
+        match result_row {
+            Some(v) => {
+                if v.fault != 0 {
+                    if v.fault > 64 { return Some(1024); }
+                    return Some(1024+v.fault);
+                }
+                if i > 0 { put(&mut out, b","); }
+                put(&mut out, &v.data);
+            },
+            None => { return Some(1024); },
+        }
+    }
+    let last = copy_path(&m, &mut seen);
+    if last != None { return last; }
+    put(&mut out, b"]");
+    if copies {
+        put(&mut out, b",\"copies\":[");
+        if m.n > 256 { return Some(1024); }
+        for i in 0usize..2 {
+            if i > 0 { put(&mut out, b","); }
+            match goals(&m.code[0..m.n], m.text, i == 1) {
+                Some(path) => { put(&mut out, &path); },
+                None => { return Some(1024); },
+            }
+        }
+        put(&mut out, b"]");
+    }
+    put(&mut out, b",\"seen\":");
+    offsets(&seen, &mut out);
+    None
+}
+
+fn offsets(seen: &[bool;256], out: &mut Writer) uses alloc {
+    put(&mut out, b"[");
+    let mut comma = false;
+    for i in 0usize..256 {
+        if seen[i] {
+            if comma { put(&mut out, b","); }
+            comma = true;
+            number(&mut out, (4*i) as u64);
+        }
+    }
+    put(&mut out, b"]");
+}
+
+fn diagnostic(out: &mut Writer, pc: usize, text: bool) -> Option<bool> uses alloc {
+    if pc == 1025 { put(&mut out, b"wrong payload store base"); }
+    else if pc == 1026 { put(&mut out, b"wrong continuation bit"); }
+    else if pc == 1027 { put(&mut out, b"wrong digit or digit position"); }
+    else if pc == 1028 { put(&mut out, b"witness violates (pos + 9) = (pos + 8)"); }
+    else if pc >= 1056 && pc < 1088 { number(&mut out, (pc-1056) as u64); }
+    else if pc >= 1024 { return None; }
+    else if (text && pc == 0x224) || (!text && pc == 0x1d0) {
+        put(&mut out, b"wrong release bulk copy import");
+    } else {
+        put(&mut out, b"unexpected instruction at +0x");
+        hexadecimal(&mut out, pc as u64, 1);
+    }
+    Some(true)
+}
+
+fn edit(out: &mut Writer, m: &mut Image, d: &[u8], row: usize) -> Option<bool> uses alloc {
+    if count(&d, row)? != 3 || m.base > 0xffffffff { return None; }
+    let off = unsigned(&d, item(&d, row, 0))?;
+    let mask = unsigned(&d, item(&d, row, 1))?;
+    let label = item(&d, row, 2);
+    let limit = end(&d, label);
+    if string(&d, label)?.len() == 0 || label >= limit || limit > d.len() { return None; }
+    let i = (off/4) as usize;
+    if off >= 1024 || off%4 != 0 || i >= 256 || i >= m.n || mask == 0 || mask > 0xffffffff { return None; }
+    let old_word = m.code[i];
+    m.code[i] = old_word ^ mask;
+    let mut changed = [false;256];
+    let mut discard = writer();
+    let refused = check_image(&m, &mut changed, &mut discard, true)?;
+    m.code[i] = old_word;
+    put(&mut out, b"{\"property\":");
+    put(&mut out, &d[label..limit]);
+    put(&mut out, b",\"new\":");
+    number(&mut out, old_word^mask);
+    put(&mut out, b",\"old\":");
+    number(&mut out, old_word);
+    put(&mut out, b",\"pc\":");
+    number(&mut out, m.base+off);
+    if m.text { put(&mut out, b",\"reason\":\""); }
+    else { put(&mut out, b",\"diagnostic\":\""); }
+    diagnostic(&mut out, refused, m.text)?;
+    put(&mut out, b"\"}");
+    Some(true)
+}
+
+pub fn audit(d: &[u8], text: bool) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let mut m = load(&d, text)?;
+    let mut seen = [false;256];
+    let mut out = writer();
+    let error = check_image(&m, &mut seen, &mut out, true);
+    match error {
+        Some(pc) => {
+            let mut message = writer();
+            diagnostic(&mut message, pc, text)?;
+            let reason = finish(message)?;
+            eprint_bytes(&reason);
+            eprint_bytes(b"\n");
+            return None;
+        },
+        None => {},
+    }
+    let tests = field(&d, 0, b"tests");
+    let n = count(&d, tests)?;
+    if n != (if text { 13usize } else { 10usize }) { return None; }
+    put(&mut out, b",\"controls\":[");
+    let mut touched = [false;256];
+    for i in 0usize..n {
+        let row = item(&d, tests, i);
+        let off = unsigned(&d, item(&d, row, 0))? as usize;
+        if off >= 1024 || touched[off/4] { return None; }
+        touched[off/4] = true;
+        if i > 0 { put(&mut out, b","); }
+        edit(&mut out, &mut m, &d, row)?;
+    }
+    put(&mut out, b"]}");
+    finish(out)
+}
+
+pub fn inspect(d: &[u8], text: bool, phase: usize) -> Option<Inspection> {
+    if d.len() == 0 || phase > 2 { return None; }
+    let m = load(&d, text)?;
+    let mut seen = [false;256];
+    let mut out = writer();
+    let mut error: Option<usize> = None;
+    if phase == 0 {
+        error = check_image(&m, &mut seen, &mut out, false);
+        put(&mut out, b"}");
+    } else {
+        if phase == 1 { error = preflight(&m, &mut seen); }
+        else { error = copy_path(&m, &mut seen); }
+        offsets(&seen, &mut out);
+    }
+    match error {
+        None => Some(Inspection { accepted: true, data: finish(out)? }),
+        Some(pc) => {
+            let mut message = writer();
+            diagnostic(&mut message, pc, text)?;
+            put(&mut message, b"\n");
+            Some(Inspection { accepted: false, data: finish(message)? })
+        },
+    }
+}

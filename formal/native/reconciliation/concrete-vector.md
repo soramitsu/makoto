@@ -8,34 +8,46 @@ Each program runs in a new process from `model_init` and `z__InitSystem`.
 Only the program words are loaded directly. MOVZ, MOVK, FMOV and MSR
 establish the inputs through `zstep_model`.
 
-[The packed register proof](concrete_vector_bits.py) checks the two
+[The packed register reader](vector_elements/src/elements.mkt) checks the two
 generated element helpers and the runtime subrange operations used by
 the three conversion loops. It also checks the loops and the helpers
 are identical in both models.
 
 ## Replay
 
-Run from the repository root. Each command after the first uses
-the preceding evidence.
+Run from the repository root with a Kamotsu built from this checkout.
+The [trial generator](simd_trials/src/main.mkt) emits the setup instructions,
+exception states, all 111 words of each snapshot and the observer sources.
+The [adapter](concrete_vector_cases.py) passes raw register values and
+answers from the independent arithmetic oracles. The standalone test
+checks the four initial frames and both trap paths without a Sail build.
 
 ```sh
 d=formal/native/reconciliation
+export KAMOTSU="$PWD/target/release/kamotsu"
+sh "$d/simd_trials/test.sh"
+sh "$d/vector_selectors/test.sh"
+sh "$d/vector_elements/test.sh"
 q=target/services-02
 packet="$q/qualification-sail-20261221"
 arm="$q/qualification-dispatch-20261221/arm64"
 root="$q/qualification-concrete-20261222"
 python3.12 -OBS "$d/concrete_vector.py" --packet "$packet" --arm "$arm" \
   --archive "$root/vector"
-python3.12 -OBS "$d/concrete_vector_bits.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/concrete_vector.py" --packet "$packet" --arm "$arm" \
   --vector "$root/vector" --archive "$root/vector-bits"
-python3.12 -OBS "$d/concrete_vector_decode.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/concrete_vector.py" --packet "$packet" --arm "$arm" \
   --vector "$root/vector" --bits "$root/vector-bits" --archive "$root/vector-decode"
 ```
 
 Replay authenticates the stored hardware results and proof logs. It
 regenerates the program bytes, expected trace digests, source bindings
 and Lean modules. It checks the inventory and contents of each packet.
-It runs neither native executables nor Lean.
+It runs the Makoto readers without executing the archived observers
+or rerunning Lean. The [conversion plans](vector_elements/README.md)
+use `--vector` to check packed registers and `--vector` with `--bits`
+to check the inner decoders. The standalone test compares both plans
+against compact synthetic inputs.
 
 For fresh qualification, set `leanbin` to the Lean 4.30.0 `bin`
 directory. Use the qualified Apple ARM64 processor, compiler, GMP and
@@ -49,9 +61,9 @@ python3.12 -OBS "$d/concrete_vector.py" --packet "$packet" --arm "$arm" \
   --build "$q/armv9-integrated-20261222" \
   --policy-build "$q/armv9-policy-20261222" --gmp /opt/homebrew/opt/gmp \
   --lean-bin "$leanbin" --out "$work/vector"
-python3.12 -OBS "$d/concrete_vector_bits.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/concrete_vector.py" --packet "$packet" --arm "$arm" \
   --vector "$work/vector" --lean-bin "$leanbin" --out "$work/vector-bits"
-python3.12 -OBS "$d/concrete_vector_decode.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/concrete_vector.py" --packet "$packet" --arm "$arm" \
   --vector "$work/vector" --bits "$work/vector-bits" \
   --lean-bin "$leanbin" --out "$work/vector-decode"
 ```
@@ -64,7 +76,7 @@ python3.12 -OBS "$d/concrete_vector_decode.py" --packet "$packet" --arm "$arm" \
 
 ## Native coverage
 
-[Selection](concrete_vector_select.py) compares the Sail and generated
+[Selection](vector_selectors/src/selection.mkt) compares the Sail and generated
 C A64 routes and ordered `A64_DataProcFPSIMD` clauses. It authenticates
 the call records against the earlier execution formals. The inventory
 contains 160 vector targets and 14 scalar floating-point targets. The
@@ -92,7 +104,7 @@ and all eight width and index arms of vector insert. Static call counts
 follow the decoded tag and selected arm. There is no instrumentation
 inside the object.
 
-[The hardware observer](concrete_vector_arm.py) executes each candidate
+[The hardware observer](simd_trials/observer.c.in) executes each candidate
 on four input frames. It records SIGILL or the resulting X0–X3, V0–V3,
 NZCV, FPCR and FPSR. It exercises 2,275 accepted words directly. For
 the other 66 accepted words the host lacks the needed extensions.
@@ -132,7 +144,7 @@ so the sweep covers individual values and samples lane combinations.
 
 ## Proof and evidence boundaries
 
-[The reader](concrete_vector_bind.py) matches the three entire Sail
+[The reader](vector_selectors/src/bind.mkt) matches the three entire Sail
 and C conversion bodies, tracking operand, loop, result and branch
 roles. [The loop proof](ConcreteVector.lean) relates the inclusive
 signed loop to an ordered Sail traversal. It handles arbitrary state
@@ -150,7 +162,7 @@ for normal returns determines all 128 output bits. The generated
 and rounding fields of all 96 selectors and specializes the packed
 theorem.
 
-[The decoder reader](concrete_vector_decode.py) matches all 48 complete
+[The decoder reader](vector_elements/src/decoders.mkt) matches all 48 complete
 inner decoder bodies and 328 argument positions. It checks the enabled
 FP16 reply, all four rounding branches, seven runtime operations, field
 order, mask cardinalities and the generated error exits. For each

@@ -500,10 +500,11 @@ impl<'p> Machine<'p> {
                 fill(out, &value[..value.len().min(cap)])?;
                 Ok(Outcome::Done(int(value.len() as i64)))
             }
-            HostOp::SteadyMs => {
+            HostOp::SteadyMs | HostOp::SteadyNs => {
                 let v = self.world_next("steady_ms")?;
                 self.sched.now = self.sched.now.max(v as u64);
-                Ok(Outcome::Done(int(v)))
+                let result = if op == HostOp::SteadyNs { v.checked_mul(1_000_000).unwrap_or(-34) } else { v };
+                Ok(Outcome::Done(int(result)))
             }
             HostOp::UnixMs => Ok(Outcome::Done(int(self.world_next("unix_ms")?))),
             HostOp::UnixSeconds => Ok(Outcome::Done(int(self.world_next("unix_ms")?.div_euclid(1000)))),

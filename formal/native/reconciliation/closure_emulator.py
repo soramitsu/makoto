@@ -60,7 +60,7 @@ def extract(root, name):
     require(caller.digest(image.closure) == CLOSURE and caller.digest(image.bridge) == ADAPTER,
             "unexpected Rust closure or adapter")
     caller.bind(struct.unpack("<281I", image.closure), image)
-    caller.wrapper.project(image.adapter, image.batch, image.bridge)
+    caller.arm.adapter_project(image.adapter, image.batch, image.bridge)
     return image, kernel
 
 

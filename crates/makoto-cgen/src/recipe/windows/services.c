@@ -27,6 +27,8 @@ WIN int FreeEnvironmentStringsW(WCHAR *);
 WIN int MultiByteToWideChar(unsigned, DWORD, const char *, int, WCHAR *, int);
 WIN int WideCharToMultiByte(unsigned, DWORD, const WCHAR *, int, char *, int, const char *, int *);
 WIN uint64_t GetTickCount64(void);
+WIN int QueryPerformanceCounter(int64_t *);
+WIN int QueryPerformanceFrequency(int64_t *);
 WIN void GetSystemTimeAsFileTime(uint64_t *);
 WIN long BCryptGenRandom(void *, uint8_t *, DWORD, DWORD);
 WIN HANDLE LocalFree(HANDLE);
@@ -119,6 +121,14 @@ int64_t mk_vec_env_copy(uint8_t *out, uint64_t cap, uint64_t *len) {
 }
 
 int64_t mk_os_steady_ms(void) { return (int64_t)(GetTickCount64() & INT64_MAX); }
+int64_t mk_os_steady_ns(void) {
+    int64_t ticks, hz;
+    if (!QueryPerformanceFrequency(&hz) || hz <= 0 || !QueryPerformanceCounter(&ticks)) return -5;
+    if (ticks < 0 || hz > INT64_MAX / 1000000000) return -34;
+    int64_t fraction = (ticks % hz) * 1000000000 / hz;
+    if (ticks / hz > (INT64_MAX - fraction) / 1000000000) return -34;
+    return (ticks / hz) * 1000000000 + fraction;
+}
 #define UNIX_EPOCH_TICKS UINT64_C(116444736000000000)
 int64_t mk_os_unix_ms(void) {
     uint64_t ticks;

@@ -1,0 +1,86 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::source_text::replace_span;
+
+fn target(d: &[u8], name: usize, edit: usize) -> bool {
+    if edit == 1 { return is_value(&d,name,b"\"mk_drop_mk_s6\""); }
+    if edit <= 5 { return is_value(&d,name,b"\"mk_fn22\""); }
+    if edit == 6 { return is_value(&d,name,b"\"mk_fn24\""); }
+    if edit == 7 { return is_value(&d,name,b"\"mk_vec_grow\""); }
+    if edit == 8 { return is_value(&d,name,b"\"local_sample\""); }
+    is_value(&d,name,b"\"plain_compare\"")
+}
+
+fn marker(d: &[u8], p: usize, edit: usize) -> bool {
+    let kind = item(&d,p,0);
+    let op = item(&d,p,1);
+    if edit == 1 {
+        return is_value(&d,kind,b"\"IfStmt\"") && is_value(&d,op,b"[\"<=\",\"row\",[\"enum\",\"ROWS\"]]");
+    }
+    if !is_value(&d,kind,b"\"call\"") { return false; }
+    let arg = item(&d,p,2);
+    if edit < 5 { return is_value(&d,op,b"\"local_sample\"") && is_value(&d,arg,b"3"); }
+    if edit < 7 { return is_value(&d,op,b"\"plain_result\""); }
+    if edit == 7 { return is_value(&d,op,b"\"header_word\""); }
+    if edit == 8 { return is_value(&d,op,b"\"transfer_hex\""); }
+    is_value(&d,op,b"\"plain_key\"") && is_value(&d,arg,b"\"query\"")
+}
+
+fn locate(d: &[u8], edit: usize) -> Option<usize> uses alloc {
+    let functions = array_offsets(&d,0)?;
+    let mut hit = 0usize;
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let entry = functions[i];
+        if !target(&d,item(&d,entry,0),edit) { continue; }
+        let body = array_offsets(&d,item(&d,entry,2))?;
+        for j in 0usize..body.len() {
+            if j >= body.len() { return None; }
+            if marker(&d,body[j],edit) {
+                if hit != 0 { return None; }
+                hit = body[j];
+            }
+        }
+    }
+    if hit == 0 { return None; }
+    Some(hit)
+}
+
+fn operand(d: &[u8], p: usize, arg: usize, replacement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let at = item(&d,p,arg);
+    let stop = end(&d,at);
+    if stop <= at { return None; }
+    replace_span(&d,at,stop,&replacement)
+}
+
+pub fn mutate(d: &[u8], edit: usize) -> Option<Vec<u8>> {
+    if edit >= 10 || d.len() <= 2 { return None; }
+    let p = locate(&d,edit)?;
+    let stop = end(&d,p);
+    if p == 0 || p >= stop || stop > d.len() || d[p-1] != 44 { return None; }
+    if edit == 2 || edit == 5 { return replace_span(&d,p-1,stop,b""); }
+    if edit == 4 { return operand(&d,p,4,b"[\"sizeof\",\"v2\"]"); }
+    if edit == 6 || edit == 7 { return replace_span(&d,p,p,b"[\"BreakStmt\"],"); }
+    if edit == 8 { return operand(&d,p,3,b"24"); }
+    if edit == 9 { return operand(&d,p,2,b"\"stored\""); }
+    let mut w = writer();
+    if edit == 0 {
+        put(&mut w,b"[\"IfStmt\",[\"==\",\"row\",0],");
+        put_json(&mut w,&d,p)?;
+        put(&mut w,b"]");
+    } else if edit == 1 {
+        put_json(&mut w,&d,item(&d,p,2))?;
+    } else {
+        put_json(&mut w,&d,p)?;
+        put(&mut w,b",");
+        put_json(&mut w,&d,p)?;
+    }
+    let after = finish(w)?;
+    replace_span(&d,p,stop,&after)
+}

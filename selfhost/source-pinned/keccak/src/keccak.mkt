@@ -1,0 +1,98 @@
+fn rotate(word: u64, n: u32) -> u64
+    requires n < 64
+    ensures result == rotated(word, n)
+{
+    if n == 0 { word } else { (word <<% n) | (word >> (64 - n)) }
+}
+
+fn round(state: &mut [u64; 25], rc: u64)
+    ensures state == step(old(state), rc)
+{
+    let mut parity = [0u64; 5];
+    let mut x: usize = 0;
+    while x < 5
+        invariant x <= 5
+        invariant parity == columns(state, x as int)
+        decreases 5 - x
+    {
+        parity[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
+        x += 1;
+    }
+    // Theta adds the two neighboring parities before rho and pi move each lane.
+    let rotation = ROTATION;
+    let mut moved = [0u64; 25];
+    let mut i: usize = 0;
+    while i < 25
+        invariant i <= 25
+        invariant moved == relocated(state, parity, i as int)
+        decreases 25 - i
+    {
+        let column = i % 5;
+        let row = i / 5;
+        let delta = parity[(column + 4) % 5] ^ rotate(parity[(column + 1) % 5], 1);
+        let dest = row + 5 * ((2 * column + 3 * row) % 5);
+        moved[dest] = rotate(state[i] ^ delta, rotation[i]) as% u64;
+        i += 1;
+    }
+    // Chi reads the same pre-chi row for every output lane.
+    i = 0;
+    while i < 25
+        invariant i <= 25
+        invariant state == changed(old(state), moved, i as int)
+        decreases 25 - i
+    {
+        let row = (i / 5) * 5;
+        state[i] = moved[i] ^ ((!moved[row + (i + 1) % 5]) & moved[row + (i + 2) % 5]);
+        i += 1;
+    }
+    // Iota adds the round constant to lane zero. The fixed-width literal
+    // keeps every output lane explicit for the round induction.
+    state = [
+        state[0] ^ rc,
+        state[1] as% u64, state[2] as% u64, state[3] as% u64, state[4] as% u64,
+        state[5] as% u64, state[6] as% u64, state[7] as% u64, state[8] as% u64,
+        state[9] as% u64, state[10] as% u64, state[11] as% u64, state[12] as% u64,
+        state[13] as% u64, state[14] as% u64, state[15] as% u64, state[16] as% u64,
+        state[17] as% u64, state[18] as% u64, state[19] as% u64, state[20] as% u64,
+        state[21] as% u64, state[22] as% u64, state[23] as% u64, state[24] as% u64,
+    ];
+}
+
+pub fn p1600(state: &mut [u64; 25], rounds: usize) -> bool {
+    if rounds > 24 {
+        return false;
+    }
+    if rounds == 0 {
+        return true;
+    }
+    let constants = RC;
+    let first = 24 - rounds;
+    let mut i: usize = 0;
+    while i < rounds
+        invariant i <= rounds
+        invariant state == permuted(old(state), first as int, i as int)
+        decreases rounds - i
+    {
+        round(&mut state, constants[first + i]);
+        i += 1;
+    }
+    true
+}
+
+pub fn f1600(state: &mut [u64; 25]) {
+    let ok = p1600(&mut state, 24);
+    assert ok;
+}
+
+#[test]
+fn zero_state_and_round_selection() {
+    let mut a = [0u64; 25];
+    let mut b = a;
+    let unchanged = p1600(&mut a, 0);
+    let refused = p1600(&mut a, 25);
+    assert unchanged && !refused && a == b;
+    f1600(&mut a);
+    assert a[0] == 0xf1258f7940e1dde7 && a[24] == 0xeaf1ff7b5ceca249;
+    let one = p1600(&mut b, 1);
+    assert one && b[0] == 0x8000000080008008 && b[1] == 0;
+}

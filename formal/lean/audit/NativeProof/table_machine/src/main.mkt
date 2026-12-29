@@ -1,0 +1,1863 @@
+mod program;
+use program::HOLE;
+use program::FUNCTION_DECL;
+use program::VAR_DECL;
+use program::PARAM_DECL;
+use program::BLOCK;
+use program::DECL_STMT;
+use program::IF_STMT;
+use program::FOR_STMT;
+use program::WHILE_STMT;
+use program::DO_STMT;
+use program::RETURN_STMT;
+use program::BREAK_STMT;
+use program::CONTINUE_STMT;
+use program::DECL_REF;
+use program::IMPLICIT_CAST;
+use program::C_STYLE_CAST;
+use program::INTEGER_LITERAL;
+use program::CHAR_LITERAL;
+use program::STRING_LITERAL;
+use program::PARENS;
+use program::COMPOUND_LITERAL;
+use program::IMPLICIT_ZERO;
+use program::INITIALIZER;
+use program::SIZE_OR_ALIGN;
+use program::MEMBER;
+use program::SUBSCRIPT;
+use program::CONDITIONAL;
+use program::CALL;
+use program::UNARY;
+use program::BINARY;
+use program::COMPOUND_ASSIGN;
+use program::UNUSED_ATTRIBUTE;
+use program::LOAD_VALUE;
+use program::ARRAY_DECAY;
+use program::NO_OP;
+use program::BIT_CAST;
+use program::TO_VOID;
+use program::INTEGRAL_CAST;
+use program::POINTER_TO_INT;
+use program::NULL_TO_POINTER;
+use program::Program;
+use program::Node;
+use program::Layout;
+use program::layout;
+use program::child;
+use program::peel;
+use std::byte_pool::Pool;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::bytes::equal;
+use std::file_args::read_argument;
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(_) => 0, None => { eprint_bytes(b"invalid table C execution\n"); 1 }, }
+}
+
+// The two interpreters have separate tables of objects and immutable
+// value snapshots. Object addresses identify the storage, while heap
+// generations identify the lifetime even after reuse at the same address.
+const STEP: i128 = 65536;
+const PRIVATE: i128 = 1152921504606846976;
+#[derive(Copy)]
+struct Value { kind: u8, x: i128, generation: u64, start: usize, n: usize }
+#[derive(Copy)]
+struct Object { live: bool, first: usize, size: usize, generation: u64 }
+struct Memory {
+    data: Vec<u8>, defined: Vec<u8>, tags: Vec<u64>, objects: Vec<Object>,
+    next: [i128;2], available: Vec<i128>, free_count: usize, generation: u64,
+    heap: usize, reuse: bool, stats: [u64;12], failure: u8,
+    log: Vec<u8>, events: [u64;38], extra: [u64;38],
+}
+const EV_BEGIN: usize = 0;
+const EV_END: usize = 1;
+const EV_LOAD: usize = 2;
+const EV_INIT: usize = 3;
+const EV_STORE: usize = 4;
+const EV_UPDATE_READ: usize = 5;
+const EV_UPDATE_WRITE: usize = 6;
+const EV_SOURCE: usize = 7;
+const EV_DESTINATION: usize = 8;
+const EV_COMPARE_LEFT: usize = 9;
+const EV_COMPARE_RIGHT: usize = 10;
+const EV_STRING: usize = 11;
+const EV_CALL: usize = 12;
+const EV_RETURN: usize = 13;
+const EV_TEST: usize = 14;
+const EV_LITERAL: usize = 15;
+const EV_CONVERT: usize = 16;
+const EV_OPERATOR: usize = 17;
+const EV_UNARY: usize = 18;
+const EV_SHORT: usize = 19;
+const EV_BINARY: usize = 20;
+const EV_MEMCMP: usize = 21;
+const EV_MEMCPY: usize = 22;
+const EV_MEMMOVE: usize = 23;
+const EV_SCANF: usize = 24;
+const EV_INPUT: usize = 25;
+const EV_FERROR: usize = 26;
+const EV_OUTPUT: usize = 27;
+const EV_DECLREFEXPR: usize = 28;
+const EV_MEMBEREXPR: usize = 29;
+const EV_ARRAYSUBSCRIPTEXPR: usize = 30;
+const EV_UNARYEXPRORTYPETRAITEXPR: usize = 31;
+const EV_INTEGERLITERAL: usize = 32;
+const EV_CHARACTERLITERAL: usize = 33;
+const EV_STRINGLITERAL: usize = 34;
+const EV_INITLISTEXPR: usize = 35;
+const EV_IMPLICITVALUEINITEXPR: usize = 36;
+const EV_CONDITIONALOPERATOR: usize = 37;
+
+const STAT_ADDED_BYTES: usize = 0;
+const STAT_ADDED_READS: usize = 1;
+const STAT_EMPTY_MOVES: usize = 2;
+const STAT_MEMCMP: usize = 3;
+const STAT_MEMCMP_BYTES: usize = 4;
+const STAT_MEMCPY: usize = 5;
+const STAT_MEMCPY_BYTES: usize = 6;
+const STAT_MEMMOVE: usize = 7;
+const STAT_MEMMOVE_BYTES: usize = 8;
+const STAT_ONE_PAST: usize = 9;
+const STAT_OVERLAPS: usize = 10;
+const STAT_REUSES: usize = 11;
+
+fn nil() -> Value { Value { kind:0, x:0, generation:0, start:0, n:0 } }
+fn num(x: i128) -> Value { Value { kind:1, x:x, generation:0, start:0, n:0 } }
+fn image(first: usize, n: usize) -> Value { Value { kind:2, x:0, generation:0, start:first, n:n } }
+fn scalar(v: Value) -> Option<i128> {
+    if v.kind != 1 { return None; }
+    Some(v.x)
+}
+fn memory(reuse: bool) -> Memory uses alloc {
+    Memory {
+        data:vec_new(), defined:vec_new(), tags:vec_new(), objects:vec_new(), next:[STEP,PRIVATE],
+        available:vec_new(), free_count:0, generation:0, heap:0, reuse:reuse, stats:[0;12],
+        failure:0, log:vec_new(), events:[0;38], extra:[0;38]
+    }
+}
+fn increase(stats: &mut [u64], i: usize, n: usize) -> Option<()> {
+    if i >= stats.len() || stats[i] > u64::MAX-(n as u64) { return None; }
+    stats[i] += n as u64;
+    Some(())
+}
+
+// Public events compare their complete ordered payload, including every
+// copied pointer tag. Extra probe events contribute only to counters.
+fn serialize(m: &mut Memory, value: Value) -> Option<()> uses alloc {
+    if value.kind == 0 {
+        let ok = std::bytes::append(&mut m.log,b"\0");
+        if !ok { return None; }
+    } else if value.kind == 1 {
+        let sign = if value.x < 0 { 2u64 } else { 1u64 };
+        let bits = std::integer::unsigned_abs_i128(value.x);
+        if bits > u64::MAX as u128 { return None; }
+        let ok_words = [sign,bits as u64,value.generation];
+        let ok = std::little_endian::append_words64(&mut m.log,&ok_words);
+        if !ok { return None; }
+    } else {
+        let a = value.start;
+        if a > m.data.len() || value.n > m.data.len()-a { return None; }
+        let b = a+value.n;
+        let ok_words = [3u64,value.n as u64];
+        let ok = std::little_endian::append_words64(&mut m.log,&ok_words);
+        if !ok { return None; }
+        let stored = std::bytes::append(&mut m.log,&m.data[a..b]);
+        if !stored { return None; }
+        for p in a..b {
+            if p >= m.tags.len() || p >= b { return None; }
+            if b-p < 8 { break; }
+            if m.tags[p] != 0 {
+                let slot_words = [m.tags[p],(p-a) as u64];
+                let slot = std::little_endian::append_words64(&mut m.log,&slot_words);
+                if !slot { return None; }
+            }
+        }
+        let closed_words = [0u64];
+        let closed = std::little_endian::append_words64(&mut m.log,&closed_words);
+        if !closed { return None; }
+    }
+    Some(())
+}
+fn emit(m: &mut Memory, extra: bool, kind: usize, label: usize, first: Value, second: Value)
+    -> Option<()> uses alloc
+{
+    if extra {
+        increase(&mut m.extra,kind,1)?;
+    } else {
+        increase(&mut m.events,kind,1)?;
+        let ok_words = [kind as u64,label as u64];
+        let ok = std::little_endian::append_words64(&mut m.log,&ok_words);
+        if !ok { return None; }
+        serialize(&mut m,first)?;
+        serialize(&mut m,second)?;
+    }
+    Some(())
+}
+
+fn blank(m: &mut Memory, n: usize, defined: bool) -> Option<Value> uses alloc {
+    let first = m.data.len();
+    if n > 65536 || first != m.tags.len() || first != m.defined.len() { return None; }
+    for i in 0usize..n {
+        let a = vec_try_reserve(&mut m.data,1);
+        let b = vec_try_reserve(&mut m.defined,1);
+        let c = vec_try_reserve(&mut m.tags,1);
+        if !a || !b || !c { return None; }
+        vec_push(&mut m.data,0);
+        vec_push(&mut m.defined,if defined { 1u8 } else { 0u8 });
+        vec_push(&mut m.tags,0);
+    }
+    Some(image(first,n))
+}
+fn octets(m: &mut Memory, bytes: &[u8]) -> Option<Value> uses alloc {
+    let block = blank(&mut m,bytes.len(),true)?;
+    for i in 0usize..bytes.len() {
+        if i >= bytes.len() || block.start >= m.data.len() || i >= m.data.len()-block.start { return None; }
+        m.data[block.start+i] = bytes[i];
+    }
+    Some(block)
+}
+fn range(m: &Memory, v: Value, n: usize) -> bool {
+    v.kind == 2 && v.n >= n && v.start <= m.data.len() && n <= m.data.len()-v.start
+}
+fn bytes(m: &Memory, v: Value) -> Option<Vec<u8>> uses alloc {
+    if v.kind != 2 || v.start > m.data.len() || v.n > m.data.len()-v.start { return None; }
+    std::bytes::copy(&m.data[v.start..v.start+v.n])
+}
+
+// A snapshot may carry only whole eight-byte pointer slots. The source
+// and target are disjoint because overlapping memmove reads a snapshot.
+fn copy_image(m: &mut Memory, dst: usize, src: Value) -> Option<()> {
+    if !range(&m,src,src.n) || dst > m.data.len() || src.n > m.data.len()-dst { return None; }
+    for i in 0usize..src.n {
+        if i >= src.n || src.start > usize::MAX-i || dst > usize::MAX-i { return None; }
+        let from = src.start+i;
+        let to = dst+i;
+        if from >= m.data.len() || from >= m.tags.len() || to >= m.data.len() ||
+           to >= m.defined.len() || to >= m.tags.len() { return None; }
+        m.data[to] = m.data[from];
+        m.defined[to] = 1;
+        m.tags[to] = if src.n-i >= 8 { m.tags[from] } else { 0u64 };
+    }
+    Some(())
+}
+fn snapshot(m: &mut Memory, block: Value) -> Option<Value> uses alloc {
+    let result_block = blank(&mut m,block.n,true)?;
+    copy_image(&mut m,result_block.start,block)?;
+    Some(result_block)
+}
+
+fn object_id(x: i128) -> Option<usize> {
+    if x < STEP || x >= PRIVATE*2 { return None; }
+    if x >= PRIVATE { return index_value(((x-PRIVATE)/STEP)*2+1); }
+    index_value((x/STEP-1)*2)
+}
+fn identity(m: &mut Memory, pointer: Value) -> Option<()> {
+    let mut generation = 0u64;
+    if pointer.x >= STEP && pointer.x < PRIVATE*2 {
+        let id = object_id(pointer.x)?;
+        if id < m.objects.len() && m.objects[id].live { generation = m.objects[id].generation; }
+    }
+    if generation != pointer.generation { m.failure = 1; return None; }
+    Some(())
+}
+fn region(m: &mut Memory, pointer: Value, width: usize, align: usize) -> Option<Value> {
+    let x = scalar(pointer)?;
+    identity(&mut m,pointer)?;
+    let id = object_id(x)?;
+    if id >= m.objects.len() || !m.objects[id].live { m.failure = 2; return None; }
+    let block = m.objects[id];
+    let offset = index_value(x % STEP)?;
+    if offset > block.size || width > block.size-offset { m.failure = 3; return None; }
+    if align == 0 || x % (align as i128) != 0 { m.failure = 4; return None; }
+    if block.first > usize::MAX-offset { return None; }
+    Some(image(block.first+offset,width))
+}
+fn plus(m: &mut Memory, pointer: Value, delta: i128) -> Option<Value> {
+    let original = region(&mut m,pointer,0,1)?;
+    let offset = pointer.x % STEP;
+    if delta < -offset || delta >= STEP-offset { m.failure = 3; return None; }
+    if pointer.x < STEP || pointer.x >= PRIVATE*2 || delta <= -STEP || delta >= STEP { return None; }
+    let mut next = num(pointer.x+delta);
+    next.generation = pointer.generation;
+    let checked = region(&mut m,next,0,1)?;
+    Some(next)
+}
+
+fn create(m: &mut Memory, name: usize, n: usize, extra: bool, heap: bool, initial: Value)
+    -> Option<Value> uses alloc
+{
+    if n == 0 || n >= 65536 || (heap && extra) { return None; }
+    let domain = if extra { 1usize } else { 0usize };
+    let mut ptr = num(m.next[domain]);
+    if heap && m.reuse && m.free_count > 0 {
+        m.free_count -= 1;
+        if m.free_count >= m.available.len() { return None; }
+        ptr.x = m.available[m.free_count];
+        increase(&mut m.stats,STAT_REUSES,1)?;
+    } else {
+        if m.next[domain] < STEP || m.next[domain] >= PRIVATE*2 { return None; }
+        m.next[domain] += STEP;
+    }
+    let id = object_id(ptr.x)?;
+    if id >= 16777216 || (ptr.x >= PRIVATE) != extra { return None; }
+    if heap {
+        if m.generation == u64::MAX || m.heap == usize::MAX { return None; }
+        m.generation += 1;
+        m.heap += 1;
+        ptr.generation = m.generation;
+    }
+    let size = m.objects.len();
+    if size > 16777216 { return None; }
+    for j in size..16777216usize {
+        if j > id { break; }
+        let ok = vec_try_reserve(&mut m.objects,1);
+        if !ok { return None; }
+        vec_push(&mut m.objects,Object { live:false, first:0, size:0, generation:0 });
+    }
+    let data = blank(&mut m,n,false)?;
+    if id >= m.objects.len() || m.objects[id].live { return None; }
+    m.objects[id] = Object { live:true, first:data.start, size:n, generation:ptr.generation };
+    if initial.kind != 0 {
+        if initial.n != n { return None; }
+        copy_image(&mut m,data.start,initial)?;
+    }
+    emit(&mut m,extra,EV_BEGIN,name,ptr,num(n as i128))?;
+    if !extra { serialize(&mut m,initial)?; }
+    Some(ptr)
+}
+fn end_life(m: &mut Memory, pointer: Value, extra: bool, heap: bool) -> Option<()> uses alloc {
+    let id = object_id(pointer.x)?;
+    if pointer.x % STEP != 0 || id >= m.objects.len() || !m.objects[id].live ||
+       (pointer.x >= PRIVATE) != extra || (m.objects[id].generation != 0) != heap {
+        m.failure = 2; return None;
+    }
+    if heap {
+        identity(&mut m,pointer)?;
+        if m.heap == 0 || m.free_count == usize::MAX { return None; }
+        m.heap -= 1;
+        if m.free_count < m.available.len() { m.available[m.free_count] = pointer.x; }
+        else {
+            let ok = vec_try_reserve(&mut m.available,1);
+            if !ok { return None; }
+            vec_push(&mut m.available,pointer.x);
+        }
+        m.free_count += 1;
+    }
+    if id >= m.objects.len() { return None; }
+    m.objects[id].live = false;
+    emit(&mut m,extra,EV_END,0,pointer,nil())?;
+    Some(())
+}
+fn pack(m: &mut Memory, value: Value, t: program::Layout) -> Option<Value> uses alloc {
+    if value.kind == 2 {
+        if value.n != t.width { return None; }
+        return Some(value);
+    }
+    let x = scalar(value)?;
+    if t.width == 0 || t.width > 8 { return None; }
+    let bits = 8*t.width;
+    let modulus = 1i128 <<% (bits as u32);
+    if t.class == 2 {
+        if x < -(modulus/2) || x >= modulus/2 { return None; }
+    } else if x < 0 || x >= modulus { return None; }
+    let raw = blank(&mut m,t.width,true)?;
+    let y = if x < 0 && modulus > 0 { x+modulus } else { x };
+    let ok = std::little_endian::store_uint(&mut m.data,raw.start,t.width,y as u128);
+    if !ok { return None; }
+    if value.generation != 0 {
+        if t.class != 3 || t.width != 8 || raw.start >= m.tags.len() { return None; }
+        m.tags[raw.start] = value.generation;
+    }
+    Some(raw)
+}
+fn unpack(m: &mut Memory, raw: Value, t: program::Layout) -> Option<Value> uses alloc {
+    if t.class >= 4 { return snapshot(&mut m,raw); }
+    if raw.n == 0 || raw.n > 8 || raw.n != t.width { return None; }
+    let x = std::little_endian::load_uint(&m.data,raw.start,raw.n)?;
+    if x > u64::MAX as u128 { return None; }
+    let modulus = 1i128 <<% ((8*raw.n) as u32);
+    let mut result_value = num(x as i128);
+    if modulus <= 0 || modulus > 18446744073709551616i128 || result_value.x < 0 { return None; }
+    if t.class == 2 && result_value.x >= modulus/2 {
+        result_value.x -= modulus;
+    }
+    if t.class == 3 {
+        if raw.n != 8 || raw.start >= m.tags.len() { return None; }
+        result_value.generation = m.tags[raw.start];
+        identity(&mut m,result_value)?;
+    }
+    Some(result_value)
+}
+fn read_memory(m: &mut Memory, ptr: Value, n: usize, alignment: usize, extra: bool, kind: usize)
+    -> Option<Value> uses alloc
+{
+    let data = region(&mut m,ptr,n,alignment)?;
+    for i in 0usize..n {
+        if data.start >= m.defined.len() || i >= m.defined.len()-data.start { return None; }
+        if m.defined[data.start+i] == 0 { m.failure = 5; return None; }
+    }
+    if !extra && ptr.x >= PRIVATE { m.failure = 6; return None; }
+    if extra && ptr.x < PRIVATE {
+        increase(&mut m.stats,STAT_ADDED_READS,1)?;
+        increase(&mut m.stats,STAT_ADDED_BYTES,n)?;
+    }
+    emit(&mut m,extra,kind,0,ptr,data)?;
+    Some(data)
+}
+fn write_memory(m: &mut Memory, ptr: Value, data: Value, alignment: usize, extra: bool, kind: usize)
+    -> Option<()> uses alloc
+{
+    let dst = region(&mut m,ptr,data.n,alignment)?;
+    if (ptr.x >= PRIVATE) != extra { m.failure = 7; return None; }
+    // Invalidate a tag that starts before the first changed byte too.
+    // A zero-length move does not disturb any tag.
+    if data.n > 0 {
+        let prior = index_value(ptr.x % STEP)?;
+        for k in 1usize..8usize {
+            if k > prior { break; }
+            if k > dst.start || dst.start-k >= m.tags.len() { return None; }
+            m.tags[dst.start-k] = 0;
+        }
+    }
+    copy_image(&mut m,dst.start,data)?;
+    emit(&mut m,extra,kind,0,ptr,data)?;
+    Some(())
+}
+
+// The successful C library contracts used by this particular harness.
+// No call delegates to libc inside the model.
+fn allocate(m: &mut Memory, name: usize, count: i128, size: i128, extra: bool)
+    -> Option<Value> uses alloc
+{
+    if extra { m.failure = 8; return None; }
+    if count <= 0 || count >= STEP || size <= 0 || size >= STEP { return None; }
+    let n = count * size;
+    if n <= 0 || n >= STEP { return None; }
+    let block = blank(&mut m,n as usize,true)?;
+    let ptr = create(&mut m,name,n as usize,false,true,block)?;
+    Some(ptr)
+}
+fn move_memory(m: &mut Memory, operation: usize, left: Value, right: Value, n: usize, extra: bool)
+    -> Option<Value> uses alloc
+{
+    if extra { m.failure = 8; return None; }
+    if n >= 65536 { return None; }
+    let mut answer = left;
+    let mut stat = STAT_MEMCPY;
+    if operation == EV_MEMCMP {
+        let a = read_memory(&mut m,left,n,1,false,EV_COMPARE_LEFT)?;
+        let b = read_memory(&mut m,right,n,1,false,EV_COMPARE_RIGHT)?;
+        let x = bytes(&m,a)?;
+        let y = bytes(&m,b)?;
+        answer = num(std::byte_index::compare(&x,&y) as i128);
+        stat = STAT_MEMCMP;
+    } else {
+        if operation == EV_MEMMOVE { stat = STAT_MEMMOVE; }
+        else if operation != EV_MEMCPY { return None; }
+        if n == 0 {
+            increase(&mut m.stats,STAT_EMPTY_MOVES,1)?;
+            let pointer = region(&mut m,right,0,1)?;
+            let id = object_id(right.x)?;
+            if id >= m.objects.len() { return None; }
+            if index_value(right.x % STEP)? == m.objects[id].size { increase(&mut m.stats,STAT_ONE_PAST,1)?; }
+        }
+        if left.x < STEP || left.x >= PRIVATE*2 || right.x < STEP || right.x >= PRIVATE*2 { return None; }
+        let distance = std::integer::unsigned_abs_i128(left.x-right.x);
+        if distance < n as u128 {
+            if operation == EV_MEMCPY { m.failure = 9; return None; }
+            increase(&mut m.stats,STAT_OVERLAPS,1)?;
+        }
+        let source = read_memory(&mut m,right,n,1,false,EV_SOURCE)?;
+        let block = snapshot(&mut m,source)?;
+        write_memory(&mut m,left,block,1,false,EV_DESTINATION)?;
+    }
+    if stat >= 11 { return None; }
+    increase(&mut m.stats,stat,1)?;
+    increase(&mut m.stats,stat+1,n)?;
+    emit(&mut m,false,operation,n,left,right)?;
+    serialize(&mut m,answer)?;
+    Some(answer)
+}
+
+struct Streams {
+    input: Vec<u8>, cursor: usize, serial: i128,
+    fd: [i128;5], opened: [bool;5], standard: Vec<u8>, errors: Vec<u8>,
+    search: Vec<u8>, shared: Vec<u8>, lookup: Vec<u8>, operations: Vec<u8>,
+}
+
+fn streams(commands: &[u8]) -> Option<Streams> uses alloc {
+    let input = std::bytes::copy(&commands)?;
+    Some(Streams { input:input, cursor:0, serial:3,
+        fd:[3,0,2,0,0], opened:[true,false,true,false,false],
+        standard:vec_new(), errors:vec_new(), search:vec_new(), shared:vec_new(),
+        lookup:vec_new(), operations:vec_new()
+    })
+}
+fn c_string(m: &mut Memory, arg: Value, extra: bool) -> Option<Vec<u8>> uses alloc {
+    if arg.kind == 2 {
+        let text = bytes(&m,arg)?;
+        if std::bytes::find(&text,b"\0",0) < text.len() { return None; }
+        return Some(text);
+    }
+    let checked = region(&mut m,arg,1,1)?;
+    let id = object_id(arg.x)?;
+    if id >= m.objects.len() { return None; }
+    let limit = m.objects[id].size;
+    let offset = index_value(arg.x % STEP)?;
+    if offset >= limit || limit > 65536 { return None; }
+    let mut n = 0usize;
+    while n < limit-offset
+        invariant n <= limit-offset
+        decreases limit-offset-n
+    {
+        if checked.start >= m.data.len() || n >= m.data.len()-checked.start { return None; }
+        if m.data[checked.start+n] == 0 { break; }
+        n += 1;
+    }
+    if n >= limit-offset { m.failure = 10; return None; }
+    let captured = read_memory(&mut m,arg,n+1,1,extra,EV_STRING)?;
+    bytes(&m,image(captured.start,n))
+}
+fn render(m: &mut Memory, fmt: Value, values: &[Value], extra: bool) -> Option<Vec<u8>> uses alloc {
+    let text = bytes(&m,fmt)?;
+    let mut out = std::byte_writer::writer();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < text.len()
+        decreases text.len()-i
+    {
+        let end = std::bytes::find(&text,b"%",i);
+        if end < i || end > text.len() { return None; }
+        std::byte_writer::put(&mut out,&text[i..end]);
+        if end >= text.len() { break; }
+        let start = end+1;
+        if start >= text.len() || j >= values.len() { m.failure = 11; return None; }
+        let v = values[j];
+        j += 1;
+        i = start+1;
+        if text[start] == 115 {
+            let arg = c_string(&mut m,v,extra)?;
+            std::byte_writer::put(&mut out,&arg);
+        } else {
+            let x = scalar(v)?;
+            if text[start] == 99 {
+                if x < 0 || x > 255 { return None; }
+                let c = [x as u8];
+                std::byte_writer::put(&mut out,&c);
+            } else if text[start] == 100 && x < 0 {
+                if x < -2147483648 { return None; }
+                std::byte_writer::integer(&mut out,x as i64);
+            } else {
+                if x < 0 || x > u64::MAX as i128 { return None; }
+                if std::bytes::starts_with(&text[start..text.len()],b"02x") {
+                    if x > 255 || text.len()-start < 3 { return None; }
+                    std::byte_writer::hexadecimal(&mut out,x as u64,2);
+                    i = start+3;
+                } else {
+                    if std::bytes::starts_with(&text[start..text.len()],b"llu") {
+                        if text.len()-start < 3 { return None; }
+                        i = start+3;
+                    } else if std::bytes::starts_with(&text[start..text.len()],b"zu") ||
+                              std::bytes::starts_with(&text[start..text.len()],b"lu") {
+                        if text.len()-start < 2 { return None; }
+                        i = start+2;
+                    } else if text[start] != 100 && text[start] != 117 {
+                        m.failure = 11; return None;
+                    }
+                    std::byte_writer::number(&mut out,x as u64);
+                }
+            }
+        }
+        if i <= end || i > text.len() { return None; }
+    }
+    if j != values.len() { m.failure = 11; return None; }
+    std::byte_writer::finish(out)
+}
+
+fn index_value(n: i128) -> Option<usize> {
+    if n < 0 || n > usize::MAX as i128 { return None; }
+    Some(n as usize)
+}
+
+fn stream_id(io: &Streams, fd: i128) -> Option<usize> {
+    if fd < 2 { return None; }
+    for i in 0usize..5 { if io.fd[i] == fd { return Some(i); } }
+    None
+}
+fn record_bytes(io: &mut Streams, op: u8, id: usize, data: &[u8]) -> Option<()> uses alloc {
+    let names = b"APRTL";
+    if id >= names.len() || data.len() > 65535 { return None; }
+    let header = [op,0u8,names[id],data.len() as% u8,(data.len() >> 8) as% u8];
+    let marked = std::bytes::append(&mut io.operations,&header);
+    let added = std::bytes::append(&mut io.operations,&data);
+    if !marked || !added { return None; }
+    let mut ok = false;
+    if id == 0 { ok = std::bytes::append(&mut io.errors,&data); }
+    if id == 1 { ok = std::bytes::append(&mut io.search,&data); }
+    if id == 2 { ok = std::bytes::append(&mut io.standard,&data); }
+    if id == 3 { ok = std::bytes::append(&mut io.shared,&data); }
+    if id == 4 { ok = std::bytes::append(&mut io.lookup,&data); }
+    if !ok { return None; }
+    Some(())
+}
+fn scan(m: &mut Memory, io: &mut Streams, fmt: Value, p: Value, extra: bool) -> Option<Value> uses alloc {
+    if extra { m.failure = 12; return None; }
+    let format = bytes(&m,fmt)?;
+    let next = std::byte_fields::word(&io.input,io.cursor);
+    emit(&mut m,false,EV_SCANF,0,fmt,p)?;
+    if std::bytes::equal(&format,b" %c") {
+        match next { Some(_) => { return None; }, None => {}, }
+        serialize(&mut m,nil())?;
+        return Some(num(-1));
+    }
+    if !std::bytes::equal(&format,b"%zu") { return None; }
+    let token = next?;
+    if token.start >= token.end || token.end > io.input.len() { return None; }
+    io.cursor = token.end;
+    let digits = octets(&mut m,&io.input[token.start..token.end])?;
+    serialize(&mut m,digits)?;
+    let x = std::decimal::parse_u64(&io.input[token.start..token.end])?;
+    let word = blank(&mut m,8,true)?;
+    let ok = std::little_endian::store64(&mut m.data,word.start,x);
+    if !ok { return None; }
+    write_memory(&mut m,p,word,8,false,EV_INPUT)?;
+    Some(num(1))
+}
+fn library_io(m: &mut Memory, io: &mut Streams, name: &[u8], args: &[Value], extra: bool)
+    -> Option<Value> uses alloc
+{
+    if std::bytes::equal(&name,b"scanf") && args.len() == 2 {
+        let read = scan(&mut m,&mut io,args[0],args[1],extra)?;
+        return Some(read);
+    }
+    if std::bytes::equal(&name,b"ferror") && args.len() == 1 && args[0].x == 1 && !extra {
+        emit(&mut m,false,EV_FERROR,0,num(1),num(0))?;
+        return Some(num(0));
+    }
+    if std::bytes::equal(&name,b"output_open") && args.len() == 2 && extra {
+        let file = bytes(&m,args[0])?;
+        let mode = bytes(&m,args[1])?;
+        let i = if std::bytes::equal(&file,b"lookup.log") { 4usize }
+                else if std::bytes::equal(&file,b"transfer.log") { 3usize }
+                else if std::bytes::equal(&file,b"plain.search") { 1usize } else { 5usize };
+        if i >= 5 || io.fd[i] != 0 || mode.len() != 1 || io.serial == i128::MAX { return None; }
+        if mode[0] != 97 && (mode[0] != 119 || io.opened[i]) { return None; }
+        io.serial += 1;
+        io.fd[i] = io.serial;
+        io.opened[i] = true;
+        record_bytes(&mut io,mode[0],i,b"")?;
+        return Some(num(io.serial));
+    }
+    if std::bytes::equal(&name,b"output_close") && args.len() == 1 && extra {
+        if args[0].x <= 3 { return None; }
+        let i = stream_id(&io,args[0].x)?;
+        if i >= 5 { return None; }
+        io.fd[i] = 0;
+        record_bytes(&mut io,99,i,b"")?;
+        return Some(num(0));
+    }
+    if std::bytes::equal(&name,b"output_finish") && extra {
+        if io.fd[1] != 0 || io.fd[3] != 0 || io.fd[4] != 0 { return None; }
+        return Some(nil());
+    }
+    let mut op = 0u8;
+    let mut fd = 2i128;
+    let mut blob: Vec<u8> = vec_new();
+    let mut answer = 0i128;
+    if std::bytes::equal(&name,b"printf") || std::bytes::equal(&name,b"output_fprintf") ||
+       std::bytes::equal(&name,b"fprintf") {
+        let first = if std::bytes::equal(&name,b"printf") { 0usize } else { 1usize };
+        if first >= args.len() { return None; }
+        if first > 0 && args.len() > 0 { fd = scalar(args[0])?; }
+        op = 112;
+        blob = render(&mut m,args[first],&args[first+1..args.len()],extra)?;
+        answer = blob.len() as i128;
+    } else if std::bytes::equal(&name,b"output_fputs") || std::bytes::equal(&name,b"fputs") {
+        if args.len() != 2 { return None; }
+        fd = scalar(args[1])?;
+        op = 115;
+        blob = c_string(&mut m,args[0],extra)?;
+    } else if std::bytes::equal(&name,b"output_fputc") || std::bytes::equal(&name,b"fputc") ||
+              std::bytes::equal(&name,b"putchar") {
+        if args.len() == 2 { fd = scalar(args[1])?; }
+        if args.len() < 1 || args.len() > 2 { return None; }
+        op = 116;
+        let ch = scalar(args[0])? as% u8;
+        let ok = vec_try_reserve(&mut blob,1);
+        if !ok { return None; }
+        vec_push(&mut blob,ch);
+        answer = ch as i128;
+    } else { return None; }
+    if extra != (fd > 3) { m.failure = 13; return None; }
+    let id = stream_id(&io,fd)?;
+    record_bytes(&mut io,op,id,&blob)?;
+    let written = octets(&mut m,&blob)?;
+    emit(&mut m,extra,EV_OUTPUT,op as usize,num(fd),written)?;
+    if !extra { serialize(&mut m,num(answer))?; }
+    Some(num(answer))
+}
+
+// Variable bindings are keyed by the compiler's declaration IDs, even
+// across nested calls. Public function and global names are taken only
+// from the uninstrumented translation unit.
+#[derive(Copy)]
+struct Symbol {
+    pointer: Value, original: bool, global: bool, probe: bool, function: usize,
+    displaced: u64, added_loads: u64,
+}
+#[derive(Copy)]
+struct Binding { decl: usize, saved: Value, ptr: Value }
+struct Machine {
+    mem: Memory, files: Streams, names: Vec<Symbol>, stack: Vec<Binding>, top: usize,
+    current: usize, flow: u8, returned: Value, reverse: bool, at: usize,
+}
+
+fn start(names: &Pool, program: &Program, original: &Program, commands: &[u8], probes: &[u8],
+         reverse: bool, reuse: bool) -> Option<Machine> uses alloc {
+    let mut s = Machine {
+        mem:memory(reuse), files:streams(&commands)?, names:vec_new(), stack:vec_new(),
+        top:0, current:0, flow:0, returned:nil(), reverse:reverse, at:0
+    };
+    for i in 0usize..std::byte_pool::size(&names) {
+        let ok = vec_try_reserve(&mut s.names,1);
+        if !ok { return None; }
+        vec_push(&mut s.names,Symbol { pointer:nil(), original:false, global:false,
+            probe:false, function:program.nodes.len(), displaced:0, added_loads:0 });
+    }
+    let labels = std::json_value::array_offsets(&probes,0)?;
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        let name = std::json_value::string(&probes,labels[i])?;
+        match locate(&names,&name) {
+            Some(id) => {
+                if id >= s.names.len() { return None; }
+                s.names[id].probe = true;
+            },
+            None => {},
+        }
+    }
+    for i in 0usize..original.roots {
+        if i >= original.nodes.len() { return None; }
+        let n = original.nodes[i];
+        if n.name >= s.names.len() { return None; }
+        if n.kind == FUNCTION_DECL { s.names[n.name].original = true; }
+        else if n.kind == VAR_DECL { s.names[n.name].global = true; }
+        else { return None; }
+    }
+    for i in 0usize..program.roots {
+        if i >= program.nodes.len() { return None; }
+        let n = program.nodes[i];
+        if n.name >= s.names.len() { return None; }
+        if n.kind == FUNCTION_DECL { s.names[n.name].function = i; }
+        else if n.kind == VAR_DECL {
+            if n.initialized { return None; }
+            let t = layout(&program,n.ty)?;
+            let name = entry(&names,n.name)?;
+            let fd = if equal(&name,b"__stdinp") { 1u64 } else if equal(&name,b"__stdoutp") { 2u64 }
+                else if equal(&name,b"__stderrp") { 3u64 } else { 0u64 };
+            let raw = blank(&mut s.mem,t.width,true)?;
+            if fd != 0 {
+                let ok = std::little_endian::store64(&mut s.mem.data,raw.start,fd);
+                if !ok { return None; }
+            }
+            let extra = !s.names[n.name].global;
+            let ptr = create(&mut s.mem,n.name,t.width,extra,false,raw)?;
+            if n.decl >= s.names.len() || n.decl == 0 { return None; }
+            s.names[n.decl].pointer = ptr;
+        } else { return None; }
+    }
+    for i in 0usize..s.names.len() {
+        if i >= s.names.len() { return None; }
+        if s.names[i].original && s.names[i].function >= program.nodes.len() { return None; }
+    }
+    Some(s)
+}
+
+fn declare(s: &mut Machine, p: &Program, names: &Pool, n: Node, extra: bool) -> Option<Value> uses alloc {
+    let ty = layout(&p,n.ty)?;
+    if n.decl == 0 || n.decl >= s.names.len() { return None; }
+    let saved = s.names[n.decl].pointer;
+    if n.stat {
+        if saved.kind != 0 { return Some(saved); }
+        if n.length != 1 || n.nested >= p.nodes.len() || p.nodes[n.nested].kind != STRING_LITERAL { return None; }
+        let mut literal = entry(&names,p.nodes[n.nested].literal)?;
+        let ok = std::bytes::append(&mut literal,b"\0");
+        if !ok { return None; }
+        let data = octets(&mut s.mem,&literal)?;
+        let ptr = create(&mut s.mem,n.name,ty.width,extra,false,data)?;
+        if n.decl >= s.names.len() { return None; }
+        s.names[n.decl].pointer = ptr;
+        return Some(ptr);
+    }
+    let ptr = create(&mut s.mem,n.name,ty.width,extra,false,nil())?;
+    let block = Binding { decl:n.decl, saved:saved, ptr:ptr };
+    if s.top < s.stack.len() { s.stack[s.top] = block; }
+    else {
+        let ok = vec_try_reserve(&mut s.stack,1);
+        if !ok { return None; }
+        vec_push(&mut s.stack,block);
+    }
+    if s.top == usize::MAX || n.decl >= s.names.len() { return None; }
+    s.top += 1;
+    s.names[n.decl].pointer = ptr;
+    Some(ptr)
+}
+
+fn initialize(s: &mut Machine, p: &Program, n: Node, ptr: Value, value: Value, extra: bool)
+    -> Option<()> uses alloc
+{
+    let ty = layout(&p,n.ty)?;
+    let data = pack(&mut s.mem,value,ty)?;
+    write_memory(&mut s.mem,ptr,data,ty.alignment,extra,EV_INIT)?;
+    Some(())
+}
+
+fn leave(s: &mut Machine, base: usize, extra: bool) -> Option<()> uses alloc {
+    if s.top < base { return None; }
+    while s.top > base
+        decreases s.top
+    {
+        s.top -= 1;
+        if s.top >= s.stack.len() { return None; }
+        let binding = s.stack[s.top];
+        if binding.decl >= s.names.len() { return None; }
+        s.names[binding.decl].pointer = binding.saved;
+        end_life(&mut s.mem,binding.ptr,extra,false)?;
+    }
+    Some(())
+}
+
+fn relocated(name: &[u8]) -> bool {
+    equal(&name,b"lookup_read") || equal(&name,b"lookup_candidate") || equal(&name,b"lookup_bucket")
+}
+
+fn enter(s: &mut Machine, p: &Program, names: &Pool, id: usize, args: &[Value], extra: bool)
+    -> Option<usize> uses alloc
+{
+    if id >= s.names.len() || s.names[id].original == extra { return None; }
+    let root = s.names[id].function;
+    if root >= p.nodes.len() { return None; }
+    emit(&mut s.mem,extra,EV_CALL,id,num(args.len() as i128),nil())?;
+    if !extra {
+        for i in 0usize..args.len() {
+            if i >= args.len() { return None; }
+            serialize(&mut s.mem,args[i])?;
+        }
+    }
+    s.current = id;
+    let mut body = p.nodes.len();
+    let mut j = 0usize;
+    for i in 0usize..p.nodes[root].length {
+        let k = child(&p,root,i)?;
+        let n = p.nodes[k];
+        if n.kind == PARAM_DECL {
+            if j >= args.len() { return None; }
+            let ptr = declare(&mut s,&p,&names,n,extra)?;
+            initialize(&mut s,&p,n,ptr,args[j],extra)?;
+            j += 1;
+        } else if n.kind == BLOCK {
+            if body != p.nodes.len() { return None; }
+            body = k;
+        }
+    }
+    if j != args.len() || body >= p.nodes.len() { return None; }
+    Some(body)
+}
+fn exit_call(s: &mut Machine, previous: usize, base: usize, extra: bool)
+    -> Option<Value> uses alloc
+{
+    if s.flow > 1 { return None; }
+    let returned = s.returned;
+    s.flow = 0;
+    s.returned = nil();
+    leave(&mut s,base,extra)?;
+    emit(&mut s.mem,extra,EV_RETURN,s.current,returned,nil())?;
+    s.current = previous;
+    Some(returned)
+}
+
+// Operator IDs are the order of the spelling table in program::decode.
+const PLUS: usize = 1;
+const MINUS: usize = 2;
+const TIMES: usize = 3;
+const MOD: usize = 4;
+const DIV: usize = 5;
+const OR: usize = 6;
+const AND: usize = 7;
+const RIGHT: usize = 8;
+const LEFT: usize = 9;
+const EQ: usize = 10;
+const NE: usize = 11;
+const LT: usize = 12;
+const LE: usize = 13;
+const GT: usize = 14;
+const GE: usize = 15;
+const NOT: usize = 16;
+const INC: usize = 17;
+const DEC: usize = 18;
+const LAND: usize = 19;
+const LOR: usize = 20;
+const ASSIGN: usize = 21;
+const ADD_UPDATE: usize = 22;
+const SUB_UPDATE: usize = 23;
+const OR_UPDATE: usize = 24;
+
+fn flag(b: bool) -> Value { if b { num(1) } else { num(0) } }
+fn truth(x: Value) -> bool { if x.kind == 2 { x.n != 0 } else { x.x != 0 } }
+fn test(m: &mut Memory, extra: bool, x: Value) -> Option<bool> uses alloc {
+    let yes = truth(x);
+    emit(&mut m,extra,EV_TEST,0,flag(yes),nil())?;
+    Some(yes)
+}
+
+fn convert(t: Layout, x: i128) -> Option<Value> {
+    if t.width == 0 || t.width > 8 { return None; }
+    let modulus = 1i128 <<% ((8*t.width) as u32);
+    if modulus <= 0 { return None; }
+    if t.class == 2 {
+        if x < -(modulus/2) || x >= modulus/2 { return None; }
+        return Some(num(x));
+    }
+    Some(num(x & (modulus-1)))
+}
+
+fn arithmetic(t: Layout, op: usize, x: i128, y: i128) -> Option<Value> {
+    if x < -2147483648 || y < -2147483648 || x > u64::MAX as i128 || y > u64::MAX as i128 { return None; }
+    if op == EQ { return Some(flag(x == y)); }
+    if op == NE { return Some(flag(x != y)); }
+    if op == LT { return Some(flag(x < y)); }
+    if op == LE { return Some(flag(x <= y)); }
+    if op == GT { return Some(flag(x > y)); }
+    if op == GE { return Some(flag(x >= y)); }
+    if op == PLUS || op == INC || op == ADD_UPDATE { return convert(t,x+y); }
+    if op == MINUS || op == DEC || op == SUB_UPDATE { return convert(t,x-y); }
+    if op == TIMES {
+        if t.class == 2 && (x > 2147483647 || y > 2147483647) { return None; }
+        return convert(t,x *% y);
+    }
+    if op == OR || op == OR_UPDATE { return convert(t,x | y); }
+    if op == AND { return convert(t,x & y); }
+    if op == MOD || op == DIV {
+        if x < 0 || y <= 0 { return None; }
+        if op == MOD { return convert(t,x % y); }
+        return convert(t,x / y);
+    }
+    if op == LEFT || op == RIGHT {
+        if x < 0 || y < 0 || y >= 64 || t.width > 8 || y >= (8*t.width) as i128 { return None; }
+        if op == LEFT { return convert(t,x <<% (y as u32)); }
+        return convert(t,x >> (y as u32));
+    }
+    None
+}
+
+fn update_value(m: &mut Memory, t: Layout, n: Node, ptr: Value, amount: i128, extra: bool)
+    -> Option<Value> uses alloc
+{
+    let raw = read_memory(&mut m,ptr,t.width,t.alignment,extra,EV_UPDATE_READ)?;
+    let before = unpack(&mut m,raw,t)?;
+    let after = arithmetic(t,n.op,scalar(before)?,amount)?;
+    let data = pack(&mut m,after,t)?;
+    write_memory(&mut m,ptr,data,t.alignment,extra,EV_UPDATE_WRITE)?;
+    if n.post { return Some(before); }
+    Some(after)
+}
+
+fn binary(m: &mut Memory, p: &Program, n: Node, x: Value, y: Value, extra: bool)
+    -> Option<Value> uses alloc
+{
+    let ty = layout(&p,n.ty)?;
+    if n.op == ASSIGN {
+        let raw = pack(&mut m,y,ty)?;
+        write_memory(&mut m,x,raw,ty.alignment,extra,EV_STORE)?;
+        return Some(y);
+    }
+    let b = scalar(y)?;
+    if n.kind == COMPOUND_ASSIGN {
+        let changed = update_value(&mut m,ty,n,x,b,extra)?;
+        return Some(changed);
+    }
+    let answer = if n.op == PLUS && ty.class == 3 {
+        let base = layout(&p,ty.base)?;
+        if base.width >= 65536 || b < -65536 || b > 65536 { return None; }
+        let ptr = plus(&mut m,x,displacement(b,base.width)?)?;
+        ptr
+    } else { arithmetic(ty,n.op,scalar(x)?,b)? };
+    emit(&mut m,extra,EV_BINARY,n.op,answer,nil())?;
+    Some(answer)
+}
+
+// Only the displaced *p load is public inside a substituted helper.
+// Evaluating the parameter and the other helper reads remains private.
+fn cast(s: &mut Machine, p: &Program, names: &Pool, n: Node, operand: usize, x: Value, extra: bool)
+    -> Option<Value> uses alloc
+{
+    if n.cast == LOAD_VALUE {
+        if x.kind == 2 {
+            let at = peel(&p,operand)?;
+            if p.nodes[at].kind != COMPOUND_LITERAL { return None; }
+            emit(&mut s.mem,extra,EV_LITERAL,0,x,nil())?;
+            return Some(x);
+        }
+        let mut private_read = extra;
+        if operand >= p.nodes.len() || s.current >= s.names.len() { return None; }
+        if p.nodes[operand].op == TIMES {
+            let name = entry(&names,s.current)?;
+            if relocated(&name) {
+                if s.names[s.current].displaced == u64::MAX { return None; }
+                s.names[s.current].displaced += 1;
+                private_read = false;
+            }
+        }
+        if private_read && x.x < PRIVATE {
+            if s.names[s.current].added_loads == u64::MAX { return None; }
+            s.names[s.current].added_loads += 1;
+        }
+        let ty = layout(&p,n.ty)?;
+        let data = read_memory(&mut s.mem,x,ty.width,ty.alignment,private_read,EV_LOAD)?;
+        let value = unpack(&mut s.mem,data,ty)?;
+        return Some(value);
+    }
+    if n.cast == ARRAY_DECAY || n.cast == NO_OP || n.cast == BIT_CAST { return Some(x); }
+    if n.cast == TO_VOID { return Some(nil()); }
+    if n.cast == INTEGRAL_CAST || n.cast == POINTER_TO_INT || n.cast == NULL_TO_POINTER {
+        let converted = convert(layout(&p,n.ty)?,scalar(x)?)?;
+        emit(&mut s.mem,extra,EV_CONVERT,n.desugared,converted,nil())?;
+        return Some(converted);
+    }
+    None
+}
+
+fn expression_event(m: &mut Memory, n: Node, x: Value, extra: bool) -> Option<()> uses alloc {
+    if extra { return Some(()); }
+    if n.kind == UNARY && (n.op == TIMES || n.op == AND || n.op == INC || n.op == DEC) {
+        emit(&mut m,false,EV_OPERATOR,n.op,x,nil())?;
+    }
+    let key = if n.kind == DECL_REF { EV_DECLREFEXPR }
+        else if n.kind == MEMBER { EV_MEMBEREXPR }
+        else if n.kind == SUBSCRIPT { EV_ARRAYSUBSCRIPTEXPR }
+        else if n.kind == SIZE_OR_ALIGN { EV_UNARYEXPRORTYPETRAITEXPR }
+        else if n.kind == INTEGER_LITERAL { EV_INTEGERLITERAL }
+        else if n.kind == CHAR_LITERAL { EV_CHARACTERLITERAL }
+        else if n.kind == STRING_LITERAL { EV_STRINGLITERAL }
+        else if n.kind == INITIALIZER { EV_INITLISTEXPR }
+        else if n.kind == IMPLICIT_ZERO { EV_IMPLICITVALUEINITEXPR }
+        else if n.kind == CONDITIONAL { EV_CONDITIONALOPERATOR }
+        else { 0usize };
+    if key != 0 {
+        let label = if n.kind == SIZE_OR_ALIGN || n.kind == MEMBER { n.name } else { 0usize };
+        emit(&mut m,false,key,label,x,nil())?;
+    }
+    Some(())
+}
+
+#[derive(Copy)]
+struct Call {
+    id: usize, count: usize, instrumentation: bool, forwarded: bool, move_load: bool,
+    condition: bool, probe_arg: bool, transfer: bool, output: bool, builtin: usize,
+}
+fn callee(p: &Program, k: usize) -> Option<usize> {
+    if k >= p.nodes.len() || p.nodes[k].kind != CALL { return None; }
+    let fn_node = peel(&p,child(&p,k,0)?)?;
+    if p.nodes[fn_node].kind != DECL_REF || !p.nodes[fn_node].is_function { return None; }
+    Some(p.nodes[fn_node].name)
+}
+fn call_site(s: &Machine, p: &Program, names: &Pool, k: usize, extra: bool) -> Option<Call> uses alloc {
+    let id = callee(&p,k)?;
+    if id >= s.names.len() || k >= p.nodes.len() || p.nodes[k].length == 0 { return None; }
+    let name = entry(&names,id)?;
+    let mut n = p.nodes[k].length-1;
+    let load = relocated(&name);
+    let condition = equal(&name,b"local_guard") || equal(&name,b"local_limit");
+    let probe = load || condition || equal(&name,b"lookup_predicate");
+    let transfer = equal(&name,b"transfer_copy");
+    let output = equal(&name,b"output_fprintf") || equal(&name,b"output_fputc");
+    let mut builtin = 0usize;
+    if equal(&name,b"__builtin___memmove_chk") || equal(&name,b"__builtin___memcpy_chk") {
+        if n != 4 { return None; }
+        let size = callee(&p,child(&p,k,4)?)?;
+        let helper = entry(&names,size)?;
+        if !equal(&helper,b"__builtin_object_size") { return None; }
+        builtin = if equal(&name,b"__builtin___memmove_chk") { EV_MEMMOVE } else { EV_MEMCPY };
+        n = 3;
+    }
+    Some(Call {
+        id:id, count:n, instrumentation:extra || s.names[id].probe, forwarded:probe || transfer || equal(&name,b"lookup_compare"),
+        move_load:load, condition:condition, probe_arg:probe, transfer:transfer, output:output, builtin:builtin,
+    })
+}
+#[derive(Copy)]
+struct Argument { node: usize, extra: bool, boolean: bool }
+fn argument(p: &Program, names: &Pool, parent: usize, call: Call, i: usize) -> Option<Argument> uses alloc {
+    if i >= call.count { return None; }
+    let mut node = child(&p,parent,i+1)?;
+    let last = i+1 == call.count;
+    let mut extra = call.instrumentation || (call.probe_arg && !last) || (call.transfer && i == 0);
+    let at = peel(&p,node)?;
+    if call.output && p.nodes[at].kind == DECL_REF {
+        let name = entry(&names,p.nodes[at].name)?;
+        if equal(&name,b"__stdoutp") { extra = true; }
+    }
+    if call.move_load && last {
+        if p.nodes[at].op != AND { return None; }
+        node = child(&p,at,0)?;
+    }
+    if call.condition && last {
+        for j in 0usize..2 {
+            if node >= p.nodes.len() || p.nodes[node].op != NOT { return None; }
+            node = child(&p,node,0)?;
+        }
+    }
+    Some(Argument { node:node, extra:extra, boolean:call.condition && last })
+}
+fn external(s: &mut Machine, names: &Pool, c: Call, args: &[Value]) -> Option<Value> uses alloc {
+    let name = entry(&names,c.id)?;
+    if equal(&name,b"calloc") && args.len() == 2 {
+        let ptr = allocate(&mut s.mem,c.id,scalar(args[0])?,scalar(args[1])?,c.instrumentation)?;
+        return Some(ptr);
+    }
+    if equal(&name,b"free") && args.len() == 1 {
+        let freed = deallocate(&mut s.mem,args[0],c.instrumentation)?;
+        return Some(freed);
+    }
+    let op = if equal(&name,b"memcpy") { EV_MEMCPY } else if equal(&name,b"memmove") { EV_MEMMOVE }
+        else if equal(&name,b"memcmp") { EV_MEMCMP } else { c.builtin };
+    if op != 0 {
+        if args.len() != 3 { return None; }
+        let owner = entry(&names,s.current)?;
+        let moved = if op == EV_MEMCMP { equal(&owner,b"lookup_compare") } else { equal(&owner,b"transfer_copy") };
+        let n = index_value(scalar(args[2])?)?;
+        let result_value = move_memory(&mut s.mem,op,args[0],args[1],n,c.instrumentation && !moved)?;
+        return Some(result_value);
+    }
+    let result_value = library_io(&mut s.mem,&mut s.files,&name,&args,c.instrumentation)?;
+    Some(result_value)
+}
+
+fn expression_leaf(s: &mut Machine, p: &Program, names: &Pool, k: usize, n: Node) -> Option<Value> uses alloc {
+    if n.kind == DECL_REF {
+        if n.is_enum { return Some(num(n.value)); }
+        if n.decl == 0 || n.decl >= s.names.len() || s.names[n.decl].pointer.kind != 1 { return None; }
+        return Some(s.names[n.decl].pointer);
+    }
+    if n.kind == INTEGER_LITERAL || n.kind == CHAR_LITERAL { return Some(num(n.value)); }
+    if n.kind == STRING_LITERAL {
+        let data = entry(&names,n.literal)?;
+        let text = octets(&mut s.mem,&data)?;
+        return Some(text);
+    }
+    if n.kind == IMPLICIT_ZERO {
+        let ty = layout(&p,n.ty)?;
+        let data = blank(&mut s.mem,ty.width,true)?;
+        let value = unpack(&mut s.mem,data,ty)?;
+        return Some(value);
+    }
+    if n.kind == SIZE_OR_ALIGN {
+        let arg = if n.arg == 0 {
+            let left = child(&p,k,0)?;
+            p.nodes[left].ty
+        } else { n.arg };
+        let obj = layout(&p,arg)?;
+        let name = entry(&names,n.name)?;
+        if equal(&name,b"sizeof") { return Some(num(obj.width as i128)); }
+        if equal(&name,b"alignof") { return Some(num(obj.alignment as i128)); }
+    }
+    None
+}
+
+fn alias(m: &mut Memory, p: &Program, n: Node, left: usize, ptr: Value, index: Value)
+    -> Option<Value> uses alloc
+{
+    if left >= p.nodes.len() { return None; }
+    let base = p.nodes[left];
+    let delta = if n.kind == MEMBER {
+        let record = if n.arrow {
+            let pointer = layout(&p,base.ty)?;
+            pointer.base
+        } else { base.ty };
+        program::member(&p,record,n.name,0)? as i128
+    } else {
+        let i = scalar(index)?;
+        let ty = layout(&p,n.ty)?;
+        if base.cast == ARRAY_DECAY {
+            let raw = child(&p,left,0)?;
+            let array = layout(&p,p.nodes[raw].ty)?;
+            if ty.width == 0 || i < 0 || i >= (array.width/ty.width) as i128 { return None; }
+        }
+        if i < -65536 || i > 65536 || ty.width > 65536 { return None; }
+        displacement(i,ty.width)?
+    };
+    let q = plus(&mut m,ptr,delta)?;
+    Some(q)
+}
+fn unary(m: &mut Memory, p: &Program, n: Node, x: Value, extra: bool) -> Option<Value> uses alloc {
+    if n.op == TIMES || n.op == AND { return Some(x); }
+    let t = layout(&p,n.ty)?;
+    if n.op == INC || n.op == DEC {
+        let changed = update_value(&mut m,t,n,x,1,extra)?;
+        return Some(changed);
+    }
+    let result_word = if n.op == NOT { flag(!truth(x)) }
+        else if n.op == MINUS {
+            let value = scalar(x)?;
+            if value == i128::MIN { return None; }
+            convert(t,-value)?
+        } else { return None; };
+    emit(&mut m,extra,EV_UNARY,n.op,result_word,nil())?;
+    Some(result_word)
+}
+fn init_cell(m: &mut Memory, p: &Program, n: Node, block: Value, i: usize, index: usize, value: Value)
+    -> Option<()> uses alloc
+{
+    if index >= p.nodes.len() { return None; }
+    let ty = layout(&p,n.ty)?;
+    let element = layout(&p,p.nodes[index].ty)?;
+    let at = if ty.class == 5 {
+        if i >= 65536 || element.width > 65536 { return None; }
+        index_value(displacement(i as i128,element.width)?)?
+    } else {
+        if (n.name == 0 && ty.members != n.length) || (n.name != 0 && n.length != 1) { return None; }
+        program::member(&p,n.ty,n.name,i)?
+    };
+    if at >= block.n || element.width > block.n-at || at > usize::MAX-block.start { return None; }
+    let packed = pack(&mut m,value,element)?;
+    copy_image(&mut m,block.start+at,packed)?;
+    Some(())
+}
+
+fn displacement(i: i128, width: usize) -> Option<i128> {
+    if i < -65536 || i > 65536 || width > 65536 { return None; }
+    Some(i*(width as i128))
+}
+
+// flow 1 is return, 2 is break, 3 is continue. Scope cleanup is shared by
+// normal exits, transfers out of a loop and returns through nested blocks.
+// A recursion or iteration bound is a refusal, never a successful trace.
+fn evaluate(s: &mut Machine, p: &Program, names: &Pool, k: usize, extra: bool, fuel: usize)
+    -> Option<Value> uses alloc
+    decreases fuel
+{
+    if fuel == 0 || k >= p.nodes.len() { return None; }
+    let depth = fuel-1;
+    s.at = k;
+    let n = p.nodes[k];
+    let kind = n.kind;
+    if kind == BLOCK || kind == DECL_STMT {
+        let base = s.top;
+        for i in 0usize..n.length {
+            let sub = child(&p,k,i)?;
+            let ignored = evaluate(&mut s,&p,&names,sub,extra,depth)?;
+            if s.flow != 0 { break; }
+        }
+        if kind == BLOCK { leave(&mut s,base,extra)?; }
+        return Some(nil());
+    }
+    if kind == VAR_DECL {
+        let ptr = declare(&mut s,&p,&names,n,extra)?;
+        if n.initialized && !n.stat {
+            let mut found = false;
+            for i in 0usize..n.length {
+                let at = child(&p,k,i)?;
+                if p.nodes[at].kind == UNUSED_ATTRIBUTE { continue; }
+                if found { return None; }
+                let value = evaluate(&mut s,&p,&names,at,extra,depth)?;
+                initialize(&mut s,&p,n,ptr,value,extra)?;
+                found = true;
+            }
+            if !found { return None; }
+        }
+        return Some(nil());
+    }
+    if kind == IF_STMT {
+        if n.length != 2 && n.length != 3 { return None; }
+        let cond = child(&p,k,0)?;
+        let yes = child(&p,k,1)?;
+        let mut added = extra;
+        if n.length == 2 && p.nodes[yes].kind == CALL {
+            let name = entry(&names,callee(&p,yes)?)?;
+            if equal(&name,b"local_sample") { added = true; }
+        }
+        let x = evaluate(&mut s,&p,&names,cond,added,depth)?;
+        let take = test(&mut s.mem,added,x)?;
+        if take || n.length == 3 {
+            let at = if take { yes } else { child(&p,k,2)? };
+            let ignored = evaluate(&mut s,&p,&names,at,added,depth)?;
+        }
+        return Some(nil());
+    }
+    if kind == FOR_STMT || kind == WHILE_STMT || kind == DO_STMT {
+        let base = s.top;
+        let mut body = child(&p,k,if kind == DO_STMT { 0usize } else { 1usize })?;
+        let mut cond = child(&p,k,if kind == DO_STMT { 1usize } else { 0usize })?;
+        let mut inc = p.nodes.len();
+        if kind == FOR_STMT {
+            if n.length != 5 || p.nodes[body].kind != HOLE { return None; }
+            let init = cond;
+            cond = child(&p,k,2)?;
+            inc = child(&p,k,3)?;
+            body = child(&p,k,4)?;
+            if p.nodes[init].kind != HOLE {
+                let ignored = evaluate(&mut s,&p,&names,init,extra,depth)?;
+            }
+        }
+        let mut done = false;
+        for iteration in 0usize..1000000 {
+            if cond >= p.nodes.len() { return None; }
+            if kind != DO_STMT && p.nodes[cond].kind != HOLE {
+                let x = evaluate(&mut s,&p,&names,cond,extra,depth)?;
+                let more = test(&mut s.mem,extra,x)?;
+                if !more { done = true; break; }
+            }
+            let ignored = evaluate(&mut s,&p,&names,body,extra,depth)?;
+            if s.flow == 1 { done = true; break; }
+            if s.flow == 2 { s.flow = 0; done = true; break; }
+            if s.flow == 3 { s.flow = 0; }
+            if inc < p.nodes.len() && p.nodes[inc].kind != HOLE {
+                let step = evaluate(&mut s,&p,&names,inc,extra,depth)?;
+            }
+            if kind == DO_STMT {
+                let x = evaluate(&mut s,&p,&names,cond,extra,depth)?;
+                let more = test(&mut s.mem,extra,x)?;
+                if !more { done = true; break; }
+            }
+        }
+        if !done { return None; }
+        leave(&mut s,base,extra)?;
+        return Some(nil());
+    }
+    if kind == RETURN_STMT || kind == BREAK_STMT || kind == CONTINUE_STMT {
+        if n.length > 0 {
+            let at = child(&p,k,0)?;
+            let returned = evaluate(&mut s,&p,&names,at,extra,depth)?;
+            s.returned = returned;
+        }
+        s.flow = if kind == RETURN_STMT { 1u8 } else if kind == BREAK_STMT { 2u8 } else { 3u8 };
+        return Some(nil());
+    }
+    let mut result_value = nil();
+    if kind == DECL_REF || kind == INTEGER_LITERAL || kind == CHAR_LITERAL || kind == STRING_LITERAL || kind == IMPLICIT_ZERO || kind == SIZE_OR_ALIGN {
+        result_value = expression_leaf(&mut s,&p,&names,k,n)?;
+    } else if kind == INITIALIZER {
+        let ty = layout(&p,n.ty)?;
+        let block = blank(&mut s.mem,ty.width,true)?;
+        for i in 0usize..n.length {
+            let at = child(&p,k,i)?;
+            let cell = evaluate(&mut s,&p,&names,at,extra,depth)?;
+            s.at = k;
+            init_cell(&mut s.mem,&p,n,block,i,at,cell)?;
+        }
+        result_value = block;
+    } else if kind == CALL {
+        let site = call_site(&s,&p,&names,k,extra)?;
+        let mut arguments = [nil();64];
+        if site.count > 64 { return None; }
+        for i in 0usize..site.count {
+            if i >= site.count { return None; }
+            let ord = if s.reverse { site.count-1-i } else { i };
+            if ord >= 64 { return None; }
+            let arg = argument(&p,&names,k,site,ord)?;
+            let value = evaluate(&mut s,&p,&names,arg.node,arg.extra,depth)?;
+            arguments[ord] = if arg.boolean { flag(truth(value)) } else { value };
+        }
+        s.at = k;
+        if site.id >= s.names.len() || site.count > 64 { return None; }
+        if s.names[site.id].function < p.nodes.len() {
+            let before = s.current;
+            let base = s.top;
+            let added = site.instrumentation || site.forwarded;
+            let body = enter(&mut s,&p,&names,site.id,&arguments[0..site.count],added)?;
+            let ignored = evaluate(&mut s,&p,&names,body,added,depth)?;
+            result_value = exit_call(&mut s,before,base,added)?;
+        } else {
+            result_value = external(&mut s,&names,site,&arguments[0..site.count])?;
+        }
+    } else {
+        let left = child(&p,k,0)?;
+        let x = evaluate(&mut s,&p,&names,left,extra,depth)?;
+        s.at = k;
+        if kind == IMPLICIT_CAST || kind == C_STYLE_CAST {
+            result_value = cast(&mut s,&p,&names,n,left,x,extra)?;
+        } else if kind == PARENS || kind == COMPOUND_LITERAL { result_value = x; }
+        else if kind == MEMBER { result_value = alias(&mut s.mem,&p,n,left,x,nil())?; }
+        else if kind == CONDITIONAL {
+            let yes = test(&mut s.mem,extra,x)?;
+            let at = child(&p,k,if yes { 1usize } else { 2usize })?;
+            result_value = evaluate(&mut s,&p,&names,at,extra,depth)?;
+        } else if kind == UNARY { result_value = unary(&mut s.mem,&p,n,x,extra)?; }
+        else {
+            let right = child(&p,k,1)?;
+            if n.op == LAND || n.op == LOR {
+                let take = truth(x) == (n.op == LAND);
+                emit(&mut s.mem,extra,EV_SHORT,n.op,flag(take),nil())?;
+                if take {
+                    let y = evaluate(&mut s,&p,&names,right,extra,depth)?;
+                    result_value = flag(truth(y));
+                } else { result_value = flag(truth(x)); }
+            } else {
+                let y = evaluate(&mut s,&p,&names,right,extra,depth)?;
+                s.at = k;
+                if kind == SUBSCRIPT { result_value = alias(&mut s.mem,&p,n,left,x,y)?; }
+                else if kind == BINARY || kind == COMPOUND_ASSIGN { result_value = binary(&mut s.mem,&p,n,x,y,extra)?; }
+                else { return None; }
+            }
+        }
+    }
+    expression_event(&mut s.mem,n,result_value,extra)?;
+    Some(result_value)
+}
+
+fn run_program(s: &mut Machine, p: &Program, names: &Pool) -> Option<()> uses alloc {
+    let main_id = locate(&names,b"main")?;
+    let args: Vec<Value> = vec_new();
+    let root = enter(&mut s,&p,&names,main_id,&args,false)?;
+    let ignored = evaluate(&mut s,&p,&names,root,false,256)?;
+    let returned = exit_call(&mut s,0,0,false)?;
+    if returned.kind != 1 || returned.x != 0 || s.mem.heap != 0 { return None; }
+    Some(())
+}
+
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn execute(s: &mut Machine, p: &Program, names: &Pool) -> Option<()> uses alloc,io {
+    let outcome = run_program(&mut s,&p,&names);
+    match outcome {
+        Some(_) => Some(()),
+        None => {
+            let mut message = writer();
+            put(&mut message,b"C execution failed in ");
+            let name = entry(&names,s.current)?;
+            put(&mut message,&name);
+            put(&mut message,b" at node ");
+            number(&mut message,s.at as u64);
+            put(&mut message,b" (memory ");
+            number(&mut message,s.mem.failure as u64);
+            put(&mut message,b", input offset ");
+            number(&mut message,s.files.cursor as u64);
+            put(&mut message,b")\n");
+            let text = finish(message)?;
+            eprint_bytes(&text);
+            None
+        },
+    }
+}
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let before = read_argument(1,33554432)?;
+    let types = read_argument(2,1048576)?;
+    let after = read_argument(3,33554432)?;
+    let changed = read_argument(4,1048576)?;
+    let constants = read_argument(5,65536)?;
+    let probes = read_argument(6,65536)?;
+    let commands = read_argument(7,1048576)?;
+    let reverse = std::decimal::argument(8,1)? == 1;
+    let reuse = std::decimal::argument(9,1)? == 1;
+    let mut pair = match program::pair(&before,&types,&after,&changed,&constants) {
+        Ok(v) => v, Err(_) => { return None; },
+    };
+    access_controls()?;
+    event_controls()?;
+    identity_controls()?;
+    let mut left = start(&pair.names,&pair.plain,&pair.plain,&commands,&probes,reverse,reuse)?;
+    execute(&mut left,&pair.plain,&pair.names)?;
+    let mut right = start(&pair.names,&pair.measured,&pair.plain,&commands,&probes,reverse,reuse)?;
+    execute(&mut right,&pair.measured,&pair.names)?;
+    let report = paired(&left,&right,&pair.names)?;
+    mutation_controls(&mut pair,&commands,&probes)?;
+    save(b"arenaLog",&right.files.errors)?;
+    save(b"searchLog",&right.files.search)?;
+    save(b"replyLog",&right.files.standard)?;
+    save(b"sharedBytes",&right.files.shared)?;
+    save(b"lookupBytes",&right.files.lookup)?;
+    save(b"operations",&right.files.operations)?;
+    print_bytes(&report);
+    Some(())
+}
+
+fn same_object(a: &Memory, b: &Memory, x: Object, y: Object) -> bool {
+    if x.size != y.size || x.generation != y.generation { return false; }
+    for off in 0usize..x.size {
+        if x.first > usize::MAX-off || y.first > usize::MAX-off { return false; }
+        let i = x.first+off;
+        let j = y.first+off;
+        if i >= a.data.len() || i >= a.tags.len() || i >= a.defined.len() ||
+           j >= b.data.len() || j >= b.tags.len() || j >= b.defined.len() { return false; }
+        if a.data[i] != b.data[j] || a.defined[i] != b.defined[j] || a.tags[i] != b.tags[j] { return false; }
+    }
+    true
+}
+fn same_evaluations(a: &Memory, b: &Memory) -> bool {
+    equal(&a.log,&b.log)
+}
+fn same_public(a: &Memory, b: &Memory) -> bool {
+    if !same_evaluations(&a,&b) { return false; }
+    let largest = if a.objects.len() > b.objects.len() { a.objects.len() } else { b.objects.len() };
+    for i in 0usize..largest {
+        if i%2 != 0 { continue; }
+        let live = i < a.objects.len() && a.objects[i].live;
+        if live != (i < b.objects.len() && b.objects[i].live) { return false; }
+        if !live { continue; }
+        if i >= a.objects.len() || i >= b.objects.len() { return false; }
+        if !same_object(&a,&b,a.objects[i],b.objects[i]) { return false; }
+    }
+    true
+}
+
+use std::byte_writer::Writer;
+fn add_count(w: &mut Writer, key: &[u8], count: u64, total: u64) -> Option<u64> uses alloc {
+    if count == 0 { return Some(total); }
+    if count > u64::MAX-total { return None; }
+    if total > 0 { put(&mut w,b","); }
+    let tag = std::json_string::encode(&key)?;
+    put(&mut w,&tag);
+    put(&mut w,b":");
+    number(&mut w,count);
+    Some(total+count)
+}
+fn counts(w: &mut Writer, labels: &[u8], counters: &[u64]) -> Option<u64> uses alloc {
+    let mut total = 0u64;
+    put(&mut w,b"{");
+    for i in 0usize..counters.len() {
+        let field = std::byte_fields::column(&labels,i,32)?;
+        if i >= counters.len() { return None; }
+        total = add_count(&mut w,&labels[field.start..field.end],counters[i],total)?;
+    }
+    put(&mut w,b"}");
+    Some(total)
+}
+fn by_symbol(w: &mut Writer, names: &Pool, s: &Machine, added: bool) -> Option<u64> uses alloc {
+    let mut total = 0u64;
+    put(&mut w,b"{");
+    for i in 0usize..s.names.len() {
+        if i >= s.names.len() { return None; }
+        let count = if added { s.names[i].added_loads } else { s.names[i].displaced };
+        if count == 0 { continue; }
+        let name = entry(&names,i)?;
+        total = add_count(&mut w,&name,count,total)?;
+    }
+    put(&mut w,b"}");
+    Some(total)
+}
+fn paired(left: &Machine, right: &Machine, names: &Pool) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..38usize {
+        if left.mem.events[i] != right.mem.events[i] || left.mem.extra[i] != 0 { return None; }
+    }
+    if !same_public(&left.mem,&right.mem) ||
+       !equal(&left.files.standard,&right.files.standard) || !equal(&left.files.errors,&right.files.errors) ||
+       left.mem.events[EV_UPDATE_READ] == 0 ||
+       left.mem.events[EV_UPDATE_READ] != left.mem.events[EV_UPDATE_WRITE] ||
+       right.mem.stats[STAT_OVERLAPS] == 0 || right.mem.stats[STAT_ONE_PAST] == 0 ||
+       (right.mem.stats[STAT_REUSES] != 0) != right.mem.reuse { return None; }
+    let labels = b"begin end load init store update-read update-write source destination compare-left compare-right string call return test literal convert operator unary short binary memcmp memcpy memmove scanf input ferror output DeclRefExpr MemberExpr ArraySubscriptExpr UnaryExprOrTypeTraitExpr IntegerLiteral CharacterLiteral StringLiteral InitListExpr ImplicitValueInitExpr ConditionalOperator";
+    let stats = b"added_bytes added_reads empty_moves memcmp memcmp_bytes memcpy memcpy_bytes memmove memmove_bytes one_past overlaps reuses";
+    let mut w = writer();
+    put(&mut w,b"{\"events\":");
+    let public = counts(&mut w,&labels,&left.mem.events)?;
+    put(&mut w,b",\"public\":");
+    number(&mut w,public);
+    put(&mut w,b",\"extra\":");
+    let extra = counts(&mut w,&labels,&right.mem.extra)?;
+    put(&mut w,b",\"memory\":");
+    let memory_total = counts(&mut w,&stats,&right.mem.stats)?;
+    put(&mut w,b",\"added_loads\":");
+    let reads = by_symbol(&mut w,&names,&right,true)?;
+    if reads != right.mem.stats[STAT_ADDED_READS] { return None; }
+    put(&mut w,b",\"displaced\":");
+    let moved = by_symbol(&mut w,&names,&right,false)?;
+    put(&mut w,b",\"reverse\":");
+    if right.reverse { put(&mut w,b"true"); } else { put(&mut w,b"false"); }
+    put(&mut w,b",\"reuse\":");
+    if right.mem.reuse { put(&mut w,b"true"); } else { put(&mut w,b"false"); }
+    put(&mut w,b"}");
+    finish(w)
+}
+
+fn save(path: &[u8], data: &[u8]) -> Option<()> uses fs {
+    match std::fs::write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn deallocate(m: &mut Memory, ptr: Value, extra: bool) -> Option<Value> uses alloc {
+    if extra { m.failure = 8; return None; }
+    end_life(&mut m,ptr,false,true)?;
+    Some(nil())
+}
+
+// Each negative control must hit its own diagnostic. Allocation failures,
+// unsupported syntax and other unrelated refusals do not count.
+fn rejected(m: &mut Memory, result_value: Option<Value>, code: u8) -> Option<()> {
+    match result_value { Some(_) => { return None; }, None => {}, }
+    if m.failure != code { return None; }
+    m.failure = 0;
+    Some(())
+}
+fn rejected_write(m: &mut Memory, result_value: Option<()>, code: u8) -> Option<()> {
+    match result_value { Some(_) => { return None; }, None => {}, }
+    if m.failure != code { return None; }
+    m.failure = 0;
+    Some(())
+}
+
+fn access_controls() -> Option<()> uses alloc {
+    let mut m = memory(false);
+    let init = octets(&mut m,b"abcdefgh")?;
+    let p = create(&mut m,1,8,false,false,init)?;
+    let q = create(&mut m,2,8,true,false,nil())?;
+    let p1 = plus(&mut m,p,1)?;
+    let p2 = plus(&mut m,p,2)?;
+    let p8 = plus(&mut m,p,8)?;
+    let q1 = plus(&mut m,q,1)?;
+    let src = read_memory(&mut m,p1,3,1,true,EV_LOAD)?;
+    write_memory(&mut m,q1,src,1,true,EV_STORE)?;
+    let indeterminate = read_memory(&mut m,q,2,1,true,EV_LOAD);
+    rejected(&mut m,indeterminate,5)?;
+    let byte = octets(&mut m,b"b")?;
+    let domain = write_memory(&mut m,p1,byte,1,true,EV_STORE);
+    rejected_write(&mut m,domain,7)?;
+    let depends = read_memory(&mut m,q1,1,1,false,EV_LOAD);
+    rejected(&mut m,depends,6)?;
+    let misaligned = read_memory(&mut m,p1,4,4,true,EV_LOAD);
+    rejected(&mut m,misaligned,4)?;
+    let past = read_memory(&mut m,p8,1,1,true,EV_LOAD);
+    rejected(&mut m,past,3)?;
+    let beyond = plus(&mut m,p1,8);
+    rejected(&mut m,beyond,3)?;
+    let overlap = move_memory(&mut m,EV_MEMCPY,p2,p,6,false);
+    rejected(&mut m,overlap,9)?;
+    let lifetime = end_life(&mut m,p,true,false);
+    rejected_write(&mut m,lifetime,2)?;
+    let observer = deallocate(&mut m,p,true);
+    rejected(&mut m,observer,8)?;
+
+    let cmp = move_memory(&mut m,EV_MEMCMP,p,p,8,false)?;
+    if scalar(cmp)? != 0 { return None; }
+    let empty = move_memory(&mut m,EV_MEMMOVE,p,p8,0,false)?;
+    let forward = move_memory(&mut m,EV_MEMMOVE,p2,p,6,false)?;
+    let a = read_memory(&mut m,p,8,1,false,EV_LOAD)?;
+    let first = bytes(&m,a)?;
+    if !equal(&first,b"ababcdef") { return None; }
+    let backward = move_memory(&mut m,EV_MEMMOVE,p,p2,6,false)?;
+    let b = read_memory(&mut m,p,8,1,false,EV_LOAD)?;
+    let second = bytes(&m,b)?;
+    if !equal(&second,b"abcdefef") { return None; }
+
+    let mut io = streams(b"5")?;
+    let text = c_string(&mut m,p,true);
+    match text { Some(_) => { return None; }, None => {}, }
+    if m.failure != 10 { return None; }
+    m.failure = 0;
+    let read_fmt = octets(&mut m,b"%zu")?;
+    let read_args = [read_fmt,p];
+    let consumed = library_io(&mut m,&mut io,b"scanf",&read_args,true);
+    rejected(&mut m,consumed,12)?;
+    let write_args = [num(65),num(2)];
+    let original = library_io(&mut m,&mut io,b"output_fputc",&write_args,true);
+    rejected(&mut m,original,13)?;
+    let bad_fmt = octets(&mut m,b"%n")?;
+    let bad_args = [num(2),bad_fmt,p];
+    let unsupported = library_io(&mut m,&mut io,b"output_fprintf",&bad_args,false);
+    rejected(&mut m,unsupported,11)?;
+    end_life(&mut m,p,false,false)?;
+    let expired = read_memory(&mut m,p,1,1,true,EV_LOAD);
+    rejected(&mut m,expired,2)?;
+    Some(())
+}
+
+// Two identical bytes loaded at different addresses. Absence, reordering,
+// duplication, extension and a payload change are all distinguishable.
+fn event_controls() -> Option<()> uses alloc {
+    let mut reference = memory(false);
+    let first = num(STEP);
+    let second = num(STEP+1);
+    let byte = octets(&mut reference,b"a")?;
+    emit(&mut reference,false,EV_LOAD,0,first,byte)?;
+    emit(&mut reference,false,EV_LOAD,0,second,byte)?;
+    for k in 0usize..5usize {
+        let mut m = memory(false);
+        let a = octets(&mut m,b"a")?;
+        let b = octets(&mut m,b"b")?;
+        emit(&mut m,false,EV_LOAD,0,if k == 1 { second } else { first },a)?;
+        if k != 0 {
+            let at = if k == 1 || k == 2 { first } else { second };
+            emit(&mut m,false,EV_LOAD,0,at,if k == 4 { b } else { a })?;
+        }
+        if k == 3 { emit(&mut m,false,EV_LOAD,0,second,a)?; }
+        if same_evaluations(&reference,&m) { return None; }
+    }
+    Some(())
+}
+
+fn load_pointer(m: &mut Memory, ptr: Value, t: Layout, extra: bool) -> Option<Value> uses alloc {
+    let raw = read_memory(&mut m,ptr,t.width,t.alignment,extra,EV_LOAD)?;
+    let value = unpack(&mut m,raw,t)?;
+    Some(value)
+}
+fn identity_controls() -> Option<()> uses alloc {
+    let mut m = memory(true);
+    let t = Layout { width:8, alignment:8, class:3, base:0, first:0, members:0 };
+    let former = allocate(&mut m,1,1,8,false)?;
+    let zeros = blank(&mut m,24,true)?;
+    let record = create(&mut m,2,24,false,false,zeros)?;
+    let raw = pack(&mut m,former,t)?;
+    write_memory(&mut m,record,raw,8,false,EV_STORE)?;
+    let next = plus(&mut m,record,8)?;
+    let moved = move_memory(&mut m,EV_MEMMOVE,next,record,16,false)?;
+    let ptr = load_pointer(&mut m,next,t,true)?;
+    if ptr.x != former.x || ptr.generation != former.generation { return None; }
+    let freed = deallocate(&mut m,former,false)?;
+    let fresh = allocate(&mut m,1,1,8,false)?;
+    if fresh.x != former.x || fresh.generation == former.generation { return None; }
+    let copied = load_pointer(&mut m,next,t,true);
+    rejected(&mut m,copied,1)?;
+    let stale = read_memory(&mut m,former,1,1,true,EV_LOAD);
+    rejected(&mut m,stale,1)?;
+    let expired = deallocate(&mut m,former,false);
+    rejected(&mut m,expired,1)?;
+    let updated = pack(&mut m,fresh,t)?;
+    write_memory(&mut m,record,updated,8,false,EV_STORE)?;
+    write_memory(&mut m,record,image(updated.start,1),1,false,EV_STORE)?;
+    let fragment = load_pointer(&mut m,record,t,false);
+    rejected(&mut m,fragment,1)?;
+    let released = deallocate(&mut m,fresh,false)?;
+    Some(())
+}
+
+// Mutate the selected Clang nodes only after the complete run. Appended
+// subtrees keep the original child references and declaration identities.
+fn function_body(p: &Program, name: usize) -> Option<usize> {
+    for i in 0usize..p.roots {
+        if i >= p.nodes.len() { return None; }
+        if p.nodes[i].kind == FUNCTION_DECL && p.nodes[i].name == name {
+            for j in 0usize..p.nodes[i].length {
+                let k = child(&p,i,j)?;
+                if p.nodes[k].kind == BLOCK { return Some(k); }
+            }
+        }
+    }
+    None
+}
+fn find_read(p: &Program, k: usize, name: usize, fuel: usize) -> Option<usize>
+    decreases fuel
+{
+    if fuel == 0 || k >= p.nodes.len() { return None; }
+    let n = p.nodes[k];
+    if name == 0 {
+        if n.kind == UNARY && n.op == TIMES { return Some(k); }
+    } else if n.cast == LOAD_VALUE {
+        let at = child(&p,k,0)?;
+        if p.nodes[at].kind == DECL_REF && p.nodes[at].name == name { return Some(k); }
+    }
+    for i in 0usize..n.length {
+        let at = child(&p,k,i)?;
+        let found = find_read(&p,at,name,fuel-1)?;
+        if found < p.nodes.len() { return Some(found); }
+    }
+    Some(p.nodes.len())
+}
+fn append_node(p: &mut Program, n: Node) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut p.nodes,1);
+    if !ok { return None; }
+    vec_push(&mut p.nodes,n);
+    Some(())
+}
+fn insert_count(p: &mut Program, root: usize, count: usize) -> Option<()> uses alloc {
+    let read = find_read(&p,root,count,256)?;
+    if read >= p.nodes.len() || root >= p.nodes.len() { return None; }
+    let load = p.nodes[read];
+    let size = p.nodes[root].length;
+    let start = p.nodes.len();
+    if size == 0 || size == usize::MAX { return None; }
+    for i in 0usize..size {
+        let k = child(&p,root,i)?;
+        let n = p.nodes[k];
+        if i == size-1 { append_node(&mut p,load)?; }
+        append_node(&mut p,n)?;
+    }
+    if root >= p.nodes.len() { return None; }
+    p.nodes[root].nested = start;
+    p.nodes[root].length = size+1;
+    Some(())
+}
+fn switch_increment(p: &mut Program, root: usize) -> Option<()> {
+    if root >= p.nodes.len() { return None; }
+    for i in 0usize..p.nodes[root].length {
+        let k = child(&p,root,i)?;
+        if p.nodes[k].kind == FOR_STMT {
+            let step = child(&p,k,3)?;
+            if p.nodes[step].op != INC || p.nodes[step].post { return None; }
+            p.nodes[step].post = true;
+            return Some(());
+        }
+    }
+    None
+}
+fn alias_control(pair: &mut program::Pair, prefix: &[u8], probes: &[u8]) -> Option<()> uses alloc {
+    let name = locate(&pair.names,b"lookup_read")?;
+    let root = function_body(&pair.measured,name)?;
+    let decl = child(&pair.measured,root,0)?;
+    let read = find_read(&pair.measured,decl,0,256)?;
+    if read >= pair.measured.nodes.len() || decl >= pair.measured.nodes.len() { return None; }
+    let initializer = pair.measured.nodes[decl];
+    let operand = pair.measured.nodes[read];
+    let args = pair.measured.nodes.len();
+    let mut literal = operand;
+    literal.kind = INTEGER_LITERAL;
+    literal.op = 0;
+    literal.length = 0;
+    literal.value = 7;
+    let mut store = operand;
+    store.kind = BINARY;
+    store.op = ASSIGN;
+    store.length = 2;
+    store.nested = args;
+    append_node(&mut pair.measured,operand)?;
+    append_node(&mut pair.measured,literal)?;
+    let start_body = pair.measured.nodes.len();
+    append_node(&mut pair.measured,initializer)?;
+    append_node(&mut pair.measured,store)?;
+    if root >= pair.measured.nodes.len() { return None; }
+    pair.measured.nodes[root].nested = start_body;
+    pair.measured.nodes[root].length = 2;
+
+    let mut s = start(&pair.names,&pair.measured,&pair.plain,&prefix,&probes,false,false)?;
+    let key = octets(&mut s.mem,b"\x07")?;
+    let ptr = create(&mut s.mem,0,1,false,false,key)?;
+    let parameters = [num(0),ptr];
+    let body = enter(&mut s,&pair.measured,&pair.names,name,&parameters,true)?;
+    let attempted = evaluate(&mut s,&pair.measured,&pair.names,body,true,256);
+    rejected(&mut s.mem,attempted,7)?;
+    Some(())
+}
+fn prefix_run(pair: &program::Pair, prefix: &[u8], probes: &[u8]) -> Option<Machine> uses alloc {
+    let mut s = start(&pair.names,&pair.measured,&pair.plain,&prefix,&probes,false,false)?;
+    run_program(&mut s,&pair.measured,&pair.names)?;
+    Some(s)
+}
+fn same_files(a: &Streams, b: &Streams) -> bool {
+    equal(&a.standard,&b.standard) && equal(&a.errors,&b.errors) &&
+    equal(&a.search,&b.search) && equal(&a.shared,&b.shared) && equal(&a.lookup,&b.lookup)
+}
+fn mutation_controls(pair: &mut program::Pair, commands: &[u8], probes: &[u8]) -> Option<()> uses alloc {
+    let header = std::byte_fields::line(&commands,0)?;
+    let first = std::byte_fields::line(&commands,header.next)?;
+    let mut w = writer();
+    put(&mut w,b"1\n");
+    put(&mut w,&commands[first.start..first.end]);
+    put(&mut w,b"\n");
+    let prefix = finish(w)?;
+    let reference = prefix_run(&pair,&prefix,&probes)?;
+    let root = function_body(&pair.measured,locate(&pair.names,b"main")?)?;
+    if root >= pair.measured.nodes.len() { return None; }
+    let saved = pair.measured.nodes[root];
+    let count = locate(&pair.names,b"count")?;
+    for i in 0usize..2 {
+        if i == 0 { insert_count(&mut pair.measured,root,count)?; }
+        else { switch_increment(&mut pair.measured,root)?; }
+        let changed = prefix_run(&pair,&prefix,&probes)?;
+        if !same_files(&reference.files,&changed.files) ||
+            same_evaluations(&reference.mem,&changed.mem) { return None; }
+        if root >= pair.measured.nodes.len() { return None; }
+        pair.measured.nodes[root] = saved;
+    }
+    alias_control(&mut pair,&prefix,&probes)?;
+    Some(())
+}

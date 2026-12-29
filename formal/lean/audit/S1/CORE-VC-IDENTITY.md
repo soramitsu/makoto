@@ -25,14 +25,15 @@ containing `s1/` and `cold/`. From the repository root run
 
 ```sh
 work=$(mktemp -d)
+export KAMOTSU="${KAMOTSU:-kamotsu}"
 python3.12 -OB "$bundle/check_results.py"
-python3.12 -OB formal/lean/audit/S1/corevc_identity.py \
+sh formal/lean/audit/S1/corevc_scalar.sh identity \
   --bundle "$bundle" --jobs 4 --report "$work/identity.json"
-python3.12 -OB formal/lean/audit/S1/corevc_identity.py \
+sh formal/lean/audit/S1/corevc_scalar.sh identity \
   --bundle "$bundle" --check-report "$work/identity.json"
 ```
 
-The [driver](corevc_identity.py) rebuilds the 263 upstream modules
+The [driver](corevc_scalar.sh) rebuilds the 263 upstream modules
 and adds three shared proofs and four generated table proofs. Every
 module passes through Lean and `leanchecker`. Use fewer jobs on a
 machine with limited memory. The report path must be new. The report

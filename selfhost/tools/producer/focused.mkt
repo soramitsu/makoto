@@ -1,0 +1,233 @@
+
+// Appended only to the producer's focused module. Rebuild each leaf
+// independently so neither traversal can inherit the other's facts.
+fn fresh_control_part(s: &[u8], second: bool, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut base: [u64; 1026] = [0; 1026];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !focus_source(&s, &mut m, &mut ctx, &mut base) { return false; }
+    if !control_measure(&m, base[1] as usize) || m[2] > 1024 { return false; }
+    let last = m[2] as usize;
+    let mut i: usize = 1;
+    while i <= last
+        decreases last + 1 - i
+    {
+        let sort = m[4 * i + 2];
+        if m[4 * i] != 5 || (sort != 1 && sort != 2 && sort != 3 && sort != 5) { return false; }
+        i += 1;
+    }
+    if !frame_guards(&mut m, &mut ctx, &mut base) { return false; }
+    if !control_pass(&s, &mut m, &mut ctx, &mut base, &mut g) { return false; }
+    if !control_pass(&s, &mut m, &mut ctx, &mut g, &mut base) { return false; }
+    if !evaluate(true, &s, &mut m, &mut ctx, &mut base) { return false; }
+    if !focus_context(&s, &mut m, &mut ctx, &base, &mut g) { return false; }
+    let root = g[1] as usize;
+    if root > 65531 || !control_measure(&m, root) { return false; }
+    if second {
+        g[1] = m[root + 2];
+        return control_class_source(&s, &mut m, &mut ctx, &g, &mut dst);
+    }
+    g[1] = m[root + 1];
+    if !focus_context(&s, &mut m, &mut ctx, &g, &mut base) { return false; }
+    if base[0] > 14 && !select_premises(&m, &mut base, 14) { return false; }
+    return lowered_graph(&s, &mut m, &mut ctx, &mut base, &mut dst, 1);
+}
+
+pub fn control_plans(s: &[u8], sparse: &mut Vec<u8>, classes: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || sparse.len() != 0 || classes.len() != 0 { return false; }
+    let first = fresh_control_part(&s, false, &mut sparse);
+    if !first { return false; }
+    let second = fresh_control_part(&s, true, &mut classes);
+    return second && sparse.len() > 0 && classes.len() > 0;
+}
+
+// Rebuild each side separately. The first side uses a focused set of
+// premises and the second keeps every class branch of its comparison.
+fn propose_comparison(s: &[u8], second: bool, dst: &mut Vec<u8>) -> bool uses alloc {
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut base: [u64; 1026] = [0; 1026];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !focus_source(&s, &mut m, &mut ctx, &mut base) { return false; }
+    if !evaluate(true, &s, &mut m, &mut ctx, &mut base) { return false; }
+    if !focus_context(&s, &mut m, &mut ctx, &base, &mut g) { return false; }
+    let root = g[1] as usize;
+    if root < 4 || root > 65531 || m[root] != 22 { return false; }
+    let mut child = m[root+1] as usize;
+    if second { child = m[root+2] as usize; }
+    if child < 4 || child >= root || m[child] < 18 || m[child] > 21 { return false; }
+    g[1] = child as u64;
+    if second { return control_class_source(&s, &mut m, &mut ctx, &g, &mut dst); }
+    if !focus_context(&s, &mut m, &mut ctx, &g, &mut base) { return false; }
+    if base[0] > 14 && !select_premises(&m, &mut base, 14) { return false; }
+    return lowered_graph(&s, &mut m, &mut ctx, &mut base, &mut dst, 1);
+}
+
+pub fn comparison_plans(s: &[u8], sparse: &mut Vec<u8>, classes: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || sparse.len() != 0 || classes.len() != 0 { return false; }
+    let first = propose_comparison(&s, false, &mut sparse);
+    if !first { return false; }
+    let second = propose_comparison(&s, true, &mut classes);
+    return second && sparse.len() > 0 && classes.len() > 0;
+}
+
+
+// Source-only leaf construction for the producer. The replay dispatcher
+// independently reconstructs this branch from the serialized steps.
+pub fn premise_source(kind: usize, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026], graph: &mut Vec<u8>) -> bool {
+    if s.len() == 0 || graph.len() != 0 { return false; }
+    if kind == 1 { return leaf_contradiction(&m, &g) || tree_interval(&m, &g); }
+    if kind == 4 {
+        m[2] = 0;
+        return case_observations(true, false, &s, &mut m, &mut ctx, &mut g, &mut graph);
+    }
+    if kind != 5 && kind != 6 { return false; }
+    return tree_rows(kind, &s, &mut m, &mut ctx, &mut g, &mut graph);
+}
+
+// Only propose a singleton after checking the reconstructed branch.
+// The verifier will independently rebuild it from the serialized path.
+pub fn premise_unit(integer: bool, s: &[u8], m: &mut [u64; 65535], ctx: &mut [u64; 65535], g: &mut [u64; 1026]) -> bool {
+    if s.len() == 0 { return false; }
+    if !integer { return grounded_conflict(&mut m, &mut ctx, &g); }
+    m[2] = 0;
+    if !case_rewrite(false, &mut m, &mut ctx, &mut g, 0) { return false; }
+    if !leaf_compute(true, &s, &mut m, &mut ctx, &mut g) { return false; }
+    if !case_rewrite(false, &mut m, &mut ctx, &mut g, 0) { return false; }
+    let end = case_relation(&s, &mut m, &mut ctx, &g, 3, b"[[1]]", 0);
+    return end == 4;
+}
+
+// Producer extension for focused. Each candidate starts from the original
+// statement. No prefix, selector or assumption is carried between siblings.
+// A next value of zero means there was no complete split to attempt.
+pub fn propose_case_plan(s: &[u8], branch: usize, kind: usize, grounded: bool,
+    next: &mut [u64; 1], plan: &mut Vec<u8>) -> bool {
+    next[0] = 0;
+    if s.len() == 0 || plan.len() != 0 { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    if branch >= 8 || !focus_source(&s, &mut m, &mut ctx, &mut g) { return false; }
+    let last = m[2];
+    m[2] = 0;
+    if !case_rewrite(false, &mut m, &mut ctx, &mut g, 0) { return false; }
+    let mut mask: usize = 4;
+    let mut span: usize = 1;
+    while mask > 0
+        invariant mask <= 4
+        decreases mask
+    {
+        let p = mixed_choice(&m, &g, (branch / mask) % 2 == 0);
+        if p == 0 {
+            if mask >= 4 { return false; }
+            span = mask * 2;
+            mask = 0;
+        } else {
+            if !case_rewrite(false, &mut m, &mut ctx, &mut g, p) { return false; }
+            if !leaf_compute(false, &s, &mut m, &mut ctx, &mut g) { return false; }
+            if !case_rewrite(false, &mut m, &mut ctx, &mut g, 0) { return false; }
+            let half = mask / 2;
+            if half >= mask { return false; }
+            mask = half;
+        }
+    }
+    if span == 0 || span > 8 - branch || branch % span != 0 { return false; }
+    next[0] = (branch + span) as u64;
+    if kind == 1 { return leaf_contradiction(&m, &g); }
+    // Kind 12 proposes the ordinary congruence selector only if the
+    // specialized leaf closes within the source class and split budgets.
+    if kind == 12 {
+        return grounded && candidate_refutation(false, &s, &mut m, &mut ctx, &g);
+    }
+    if kind == 2 && grounded { return leaf_congruence(&mut m, &mut ctx, &mut g); }
+    if kind == 4 { return control_class_source(&s, &mut m, &mut ctx, &g, &mut plan); }
+    if kind == 2 || kind == 3 {
+        return propose_case_relation(&s, &mut m, &mut ctx, &g, kind, &mut plan);
+    }
+    if kind == 11 { return direct_case_graph(&s, &m, &mut g, &mut plan); }
+    if kind == 5 { return case_observations(false, true, &s, &mut m, &mut ctx, &mut g, &mut plan); }
+    m[2] = last;
+    if kind == 6 {
+        let mut out: [u64; 1026] = [0; 1026];
+        if !focus_context(&s, &mut m, &mut ctx, &g, &mut out) { return false; }
+        if out[0] > 14 && !select_premises(&m, &mut out, 14) { return false; }
+        return lowered_graph(&s, &mut m, &mut ctx, &mut out, &mut plan, 1);
+    }
+    if kind == 7 { return lowered_graph(&s, &mut m, &mut ctx, &mut g, &mut plan, 4); }
+    if kind == 8 { return lowered_graph(&s, &mut m, &mut ctx, &mut g, &mut plan, 1); }
+    return false;
+}
+
+// Pair generation starts at a fresh statement for every comparison. The
+// split mode considers the right Boolean alternative followed by the left.
+// Each arm retains both original comparisons until after simplification.
+pub fn propose_pair_plan(s: &[u8], split: bool, index: usize, kind: usize, bounded: bool,
+    next: &mut [u64; 1], plan: &mut Vec<u8>) -> bool {
+    next[0] = 0;
+    if s.len() == 0 || plan.len() != 0 || index >= 4 || (!split && index >= 2) { return false; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut base: [u64; 1026] = [0; 1026];
+    let mut g: [u64; 1026] = [0; 1026];
+    if !focus_source(&s, &mut m, &mut ctx, &mut base) { return false; }
+    if split {
+        let last = m[2];
+        m[2] = 0;
+        if !case_rewrite(false, &mut m, &mut ctx, &mut base, 0) { return false; }
+        let p = mixed_choice(&m, &base, index < 2);
+        if p == 0 || !case_rewrite(false, &mut m, &mut ctx, &mut base, p) { return false; }
+        if !leaf_compute(false, &s, &mut m, &mut ctx, &mut base) { return false; }
+        if !case_rewrite(false, &mut m, &mut ctx, &mut base, 0) { return false; }
+        m[2] = last;
+    }
+    if !evaluate(true, &s, &mut m, &mut ctx, &mut base) { return false; }
+    if !focus_context(&s, &mut m, &mut ctx, &base, &mut g) { return false; }
+    let root = g[1] as usize;
+    if root < 4 || root > 65531 || m[root] != 22 { return false; }
+    let child = m[root + 1 + index % 2] as usize;
+    if child < 4 || child >= root || m[child] < 18 || m[child] > 21 { return false; }
+    g[1] = child as u64;
+    next[0] = (index + 1) as u64;
+    if kind == 1 { return comparison_bound(&m, &g); }
+    if kind == 4 { return control_class_source(&s, &mut m, &mut ctx, &g, &mut plan); }
+    if kind == 2 || kind == 3 {
+        // Match the restricted ordered-congruence context selected by
+        // a leading bounds rule in an exhaustive pair split.
+        if split && bounded && kind == 3 && g[0] > 32 {
+            if g[0] > 1024 { return false; }
+            let n = g[0] as usize;
+            let mut i: usize = 0;
+            while i < 16
+                decreases 16 - i
+            {
+                g[18+i] = g[n-14+i];
+                i += 1;
+            }
+            g[0] = 32;
+        }
+        return propose_case_relation(&s, &mut m, &mut ctx, &g, kind, &mut plan);
+    }
+    if kind != 6 { return false; }
+    let mut out: [u64; 1026] = [0; 1026];
+    if !focus_context(&s, &mut m, &mut ctx, &g, &mut out) { return false; }
+    if out[0] > 14 && !select_premises(&m, &mut out, 14) { return false; }
+    return lowered_graph(&s, &mut m, &mut ctx, &mut out, &mut plan, 1);
+}
+
+// The sliced route permits concrete facts from positive premises.
+// If plain ordered congruence was insufficient, rebuild the component
+// and propagate those facts before charging the class search again.
+pub fn sliced_class(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 262143 { return false; }
+    if singleton_class(&s, true) { return true; }
+    let mut m: [u64; 65535] = [0; 65535];
+    let mut ctx: [u64; 65535] = [0; 65535];
+    let mut g: [u64; 1026] = [0; 1026];
+    let parsed = candidate_source(true, &s, &mut m, &mut ctx, &mut g);
+    if !parsed { return false; }
+    let known = ground_values(&s, &mut m, &mut ctx, &mut g);
+    if !known { return false; }
+    return candidate_refutation(true, &s, &mut m, &mut ctx, &g);
+}

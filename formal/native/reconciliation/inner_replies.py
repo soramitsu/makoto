@@ -5,9 +5,8 @@ import json
 from pathlib import Path
 import re
 
-import execution_sites as sites
-import inner_builtin as builtin
-import inner_guarded as guarded
+import execution_closure as corpus
+import inner_paths as paths
 import operand_proofs as proof
 from open_operands import abi,check,dims,read
 
@@ -165,18 +164,195 @@ def calls(x):
             yield from calls(child)
 
 
-def read_rows(operands,early,prior):
-    report,raw = dims.pinned(prior,builtin.REPORT)
+TABLES = proof.HERE/"site_tables"
+
+
+def site_checker(mode,*data):
+    return proof.run_checker("reconciliation/site_tables",[mode],data)
+
+
+def site_module(name):
+    return (TABLES/("Inner"+name+"Rows.lean.in")).read_bytes()
+
+
+def scan(operands,raw):
+    parents = {k:dims.pinned(operands/k,proof.SITE_PARENTS[k])[1] for k in ("closure","writes","scalar")}
+    scalar = parents["scalar"]["ScalarCorpus.lean"]
+    check(scalar==raw["ScalarCorpus.lean"],"scalar parent")
+    guards = dict(re.findall(r"^def shape(\d+) : Shape := ⟨\.(\w+)",scalar.decode(),re.M))
+    closure = parents["closure"]
+    return json.loads(site_checker("scan",closure["programs.json"],closure["locations.json"],
+                      parents["writes"]["traces.json"],proof.serialized(guards)))
+
+
+def coverage(operands,raw,bound):
+    bits = [[not gate and not bad,not bad] for gate,bad in scan(operands,raw)]
+    return site_checker("coverage",bound["partition.json"],site_module("Coverage"),
+                        raw["labels.json"],raw["sites.json"],proof.serialized(bits)).decode()
+
+
+def verify_codes(source,events):
+    def action(op,*args):
+        if op=="error":
+            return ".raise (.error "+" ".join(map(json.dumps,args))+")"
+        if op=="failed":
+            return ".raise (.failed "+json.dumps(args[0])+")"
+        if op=="compatible":
+            return ".compatible "+args[0]
+        if op=="helper":
+            return ".helper "+json.dumps(args[0])+" "+str(args[1])
+        check(op=="require","unknown event")
+        return ".require "+args[0]+" "+json.dumps(args[1])
+    cells = []
+    for _,_,actions,checks,_ in events.values():
+        early = ",".join("⟨"+q+","+action(*a)+"⟩" for _,_,q,a in actions)
+        final = ",".join(f"⟨{i},{q},{json.dumps(where)}⟩" for i,q,where in checks)
+        cells.append(f"⟨[{early}],[{final}]⟩")
+    for i in range(0,len(cells),32):
+        chunk = f"def chunk{i} : List Code := [\n"+",\n".join(cells[i:i+32])+"]"
+        check(source.count(chunk)==1,"event row order")
+
+
+def plain_sites(operands,joined):
+    report,raw = dims.pinned(joined,proof.JOIN_REPORT)
+    check(report["model"]==abi.dec.MODEL and report["parents"]["sites"]==proof.SITE_REPORT,
+          "incompatible join")
+    results = scan(operands,raw)
+    bits = [[not gated and not bad,not bad] for gated,bad in results]
+    labels,rows = [json.loads(raw[name+".json"]) for name in ("labels","sites")]
+    good,remaining = [],[]
+    for n,((k,i,target),(flag,code)) in enumerate(zip(labels,rows,strict=True)):
+        entry = [k,i,n,code]
+        gated,bad = results[code]
+        check(not gated or flag,"missing gate")
+        if bits[code][flag]:
+            good.append(entry)
+        else:
+            check(bad,"inconsistent flag")
+            remaining.append([*entry,bad])
+    check(len(bits)==4817 and len(good)==10495 and len(remaining)==740,"availability count")
     files = {k[:-5]:v.decode() for k,v in raw.items() if k.endswith(".lean")}
-    _,ed = dims.pinned(early,guarded.paths.REPORT)
+    files["InnerPlain"] = (proof.HERE/"InnerPlain.lean").read_text()
+    files["InnerPlainRows"] = site_checker("plain",proof.serialized(bits),site_module("Plain")).decode()
+    info = dict(model=abi.dec.MODEL,join=proof.JOIN_REPORT,available=len(good),remaining=len(remaining),
+                programs=sum(v for u,v in bits),gated=sum(v and not u for u,v in bits),
+                assumptions=Counter(k for *_,checks in remaining for k in checks))
+    return files,dict(available=good,remaining=remaining,verdicts=bits),info
+
+
+def guarded_sites(joined,closed,early):
+    j,jd = dims.pinned(joined,proof.JOIN_REPORT)
+    p,pd = dims.pinned(closed,proof.STAGES["plain"]["report"])
+    _,ed = dims.pinned(early,paths.REPORT)
+    check(j["model"]==p["model"]==abi.dec.MODEL and p["join"]==proof.JOIN_REPORT,"parents")
+    files = {}
+    for bundle in [jd,pd,ed]:
+        for name,body in bundle.items():
+            if name.endswith(".lean"):
+                check(files.setdefault(name[:-5],body.decode())==body.decode(),"conflicting module")
+    labels,sites,headers = [json.loads(jd[k+".json"]) for k in ("labels","sites","headers")]
+    events = json.loads(ed["events.json"])
+    offsets = {row[0]:n for n,row in enumerate(headers)}
+    check(list(events)==list(offsets),"path order")
+    verify_codes(files["PathRows"],events)
+    pending = json.loads(pd["remaining.json"])
+    inputs = [[needs,events[k][2],[]] for k,_,_,_,needs in pending]
+    modes = json.loads(site_checker("guards",proof.serialized(inputs)))
+    records,remaining = [],[]
+    for row,tag in zip(pending,modes,strict=True):
+        if tag is None:
+            remaining.append(row)
+            continue
+        k,i,n,idx,_ = row
+        pos = offsets[k]
+        gate,count = events[k][:2]
+        check(labels[n][:2]==[k,i] and sites[n]==[gate,idx] and headers[pos][2:5]==[n-i,count,gate],
+              "site index")
+        records.append([k,i,n,idx,tag,gate,pos])
+    check(len(records)==71 and len(remaining)==669,"guard coverage")
+    files["InnerGuarded"] = (proof.HERE/"InnerGuarded.lean").read_text()
+    files["InnerGuardedRows"] = site_checker("guarded",proof.serialized(records),site_module("Guarded")).decode()
+    info = dict(model=abi.dec.MODEL,parents=dict(join=proof.JOIN_REPORT,plain=proof.STAGES["plain"]["report"],
+                paths=paths.REPORT),guards=Counter(row[4] for row in records),remaining=len(remaining))
+    return files,dict(guards=records,remaining=remaining),info
+
+
+def builtin_sites(operands,prior,early):
+    parent,raw = dims.pinned(prior,proof.STAGES["guarded"]["report"])
+    files = {k[:-5]:v.decode() for k,v in raw.items() if k.endswith(".lean")}
+    data = {}
+    for kind in ("closure","helpers"):
+        _,bundle = dims.pinned(operands/kind,(proof.SITE_PARENTS|corpus.PINS)[kind])
+        check(all(files[k[:-5]].encode()==v for k,v in bundle.items() if k.endswith(".lean")),
+              "operand parent")
+        data.update({k[:-5]:json.loads(v) for k,v in bundle.items() if k.endswith(".json")})
+    _,joined = dims.pinned(operands/"sites",proof.SITE_REPORT)
+    labels,table = [json.loads(joined[k+".json"]) for k in ("labels","sites")]
+    order = {k:n for n,k in enumerate(data["calls"])}
+    _,ed = dims.pinned(early,paths.REPORT)
+    check(parent["model"]==abi.dec.MODEL and ed["PathRows.lean"]==files["PathRows"].encode(),
+          "parent mismatch")
+    events = json.loads(ed["events.json"])
+    check(list(order)==list(events),"event order")
+    verify_codes(files["PathRows"],events)
+    rules = list(dict.fromkeys(data["rules"]))
+    check(len(rules)==26 and all(f"def rule{i} : Rule := {s}\n" in files["HelperRows"]
+                                 for i,s in enumerate(rules)),"rule mapping")
+    pending = json.loads(raw["remaining.json"])
+    inputs = [[needs,events[k][2],[int(a[1:]) for a in data["programs"][idx][1] if a[0]=="h"]]
+              for k,_,_,idx,needs in pending]
+    modes = json.loads(site_checker("helpers",proof.serialized(inputs)))
+    records,remaining = [],[]
+    for row,mode in zip(pending,modes,strict=True):
+        if mode is None:
+            remaining.append(row)
+            continue
+        k,i,n,idx,_ = row
+        check(labels[n][:2]==[k,i] and table[n][1]==idx and data["calls"][k][i]==idx,"site mismatch")
+        gate,count,actions,_,_ = events[k]
+        check(gate==table[n][0] and count==len(data["calls"][k]),"wrong call family")
+        guard = actions[0][2] if mode=="no15" else ""
+        records.append([k,i,n,idx,mode,gate,order[k],guard])
+    check(len(records)==330 and len(remaining)==339,"coverage")
+    for name in ("InnerBuiltin","InnerBuiltinCells","InnerBuiltinPaths"):
+        files[name] = (proof.HERE/(name+".lean")).read_text()
+    files["InnerBuiltinRows"] = site_checker("builtin",proof.serialized(records),site_module("Builtin")).decode()
+    info = dict(model=abi.dec.MODEL,guarded=proof.STAGES["guarded"]["report"],sites=proof.SITE_REPORT,
+                conditions=Counter(row[4] for row in records),remaining=len(remaining))
+    return files,dict(covered=records,remaining=remaining),info
+
+
+def availability(a,plan):
+    tree = a.packet/"inputs/new/arm-v9.4-a"
+    for name,digest in abi.source.pin.arm(tree,"new")[0]["inputs"]:
+        read(tree/name,12<<20,digest)
+    read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
+    dims.pinned(a.root/"execution-dimensions",dims.REPORT)
+    if a.stage=="plain":
+        result = plain_sites(a.operands,a.join)
+        message = "Discharged operand availability for 10,495 sites."
+    elif a.stage=="guarded":
+        result = guarded_sites(a.join,a.plain,a.paths)
+        message = "Verified 71 additional guarded sites under their machine requirements."
+    else:
+        result = builtin_sites(a.operands,a.guarded,a.paths)
+        message = "Verified helper availability at 330 additional sites, including 299 unconditional cases."
+    proof.seal(a,plan["report"],*result,plan["imports"],plan["negative"])
+    print(message)
+
+
+def read_rows(operands,early,prior):
+    report,raw = dims.pinned(prior,proof.STAGES["builtin"]["report"])
+    files = {k[:-5]:v.decode() for k,v in raw.items() if k.endswith(".lean")}
+    _,ed = dims.pinned(early,paths.REPORT)
     check(report["model"]==abi.dec.MODEL and ed["PathRows.lean"]==files["PathRows"].encode(),
           "parent mismatch")
     events = json.loads(ed["events.json"])
-    guarded.verify_codes(files["PathRows"],events)
+    verify_codes(files["PathRows"],events)
     order = {k:i for i,k in enumerate(events)}
     data = {}
     for key in ("closure","writes","sites"):
-        _,bundle = dims.pinned(operands/key,sites.REPORT if key=="sites" else sites.PARENTS[key])
+        _,bundle = dims.pinned(operands/key,proof.SITE_REPORT if key=="sites" else proof.SITE_PARENTS[key])
         check(all(files[k[:-5]].encode()==v for k,v in bundle.items() if k.endswith(".lean")),
               "operand parent")
         for name in ("labels","sites","traces","programs","locations"):
@@ -219,8 +395,8 @@ def read_rows(operands,early,prior):
 def audit(operands,early,prior,plain,guards):
     files,records,labels,table = read_rows(operands,early,prior)
     found = [None]*len(labels)
-    parents = dict(paths=guarded.paths.REPORT,builtin=builtin.REPORT,plain=guarded.plain.REPORT,
-                   guarded=guarded.REPORT,sites=sites.REPORT)
+    parents = dict(paths=paths.REPORT,builtin=proof.STAGES["builtin"]["report"],plain=proof.STAGES["plain"]["report"],
+                   guarded=proof.STAGES["guarded"]["report"],sites=proof.SITE_REPORT)
     pages = [("replies",records)]
     for name,folder,key in (("plain",plain,"available"),("guarded",guards,"guards"),
                             ("builtin",prior,"covered")):

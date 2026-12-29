@@ -1,0 +1,49 @@
+mod modes;
+mod runtime;
+
+use std::bytes::equal;
+use std::file_args::read_argument;
+
+fn document(index: usize, pin: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(index,1048576)?;
+    if pin.len() > 0 {
+        let hash = std::sha256::hex(&raw);
+        if !equal(&hash,&pin) { return None; }
+    }
+    std::json_object::checked(&raw)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let op = std::file_args::path_argument(1)?;
+    if equal(&op,b"sail") || equal(&op,b"generated") || equal(&op,b"a64") {
+        let defs = document(2,b"aafbca4ffdd526a232f09b7a9678103460eee8e1aa16831bed6648c3181930b8")?;
+        if equal(&op,b"a64") {
+            let at = std::json::field(&defs,0,b"generated");
+            let pattern = std::json_value::string(&defs,std::json::field(&defs,at,b"zHaveAArch64"))?;
+            let code = read_argument(3,1048576)?;
+            if !modes::generated(&pattern,&code) { return None; }
+            return std::bytes::copy(b"ok");
+        }
+        let input = document(3,b"")?;
+        return modes::check(&defs,&input,equal(&op,b"generated"));
+    }
+    let defs = document(2,b"0dbeeb86705461f8609184cc039eb897d3c992b13619cfa15570968aa292b209")?;
+    if equal(&op,b"project") {
+        let source = read_argument(3,1048576)?;
+        let failures = read_argument(4,1048576)?;
+        let types = read_argument(5,1048576)?;
+        return runtime::project(&defs,&source,&failures,&types);
+    }
+    if equal(&op,b"verify") {
+        let record = document(3,b"")?;
+        return runtime::verify(&defs,&record);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Arm register path\n"); 1 },
+    }
+}

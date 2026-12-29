@@ -1,0 +1,503 @@
+use std::json_text::indented;
+use std::byte_writer::put_json;
+use std::json::member;
+use std::json_text::compact;
+use std::source_text::replace_span;
+// This reader knows the case schedule and the column layout. It does not
+// call the transcript generator or reuse its accounting implementation.
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::decimal::parse_u64;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::sha256::hex;
+
+fn expect(test: bool, message: &[u8]) -> Option<()> uses io {
+    if test { return Some(()); }
+    eprint_bytes(&message);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn matches(data: &[u8], pos: usize, expected: u64) -> bool {
+    match unsigned(&data,pos) { Some(n) => n == expected, None => false, }
+}
+
+fn hash(data: &[u8], pos: usize, bytes: &[u8]) -> bool uses alloc {
+    let digest = hex(&bytes);
+    match string(&data,pos) { Some(text) => equal(&text,&digest), None => false, }
+}
+
+struct Row {
+    values: [u64;54],
+    len: usize,
+    next: usize,
+}
+
+fn read(data: &[u8], pos: usize) -> Option<Row> {
+    let span = line(&data,pos)?;
+    if pos > span.end || span.end > data.len() { return None; }
+    let mut row = Row { values:[0u64;54], len:0, next:span.next };
+    let mut p = pos;
+    for k in 0usize..55usize {
+        if p > span.end { return None; }
+        let token = match word(&data[p..span.end],0) {
+            Some(w) => w,
+            None => { return Some(row); },
+        };
+        if k >= 54 || token.start >= token.end || token.end > span.end-p { return None; }
+        row.values[k] = parse_u64(&data[p+token.start..p+token.end])?;
+        row.len = k+1;
+        p += token.end;
+    }
+    None
+}
+
+#[derive(Copy)]
+struct Event {
+    lane: u64,
+    capacity: u64,
+    live: u64,
+    size: u64,
+    alignment: u64,
+}
+
+#[derive(Copy)]
+struct Events {
+    // Allow one additional element for the unexpected-release test.
+    entries: [Event;9],
+    len: usize,
+}
+
+struct Shape {
+    mask: u64,
+    capacity: [u64;8],
+    live: [u64;8],
+}
+
+fn bits(mask: u64) -> usize {
+    let mut remaining = mask;
+    let mut sum = 0usize;
+    for i in 0usize..8usize {
+        if (remaining&1) == 1 { sum = sum +% 1; }
+        remaining = remaining >> 1;
+    }
+    sum
+}
+
+// Validate each release against the least remaining owned column, so
+// even columns with identical layouts cannot replace one another.
+fn fields(events: &Events, shape: &Shape) -> u8 {
+    if events.len != bits(shape.mask) || events.len > 8 { return 1; }
+    let mut remaining = shape.mask;
+    for i in 0usize..events.len {
+        if i >= 8 { return 1; }
+        let e = events.entries[i];
+        let first = remaining & (0u64 -% remaining);
+        if e.lane > 7 || (1u64 <<% (e.lane as u32)) != first { return 2; }
+        remaining = remaining ^ first;
+        let column = e.lane as usize;
+        if column >= 8 { return 2; }
+        if e.capacity != shape.capacity[column] { return 3; }
+        if e.live != shape.live[column] { return 4; }
+        let alignment = if column == 0 || column == 7 { 1u64 } else { 8u64 };
+        if e.size != e.capacity *% alignment { return 5; }
+        if e.alignment != alignment { return 6; }
+    }
+    0
+}
+
+fn field_message(code: u8) -> Option<Vec<u8>> uses alloc {
+    if code == 1 { return copy(b"release count"); }
+    if code == 2 { return copy(b"release order"); }
+    if code == 3 { return copy(b"capacity"); }
+    if code == 4 { return copy(b"live length"); }
+    if code == 5 { return copy(b"size"); }
+    if code == 6 { return copy(b"alignment"); }
+    None
+}
+
+fn changes(events: Events, shape: &Shape) -> Option<u64> {
+    if events.len > 8 { return None; }
+    let mut extra = events;
+    extra.entries[events.len] = Event { lane:0, capacity:1, live:0, size:1, alignment:1 };
+    extra.len += 1;
+    if fields(&extra,&shape) != 1 { return None; }
+    let mut edits = 1u64;
+    for i in 0usize..events.len {
+        if i >= 8 || events.len == 0 || edits > 57 { return None; }
+        let mut omitted = events;
+        omitted.len = events.len-1;
+        for j in i..omitted.len {
+            if j >= 8 { return None; }
+            omitted.entries[j] = events.entries[j+1];
+        }
+        if fields(&omitted,&shape) != 1 { return None; }
+        edits += 1;
+        if i != 0 {
+            let mut swapped = events;
+            swapped.entries[i] = events.entries[i-1];
+            swapped.entries[i-1] = events.entries[i];
+            if fields(&swapped,&shape) != 2 { return None; }
+            edits += 1;
+        }
+        for k in 0usize..5usize {
+            let mut changed = events;
+            let mut e = changed.entries[i];
+            if k == 0 { e.lane = e.lane ^ 1; }
+            if k == 1 { e.capacity = e.capacity ^ 1; }
+            if k == 2 { e.live = e.live ^ 1; }
+            if k == 3 { e.size = e.size ^ 1; }
+            if k == 4 { e.alignment = e.alignment ^ 1; }
+            changed.entries[i] = e;
+            if fields(&changed,&shape) != 2+(k as u8) || edits > 57 { return None; }
+            edits += 1;
+        }
+    }
+    Some(edits)
+}
+
+// Spell out the schedule independently of the iterator in the probe.
+fn schedule(slot: usize) -> Option<(u64,u64,u64)> {
+    if slot < 2 { return Some((1,1,slot as u64)); }
+    if slot < 4 { return Some((3,7,if slot == 2 { 1u64 } else { 3u64 })); }
+    if slot < 11 {
+        let stops = [0u64,6,7,8,21,22,23];
+        return Some((23,7,stops[slot-4]));
+    }
+    if slot < 16 {
+        let stops = [65534u64,65535,65536,999999,1000000];
+        return Some((1000000,65535,stops[slot-11]));
+    }
+    None
+}
+
+// Walk each produced chunk up to the first refused row. The producer has
+// already read the entire chunk, even when its first row is refused.
+fn ledger(n: u64, width: u64, fault: u64) -> Option<[u64;13]> {
+    if n == 0 || n > 1000000 || width == 0 || width > 65535 || fault > n { return None; }
+    let mut start = 0u64;
+    let mut calls = 0u64;
+    let mut maintenance = 0u64;
+    let mut payments = 0u64;
+    for chunk in 0usize..(n as usize) {
+        if start >= n || calls >= n || maintenance > n || payments > n { return None; }
+        calls += 1;
+        let stop = if start+width > n { n } else { start+width };
+        let accepted = if fault < stop { fault } else { stop };
+        if accepted > n || stop < start { return None; }
+        let even = start+start%2;
+        let odd = start+1-start%2;
+        if accepted > even { maintenance += (accepted-even+1)/2; }
+        if accepted > odd { payments += (accepted-odd+1)/2; }
+        if fault < stop || stop == n {
+            if maintenance > n || payments > n { return None; }
+            let cap = if n < width { n } else { width };
+            let code = if fault < stop { 1u64 } else { 0u64 };
+            return Some([cap,stop-start,calls,stop,accepted,code,maintenance,5*maintenance,
+                         2*maintenance,3*maintenance,payments,11*payments,7*payments]);
+        }
+        start = stop;
+    }
+    None
+}
+
+fn batch_label(index: usize) -> Option<Vec<u8>> uses alloc {
+    if index == 0 { return copy(b"capacity"); }
+    if index == 1 { return copy(b"final_length"); }
+    if index == 2 { return copy(b"calls"); }
+    if index == 3 { return copy(b"reads"); }
+    if index == 4 { return copy(b"accepted"); }
+    if index == 5 { return copy(b"code"); }
+    copy(b"sums")
+}
+
+fn disagreement(actual: [u64;13], expected: [u64;13]) -> usize {
+    for i in 0usize..13usize {
+        if actual[i] != expected[i] { return i; }
+    }
+    13
+}
+
+fn batch(data: &[u8], row: usize, n: u64, width: u64, fault: u64) -> Option<[u64;13]> uses alloc,io {
+    let defect = field(&data,row,b"defect");
+    let expected = if fault == n { is_value(&data,defect,b"null") } else { matches(&data,defect,fault) };
+    expect(expected && matches(&data,field(&data,row,b"rows"),n) &&
+           matches(&data,field(&data,row,b"width"),width),b"batch input")?;
+    let prediction = ledger(n,width,fault)?;
+    let mut actual = [0u64;13];
+    for i in 0usize..6usize {
+        let key = batch_label(i)?;
+        actual[i] = unsigned(&data,field(&data,row,&key))?;
+    }
+    let sums = field(&data,row,b"sums");
+    expect(count(&data,sums)? == 7,b"batch sums")?;
+    for i in 0usize..7usize { actual[i+6] = unsigned(&data,item(&data,sums,i))?; }
+    let bad = disagreement(actual,prediction);
+    if bad != 13 {
+        let name = batch_label(bad)?;
+        let reason = concat(b"batch ",&name)?;
+        expect(false,&reason)?;
+    }
+    for i in 0usize..13usize {
+        let mut changed = actual;
+        changed[i] = changed[i] ^ 1;
+        if disagreement(changed,prediction) != i { return None; }
+    }
+    Some(prediction)
+}
+
+#[derive(Copy)]
+struct Stats {
+    drops: u64,
+    releases: u64,
+    bytes: u64,
+    live: u64,
+    empty: u64,
+    swaps: u64,
+    lanes: [u64;8],
+}
+
+fn empty_stats() -> Stats {
+    Stats { drops:0, releases:0, bytes:0, live:0, empty:0, swaps:0, lanes:[0u64;8] }
+}
+
+fn collect(t: &mut Stats, events: &Events) -> Option<()> {
+    if t.drops >= 1296 || events.len > 8 { return None; }
+    t.drops += 1;
+    for i in 0usize..events.len {
+        if i >= 8 || t.swaps >= 10368 || t.releases >= 10368 || t.empty >= 10368 { return None; }
+        let e = events.entries[i];
+        let lane = e.lane as usize;
+        if lane >= 8 || t.lanes[lane] >= 1296 || e.live > 65535 || e.alignment > 8 { return None; }
+        let live = e.live *% e.alignment;
+        if e.size > u64::MAX-t.bytes || live > u64::MAX-t.live { return None; }
+        t.bytes += e.size;
+        t.live += live;
+        t.releases += 1;
+        t.lanes[lane] += 1;
+        if i != 0 { t.swaps += 1; }
+        if e.live == 0 { t.empty += 1; }
+    }
+    Some(())
+}
+
+fn totals(data: &[u8], row: usize, t: &Stats, profile: bool) -> bool {
+    let expected = if profile { 9usize } else { 8usize };
+    if count(&data,row) != Some(expected) || t.swaps > 10368 || t.releases > 10368 ||
+       t.drops > 1296 { return false; }
+    let edits = field(&data,row,b"observer_changes");
+    if count(&data,edits) != Some(6) { return false; }
+    let lanes = field(&data,row,b"releases_by_lane");
+    if count(&data,lanes) != Some(8) { return false; }
+    for i in 0usize..8usize {
+        if !matches(&data,item(&data,lanes,i),t.lanes[i]) { return false; }
+    }
+    matches(&data,field(&data,row,b"drops"),t.drops) &&
+    matches(&data,field(&data,row,b"releases"),t.releases) &&
+    matches(&data,field(&data,row,b"released_bytes"),t.bytes) &&
+    matches(&data,field(&data,row,b"live_bytes"),t.live) &&
+    matches(&data,field(&data,row,b"zero_length_releases"),t.empty) &&
+    matches(&data,field(&data,edits,b"pointer"),t.releases) &&
+    matches(&data,field(&data,edits,b"size"),t.releases) &&
+    matches(&data,field(&data,edits,b"alignment"),t.releases) &&
+    matches(&data,field(&data,edits,b"omission"),t.releases) &&
+    matches(&data,field(&data,edits,b"swap"),t.swaps) &&
+    matches(&data,field(&data,edits,b"extra"),t.drops) &&
+    matches(&data,field(&data,row,b"rejected_changes"),4*t.releases+t.swaps+t.drops)
+}
+
+fn profile(index: usize) -> Option<Vec<u8>> uses alloc {
+    if index == 0 { return copy(b"empty"); }
+    if index == 1 { return copy(b"full"); }
+    if index == 2 { return copy(b"mixed"); }
+    if index == 3 { return copy(b"cleared"); }
+    if index == 4 { return copy(b"refilled"); }
+    None
+}
+
+fn shape(mode: usize, mask: u64) -> Shape {
+    let capacity = if mode < 2 { [7u64;8] } else { [9u64,10,11,12,13,14,15,16] };
+    let mut live = [0u64;8];
+    if mode == 1 { live = capacity; }
+    if mode == 2 { live = [0,1,2,3,4,5,6,7]; }
+    if mode == 4 { live = [1,2,3,4,5,6,7,8]; }
+    Shape { mask:mask, capacity:capacity, live:live }
+}
+
+fn decode(index: usize, row: &Row, mask: u64, ledger: &[u64]) -> Option<Events> uses io {
+    let count = bits(mask);
+    if count > 8 || ledger.len() > 11 { return None; }
+    expect(row.len >= 3 && row.values[0] == index as u64 && row.values[2] == count as u64,
+           b"case header")?;
+    let required = if count == 0 { 1u64 } else { 5*(count as u64) };
+    expect(row.values[1] == required,b"observer controls")?;
+    let offset = 3+5*count;
+    expect(row.len == offset+ledger.len(),b"batch output")?;
+    for j in 0usize..ledger.len() {
+        if j >= 11 || j >= ledger.len() || offset+j >= 54 { return None; }
+        expect(row.values[offset+j] == ledger[j],b"batch output")?;
+    }
+    let blank = Event { lane:0, capacity:0, live:0, size:0, alignment:0 };
+    let mut events = Events { entries:[blank;9], len:count };
+    for j in 0usize..count {
+        if j >= 8 { return None; }
+        let p = 3+5*j;
+        events.entries[j] = Event { lane:row.values[p], capacity:row.values[p+1],
+            live:row.values[p+2], size:row.values[p+3], alignment:row.values[p+4] };
+    }
+    Some(events)
+}
+
+fn line_count(data: &[u8]) -> bool {
+    let mut next = 0usize;
+    for i in 0usize..1296usize {
+        match line(&data,next) {
+            Some(span) => { next = span.next; },
+            None => { return false; },
+        }
+    }
+    next == data.len()
+}
+
+fn check_streams(data: &[u8], input: &[u8], output: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    expect(hash(&data,field(&data,0,b"stdin_sha256"),&input),b"input digest")?;
+    expect(hash(&data,field(&data,0,b"stdout_sha256"),&output),b"transcript digest")?;
+    expect(is_value(&data,field(&data,0,b"column_bytes"),b"[1,8,8,8,8,8,8,1]"),b"column widths")?;
+    let profiles = field(&data,0,b"profiles");
+    let batches = field(&data,0,b"batches");
+    expect(count(&data,profiles) == Some(5),b"subset profiles")?;
+    for i in 0usize..5usize {
+        let name = profile(i)?;
+        expect(field(&data,profiles,&name) < data.len(),b"subset profiles")?;
+    }
+    expect(count(&data,batches) == Some(16),b"batch count")?;
+    expect(line_count(&input) && line_count(&output),b"case count")?;
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    let mut all = empty_stats();
+    let mut groups = [empty_stats();5];
+    let mut limits = [0usize;6];
+    let mut calls = 0u64;
+    let mut event_edits = 0u64;
+    let mut batch_edits = 0u64;
+    for i in 0usize..1296usize {
+        expect(in_pos < input.len() && out_pos < output.len(),b"case count")?;
+        let args = read(&input,in_pos)?;
+        let row = read(&output,out_pos)?;
+        let mode = i/256;
+        let slot = i%256;
+        let mut want = shape(mode,slot as u64);
+        let mut values = [0u64;13];
+        let mut first = 13usize;
+        if mode < 5 {
+            expect(args.len == 2 && args.values[0] == mode as u64 && args.values[1] == slot as u64,
+                   b"request order")?;
+        } else {
+            let (n,width,fault) = schedule(slot)?;
+            values = batch(&data,item(&data,batches,slot),n,width,fault)?;
+            if values[2] > u64::MAX-calls || batch_edits > 208 { return None; }
+            calls += values[2];
+            batch_edits += 13;
+            expect(args.len == 4 && args.values[0] == 5 && args.values[1] == n &&
+                   args.values[2] == width && args.values[3] == fault,b"request order")?;
+            first = 2;
+            want = Shape { mask:255, capacity:[values[0];8], live:[values[1];8] };
+        }
+        if first > 13 { return None; }
+        let events = decode(i,&row,want.mask,&values[first..13])?;
+        let why = fields(&events,&want);
+        if why != 0 {
+            let message = field_message(why)?;
+            expect(false,&message)?;
+        }
+        let edits = changes(events,&want)?;
+        if edits > u64::MAX-event_edits { return None; }
+        event_edits += edits;
+        collect(&mut all,&events)?;
+        if mode < 5 {
+            let mut group_stats = groups[mode];
+            collect(&mut group_stats,&events)?;
+            groups[mode] = group_stats;
+            limits[mode+1] = row.next;
+        }
+        in_pos = args.next;
+        out_pos = row.next;
+    }
+    expect(in_pos == input.len() && out_pos == output.len(),b"case count")?;
+    for i in 0usize..5usize {
+        let key = profile(i)?;
+        let message = concat(b"profile totals ",&key)?;
+        let group = field(&data,profiles,&key);
+        let a = limits[i];
+        let b = limits[i+1];
+        if a > b || b > output.len() { return None; }
+        let good = hash(&data,field(&data,group,b"stdout_sha256"),&output[a..b]);
+        expect(good && totals(&data,group,&groups[i],true),&message)?;
+    }
+    expect(totals(&data,field(&data,0,b"all_drops"),&all,false),b"release totals")?;
+    let mut out = writer();
+    put(&mut out,b"{\"drops\":");
+    number(&mut out,all.drops);
+    put(&mut out,b",\"releases\":");
+    number(&mut out,all.releases);
+    put(&mut out,b",\"calls\":");
+    number(&mut out,calls);
+    put(&mut out,b",\"event_edits\":");
+    number(&mut out,event_edits);
+    put(&mut out,b",\"batch_edits\":");
+    number(&mut out,batch_edits);
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+pub fn audit(data: &[u8], input: &[u8], output: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 { return None; }
+    let record = check_streams(&data,&input,&output)?;
+    if record.len() == 0 { return None; }
+    Some(record)
+}
+
+// The report writer supplies sorted keys with two-space indentation.
+// Retain byte equality at entry and when removing each top-level field.
+pub fn controls(expected: &[u8], actual: &[u8]) -> Option<Vec<u8>> {
+    if expected.len() == 0 { return None; }
+    expect(equal(&expected,&actual),b"changed lifetime report")?;
+    let doc = compact(&actual)?;
+    let n = count(&doc,0)?;
+    if n == 0 { return None; }
+    let mut pos = 1usize;
+    let mut out = writer();
+    put(&mut out,b"{\"changed_fields\":[");
+    for i in 0usize..n {
+        let m = member(&doc,pos)?;
+        let mut first = pos;
+        if i > 0 && i+1 == n {
+            if pos < 2 { return None; }
+            first = pos-1;
+        }
+        let altered = replace_span(&doc,first,m.next,b"")?;
+        if count(&altered,0) != Some(n-1) { return None; }
+        let pretty = indented(&altered,2)?;
+        let changed = concat(&pretty,b"\n")?;
+        if equal(&expected,&changed) { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,m.key)?;
+        pos = m.next;
+    }
+    put(&mut out,b"]}\n");
+    let names = finish(out)?;
+    if names.len() == 0 { return None; }
+    Some(names)
+}

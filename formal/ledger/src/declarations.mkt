@@ -1,0 +1,105 @@
+use std::bytes::equal;
+use std::bytes::find;
+
+fn starts(data: &[u8], prefix: &[u8]) -> bool {
+    prefix.len() <= data.len() && equal(&data[0..prefix.len()], &prefix)
+}
+
+fn qualifier(data: &[u8]) -> usize {
+    if starts(&data, b"private ") {
+        return 8;
+    }
+    if starts(&data, b"noncomputable ") {
+        return 14;
+    }
+    if starts(&data, b"pub ") {
+        return 4;
+    }
+    if !starts(&data, b"pub(") || data.len() < 7 {
+        return 0;
+    }
+    for i in 4usize..data.len() {
+        if data[i] >= 97 && data[i] <= 122 {
+            continue;
+        }
+        if i > 4 && data[i] == 41 && i + 1 < data.len() && data[i + 1] == 32 {
+            return i + 2;
+        }
+        return 0;
+    }
+    0
+}
+
+fn prefix(data: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        if data[i] != 32 {
+            break;
+        }
+        i += 1;
+    }
+    while i < data.len()
+        decreases data.len() - i
+    {
+        let k = qualifier(&data[i..data.len()]);
+        if k == 0 {
+            break;
+        }
+        if k > data.len() - i {
+            return false;
+        }
+        i += k;
+    }
+    if i >= data.len() {
+        return false;
+    }
+    equal(&data[i..data.len()], b"theorem ")
+        || equal(&data[i..data.len()], b"def ")
+        || equal(&data[i..data.len()], b"structure ")
+        || equal(&data[i..data.len()], b"inductive ")
+        || equal(&data[i..data.len()], b"fn ")
+        || equal(&data[i..data.len()], b"const ")
+        || equal(&data[i..data.len()], b"struct ")
+        || equal(&data[i..data.len()], b"class ")
+}
+
+fn word(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b >= 128
+}
+
+pub fn contains(source: &[u8], name: &[u8]) -> bool {
+    if name.len() == 0 || source.len() <= name.len() {
+        return false;
+    }
+    let mut pos = 0usize;
+    while pos < source.len()
+        decreases source.len() - pos
+    {
+        let at = find(&source, &name, pos);
+        if at < pos || at >= source.len() || name.len() > source.len() - at {
+            return false;
+        }
+        pos = at + name.len();
+        if pos < source.len() && word(source[pos]) {
+            continue;
+        }
+        let mut line = at;
+        while line > 0
+            decreases line
+        {
+            if line > source.len() {
+                return false;
+            }
+            if source[line - 1] == 10 || source[line - 1] == 13 {
+                break;
+            }
+            line -= 1;
+        }
+        if line <= at && at <= source.len() && prefix(&source[line..at]) {
+            return true;
+        }
+    }
+    false
+}

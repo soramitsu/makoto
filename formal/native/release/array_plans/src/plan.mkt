@@ -1,0 +1,168 @@
+// This is the container lift, independent of symbolic path execution.
+// Match only the instruction spans covered by the direct paths. The
+// reader progress check separately covers its two remainder paths.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::little_endian::load32;
+
+fn fixed(code: &[u8], seen: &mut [bool;153], bad: &mut [usize;1], offset: usize,
+         expected: &[u32]) -> Option<bool> {
+    if offset%4 != 0 || offset > 612 || expected.len() > 153 { return None; }
+    for i in 0usize..expected.len() {
+        if i >= 153 || i >= expected.len() { return None; }
+        let pc = offset+4*i;
+        let k = pc/4;
+        if k >= 153 || pc+4 > code.len() { return None; }
+        seen[k] = true;
+        if load32(&code, pc) != expected[i] {
+            bad[0] = pc;
+            return None;
+        }
+    }
+    Some(true)
+}
+
+fn writer_blocks(code: &[u8], seen: &mut [bool;153], bad: &mut [usize;1]) -> Option<bool> {
+    // Select strides 9/2/1, reject cursor > capacity or count > room/stride.
+    let guards = [0xf9400408u32,0x7100045f,0x52800029,0x9a891529,0x7100005f,0x5280012a,
+        0x9a890149,0xeb01010e,0x540000a3,0xf940046a,0x9ac909cb,0xeb0b015f,0x54000089,
+        0xd2800000,0xd2800001,0xd65f03c0,0xb400040a,0xa9be57f6,0xa9014ff4,0xf940000b,
+        0xf940006c,0xd100052d,0x7100085f,0x54000362,0xf10005bf,0x540004c1,0x52800020,0x14000007];
+    fixed(&code, &mut seen, &mut bad, 0, &guards)?;
+    // Compact writes its header before the input byte. Dense has no header.
+    let compact = [0x8b090021u32,0x38401590,0x382f6970,0xcb0901ce,0xf100054a,0x54000ea0,
+        0xeb0e01bf,0xfa489022,0xfa488020,0xaa0103ef,0x54000063];
+    fixed(&code, &mut seen, &mut bad, 0x70, &compact)?;
+    let copy = [0x382f6960u32,0x8b0101af,0xeb0801ff,0x54fffe03];
+    fixed(&code, &mut seen, &mut bad, 0xa4, &copy)?;
+    let dense = [0x52800020u32,0xd65f03c0,0x52800020,0x14000006,0x8b090021,0x3840158f,
+        0x382e696f,0xf100054a,0x54000bc0,0x8b0101ae,0xeb0801df,0x54ffff23];
+    fixed(&code, &mut seen, &mut bad, 0xc0, &dense)?;
+    // Seven bytes are below the Fixed vector threshold. Follow the byte loop.
+    let wide = [0xd280000eu32,0xd100092f,0x927ae5f0,0xb2400211,0x927d09e2,0x927df1e3,
+        0xb2400064,0x8b0b0020,0x91008405,0x91000566,0xcb0303e7,0x91000433,0x6f00e400,
+        0x52800020,0x14000009,0x8b090021,0x386e6995,0x38346975,0x910005ce,0x8b0900a5,
+        0x8b090273,0xeb0a01df,0x54000820,0xeb010114,0x54000103,0xeb1401bf,0x540000c8,
+        0x38216960,0xf10021ff,0x540002c2,0x52800035,0x1400002c];
+    fixed(&code, &mut seen, &mut bad, 0xfc, &wide)?;
+    let fill = [0xcb1501b4u32,0x8b150175,0x38216abf,0x910006b5,0xf1000694,0x54ffffa1,
+        0x8b0d0034,0xeb08029f,0x54fff783];
+    fixed(&code, &mut seen, &mut bad, 0x228, &fill)?;
+    let done = [0xa9414ff4u32,0xa8c257f6,0xd65f03c0];
+    fixed(&code, &mut seen, &mut bad, 0x258, &done)?;
+    Some(true)
+}
+
+fn reader_blocks(code: &[u8], seen: &mut [bool;153], bad: &mut [usize;1]) -> Option<bool> {
+    // Guard the cursor, end and record count before the first data access.
+    let pre = [0xaa0003e9u32,0xd2800000,0x7100047f,0x5280002a,0x9a8a154a,0x7100007f,
+        0x5280012b,0x9a8a016a,0xeb01004d,0x540001a3,0xaa0103e8,0xf940052b,0xaa0003e1,
+        0xeb0b005f,0x54000768,0xf940048c,0x9aca09ad,0xeb0d019f,0x540000c9,0xd2800000,
+        0xd2800001,0xd65f03c0,0xaa0003e1,0xd65f03c0,0xf9400129,0xf940008d,0x9b0a2181,
+        0x7100047f,0x540003a8,0xeb01011f,0x54000362,0xf100057f,0x9a9f856e,0xf100055f,
+        0x54fffe20,0xaa0803ef,0xd2800010,0xaa0a03f1,0x14000007];
+    fixed(&code, &mut seen, &mut bad, 0, &pre)?;
+    // Cursor+j-2 is the header offset on the admitted direct path.
+    let header = [0xd378de10u32,0x38606920,0xaa000210,0xd1000631,0xf100063f,0x54000100,
+        0x8b1101e0,0xd1000800,0xeb0b001f,0x54fffee3];
+    fixed(&code, &mut seen, &mut bad, 0x9c, &header)?;
+    let validate = [0xf100061fu32,0x54fffbc1,0x8b0a01ef,0xeb0101ff,0x54fffd83,0xb400022c,
+        0x8b080148,0xd1000508,0x52800020,0x14000006,0x386e692e,0x380015ae,0x8b0a0108,
+        0xf100058c,0x540000e0,0xaa0803ee,0xeb0b011f,0x54ffff23];
+    fixed(&code, &mut seen, &mut bad, 0xd0, &validate)?;
+    let done = [0xd65f03c0u32,0x52800020,0xd65f03c0];
+    fixed(&code, &mut seen, &mut bad, 0x124, &done)?;
+    Some(true)
+}
+
+fn write_plan(code: &[u8], stride: usize, out: &mut Writer) -> Option<bool> uses alloc {
+    if stride == 0 || stride > 9 { return None; }
+    // 0..65535 are concrete bytes, 65536 marks the loaded payload byte,
+    // 65537 means that no store has reached the location.
+    let mut cells = [65537u64;9];
+    cells[stride-1] = 65536;
+    if stride > 1 {
+        let header = if stride == 2 { 0x68usize } else { 0x130usize };
+        cells[0] = ((load32(&code, header) >> 5) & 65535) as u64;
+    }
+    if stride == 9 {
+        let mut pos = ((load32(&code, 0x174) >> 5) & 65535) as usize;
+        let delta = ((load32(&code, 0x234) >> 10) & 4095) as usize;
+        let step = ((load32(&code, 0x238) >> 10) & 4095) as usize;
+        if pos == 0 || pos >= 8 || delta > 4095 { return None; }
+        let mut left = 8usize-pos;
+        for i in 0usize..8 {
+            if left == 0 { break; }
+            if pos >= 9 || cells[pos] != 65537 || step == 0 || step > left { return None; }
+            cells[pos] = 0;
+            pos = pos+delta;
+            left = left-step;
+        }
+        if left != 0 { return None; }
+    }
+    for j in 0usize..stride {
+        if j >= 9 || cells[j] == 65537 { return None; }
+        if j != 0 { put(&mut out, b","); }
+        if cells[j] == 65536 { put(&mut out, b"null"); }
+        else { number(&mut out, cells[j]); }
+    }
+    Some(true)
+}
+
+fn read_plan(code: &[u8], stride: usize, out: &mut Writer) -> Option<bool> uses alloc {
+    if stride == 0 || stride > 9 { return None; }
+    let offset = ((load32(&code, 0xb8) >> 10) & 4095) as usize;
+    let decrement = ((load32(&code, 0xa8) >> 10) & 4095) as usize;
+    let shift = (load32(&code, 0x9c) >> 16) & 63;
+    let mut lanes = [9usize;8];
+    let mut j = stride;
+    for i in 0usize..8 {
+        if j <= 1 { break; }
+        if offset > j || j-offset >= stride-1 || shift != 56 || decrement == 0 || decrement >= j { return None; }
+        for k in 0usize..7 {
+            if k >= 7 { return None; }
+            lanes[7-k] = lanes[6-k];
+        }
+        lanes[0] = j-offset;
+        j = j-decrement;
+    }
+    for i in 0usize..8 {
+        if i < stride-1 {
+            if lanes[i] != i { return None; }
+            if i != 0 { put(&mut out, b","); }
+            number(&mut out, lanes[i] as u64);
+        } else if lanes[i] != 9 { return None; }
+    }
+    Some(true)
+}
+
+pub fn plan(code: &[u8], read: bool, bad: &mut [usize;1]) -> Option<Vec<u8>> {
+    if code.len() < 304 || code.len()%4 != 0 { return None; }
+    let mut seen = [false;153];
+    if read { reader_blocks(&code, &mut seen, &mut bad)?; }
+    else { writer_blocks(&code, &mut seen, &mut bad)?; }
+    let mut out = writer();
+    put(&mut out, b"[[");
+    let strides = [9usize,2,1];
+    for i in 0usize..3 {
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        if read { read_plan(&code, strides[i], &mut out)?; }
+        else { write_plan(&code, strides[i], &mut out)?; }
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"],[");
+    let mut first = true;
+    for i in 0usize..153 {
+        if seen[i] {
+            if !first { put(&mut out, b","); }
+            first = false;
+            number(&mut out, (i*4) as u64);
+        }
+    }
+    put(&mut out, b"]]");
+    finish(out)
+}

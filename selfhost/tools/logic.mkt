@@ -1509,7 +1509,7 @@ fn guarded_equalities(a: &[u64], parents: &mut [u64; 10926]) {
 // Ordered congruence for the division-free subset of integer_relations.
 // Comparisons and literal shifts contribute difference constraints. Other
 // operations remain uninterpreted. No prefix bounds or array rules apply.
-fn relation_conflict(a: &[u64], parents: &mut [u64; 10926], literal: &[u64], work: &mut [u64; 1]) -> bool {
+fn relation_conflict(distinct: bool, a: &[u64], parents: &mut [u64; 10926], literal: &[u64], work: &mut [u64; 1]) -> bool {
     if a.len() != 65535 || a[0] > 65535 || literal.len() != 10926 { return false; }
     let mut edges: [u64; 65535] = [0; 65535];
     let mut vertices: usize = 1;
@@ -1550,6 +1550,12 @@ fn relation_conflict(a: &[u64], parents: &mut [u64; 10926], literal: &[u64], wor
     }
     let closed: bool = impossible_order(&edges, vertices, &mut work);
     if closed { return true; }
+    // On a known integer disequality, equality forced by paths of
+    // total weight zero contradicts both possible strict orders.
+    if distinct {
+        let conflict = distinct_conflict(&a, &parents, &mut edges, vertices, &mut work);
+        if conflict { return true; }
+    }
     order_equalities(&edges, &mut parents, &mut work);
     return false;
 }
@@ -1587,9 +1593,9 @@ fn logic_round(s: &[u8], a: &[u64], mode: usize, parents: &mut [u64; 10926], wor
     if parents[0] == 0 { guarded_equalities(&a, &mut parents); }
     if mode == 1 { return split; }
     if parents[0] == 0 { opposite_equalities(&a, &mut parents); }
-    if mode == 2 {
+    if mode == 2 || mode == 3 {
         if parents[0] == 0 {
-            let closed: bool = relation_conflict(&a, &mut parents, &literal, &mut work);
+            let closed: bool = relation_conflict(mode == 3, &a, &mut parents, &literal, &mut work);
             if closed { return 1; }
         }
         return split;
@@ -1653,6 +1659,7 @@ fn refute(s: &[u8], a: &[u64], initial: &[u64], assumption: usize, bit: usize,
 
 // Mode 0 is the standalone statement checker. Modes 1 and 2 restrict
 // the deductions to congruence and ordered congruence respectively.
+// Mode 3 also checks integer disequalities against the same order graph.
 fn start_refutation(s: &[u8], a: &[u64], mode: usize) -> bool {
     if a.len() != 65535 || a[0] > 65535 || a[3] >= a[0] { return false; }
     let mut parents: [u64; 10926] = [0; 10926];
@@ -1723,4 +1730,15 @@ pub fn ordered_only(s: &[u8]) -> bool {
     if claim == 0 || a[0] > 65535 { return false; }
     reduce_constants(&s, &mut a);
     return start_refutation(&s, &a, 2);
+}
+
+// Only for makoto-sliced-infix/2. All hypotheses come from the
+// regenerated smaller component. Keep division uninterpreted.
+pub fn sliced_order(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 262143 { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let claim: usize = statement_tree(&s, &mut a);
+    if claim == 0 || a[0] > 65535 { return false; }
+    reduce_constants(&s, &mut a);
+    return start_refutation(&s, &a, 3);
 }

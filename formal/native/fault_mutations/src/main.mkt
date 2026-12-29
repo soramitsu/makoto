@@ -1,0 +1,358 @@
+// The image reader binds retained function IDs to byte ranges. The two
+// symbol lookups are independent of the public entry table.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::item;
+use std::json::field;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::word_search::find_le32;
+
+struct Routine {
+    name: Vec<u8>,
+    pc: u64,
+    start: usize,
+    stop: usize,
+}
+
+fn at(doc: &[u8], row: usize, k: usize) -> Option<u64> {
+    unsigned(&doc,item(&doc,row,k))
+}
+
+fn record(routines: &mut Vec<Routine>, name: Vec<u8>, pc: u64, off: u64, size: u64, limit: usize) -> Option<()> uses alloc {
+    if pc % 4 != 0 || pc > 0xffffffffffff || size == 0 || size % 4 != 0
+        || off > limit as u64 || size > limit as u64 - off { return None; }
+    for i in 0usize..routines.len() {
+        if i >= routines.len() || equal(&routines[i].name,&name) { return None; }
+    }
+    let room = vec_try_reserve(&mut routines,1);
+    if !room { return None; }
+    vec_push(&mut routines,Routine { name:name, pc:pc, start:off as usize, stop:(off+size) as usize });
+    Some(())
+}
+
+fn symbol(routines: &mut Vec<Routine>, layout: &[u8], data: &[u8], key: &[u8], label: &[u8]) -> Option<()> uses alloc {
+    let symbols = array_offsets(&layout,field(&layout,0,b"symbols"))?;
+    let text = unsigned(&layout,field(&layout,0,b"text"))?;
+    let mut address = 0u64;
+    let mut seen = false;
+    for i in 0usize..symbols.len() {
+        if i >= symbols.len() { return None; }
+        let row = symbols[i];
+        let a = at(&layout,row,0)? as usize;
+        let b = at(&layout,row,1)? as usize;
+        if a >= b || b > data.len() { return None; }
+        if equal(&data[a..b],&key) {
+            if seen || at(&layout,row,3)? != text { return None; }
+            seen = true;
+            address = at(&layout,row,2)?;
+        }
+    }
+    if !seen { return None; }
+    let functions = array_offsets(&layout,field(&layout,0,b"functions"))?;
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let row = functions[i];
+        if at(&layout,row,0)? == address {
+            let off = at(&layout,row,1)?;
+            let size = at(&layout,row,2)?;
+            if equal(&key,b"_mk_fn11") && size != 136 { return None; }
+            let name = copy(&label)?;
+            return record(&mut routines,name,address,off,size,data.len());
+        }
+    }
+    None
+}
+
+fn bindings(data: &[u8], core: &[u8], layout: &[u8], ranges: &[u8]) -> Option<Vec<Routine>> uses alloc {
+    let mut routines: Vec<Routine> = vec_new();
+    symbol(&mut routines,&layout,&data,b"_mk_fn11",b"_mk_fn11")?;
+    let fns = array_offsets(&core,field(&core,0,b"fns"))?;
+    let rows = array_offsets(&ranges,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let fid = at(&ranges,row,0)?;
+        if fid >= fns.len() as u64 { return None; }
+        let pos = field(&core,fns[fid as usize],b"name");
+        let owner = string(&core,field(&core,pos,b"module"))?;
+        let local = string(&core,field(&core,pos,b"name"))?;
+        let prefix = concat(&owner,b"::")?;
+        let name = concat(&prefix,&local)?;
+        if equal(&name,b"literal::format") {
+            let mut buf = writer();
+            put(&mut buf,b"_mk_reuse_fn");
+            number(&mut buf,fid);
+            let key = finish(buf)?;
+            symbol(&mut routines,&layout,&data,&key,b"private literal::format")?;
+        }
+        record(&mut routines,name,at(&ranges,row,1)?,at(&ranges,row,2)?,at(&ranges,row,3)?,data.len())?;
+    }
+    Some(routines)
+}
+
+fn literal(doc: &[u8], p: usize) -> Option<u32> uses alloc {
+    let text = string(&doc,p)?;
+    if text.len() != 8 { return None; }
+    let value = std::hex::parse_u64(&text)?;
+    if value > 4294967295 { return None; }
+    Some(value as u32)
+}
+
+// Select an instruction by ordinal, exact little-endian word, masked
+// word or masked adjacent pair. A pair must fit in the same routine.
+fn locate(code: &[u8], doc: &[u8], p: usize) -> Option<usize> uses alloc {
+    if p >= doc.len() { return None; }
+    if doc[p] == 34 {
+        let value = literal(&doc,p)?;
+        return find_le32(&code,0,u32::MAX,value);
+    }
+    if doc[p] != 91 {
+        let index = unsigned(&doc,p)?;
+        if index >= (code.len()/4) as u64 { return None; }
+        return Some(index as usize * 4);
+    }
+    let mask = literal(&doc,item(&doc,p,0))?;
+    let value = literal(&doc,item(&doc,p,1))?;
+    if item(&doc,p,2) == doc.len() { return find_le32(&code,0,mask,value); }
+    let next_mask = literal(&doc,item(&doc,p,2))?;
+    let next_value = literal(&doc,item(&doc,p,3))?;
+    let mut offset = 0usize;
+    while offset < code.len()
+        invariant offset <= code.len()
+        decreases code.len() - offset
+    {
+        let pos = find_le32(&code,offset,mask,value)?;
+        if pos < offset || pos > code.len() || code.len()-pos < 8 { return None; }
+        if (load32(&code,pos+4) & next_mask) == next_value { return Some(pos); }
+        offset = pos+4;
+    }
+    None
+}
+
+fn position(code: &[u8], doc: &[u8], row: usize) -> Option<usize> uses alloc {
+    let off = locate(&code,&doc,item(&doc,row,2))?;
+    let step = signed(&doc,item(&doc,row,3))?;
+    if step < -1 || step > 2 || off > code.len() { return None; }
+    if step == -1 {
+        if off < 4 { return None; }
+        return Some(off-4);
+    }
+    let delta = (step as usize)*4;
+    if code.len()-off < delta + 4 { return None; }
+    Some(off+delta)
+}
+
+fn replacement(code: &[u8], offset: usize, op: &[u8], value: u32) -> Option<u32> {
+    if offset > code.len() || code.len()-offset < 4 { return None; }
+    let before = load32(&code,offset);
+    if equal(&op,b"xor") { return Some(before ^ value); }
+    if equal(&op,b"set") { return Some(value); }
+    if equal(&op,b"add") {
+        if value > u32::MAX - before { return None; }
+        return Some(before + value);
+    }
+    let here = (offset/4) as u64;
+    let mut target = value as u64;
+    if equal(&op,b"jump") {
+        if before/67108864 != 5 || target < here || target-here >= 67108864 { return None; }
+        return Some(0x14000000 | ((target-here) as u32));
+    }
+    if equal(&op,b"redirect") {
+        if value as u64 >= (code.len()/4) as u64 { return None; }
+        let word = load32(&code,(value as usize)*4);
+        target += ((word/32)%524288) as u64;
+    } else if !equal(&op,b"branch") { return None; }
+    if target < here { return None; }
+    Some((before & 0xff00001f) | ((((target-here)%524288) as u32)*32))
+}
+
+// Resolve the ADRP + ADD pair for the checked rotation diagnostic. Its
+// constant string is mapped relative to the same __TEXT segment as code.
+fn change_span(data: &mut [u8], start: usize, pc: u64) -> Option<()> {
+    if start > data.len() || data.len()-start < 8 { return None; }
+    let page = load32(&data,start);
+    let add = load32(&data,start+4);
+    if (page & 0x9f000000) != 0x90000000 || (add & 0xffc00000) != 0x91000000 { return None; }
+    let bits = ((page/32)%524288)*4 + (page/536870912)%4;
+    let disp = if bits >= 1048576 { bits as i64 - 2097152 } else { bits as i64 };
+    if start > 67108864 || disp < -1048576 || disp >= 1048576 { return None; }
+    let page_start = start as i64 - (pc%4096) as i64;
+    let begin = page_start + disp*4096 + ((add/1024)%4096) as i64;
+    let prefix = b"sha2::rotate_right#s0.shift.1 src/sha2.mkt:";
+    if begin < 0 || begin as usize >= data.len() { return None; }
+    let a = begin as usize;
+    if a >= data.len() || data.len()-a <= prefix.len() { return None; }
+    if !equal(&data[a..a+prefix.len()],&prefix) || data[a+prefix.len()] == 57 { return None; }
+    data[a+prefix.len()] = 57;
+    Some(())
+}
+
+fn diagnostic(text: &[u8], entry: u64, pc: u64) -> Option<Vec<u8>> uses alloc {
+    if pc > 0xffffffffffffffff - 8 || entry > 0xffffffffffffffff - 88 { return None; }
+    let cut = find(&text,b"@",0);
+    if cut >= text.len() { return copy(&text); }
+    let mut buf = writer();
+    put(&mut buf,&text[0..cut]);
+    if equal(&text[cut..text.len()],b"@entry@") { number(&mut buf,entry); }
+    else if equal(&text[cut..text.len()],b"@pc@") { number(&mut buf,pc); }
+    else if equal(&text[cut..text.len()],b"@next@") { number(&mut buf,pc+4); }
+    else if equal(&text[cut..text.len()],b"@after@") { number(&mut buf,pc+8); }
+    else if equal(&text[cut..text.len()],b"@high@") { number(&mut buf,entry+56); }
+    else if equal(&text[cut..text.len()],b"@chunk@") { number(&mut buf,entry+88); }
+    else { return None; }
+    finish(buf)
+}
+
+fn save(dir: &[u8], label: &[u8], suffix: &[u8], bytes: &[u8]) -> Option<()> uses alloc,fs {
+    let name = concat(&label,&suffix)?;
+    let path = match std::path::join(&dir,&name) {
+        Ok(path) => path,
+        Err(_) => { return None; },
+    };
+    match std::fs::write_new(&path,&bytes) {
+        Ok(_) => Some(()),
+        Err(_) => None,
+    }
+}
+
+fn prepare(image: &[u8], routine: &Routine, doc: &[u8], row: usize, label: &[u8], dir: &[u8], emit: bool)
+    -> Option<()> uses alloc,fs
+{
+    let start = routine.start;
+    let stop = routine.stop;
+    if start >= stop || stop > image.len() || routine.pc > 0xffffffffffff { return None; }
+    let offset = position(&image[start..stop],&doc,row)?;
+    if offset > stop-start || stop-start-offset < 4 || offset > 67108864 { return None; }
+    let op = string(&doc,item(&doc,row,4))?;
+    let value = at(&doc,row,5)?;
+    if value > 4294967295 { return None; }
+    let reason = string(&doc,item(&doc,row,6))?;
+    let pc = routine.pc + offset as u64;
+    let expected = diagnostic(&reason,routine.pc,pc)?;
+    let mut data = copy(&image)?;
+    if equal(&op,b"span") {
+        change_span(&mut data,start+offset,pc)?;
+    } else {
+        let new = replacement(&image[start..stop],offset,&op,value as u32)?;
+        let stored = store32(&mut data,start+offset,new);
+        if new == load32(&image,start+offset) || !stored { return None; }
+    }
+    if emit {
+        save(&dir,&label,b".dylib",&data)?;
+        save(&dir,&label,b".expected",&expected)?;
+    }
+    Some(())
+}
+
+fn check_selection(selected: &[u8], enabled: &[u8]) -> Option<()> {
+    let mut pos = 0usize;
+    while pos < selected.len()
+        invariant pos <= selected.len()
+        decreases selected.len()-pos
+    {
+        let line = std::byte_fields::line(&selected,pos)?;
+        if line.start >= line.end || line.end > selected.len() || line.next <= pos || line.next > selected.len() { return None; }
+        if !std::byte_fields::contains_line(&enabled,&selected[line.start..line.end]) { return None; }
+        pos = line.next;
+    }
+    Some(())
+}
+
+fn plan(guards: bool) -> Option<Vec<u8>> uses env,fs,alloc,io {
+    let image = read_argument(2,67108864)?;
+    let core_data = read_argument(3,67108864)?;
+    let layout_data = read_argument(4,16777216)?;
+    let entry_data = read_argument(5,16777216)?;
+    let rules = read_argument(6,1048576)?;
+    let selected = read_argument(7,1048576)?;
+    let dir = path_argument(8)?;
+    let digest = std::sha256::hex(&rules);
+    if !equal(&digest,b"42bfe2824789a3202bdf499aff2f98ac9ed15ff06ee653cd823c7c3d004c17f7") { return None; }
+    let core = compact(&core_data)?;
+    let layout = compact(&layout_data)?;
+    let ranges = compact(&entry_data)?;
+    let routines = bindings(&image,&core,&layout,&ranges)?;
+    let doc = compact(&rules)?;
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 65 { return None; }
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if guards && i < 5 { continue; }
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let name = string(&doc,item(&doc,row,0))?;
+        let owner = string(&doc,item(&doc,row,1))?;
+        let emit = selected.len() == 0 || std::byte_fields::contains_line(&selected,&name);
+        let mut found = false;
+        for j in 0usize..routines.len() {
+            if j >= routines.len() { return None; }
+            if equal(&routines[j].name,&owner) {
+                if prepare(&image,&routines[j],&doc,row,&name,&dir,emit) == None {
+                    eprint_bytes(b"changed diagnostic input for ");
+                    eprint_bytes(&name);
+                    eprint_bytes(b"\n");
+                    return None;
+                }
+                found = true;
+                break;
+            }
+        }
+        if !found { return None; }
+        if emit {
+            put(&mut out,&name);
+            put(&mut out,b"\n");
+        }
+    }
+    let enabled = finish(out)?;
+    if check_selection(&selected,&enabled) == None {
+        eprint_bytes(b"unknown or disabled negative control\n");
+        return None;
+    }
+    Some(enabled)
+}
+
+// An exception, process crash or failed import alone is never a successful
+// control. Check the same combined stdout + stderr as the positive verifier.
+fn verdict() -> Option<Vec<u8>> uses env,fs,alloc {
+    let name = path_argument(2)?;
+    let expected = read_argument(3,4096)?;
+    let stdout = read_argument(4,67108864)?;
+    let stderr = read_argument(5,67108864)?;
+    let status = std::decimal::argument(6,255)?;
+    let saved = std::decimal::argument(7,1)?;
+    if status == 0 || saved != 0 || expected.len() == 0 { return None; }
+    let log = concat(&stdout,&stderr)?;
+    if find(&log,&expected,0) == log.len() { return None; }
+    let label = concat(b"Rejected ",&name)?;
+    concat(&label,b"\n")
+}
+
+fn run() -> Option<Vec<u8>> uses env,fs,alloc,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"all") || equal(&mode,b"guards") {
+        return plan(equal(&mode,b"guards"));
+    }
+    if equal(&mode,b"verdict") { return verdict(); }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(output) => { print_bytes(&output); 0 },
+        None => { eprint_bytes(b"invalid diagnostic control or unexpected verdict\n"); 1 },
+    }
+}

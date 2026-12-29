@@ -1,0 +1,490 @@
+use lookup::Run;
+use lookup::term;
+use std::byte_writer::take;
+use marks::slot_kind;
+use std::bit_fields::sign_extend;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::little_endian::load32;
+use std::template::render;
+
+// Register 31 denotes SP. Value 32 means that no source is known.
+// CSEL retains both alternatives only when both source facts are known.
+struct Effect { first: usize, second: usize, delta: i64 }
+
+fn source(w: u64, r: usize) -> Effect {
+    let rd = (w & 31) as usize;
+    let rn = ((w >> 5) & 31) as usize;
+    let rm = ((w >> 16) & 31) as usize;
+    let keep = Effect {first:r, second:32, delta:0};
+    let lost = Effect {first:32, second:32, delta:0};
+    if (w & 0xffe00c00) == 0x9a800000 && rd == r && rn != 31 && rm != 31 {
+        return Effect {first:rn, second:rm, delta:0};
+    }
+    if (w & 0xff800000) == 0x91000000 || (w & 0xff800000) == 0xd1000000 {
+        if r != rd { return keep; }
+        let mut k = ((w >> 10) & 4095) as i64;
+        if ((w >> 22) & 1) != 0 { k = k * 4096; }
+        if ((w >> 30) & 1) != 0 { k = -k; }
+        return Effect {first:rn, second:32, delta:k};
+    }
+    if (w & 0xffe0ffe0) == 0xaa0003e0 {
+        if r != rd { return keep; }
+        if rm == 31 { return lost; }
+        return Effect {first:rm, second:32, delta:0};
+    }
+    if (w >> 26) == 37 || w == 0xd63f0200 {
+        if r >= 19 && r <= 29 { return keep; }
+        return lost;
+    }
+    if w == 0xd65f03c0 || (w >> 26) == 5 || (w & 0xff000010) == 0x54000000
+        || (w & 0x7e000000) == 0x34000000 || (w & 0x7e000000) == 0x36000000
+        || (w & 0x3fe00410) == 0x3a400000 { return keep; }
+    let group = (w >> 25) & 15;
+    if group == 5 || group == 7 || group == 8 || group == 9 || group == 13 || group == 15 {
+        if r == rd { return lost; }
+        return keep;
+    }
+    let vector = (w & 0x4000000) != 0;
+    if (w & 0x3a000000) == 0x28000000 {
+        if rn == r && ((w >> 23) & 1) != 0 { return lost; }
+        if !vector && ((w >> 22) & 1) != 0 && (r == rd || r == ((w >> 10) & 31) as usize) {
+            return lost;
+        }
+        return keep;
+    }
+    let cls = w & 0x3b000000;
+    if cls == 0x39000000 || cls == 0x38000000 {
+        if cls == 0x38000000 && rn == r && ((w >> 10) & 1) != 0 { return lost; }
+        if !vector && ((w >> 22) & 3) != 0 && rd == r { return lost; }
+        return keep;
+    }
+    if cls == 0x18000000 {
+        if !vector && rd == r { return lost; }
+        return keep;
+    }
+    if (w & 0xffe0fc00) == 0x4d40cc00 { return keep; }
+    lost
+}
+
+fn scaled(n: i64, shift: u32) -> Option<i64> {
+    if n < -64 || n > 4095 { return None; }
+    if shift == 0 { return Some(n); }
+    if shift == 1 { return Some(2*n); }
+    if shift == 2 { return Some(4*n); }
+    if shift == 3 { return Some(8*n); }
+    if shift == 4 { return Some(16*n); }
+    if shift == 5 { return Some(32*n); }
+    None
+}
+
+pub fn immediate(w: u64) -> Option<Store> {
+    if w > 0xffffffff { return None; }
+    let base = ((w >> 5) & 31) as usize;
+    let vector = ((w >> 26) & 1) == 1;
+    let scale = ((w >> 30) & 3) as u32;
+    if (w & 0x3a000000) == 0x28000000 {
+        let shift = if vector { scale } else { scale/2 };
+        if shift > 3 { return None; }
+        let width = scaled(1,shift+2)?;
+        let mut off = 0i64;
+        if ((w >> 23) & 3) != 1 { off = sign_extend((w >> 15) & 127,7)?; }
+        if off < -64 || off > 63 || width > 32 || width < 4 { return None; }
+        return Some(Store {base: base, offset: scaled(off,shift+2)?, width: 2*width});
+    }
+    let mut shift = scale;
+    if vector && ((w >> 22) & 3) == 2 { shift = 4; }
+    let width = scaled(1,shift)?;
+    if width > 16 || width < 1 { return None; }
+    if (w & 0x3b000000) == 0x39000000 {
+        let n = ((w >> 10) & 4095) as i64;
+        return Some(Store {base:base, offset:scaled(n,shift)?, width:width});
+    }
+    if ((w >> 21) & 1) != 0 { return None; }
+    let mut off = 0i64;
+    if ((w >> 10) & 3) != 1 { off = sign_extend((w >> 12) & 511,9)?; }
+    Some(Store {base:base, offset:off, width:width})
+}
+
+// Set zero means unavailable. Share set IDs along unchanged edges and only
+// allocate a new sorted list when the represented offsets actually change.
+struct State {
+    sets: Vec<Vec<i64>>,
+    labels: Vec<[usize;31]>,
+    pending: Vec<usize>,
+}
+
+fn enqueue(queue: &mut Vec<usize>, i: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut queue,1);
+    if !room { return None; }
+    vec_push(&mut queue,i);
+    Some(())
+}
+
+fn offset(out: &mut Vec<i64>, value: i64) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut out,1);
+    if !room { return None; }
+    vec_push(&mut out,value);
+    Some(())
+}
+
+fn save(sets: &mut Vec<Vec<i64>>, data: Vec<i64>) -> Option<usize> uses alloc {
+    let id = sets.len();
+    let room = vec_try_reserve(&mut sets,1);
+    if !room { return None; }
+    vec_push(&mut sets,data);
+    Some(id)
+}
+
+fn union(sets: &mut Vec<Vec<i64>>, a: usize, b: usize, join: bool) -> Option<usize> uses alloc {
+    if a >= sets.len() || b >= sets.len() { return None; }
+    if a == 0 || b == 0 { return Some(0); }
+    if a == b && (!join || sets[a].len() <= 4) { return Some(a); }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut data: Vec<i64> = vec_new();
+    let n = sets[a].len();
+    let m = sets[b].len();
+    if n > usize::MAX-m { return None; }
+    for step in 0usize..(n+m) {
+        if i == n && j == m { break; }
+        let left = i < sets[a].len() && (j >= sets[b].len() || sets[a][i] <= sets[b][j]);
+        if left {
+            if i >= sets[a].len() { return None; }
+            let x = sets[a][i];
+            offset(&mut data,x)?;
+            i += 1;
+            if j < sets[b].len() && sets[b][j] == x { j += 1; }
+        } else {
+            if j >= sets[b].len() { return None; }
+            offset(&mut data,sets[b][j])?;
+            j += 1;
+        }
+        // Drop the fact on a backedge once its finite set grows past four.
+        // An ordinary CSEL can still introduce both complete alternatives.
+        if join && data.len() > 4 { return Some(0); }
+    }
+    if data.len() == n { return Some(a); }
+    if data.len() == m { return Some(b); }
+    save(&mut sets,data)
+}
+
+fn shift(sets: &mut Vec<Vec<i64>>, id: usize, delta: i64) -> Option<usize> uses alloc {
+    if id == 0 || delta == 0 { return Some(id); }
+    if id >= sets.len() { return None; }
+    let mut data: Vec<i64> = vec_new();
+    for i in 0usize..sets[id].len() {
+        if id >= sets.len() || i >= sets[id].len() { return None; }
+        let value = (sets[id][i] as i128) + (delta as i128);
+        if value < i64::MIN as i128 || value > i64::MAX as i128 { return None; }
+        offset(&mut data,value as i64)?;
+    }
+    save(&mut sets,data)
+}
+
+fn after(sets: &mut Vec<Vec<i64>>, before: &[usize;31], w: u64, depth: i64) -> Option<[usize;31]> uses alloc {
+    let mut regs = [0usize;31];
+    for r in 0usize..31usize {
+        let input = source(w,r);
+        if input.first == 31 {
+            let mut data: Vec<i64> = vec_new();
+            let value = (input.delta as i128) - (depth as i128);
+            if value < i64::MIN as i128 || value > i64::MAX as i128 { return None; }
+            offset(&mut data,value as i64)?;
+            regs[r] = save(&mut sets,data)?;
+        } else if input.first < 31 {
+            let a = before[input.first];
+            if input.second < 31 { regs[r] = union(&mut sets,a,before[input.second],false)?; }
+            else { regs[r] = shift(&mut sets,a,input.delta)?; }
+        }
+    }
+    Some(regs)
+}
+
+fn join(state: &mut State, dst: usize, regs: &[usize;31]) -> Option<()> uses alloc {
+    if dst == state.labels.len() { return Some(()); }
+    if dst >= state.labels.len() { return None; }
+    let prior = state.labels[dst];
+    let fresh = prior[0] == usize::MAX;
+    let mut changed = false;
+    let mut merged = [0usize;31];
+    for r in 0usize..31usize {
+        if fresh { merged[r] = regs[r]; }
+        else { merged[r] = union(&mut state.sets,prior[r],regs[r],true)?; }
+        if prior[r] != merged[r] { changed = true; }
+    }
+    if changed {
+        if dst >= state.labels.len() { return None; }
+        state.labels[dst] = merged;
+        enqueue(&mut state.pending,dst)?;
+    }
+    Some(())
+}
+
+fn possible(code: &[u8], depths: &[u8], edges: &[[usize;2]]) -> Option<State> uses alloc {
+    if edges.len() == 0 || edges.len() > 16777216 { return None; }
+    let mut state = State {sets:vec_new(), labels:vec_new(), pending:vec_new()};
+    let empty = save(&mut state.sets,vec_new())?;
+    for i in 0usize..edges.len() {
+        let room = vec_try_reserve(&mut state.labels,1);
+        if !room { return None; }
+        vec_push(&mut state.labels,[usize::MAX;31]);
+    }
+    if state.labels.len() == 0 { return None; }
+    state.labels[0] = [0usize;31];
+    enqueue(&mut state.pending,0)?;
+    // At each join a register can add at most three offsets and then
+    // become unknown. Each update must change at least one register.
+    let fuel = edges.len()*125;
+    let mut p = 0usize;
+    while p < state.pending.len() && p < fuel
+        decreases fuel-p
+    {
+        let i = state.pending[p];
+        if i >= state.labels.len() || i >= edges.len() || i >= 16777216 { return None; }
+        let before = state.labels[i];
+        let e = edges[i];
+        let regs = after(&mut state.sets,&before,load32(&code,4*i) as u64,load32(&depths,4*i) as i64)?;
+        join(&mut state,e[0],&regs)?;
+        if e[1] != e[0] { join(&mut state,e[1],&regs)?; }
+        p += 1;
+    }
+    if p != state.pending.len() { return None; }
+    for i in 0usize..state.labels.len() {
+        if i >= state.labels.len() { return None; }
+        let row = state.labels[i];
+        if row[0] == usize::MAX { return None; }
+    }
+    Some(state)
+}
+
+struct Needed { bits: Vec<u64>, queue: Vec<usize> }
+
+fn require_origin(need: &mut Needed, state: &State, i: usize, reg: usize) -> Option<()> uses alloc {
+    if reg == 31 { return Some(()); }
+    if i >= need.bits.len() || i >= state.labels.len() || reg >= 31 || i > 16777216 { return None; }
+    let bit = 1u64 <<% (reg as u32);
+    let seen = need.bits[i];
+    if (seen & bit) != 0 { return Some(()); }
+    let row = state.labels[i];
+    if row[reg] == 0 { return None; }
+    need.bits[i] = seen | bit;
+    enqueue(&mut need.queue,31*i+reg)
+}
+
+// Propagate only the facts required by the selected stores. Both inputs
+// of a CSEL are obligations, even if their possible offsets are identical.
+fn backward(need: &mut Needed, state: &State, code: &[u8], edges: &[[usize;2]]) -> Option<()> uses alloc {
+    if edges.len() > 16777216 { return None; }
+    let fuel = 31*edges.len();
+    let mut pos = 0usize;
+    while pos < need.queue.len() && pos < fuel
+        decreases fuel-pos
+    {
+        let item = need.queue[pos];
+        let dst = item/31;
+        let reg = item%31;
+        for i in 0usize..edges.len() {
+            if i >= edges.len() || i >= 16777216 { return None; }
+            let edge = edges[i];
+            if edge[0] == dst || edge[1] == dst {
+                let input = source(load32(&code,4*i) as u64,reg);
+                require_origin(&mut need,&state,i,input.first)?;
+                if input.second < 31 { require_origin(&mut need,&state,i,input.second)?; }
+            }
+        }
+        pos += 1;
+    }
+    if pos != need.queue.len() { return None; }
+    Some(())
+}
+
+fn n(out: &mut Writer, text: &[u8], x: u64) uses alloc {
+    put(&mut out,&text);
+    number(&mut out,x);
+}
+
+fn origins(out: &mut Writer, values: &[i64]) -> Option<()> uses alloc {
+    put(&mut out,b"[");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        integer(&mut out,values[i]);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn facts(state: &State, i: usize, mask: u64) -> Option<Vec<u8>> uses alloc {
+    if i >= state.labels.len() { return None; }
+    let mut text = writer();
+    put(&mut text,b"[");
+    let mut first = true;
+    let regs = state.labels[i];
+    for r in 0usize..31usize {
+        if (mask & (1u64 <<% (r as u32))) != 0 {
+            if !first { put(&mut text,b","); }
+            first = false;
+            n(&mut text,b"(",r as u64);
+            put(&mut text,b",");
+            let id = regs[r];
+            if id == 0 || id >= state.sets.len() { return None; }
+            origins(&mut text,&state.sets[id])?;
+            put(&mut text,b")");
+        }
+    }
+    put(&mut text,b"]");
+    finish(text)
+}
+
+fn table(base: u64, state: &State, need: &Needed) -> Option<Vec<u8>> uses alloc {
+    let mut rows: Vec<Run> = vec_new();
+    for i in 0usize..need.bits.len() {
+        if i >= need.bits.len() || i > 16777216 || base > 0xffffffff { return None; }
+        let text = facts(&state,i,need.bits[i])?;
+        let size = rows.len();
+        if size == 0 || !equal(&text,&rows[size-1].text) {
+            let room = vec_try_reserve(&mut rows,1);
+            if !room { return None; }
+            vec_push(&mut rows,Run {pc:base+4*(i as u64), text:text});
+        }
+    }
+    term(&rows)
+}
+
+fn included(already: &[u64], pc: u64) -> bool {
+    for i in 0usize..already.len() {
+        if i < already.len() && already[i] == pc { return true; }
+    }
+    false
+}
+
+struct Stores { rows: Writer, pcs: Writer, claims: Writer, empty: bool }
+
+fn observe(out: &mut Stores, pc: u64, w: u64, shape: &Store, offsets: &[i64]) -> Option<()> uses alloc {
+    if !out.empty {
+        put(&mut out.rows,b",");
+        put(&mut out.pcs,b",");
+        put(&mut out.claims,b",");
+    }
+    out.empty = false;
+    number(&mut out.pcs,pc);
+    n(&mut out.rows,b"{\"pc\":",pc);
+    n(&mut out.rows,b",\"word\":",w);
+    n(&mut out.rows,b",\"base\":",shape.base as u64);
+    put(&mut out.rows,b",\"offset\":");
+    integer(&mut out.rows,shape.offset);
+    put(&mut out.rows,b",\"width\":");
+    integer(&mut out.rows,shape.width);
+    put(&mut out.rows,b",\"origins\":");
+    origins(&mut out.rows,&offsets)?;
+    put(&mut out.rows,b"}");
+    n(&mut out.claims,b"\xE2\x9F\xA8",pc);
+    n(&mut out.claims,b",",w);
+    n(&mut out.claims,b",",shape.base as u64);
+    put(&mut out.claims,b",");
+    integer(&mut out.claims,shape.offset);
+    put(&mut out.claims,b",");
+    integer(&mut out.claims,shape.width);
+    put(&mut out.claims,b",");
+    origins(&mut out.claims,&offsets)?;
+    put(&mut out.claims,b"\xE2\x9F\xA9");
+    Some(())
+}
+
+fn select(out: &mut Stores, need: &mut Needed, state: &State, i: usize,
+          pc: u64, w: u64, limit: i64) -> Option<()> uses alloc {
+    let shape = match immediate(w) {
+        Some(s) => s,
+        None => { return Some(()); },
+    };
+    if i >= state.labels.len() || shape.base >= 31 { return None; }
+    let row = state.labels[i];
+    let id = row[shape.base];
+    if id == 0 { return Some(()); }
+    if id >= state.sets.len() { return None; }
+    let count = state.sets[id].len();
+    if count == 0 { return None; }
+    let maximum = state.sets[id][count-1];
+    let stop = (maximum as i128) + (shape.offset as i128) + (shape.width as i128);
+    if stop <= limit as i128 {
+        require_origin(&mut need,&state,i,shape.base)?;
+        observe(&mut out,pc,w,&shape,&state.sets[id])?;
+    }
+    Some(())
+}
+
+fn arg(values: &mut Vec<Vec<u8>>, data: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut values,1);
+    if !room { return None; }
+    vec_push(&mut values,data);
+    Some(())
+}
+
+pub fn project(base: u64, code: &[u8], depths: &[u8], edges: &[[usize;2]],
+               already: &[u64], depth_source: &[u8], template: &[u8]) -> Option<Projection> {
+    if code.len() == 0 || code.len() != depths.len() || code.len()%4 != 0
+        || edges.len() != code.len()/4 || code.len() > 67108864 || base > 0xffffffff { return None; }
+    let state = possible(&code,&depths,&edges)?;
+    let mut owns = false;
+    let mut need = Needed {bits:vec_new(), queue:vec_new()};
+    for i in 0usize..edges.len() {
+        if i >= 16777216 { return None; }
+        if slot_kind(load32(&code,4*i) as u64) == 1 { owns = true; }
+        let room = vec_try_reserve(&mut need.bits,1);
+        if !room { return None; }
+        vec_push(&mut need.bits,0u64);
+    }
+    let mut out = Stores {rows:writer(), pcs:writer(), claims:writer(), empty:true};
+    n(&mut out.rows,b"{\"start\":",base);
+    put(&mut out.rows,b",\"stores\":[");
+    let limit = if owns { -8i64 } else { 0i64 };
+    let mut words = writer();
+    for i in 0usize..edges.len() {
+        if i >= 16777216 { return None; }
+        let pc = base+4*(i as u64);
+        let w = load32(&code,4*i) as u64;
+        if i != 0 { put(&mut words,b","); }
+        n(&mut words,b"(",pc);
+        n(&mut words,b",",w);
+        put(&mut words,b")");
+        if slot_kind(w) == 3 && !included(&already,pc) {
+            select(&mut out,&mut need,&state,i,pc,w,limit)?;
+        }
+    }
+    if out.empty {
+        return Some(Projection {rows:vec_new(), sites:vec_new(), source:vec_new()});
+    }
+    put(&mut out.rows,b"]}");
+    backward(&mut need,&state,&code,&edges)?;
+    let mut fields: Vec<Vec<u8>> = vec_new();
+    arg(&mut fields,digits(base)?)?;
+    let mut depth = writer();
+    put(&mut depth,&depth_source);
+    arg(&mut fields,finish(depth)?)?;
+    arg(&mut fields,digits(base+code.len() as u64)?)?;
+    arg(&mut fields,finish(words)?)?;
+    arg(&mut fields,table(base,&state,&need)?)?;
+    let mut flag = writer();
+    if owns { put(&mut flag,b"true"); } else { put(&mut flag,b"false"); }
+    arg(&mut fields,finish(flag)?)?;
+    let claims = take(&mut out.claims)?;
+    arg(&mut fields,claims)?;
+    let text = render(&template,&fields)?;
+    let rows = take(&mut out.rows)?;
+    let sites = take(&mut out.pcs)?;
+    Some(Projection {rows:rows, sites:sites, source:text})
+}
+
+pub fn affine(w: u64, reg: usize) -> Option<[i64;2]> {
+    if reg >= 31 { return None; }
+    let edge = source(w,reg);
+    if edge.first > 31 || edge.second < 31 { return None; }
+    Some([edge.first as i64,edge.delta])
+}

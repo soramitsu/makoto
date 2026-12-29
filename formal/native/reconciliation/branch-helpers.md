@@ -21,7 +21,7 @@ the adapter is linked.
 | `recent` | `329d5009fe33afcf6fa2cda0e52c1c1ed3d8a1d8` | Register write | Register `Branchtypetaken` |
 | `candidate` | `71682920ade39731d693ad1b66caf32910fc9d2d408e7ba5ca4022e12c6833ed` | Register write | Register `zBranchtypetaken` |
 
-[The experiment](branch_probe.py) changes just the two assignments in
+[The experiment](branch_trials/src/main.mkt) changes just the two assignments in
 a temporary copy. It keeps the upstream snapshot intact. The separate
 [Sail 0.19 translation](regenerated-sail.md) uses the complete newer
 model. Its output begins with SHA-256 `ab457ba8` and contains both
@@ -133,11 +133,19 @@ of the observations remain open. No whole-machine equality is claimed.
 Use the [809-module archive](decode-bodies.md) plus `arm64/branches.json`
 and `arm64/memory/` from this qualification. The branch report SHA-256
 is `036f49aa0b9d49d53930406a70b496b978c84c6548786d63b75fa657354be253`.
-The archived proof replay uses Python 3.12 and Lean 4.30.0.
+The archived proof replay uses Python 3.12, Lean 4.30.0 and the
+Kamotsu built from this checkout. The [table checks](branch_tables/README.md)
+and [request checks](branch_trials/src/main.mkt) can also run without
+the archive. The request fixture binds a synthetic 29-step entry and
+all 1,308 cases to independent byte digests. It checks altered operands,
+coverage, entry words, source edits and both expected result summaries.
+Only the full run below links and executes the [C probe](branch_trials/probe.c).
 
 ```sh
 d=formal/native/reconciliation
-MAKOTO_TEST_CORRESPONDENCE="$bundle" python3.12 -OB "$d/branch_tests.py"
+sh "$d/branch_tables/test.sh"
+sh "$d/branch_trials/test.sh"
+MAKOTO_TEST_CORRESPONDENCE="$bundle" python3.12 -OB "$d/branch_helpers.py" --portable
 python3.12 -OB "$d/branch_replay.py" --bundle "$bundle" \
   --lean-bin "$LEAN_BIN" --jobs 6
 ```

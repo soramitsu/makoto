@@ -1,0 +1,53 @@
+mod controls;
+mod unit;
+mod trials;
+
+use std::bytes::equal;
+use std::file_args::read_argument;
+
+fn doc(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let data = read_argument(i,16777216)?;
+    std::json_text::compact(&data)
+}
+
+fn pinned(i: usize, pin: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,1048576)?;
+    let digest = std::sha256::hex(&raw);
+    if !equal(&pin,&digest) { return None; }
+    Some(raw)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    let data = doc(2)?;
+    if equal(&mode,b"starts") { return trials::schedule(&data,b"[]",true); }
+    if equal(&mode,b"observe") {
+        let actual = doc(3)?;
+        return trials::schedule(&data,&actual,false);
+    }
+    if equal(&mode,b"unit") {
+        let parts = pinned(3,b"623108df96058758b2281f22b72fd0ff836002a04432c26bbf0b02d54e7fb19b")?;
+        let defs = std::json_object::checked(&parts)?;
+        let model = read_argument(4,536870912)?;
+        let harness = pinned(5,b"02b4d45c102ed228d5a24cd859ec6d8edf7c8c8e820497af624a50cb3de2f8c5")?;
+        if !std::json_object::unique_names(&data) { return None; }
+        return unit::compile(&data,&defs,&model,&harness);
+    }
+    if equal(&mode,b"packet") { return controls::packet(&data); }
+    if equal(&mode,b"edits") || equal(&mode,b"classify") || equal(&mode,b"malformed") {
+        let raw = pinned(3,b"073e12cafc0a941fb30b5e92d27f4d411042f441e6cf010125c7eae62970a868")?;
+        let changes = std::json_object::checked(&raw)?;
+        if equal(&mode,b"edits") { return controls::edits(&data,&changes); }
+        if equal(&mode,b"malformed") { return controls::malformed(&data,&changes); }
+        let replies = doc(4)?;
+        return controls::classify(&data,&changes,&replies);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Arm security observation\n"); 1 },
+    }
+}

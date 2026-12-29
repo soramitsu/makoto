@@ -1,0 +1,238 @@
+// The foreign callback records raw binary64 observations. All ordering,
+// count checks, integer conversion and result validation happen here.
+mod fixed;
+use std::binary_io::read_le;
+use std::bytes::equal;
+use std::binary64::sub;
+use std::binary64::div;
+use std::bytes::find;
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::fs::write_new;
+use std::bytes::append;
+
+const SIGN: u64 = 0x8000000000000000;
+const INF: u64 = 0x7ff0000000000000;
+
+fn plan()
+    uses io
+{
+    for i in 0usize..2usize {
+        let d = if i == 0 { 320u64 } else { 640u64 };
+        for instance in 11u64..16u64 {
+            print_uint(d);
+            print_str(",16,");
+            print_uint(instance);
+            print_str(",");
+            print_uint(d * 100000 + 1600 + instance);
+            print_str(",256,0");
+            println();
+        }
+    }
+}
+
+// Consume the same packet as scale_results. The native Rust comparison
+// requires complete traces with exactly 256 recorded and charged evaluations.
+fn packet(out: &mut [u8; 4096]) -> Option<u64>
+    uses io
+{
+    let solver = read_le(8)?;
+    let count = read_le(8)?;
+    let charged = read_le(8)?;
+    let duration = read_le(8)?;
+    let optimum = read_le(8)?;
+    if solver != 0 || count != 256 || charged != count || (optimum & 0x7fffffffffffffff) >= INF {
+        return None;
+    }
+    let mut previous = 0u64;
+    let mut baseline = 0u64;
+    for row in 0usize..256usize {
+        let bits = read_le(8)?;
+        let elapsed = read_le(8)?;
+        if elapsed < previous || elapsed > duration {
+            return None;
+        }
+        previous = elapsed;
+        let q = fixed::cost(bits)?;
+        let distance = sub(bits, optimum)?;
+        if row == 0 {
+            if distance == 0 || distance >= SIGN {
+                return None;
+            }
+            baseline = distance;
+        }
+        let gap = div(distance, baseline)?;
+        for j in 0usize..16usize {
+            out[row * 16 + j] = (q >> ((j as u32) * 8)) as% u8;
+        }
+    }
+    Some(count)
+}
+
+fn pack() -> bool
+    uses io
+{
+    let mut bytes = [0u8; 4096];
+    for i in 0usize..10usize {
+        let observed = packet(&mut bytes);
+        match observed {
+            None => { return false; },
+            Some(_) => {},
+        };
+        print_bytes(&bytes);
+    }
+    match read_byte() {
+        None => true,
+        Some(_) => false,
+    }
+}
+
+fn number(text: &[u8], start: usize, stop: usize) -> u64 {
+    if start >= stop || stop > text.len() || text[start] == 48 {
+        return 0;
+    }
+    match parse_u64(&text[start..stop]) {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+fn trial(line: &[u8], quadratic: bool, d: u64, budget: u64, repeat: u64, runs: u64) -> bool {
+    let comma = find(&line, b",", 0);
+    if comma == line.len() {
+        return false;
+    }
+    if quadratic {
+        if !equal(&line[0..comma], b"quadratic") {
+            return false;
+        }
+    } else if !equal(&line[0..comma], b"replay") {
+        return false;
+    }
+    let expected = [d, budget, repeat, runs];
+    let mut start = comma + 1;
+    for i in 0usize..5usize
+        invariant start <= line.len()
+    {
+        let stop = find(&line, b",", start);
+        let value = number(&line, start, stop);
+        if stop >= line.len() || value == 0 || (i < 4 && value != expected[i]) {
+            return false;
+        }
+        start = stop + 1;
+    }
+    number(&line, start, line.len()) > 0
+}
+
+// Require all four workload/dimension combinations at all three budgets,
+// including the complete sequence of alternating previous/current pairs.
+fn valid(data: &[u8], first: usize, runs: u64) -> bool {
+    if first >= data.len() || runs == 0 || 2400 % runs != 0 || runs > 200 {
+        return false;
+    }
+    let mut start = first;
+    let budgets = [64u64, 128, 256];
+    for group in 0usize..4usize {
+        let d = if group < 2 { 320u64 } else { 640u64 };
+        for b in 0usize..3usize {
+            for i in 0u64..2400 / runs {
+                let stop = find(&data, b"\n", start);
+                if start >= stop || stop >= data.len() || i == u64::MAX {
+                    return false;
+                }
+                if !trial(&data[start..stop], group % 2 == 1, d, budgets[b], i + 1, runs) {
+                    return false;
+                }
+                start = stop + 1;
+            }
+        }
+    }
+    start == data.len()
+}
+
+fn publish(data: &[u8], out: &[u8], runs: u64, reverse: bool) -> bool
+    uses fs, alloc
+{
+    let header = b"workload,d,budget,repeat,runs,previous_ns,current_ns\n";
+    if data.len() <= header.len() || find(&data, &header, 0) != 0 || !valid(&data, header.len(), runs) {
+        return false;
+    }
+    let mut csv: Vec<u8> = vec_new();
+    // Reverse layout changes the identity of each compiled slot. Never
+    // exchange the measured values or reverse their execution order.
+    let named = if reverse {
+        append(&mut csv, b"workload,d,budget,repeat,runs,current_ns,previous_ns\n")
+    } else {
+        append(&mut csv, &header)
+    };
+    let body = append(&mut csv, &data[header.len()..data.len()]);
+    if !named || !body {
+        return false;
+    }
+    match write_new(&out, &csv) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn results(check: bool) -> bool
+    uses env, fs, alloc, io
+{
+    let mut source = [0u8; 4096];
+    let size = os_arg(2, &mut source);
+    if size <= 0 {
+        return false;
+    }
+    let data = match read(&source[0..size as usize], 1048576) {
+        Ok(bytes) => bytes,
+        Err(_) => { return false; },
+    };
+    if check {
+        let space = find(&data, b" ", 0);
+        if number(&data, 0, space) == 0 || !equal(&data[space..data.len()], b" identical proposals\n") {
+            return false;
+        }
+        print_bytes(&data);
+        return true;
+    }
+    let mut output = [0u8; 4096];
+    let n = os_arg(3, &mut output);
+    if n <= 0 {
+        return false;
+    }
+    let short = match argument(4, 1) {
+        Some(flag) => flag == 1,
+        None => { return false; },
+    };
+    let dimensions = match argument(5, 4) {
+        Some(mode) => mode,
+        None => { return false; },
+    };
+    let reverse = match argument(6, 1) {
+        Some(flag) => flag == 1,
+        None => { return false; },
+    };
+    let sizes = if dimensions == 4 { 20u64 } else { if dimensions == 3 { 10u64 } else { 5u64 } };
+    let runs = if short { sizes } else { sizes * 10 };
+    publish(&data, &output[0..n as usize], runs, reverse)
+}
+
+fn main() -> u8
+    uses env, io, fs, alloc
+{
+    let op = match argument(1, 3) {
+        Some(n) => n,
+        None => { return 2; },
+    };
+    if op == 0 {
+        plan();
+        return 0;
+    }
+    let ok = if op == 1 { pack() } else { results(op == 3) };
+    if !ok {
+        eprint_bytes(b"invalid optimizer observations, incomplete native trials, or output unavailable\n");
+        return 1;
+    }
+    0
+}

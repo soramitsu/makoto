@@ -1,0 +1,150 @@
+use guard::body;
+use guard::fragment;
+use guard::method;
+use guard::schedule;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::source_text::compact;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+use std::source_tokens::find_sequence;
+use std::source_tokens::next;
+use std::source_tokens::same;
+use std::source_tokens::unique_block;
+use std::template::captures;
+use std::template::render;
+
+fn dispatch(machine: &[u8], signature: &[u8], marker: &[u8], prefix: &[u8], suffix: &[u8]) -> Option<()> uses alloc {
+    let code = body(&machine,&signature)?;
+    let arm = unique_block(&code,&marker)?;
+    if !same(&code[0..arm.start],&prefix) || !same(&code[arm.end..code.len()],&suffix) { return None; }
+    Some(())
+}
+
+fn reviewed(guards: &[u8], machine: &[u8], api: &[u8], scheduler: &[u8], value: &[u8], kernel: &[u8], signature: &[u8]) -> Option<()> uses alloc {
+    method(&machine,&guards,b"@@machine_bind_arguments\n",b"pub(crate) fn bind_arguments<'p>(p: &Program, f: FnId, args: &'p [Value], ghost_args: &[SpecValue]) -> Result<Vec<Slot<'p>>, Error> {",b"")?;
+    method(&api,&guards,b"@@api_run_function\n",b"pub fn run_function(&self, f: FnId, args: &[Value], ghost_args: &[SpecValue], sink: &mut dyn Write) -> Result<Run, Error> {",b"")?;
+    method(&api,&guards,b"@@api_machine\n",b"fn machine(&self) -> exec::Machine<'_> {",b"")?;
+    method(&api,&guards,b"@@api_with_contract_checking\n",b"pub fn with_contract_checking(mut self, on: bool) -> Self {",b"")?;
+    method(&machine,&guards,b"@@machine_run_function\n",b"pub(crate) fn run_function(mut self, fid: FnId, params: Vec<Slot<'p>>, check_requires: bool) -> Result<Run, Error> {",b"")?;
+    method(&machine,&guards,b"@@machine_finish\n",b"fn finish(self, outcome: Outcome, referents: Vec<Option<Value>>) -> Run {",b"")?;
+    method(&api,&guards,b"@@api_new\n",b"pub fn new(program:",b"")?;
+    method(&api,&guards,b"@@api_unvalidated\n",b"fn unvalidated(program:",b"")?;
+    method(&api,&guards,b"@@api_coverage\n",b"fn coverage(&self)",b"")?;
+    method(&machine,&guards,b"@@machine_with_options\n",b"fn with_options(",b"")?;
+    method(&scheduler,&guards,b"@@scheduler_main\n",b"fn main() -> Self",b"")?;
+    method(&scheduler,&guards,b"@@scheduler_new\n",b"fn new(id: TaskId)",b"")?;
+    method(&scheduler,&guards,b"@@scheduler_run_main\n",b"fn run_main(",b"")?;
+    method(&value,&guards,b"@@value_fits\n",b"pub fn fits(p: &Program, v: &Value, t: &Ty) -> bool {",b"")?;
+    method(&value,&guards,b"@@value_strip\n",b"pub(crate) fn strip<'t>(p: &'t Program, t: &'t Ty) -> &'t Ty {",b"")?;
+    method(&value,&guards,b"@@value_shape\n",b"fn shape<'a>(p: &'a Program, v: &'a Value, t: &'a Ty, pending: &mut Vec<(&'a [Value], &'a Ty)>) -> bool {",b"")?;
+    schedule(&machine,&guards)?;
+    dispatch(&machine,b"fn stmt(&mut self, fr: &mut Frame<'p>, s: &'p Stmt) -> X<Step<'p>> {",
+        b"match &s.kind {",b"if let Some(coverage)=self.coverage {coverage.record(s);}",b"")?;
+    dispatch(&machine,&signature,b"match rv {",b"",b".map(Slot::Val)")?;
+    let cfg = compact(&kernel)?;
+    if !ends_with(&cfg,b"}") { return None; }
+    fragment(&kernel,&guards,b"@@kernel_0\n")?;
+    fragment(&kernel,&guards,b"@@kernel_1\n")?;
+    fragment(&kernel,&guards,b"@@kernel_2\n")?;
+    Some(())
+}
+
+// Require one literal initializer per field. The struct declarations
+// have the same field names followed by the carrier type, not a number.
+fn limit(api: &[u8], field: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut pos = 0usize;
+    let mut seen = false;
+    let mut value = 0u64;
+    while pos < api.len()
+        decreases api.len()-pos
+    {
+        let label = match find_sequence(&api,&field,pos) { Some(s) => s, None => { break; }, };
+        let number = next(&api,label.next)?;
+        let comma = next(&api,number.next)?;
+        if comma.next <= pos { return None; }
+        pos = comma.next;
+        if !equal(&api[comma.start..comma.end],b",") { continue; }
+        if number.start >= number.end { return None; }
+        let first = api[number.start];
+        if first < 48 || first > 57 { continue; }
+        if seen { return None; }
+        let text = replace_all(&api[number.start..number.end],b"_",b"")?;
+        value = parse_u64(&text)?;
+        seen = true;
+    }
+    if !seen { return None; }
+    digits(value)
+}
+
+fn comparison(machine: &[u8], signature: &[u8], pattern: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let arm = body(&machine,&signature)?;
+    let code = compact(&arm)?;
+    let parts = captures(&code,&pattern)?;
+    if parts.len() != 1 { return None; }
+    if equal(&parts[0],b">") { return copy(b">"); }
+    if equal(&parts[0],b">=") { return copy(b"\xe2\x89\xa5"); }
+    None
+}
+
+fn tick(machine: &[u8]) -> Option<Vec<u8>> uses alloc {
+    comparison(&machine,b"fn tick(&mut self) -> X<()> {",
+        b"self.steps+=1;ifself.steps@0@self.limits.max_steps{returnErr(Abort::Limit(ResourceLimit::Steps(self.limits.max_steps)));}Ok(())")
+}
+
+fn depth(machine: &[u8]) -> Option<Vec<u8>> uses alloc {
+    comparison(&machine,b"Step::Call(callee) => {",
+        b"ifdepth@0@self.limits.max_call_depthasusize{returnErr(Abort::Limit(ResourceLimit::CallDepth(self.limits.max_call_depth)));}frames.push(*callee);")
+}
+
+pub fn project(guards: &[u8], machine: &[u8], api: &[u8], scheduler: &[u8], value: &[u8], kernel: &[u8], signature: &[u8]) -> Option<Vec<u8>> {
+    if machine.len() == 0 || kernel.len() == 0 { return None; }
+    reviewed(&guards,&machine,&api,&scheduler,&value,&kernel,&signature)?;
+    let fields = [limit(&api,b"max_steps:")?,limit(&api,b"max_call_depth:")?,tick(&machine)?,depth(&machine)?];
+    render(b"@0@ @1@ @2@ @3@",&fields)
+}
+
+fn controls(guards: &[u8], machine: &[u8], api: &[u8], scheduler: &[u8], value: &[u8], kernel: &[u8], signature: &[u8], edits: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&edits,0)?;
+    if rows.len() != 19 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let owner = string(&edits,item(&edits,row,0))?;
+        let before = string(&edits,item(&edits,row,1))?;
+        let after = string(&edits,item(&edits,row,2))?;
+        let attempt = if equal(&owner,b"machine") {
+            let changed = replace_unique(&machine,&before,&after)?;
+            project(&guards,&changed,&api,&scheduler,&value,&kernel,&signature)
+        } else if equal(&owner,b"api") {
+            let changed = replace_unique(&api,&before,&after)?;
+            project(&guards,&machine,&changed,&scheduler,&value,&kernel,&signature)
+        } else if equal(&owner,b"value") {
+            let changed = replace_unique(&value,&before,&after)?;
+            project(&guards,&machine,&api,&scheduler,&changed,&kernel,&signature)
+        } else {
+            if !equal(&owner,b"kernel") { return None; }
+            let changed = replace_unique(&kernel,&before,&after)?;
+            project(&guards,&machine,&api,&scheduler,&value,&changed,&signature)
+        };
+        match attempt { Some(_) => { return None; }, None => {}, }
+    }
+    Some(())
+}
+
+pub fn generate(guards: &[u8], machine: &[u8], api: &[u8], scheduler: &[u8], value: &[u8], kernel: &[u8], signature: &[u8], edits: &[u8], pattern: &[u8]) -> Option<Vec<u8>> {
+    if machine.len() == 0 || kernel.len() == 0 { return None; }
+    let original = project(&guards,&machine,&api,&scheduler,&value,&kernel,&signature)?;
+    let altered = replace_unique(&machine,b"if self.steps > self.limits.max_steps",b"if self.steps >= self.limits.max_steps")?;
+    let changed = project(&guards,&altered,&api,&scheduler,&value,&kernel,&signature)?;
+    if equal(&original,&changed) { return None; }
+    controls(&guards,&machine,&api,&scheduler,&value,&kernel,&signature,&edits)?;
+    let fields = [limit(&api,b"max_steps:")?,limit(&api,b"max_call_depth:")?,tick(&machine)?,tick(&altered)?,depth(&machine)?];
+    render(&pattern,&fields)
+}

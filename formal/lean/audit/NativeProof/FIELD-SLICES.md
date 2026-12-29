@@ -9,7 +9,7 @@ receipts use `makoto-linear/4-field-slice/1` and the direct selector.
 ## Reproduction
 
 Use an immutable source copy, Rust 1.94.1 with the locked dependencies,
-Python 3.12 and Lean 4.30.0 with its matching `leanchecker`. Run from the
+jq and Lean 4.30.0 with its matching `leanchecker`. Run from the
 repository root on Apple ARM64. Use a fresh Cargo target per checkout.
 
 ```sh
@@ -20,14 +20,14 @@ export MAKOTO_AUDIT_JOBS=2
 export CARGO_TARGET_DIR="$(mktemp -d)"
 cd formal/lean
 lake build --wfail Makoto.V2 Makoto.Proof.Seq Makoto.Proof.Termination Makoto.Proof.Word
-lake env python3.12 -B audit/NativeProof/check_modules.py
+lake env bash audit/NativeProof/check_modules.sh
 cd ../..
 audit=formal/lean/audit/NativeProof
-python3.12 -B "$audit/field_slice.py" --mutations
-python3.12 -B "$audit/field_slice_receipt.py" --output "$CARGO_TARGET_DIR/field-audit"
-python3.12 -B "$audit/evidence_read.py" \
+bash "$audit/lowering.sh" field_slice --mutations
+bash "$audit/field_slice_receipt.sh" --output "$CARGO_TARGET_DIR/field-audit"
+bash "$audit/evidence_read.sh" \
   --ofuda "$CARGO_TARGET_DIR/field-audit/locked/target/release/arith.ofuda"
-python3.12 -B "$audit/evidence_wire.py" --controls \
+bash "$audit/evidence_wire.sh" --controls \
   --ofuda "$CARGO_TARGET_DIR/field-audit/locked/target/release/arith.ofuda"
 ```
 
@@ -43,7 +43,7 @@ temporary storage.
 
 ## What the evidence proves
 
-1. [The matcher audit](field_slice.py) compares the production Rust
+1. [The matcher audit](runner/src/sources.mkt) compares the production Rust
    tokens and reconstructs the strengthened formula from its constructors.
    Each selected path has 1 to 32 named fields. The root and both integer
    endpoints each have one binder declaration. Each field name resolves
@@ -70,7 +70,7 @@ temporary storage.
 4. [The receipt proof](FieldSliceReceipt.lean) uses the typed reader,
    profile selector, canonical encoder, signed row packing and
    [the checker execution theorem](MixedReceipt.lean). The
-   [driver](field_slice_receipt.py) checks the exact pinned Copy
+   [driver](field_slice_receipt.sh) checks the exact pinned Copy
    inventory before using its statements. It compares the prepared
    claim, all sixteen hypotheses, binders, retained premise positions,
    signed matrices and host calls with the compiler's own replay

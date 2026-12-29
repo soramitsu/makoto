@@ -29,15 +29,15 @@ checks the inner edge, the band and the exterior separately.
 ## Check all four functions
 
 ```sh
-python3 -B examples/learn-radial/benchmark.py --probes 48 \
+examples/learn-radial/benchmark.sh --probes 48 \
     --kamotsu "$tools/kamotsu" --makotoc "$tools/makotoc" \
     --report "$out/radial.json"
 cargo run --release --locked -p makoto-learn --example radial -- \
     --paths --models > "$out/prefixes.csv"
 ```
 
-The [benchmark](benchmark.py) starts each fit from the original package.
-It requires Python 3 and Clang. After learning, it compares the compiled
+The [benchmark](benchmark.sh) starts each fit from the original package.
+It requires jq and Clang. After learning, it compares the compiled
 teacher and replacement with independent integer formulas on all 65,536
 byte pairs. It also checks that a two-probe fit of `quartic` fails proof
 and publishes no package.

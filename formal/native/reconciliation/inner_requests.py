@@ -6,7 +6,7 @@ import re
 
 import inner_observe
 import inner_paths
-from inner_paths import ep,rows,stream,pred,exits,proof,dims,check
+from inner_paths import ep,stream,pred,exits,proof,dims,check
 
 REPORT = "af3217391df9b90079615cb18788017550274cd998f6cafc1f524f86fcaa31d7"
 
@@ -58,16 +58,17 @@ def collect(rs,tags,events):
 
 
 def module(result):
-    builder = rows.Proof()
-    builder.lines = ["import InnerRequests","namespace NiuePay.InnerRequests",
+    refs,defs = proof.expressions("terms",[a for *_,terms in result for a in terms])
+    lines = ["import InnerRequests","namespace NiuePay.InnerRequests",
                      "open InnerObserve InnerPaths ExecutionWrites","set_option autoImplicit false",
                      "set_option maxRecDepth 8192","set_option maxHeartbeats 10000000"]
+    lines.extend(defs.splitlines())
     sites = []
     for k,kind,i,_,_,terms in result:
-        args = ",".join(builder.bind(a) for a in terms)
+        args = ",".join(refs[a] for a in terms)
         sites.append(f'⟨"{k}","{kind}",{i},[{args}]⟩')
-    builder.lines.append("def sites : List Site := [\n  "+",\n  ".join(sites)+"]")
-    builder.lines.append("""
+    lines.append("def sites : List Site := [\n  "+",\n  ".join(sites)+"]")
+    lines.append("""
 theorem count : sites.length = 88 := by rfl
 theorem arguments : (sites.map (fun s => s.arguments.length)).sum = 196 := by rfl
 theorem exact_sites :
@@ -92,7 +93,7 @@ theorem every {σ : Type} (m : Machine σ) (decoder : String)
 #print axioms every
 end NiuePay.InnerRequests
 """)
-    return "\n".join(builder.lines)
+    return "\n".join(lines)
 
 
 IMPORTS = "import RequestRows\nopen NiuePay.InnerRequests"
@@ -112,7 +113,7 @@ def main():
     files.update(InnerRequests=(proof.HERE/"InnerRequests.lean").read_text(),RequestRows=module(data))
     report = dict(paths=inner_paths.REPORT,observe=inner_observe.REPORT,
                   counts=Counter(r[1] for r in data),decoders=len({r[0] for r in data}),
-                  oracles=rows.contracts(tuple(t for r in data for t in r[-1])))
+                  oracles=proof.contracts([[t for r in data for t in r[-1]]])[0])
     print(report,flush=True)
     proof.seal(args,REPORT,files,dict(requests=data),report,IMPORTS,FALSE)
 

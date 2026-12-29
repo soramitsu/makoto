@@ -1,0 +1,112 @@
+use std::bytes::copy;
+use entries::Entry;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::end;
+use std::json_edit::remove_item;
+use std::json_edit::swap_values;
+use std::json_edit::replace_value;
+use std::json_object::unique_names;
+
+fn lists(rows: &[Entry]) -> Option<[Vec<u8>;3]> uses alloc {
+    let mut observed = writer();
+    let mut numbering = writer();
+    let mut numbered = writer();
+    put(&mut observed,b"[");
+    put(&mut numbering,b"[");
+    put(&mut numbered,b"[");
+    let mut first = true;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 {
+            put(&mut observed,b", ");
+            put(&mut numbered,b", ");
+        }
+        let id = syntax::origin(rows[i].loc[0],rows[i].loc[1])?;
+        if rows[i].declared {
+            put(&mut observed,b"(.axiomDecl ");
+            put(&mut numbered,b"(.axiomDecl ");
+            number(&mut numbered,id);
+        } else {
+            put(&mut observed,b"(.assume ");
+            put(&mut numbered,b"(.assume ");
+            number(&mut numbered,rows[i].site);
+            if !first { put(&mut numbering,b", "); }
+            first = false;
+            put(&mut numbering,b"(");
+            number(&mut numbering,id);
+            put(&mut numbering,b", ");
+            number(&mut numbering,rows[i].site);
+            put(&mut numbering,b")");
+        }
+        number(&mut observed,id);
+        put(&mut observed,b")");
+        put(&mut numbered,b")");
+    }
+    put(&mut observed,b"]");
+    put(&mut numbering,b"]");
+    put(&mut numbered,b"]");
+    Some([finish(observed)?,finish(numbering)?,finish(numbered)?])
+}
+
+pub fn check(source: &[u8], trace: &[u8], cli: &[u8]) -> Option<[Vec<u8>;4]> {
+    if !unique_names(&trace) || !unique_names(&cli) { return None; }
+    let files = sources::inputs(&source)?;
+    let records = sources::inspect(&files,&trace)?;
+    let decls = registration::declarations(&trace,&records)?;
+    let parsed = syntax::project(&trace,&decls)?;
+    let rows = entries::core(&trace,&decls,&parsed.sites)?;
+    entries::compare(&files,&rows,&trace,&cli)?;
+    let values = lists(&rows)?;
+    if source.len() == 0 || trace.len() == 0 || cli.len() == 0 { return None; }
+    Some([copy(&parsed.text)?,copy(&values[0])?,copy(&values[1])?,copy(&values[2])?])
+}
+
+fn swap(doc: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    swap_values(&doc,item(&doc,p,1),item(&doc,p,2))
+}
+
+pub fn controls(source: &[u8], trace: &[u8], cli: &[u8]) -> Option<()> {
+    if trace.len() == 0 { return None; }
+    check(&source,&trace,&cli)?;
+    let file = item(&trace,field(&trace,0,b"files"),0);
+    let keywords = field(&trace,file,b"keywords");
+    let n = count(&trace,keywords)?;
+    if n == 0 { return None; }
+    let body = item(&trace,item(&trace,field(&trace,file,b"items"),1),2);
+    let owner = item(&trace,field(&trace,0,b"core"),1);
+    let rows = item(&trace,owner,2);
+    let row = item(&trace,rows,0);
+    let span = item(&trace,row,1);
+    let edits = [
+        remove_item(&trace,keywords,n-1)?,
+        replace_value(&trace,item(&trace,row,0),b"123")?,
+        remove_item(&trace,body,0)?,
+        replace_value(&trace,item(&trace,owner,1),b"\"main::other\"")?,
+        replace_value(&trace,item(&trace,span,2),b"100")?,
+        swap(&trace,rows)?,
+        swap(&trace,field(&trace,0,b"ledger"))?,
+    ];
+    for i in 0usize..edits.len() {
+        match check(&source,&edits[i],&cli) { Some(_) => { return None; }, None => {}, }
+    }
+    let first = item(&cli,0,1);
+    let second = item(&cli,0,2);
+    let p = field(&cli,second,b"id");
+    let stop = end(&cli,p);
+    if p >= stop || stop > cli.len() { return None; }
+    let changes = [
+        swap(&cli,0)?,
+        replace_value(&cli,field(&cli,first,b"id"),&cli[p..stop])?,
+        replace_value(&cli,field(&cli,first,b"statement"),b"\"false\"")?,
+    ];
+    for i in 0usize..changes.len() {
+        match check(&source,&trace,&changes[i]) { Some(_) => { return None; }, None => {}, }
+    }
+    Some(())
+}

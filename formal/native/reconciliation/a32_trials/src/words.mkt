@@ -1,0 +1,44 @@
+fn signed(x: BigInt) -> BigInt {
+    if (x >> 31) & 1 == 1 { x-4294967296 } else { x }
+}
+
+fn word(x: BigInt) -> bool {
+    x >= 0 && x <= 4294967295
+}
+
+pub fn plus(x: BigInt, y: BigInt, c: BigInt, flags: bool) -> Option<BigInt> {
+    if !word(x) || !word(y) || (c != 0 && c != 1) { return None; }
+    let sum = x+y+c;
+    let z = sum & 4294967295;
+    if !flags { return Some(z); }
+    let exact = signed(x)+signed(y)+c;
+    let mut bits = 8*(z >> 31)+2*(sum >> 32);
+    if z == 0 { bits += 4; }
+    if exact < -2147483648 || exact >= 2147483648 { bits += 1; }
+    Some(bits)
+}
+
+pub fn shift(x: BigInt, kind: BigInt, n: BigInt, c: BigInt, carry: bool) -> Option<BigInt> {
+    if !word(x) || kind < 0 || kind > 4 || n < 0 || n > 255
+        || (c != 0 && c != 1) || (kind == 4 && n != 1) { return None; }
+    if n == 0 { return Some(if carry { c } else { x }); }
+    let distance = n as u32;
+    if distance == 0 { return None; }
+    if kind == 0 {
+        let bits = x << distance;
+        if carry { return Some((bits >> 32) & 1); }
+        return Some(bits & 4294967295);
+    }
+    if kind == 1 || kind == 2 {
+        let bits = if kind == 1 { x } else { signed(x) };
+        if carry { return Some((bits >> (distance-1)) & 1); }
+        return Some((bits >> distance) & 4294967295);
+    }
+    if kind == 3 {
+        let k = distance%32;
+        let bits = ((x >> k) | (x << (32u32-k))) & 4294967295;
+        return Some(if carry { bits >> 31 } else { bits });
+    }
+    if carry { return Some(x&1); }
+    Some((x >> 1) | (c << 31))
+}

@@ -1,0 +1,136 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_value::string;
+
+fn index(decls: &[Declaration], function: &[u8]) -> Option<usize> uses alloc {
+    let stem = std::source_text::replace_unique(&function,b"::",b".sf_")?;
+    let emitted = concat(b"m_",&stem)?;
+    for i in 0usize..decls.len() {
+        if i < decls.len() && equal(&emitted,&decls[i].name) { return Some(i); }
+    }
+    None
+}
+
+fn add(rows: &mut Vec<Goal>, id: Vec<u8>, text: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,Goal { id:id, statement:text });
+    Some(())
+}
+
+pub fn collect(d: &[u8], decls: &[Declaration]) -> Option<Ordered> {
+    if d.len() == 0 { return None; }
+    let mut rows: Vec<Vec<Goal>> = vec_new();
+    for i in 0usize..decls.len() {
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,vec_new());
+    }
+    let all = std::json_value::array_offsets(&d,field(&d,0,b"statements"))?;
+    let mut sites = 0usize;
+    let marker = b"#d.termination.";
+    for i in 0usize..all.len() {
+        if i >= all.len() || std::json::count(&d,all[i])? != 2 { return None; }
+        let id = string(&d,item(&d,all[i],0))?;
+        let at = find(&id,&marker,0);
+        if at < id.len() {
+            if marker.len() > id.len()-at { return None; }
+            let k = index(&decls,&id[0..at])?;
+            let n = std::decimal::canonical_u64(&id[at+marker.len()..id.len()])?;
+            if k >= rows.len() || rows[k].len() == usize::MAX || n != (rows[k].len()+1) as u64 { return None; }
+            let text = string(&d,item(&d,all[i],1))?;
+            if sites == usize::MAX { return None; }
+            add(&mut rows[k],id,text)?;
+            sites += 1;
+        }
+    }
+    for i in 0usize..decls.len() {
+        if i >= decls.len() || i >= rows.len() || rows[i].len() != decls[i].calls.len() { return None; }
+    }
+    if rows.len() != decls.len() { return None; }
+    Some(Ordered { rows:rows, sites:sites, total:all.len() })
+}
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let encoded = encode(&text)?;
+    put(&mut out,&encoded);
+    Some(())
+}
+
+fn calls(out: &mut Writer, d: &Declaration, goals: &[Goal]) -> Option<()> uses alloc {
+    if goals.len() != d.calls.len() { return None; }
+    for i in 0usize..d.calls.len() {
+        if i >= d.calls.len() || i >= goals.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"{\"arguments\":[");
+        for a in 0usize..d.calls[i].arguments.len() {
+            if i >= d.calls.len() || a >= d.calls[i].arguments.len() { return None; }
+            if a > 0 { put(&mut out,b","); }
+            quote(&mut out,&d.calls[i].arguments[a])?;
+        }
+        if i >= goals.len() { return None; }
+        put(&mut out,b"],\"obligation\":");
+        quote(&mut out,&goals[i].id)?;
+        put(&mut out,b",\"statement\":");
+        quote(&mut out,&goals[i].statement)?;
+        put(&mut out,b"}");
+    }
+    Some(())
+}
+
+fn describe(out: &mut Writer, d: &Declaration, goals: &[Goal]) -> Option<()> uses alloc {
+    put(&mut out,b"{\"declaration\":");
+    quote(&mut out,&d.name)?;
+    put(&mut out,b",\"parameters\":[");
+    for i in 0usize..d.params.len() {
+        if i >= d.params.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        quote(&mut out,&d.params[i].name)?;
+        put(&mut out,b",");
+        quote(&mut out,&d.params[i].kind)?;
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"result\":");
+    quote(&mut out,&d.result_kind)?;
+    put(&mut out,b",\"domain\":");
+    quote(&mut out,&d.domain)?;
+    put(&mut out,b",\"default\":");
+    quote(&mut out,&d.default_value)?;
+    put(&mut out,b",\"rank\":");
+    quote(&mut out,&d.rank)?;
+    put(&mut out,b",\"body\":");
+    quote(&mut out,&d.body)?;
+    put(&mut out,b",\"calls\":[");
+    calls(&mut out,&d,&goals)?;
+    put(&mut out,b"]}");
+    Some(())
+}
+
+pub fn report(base: &[u8], decls: &[Declaration], goals: &Ordered) -> Option<Vec<u8>> {
+    if decls.len() != goals.rows.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"base\":");
+    quote(&mut out,&base)?;
+    put(&mut out,b",\"declarations\":[");
+    for i in 0usize..decls.len() {
+        if i >= decls.len() || i >= goals.rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        describe(&mut out,&decls[i],&goals.rows[i])?;
+    }
+    put(&mut out,b"]}");
+    let data = finish(out)?;
+    let pretty = std::json_text::indented(&data,2)?;
+    let result_text = concat(&pretty,b"\n")?;
+    if result_text.len() == 0 { return None; }
+    Some(result_text)
+}

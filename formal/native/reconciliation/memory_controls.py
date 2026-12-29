@@ -170,3 +170,69 @@ def reject(pairs, rows, helpers, offsets, align):
     helper("wrongZeros", align, "Zeros", False, "sail_zeros(n)", "sail_zeros(0)",
            "wrong zero extension helper")
     return rejected
+
+
+def guards():
+    """Run the Makoto guard plan against the independent symbolic interpreters."""
+    import argparse
+    import json
+    from pathlib import Path
+    import struct
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--guards", action="store_true", required=True,
+                        help="exercise coordinated edits and enforced alignment")
+    for argument in ("archive", "sail", "snapshot"):
+        parser.add_argument("--"+argument, type=Path, required=True)
+    args = parser.parse_args()
+    pairs, rows, helpers, _, _ = ms.inputs(args.archive, args.sail, args.snapshot)
+    ms.generate(pairs, rows)
+    base = ms.read_regular(args.sail.parent/"v8_base.sail", 6 << 20, "missing base helpers")
+    ms.check(ms.digest(base) == ms.sc.BASE, "changed base helpers")
+    model = ms.sc.hidden_dispatch.model(args.snapshot)
+    profiles = inner.profile_sources(base.decode("ascii"), model, ms.sc.vector_hidden.boundaries(model))
+    del base, model
+
+    def native(mode, *values):
+        return ms.bodies.trajectory.run_checker("reconciliation/memory_guards", [mode],
+                                               map(ms.bodies.canonical, values))
+
+    def observe(test, *inputs):
+        try:
+            test(*inputs)
+        except ValueError as error:
+            return str(error)
+        return ""
+
+    sources = {str(tag): pair for tag, pair in pairs.items()} | helpers | profiles
+    outer, probes, changes = json.loads(native("edits", [row[0] for row in rows[20]], sources))
+    errors = []
+    for tag, index, sail, c in outer:
+        request = rows[tag][index][0]
+        pair = sail, c
+        # These changes must survive pairwise comparison first.
+        ms.execution.compare(pair, ms.NAMES[tag], request)
+        errors.append(observe(ms.project, tag, pair, request))
+
+    partitions = []
+    for row in struct.iter_unpack("<??B??B????", native("alignment")):
+        params, baseline = row[:-1], row[-1]
+        actual = inner.Case(helpers, *params, enforced=True).program()
+        reference = inner.Case(helpers, *params).program() if baseline else None
+        partitions.append((actual, reference))
+
+    def edited(table, name, c, text):
+        pair = list(table[name])
+        pair[c] = text
+        return table | {name: pair}
+
+    for name, params, enforced, text in probes:
+        case = inner.Case(edited(helpers, name, params[0], text), *params, enforced=enforced)
+        errors.append(observe(case.program))
+    for name, c, text in changes:
+        errors.append(observe(inner.check_profile, edited(profiles, name, c, text)))
+    print(native("check", errors, partitions).decode(), end="")
+
+
+if __name__ == "__main__":
+    guards()

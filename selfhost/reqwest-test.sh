@@ -108,7 +108,10 @@ reject copy 'fn main() uses alloc { let v = vec_new(); let w: Vec<u8> = v; }'
 reject assign 'fn main() uses alloc { let mut v = vec_new(); v = vec_new(); }'
 reject by-value 'fn f(v: Vec<u8>) -> Vec<u8> uses alloc { v } fn main() {}'
 reject escape 'fn f(v: &mut Vec<u8>) -> Vec<u8> uses alloc { v } fn main() {}'
-reject no-effect 'fn f() -> Vec<u8> { vec_new() } fn main() {}'
+# vec_new has no allocation effect. Reserving backing storage does.
+printf '%s\n' 'fn f() -> Vec<u8> { vec_new() } fn main() {}' | "$seed" > "$tmp/program.c"
+run empty-return 0
+reject no-effect 'fn f() -> Vec<u8> { let mut v: Vec<u8> = vec_new(); let room = vec_try_reserve(&mut v, 1); v } fn main() {}'
 reject missing-effect 'fn f() -> Vec<u8> uses alloc { vec_new() } fn main() { let v = f(); }'
 reject bad-return 'fn f() -> Vec<u8> uses alloc { 0 } fn main() {}'
 reject discarded 'fn f() -> Vec<u8> uses alloc { vec_new() } fn main() uses alloc { f(); }'
@@ -119,7 +122,22 @@ reject old-pre 'fn f(s: &[u8]) requires old(s)@ == s@ {} fn main() {}'
 reject scalar-seq 'fn f(x: usize) ensures x@ == x@ {} fn main() {}'
 reject scalar-result 'fn f(s: &[u8]) -> u8 ensures result@ == s@ { 0 } fn main() {}'
 reject scalar-length 'fn f() -> u8 ensures result.len() == 1 { 1 } fn main() {}'
-reject body-seq 'fn f(s: &[u8]) { assert s@ == s@; } fn main() {}'
+# Sequence projections are allowed inside assertions. Both modes
+# must evaluate them, and neither may expose a ghost value at runtime.
+for compiler in "$seed" "$checked"; do
+    printf '%s\n' 'fn f(s: &[u8]) { assert s@ == s@; } fn main() { f(b"abc"); }' |
+        "$compiler" > "$tmp/program.c"
+    run body-seq 0
+    printf '%s\n' 'fn f(s: &[u8]) { assert s@ != s@; } fn main() { f(b"abc"); }' |
+        "$compiler" > "$tmp/program.c"
+    run body-seq-false 101
+    for stmt in 'let x = s@;' 'return s@;'; do
+        code=0
+        printf 'fn f(s: &[u8]) { %s } fn main() {}\n' "$stmt" |
+            "$compiler" > "$tmp/bad.c" 2> "$tmp/err" || code=$?
+        [ "$code" = 1 ] || exit 1
+    done
+done
 reject concat-type 'fn f(s: &[u8], n: usize) ensures s@ == s@.concat(n@) {} fn main() {}'
 reject concat-arity 'fn f(s: &[u8]) ensures s@ == s@.concat(s@,s@) {} fn main() {}'
 echo 'Reqwest byte helpers, owned vector returns and sequence contract checks passed'

@@ -1,0 +1,165 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::parse_u64;
+use std::json::member;
+use std::json::element;
+use std::json::end;
+use std::json::field;
+use std::json::count;
+use std::json::is_value;
+
+fn scalar(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if p >= q || q > d.len() { return None; }
+    parse_u64(&d[p..q])
+}
+
+fn value(d: &[u8], p: usize, name: &[u8]) -> Option<u64> {
+    scalar(&d, field(&d, p, &name))
+}
+
+fn size(d: &[u8], p: usize, name: &[u8]) -> Option<u64> {
+    let n = count(&d, field(&d, p, &name))?;
+    Some(n as u64)
+}
+
+// A total alone does not establish that every instruction was reached.
+fn visits(d: &[u8], p: usize, words: usize, total: u64) -> Option<bool> {
+    let array = field(&d, p, b"visits");
+    if array >= d.len() || d[array] != 91 || count(&d, array)? != words { return None; }
+    let mut remaining = total;
+    let mut i = array + 1;
+    while i < d.len()
+        decreases d.len() - i
+    {
+        if d[i] == 93 { return Some(remaining == 0); }
+        let n = scalar(&d, i)?;
+        if n == 0 || n > remaining { return None; }
+        remaining -= n;
+        let entry = element(&d, i)?;
+        i = entry.next;
+    }
+    None
+}
+
+fn bits(d: &[u8], p: usize, expected: u64) -> Option<bool> {
+    let table = field(&d, p, b"rejected_bits");
+    if table >= d.len() || d[table] != 123 { return None; }
+    let mut remaining = expected;
+    let mut i = table + 1;
+    while i < d.len()
+        decreases d.len() - i
+    {
+        if d[i] == 125 { return Some(remaining == 0); }
+        let m = member(&d, i)?;
+        let n = scalar(&d, m.value)?;
+        if n > remaining { return None; }
+        remaining -= n;
+        i = m.next;
+    }
+    None
+}
+
+fn edits(d: &[u8], p: usize, name: &[u8], words: u64) -> Option<bool> {
+    let n = value(&d, p, &name)?;
+    Some(n % 32 == 0 && n / 32 == words)
+}
+
+fn driver(d: &[u8], p: usize) -> Option<bool> {
+    let growth = field(&d, p, b"growth");
+    let main = field(&d, p, b"main");
+    let changes = field(&d, p, b"rejected_bits");
+    if count(&d, changes)? != 5 || count(&d, growth)? != 2 { return None; }
+    let columns = size(&d, p, b"words")?;
+    let byte = size(&d, field(&d, growth, b"byte"), b"words")?;
+    let wide = size(&d, field(&d, growth, b"word"), b"words")?;
+    let setup = size(&d, main, b"setup")?;
+    let dispatch = size(&d, main, b"dispatch")?;
+    Some(edits(&d, changes, b"columns", columns)? && edits(&d, changes, b"byte", byte)?
+        && edits(&d, changes, b"word", wide)? && edits(&d, changes, b"setup", setup)?
+        && edits(&d, changes, b"dispatch", dispatch)?)
+}
+
+fn image(stage: &[u8], d: &[u8]) -> Option<bool> {
+    let p = field(&d, 0, b"machine");
+    if equal(&stage, b"capture") { return driver(&d, p); }
+    if equal(&stage, b"seed") {
+        return Some(size(&d, p, b"words")? == 133 && size(&d, p, b"table")? == 6
+            && value(&d, p, b"rejected_bits")? == 4256 && value(&d, p, b"rejected_data_bits")? == 384);
+    }
+    if equal(&stage, b"projection") { return Some(true); }
+    if equal(&stage, b"boundary") {
+        let retry = field(&d, p, b"retry");
+        return Some(value(&d, p, b"caller_rejected_bits")? == 9280
+            && bits(&d, field(&d, p, b"storage"), 17056)? && bits(&d, retry, 20928)?
+            && is_value(&d, field(&d, retry, b"adapter_calls"), b"[318,675]"));
+    }
+    let controls = size(&d, 0, b"controls")?;
+    if equal(&stage, b"refill") {
+        return Some(controls == 20 && size(&d, p, b"setup")? == 29
+            && size(&d, p, b"body")? == 84 && size(&d, p, b"table")? == 12
+            && value(&d, p, b"rejected_bits")? == 3616 && value(&d, p, b"rejected_data_bits")? == 768);
+    }
+    if equal(&stage, b"push") {
+        return Some(controls == 25 && size(&d, p, b"words")? == 143
+            && size(&d, p, b"fields")? == 18 && size(&d, p, b"pushes")? == 8
+            && value(&d, p, b"rejected_bits")? == 4576);
+    }
+    if equal(&stage, b"bridge") {
+        return Some(controls == 61 && value(&d, field(&d, p, b"coverage"), b"unique")? == 290
+            && size(&d, p, b"direct_calls")? == 13 && size(&d, p, b"branches")? == 19);
+    }
+    if !equal(&stage, b"lifetime") || controls != 123 { return None; }
+    let changes = field(&d, p, b"rejected_bits");
+    let run = field(&d, p, b"execution");
+    Some(count(&d, changes)? == 6 && value(&d, changes, b"destructor")? == 1312
+        && value(&d, changes, b"incoming")? == 192 && value(&d, changes, b"failure")? == 352
+        && value(&d, changes, b"prologue")? == 192 && value(&d, changes, b"free")? == 192
+        && value(&d, changes, b"binder")? == 192 && value(&d, run, b"masks_per_site")? == 256
+        && value(&d, run, b"cases")? == 1024 && value(&d, run, b"body_instructions")? == 31232
+        && value(&d, run, b"header_reads")? == 12288 && value(&d, run, b"frees")? == 4096
+        && value(&d, run, b"tail_calls")? == 512 && value(&d, run, b"direct_returns")? == 512
+        && visits(&d, run, 41, 31232)?)
+}
+
+// The host has already compared the complete regenerated report to the
+// retained bytes. Count the actual ordered theorem lists in that report.
+pub fn coverage(stage: &[u8], d: &[u8]) -> Option<Vec<u8>>
+{
+    if d.len() == 0 || !image(&stage, &d)? { return None; }
+    let prior = field(&d, 0, b"prior");
+    let expected = field(&d, 0, b"expected");
+    let modules = field(&d, 0, b"modules");
+    if modules >= d.len() || d[modules] != 123 { return None; }
+    let n = count(&d, modules)? as u64;
+    let total = value(&d, expected, b"modules")?;
+    let reports = value(&d, expected, b"reports")?;
+    let inherited = value(&d, prior, b"reports")?;
+    if n == 0 || n > total || inherited > reports { return None; }
+    if total - n != value(&d, prior, b"modules")? { return None; }
+    let mut left = reports - inherited;
+    let mut i = modules + 1;
+    while i < d.len()
+        decreases d.len() - i
+    {
+        if d[i] == 125 { break; }
+        let m = member(&d, i)?;
+        let list = field(&d, m.value, b"theorems");
+        if list >= d.len() || d[list] != 91 { return None; }
+        let k = count(&d, list)? as u64;
+        if k > left { return None; }
+        left -= k;
+        i = m.next;
+    }
+    if left != 0 { return None; }
+    let mut out = writer();
+    put(&mut out, b"{\"modules\":");
+    number(&mut out, n);
+    put(&mut out, b",\"reports\":");
+    number(&mut out, reports - inherited);
+    put(&mut out, b"}");
+    finish(out)
+}

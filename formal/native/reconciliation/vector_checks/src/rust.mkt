@@ -1,0 +1,389 @@
+use std::little_endian::load32;
+use std::little_endian::load64;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::sha256::hex;
+
+fn reject(reason: &[u8]) uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+}
+
+// Inputs include virtual addresses and file offsets separately. Calls,
+// page calculations and fixups use virtual addresses. Loads use offsets.
+struct Region {
+    addr: u64,
+    offset: usize,
+    size: usize,
+}
+
+fn region(doc: &[u8], fields: &[usize], index: usize, limit: usize) -> Option<Region>
+    requires index <= 10
+{
+    if index+2 >= fields.len() { return None; }
+    let addr = unsigned(&doc,fields[index])?;
+    let offset = unsigned(&doc,fields[index+1])?;
+    let size = unsigned(&doc,fields[index+2])?;
+    if offset > 1048576 || size > 1048576 || addr > u64::MAX-size { return None; }
+    let start = offset as usize;
+    let length = size as usize;
+    if start+length > limit { return None; }
+    Some(Region { addr:addr, offset:start, size:length })
+}
+
+fn member(doc: &[u8], entries: &[usize], value: u64) -> Option<bool> {
+    for i in 0usize..entries.len() {
+        if unsigned(&doc,entries[i])? == value { return Some(true); }
+    }
+    Some(false)
+}
+
+fn body(part: &Region, expected: usize, doc: &[u8], slots: &[usize]) -> Option<bool> {
+    if part.size != expected || part.addr < 8 || part.addr > u64::MAX-(expected as u64) {
+        return Some(false);
+    }
+    for i in 0usize..slots.len() {
+        let pc = unsigned(&doc,slots[i])?;
+        if pc > part.addr-8 && pc < part.addr+(expected as u64) { return Some(false); }
+    }
+    Some(true)
+}
+
+fn call(data: &[u8], part: &Region, i: usize, target: u64) -> Option<()> uses io
+    requires i <= 1100
+{
+    if part.offset > 1048576 || part.addr > u64::MAX-4400 { return None; }
+    let word = load32(&data,part.offset+4*i);
+    if !relocation::call(part.addr+((4*i) as u64),word,target) {
+        reject(b"different Rust call destination");
+        return None;
+    }
+    Some(())
+}
+
+fn pointer(data: &[u8], part: &Region, i: usize, reg: u32) -> Option<u64> uses io
+    requires i <= 1100
+{
+    if part.offset > 1048576 || part.addr > u64::MAX-4400 { return None; }
+    let pos = part.offset+4*i;
+    let page = load32(&data,pos);
+    let add = load32(&data,pos+4);
+    match relocation::pointer(part.addr+((4*i) as u64),page,add,reg) {
+        Some(value) => Some(value),
+        None => {
+            reject(b"different pointer calculation");
+            None
+        },
+    }
+}
+
+struct Location {
+    slot: usize,
+    source: usize,
+    line: u32,
+    column: u32,
+}
+
+fn location(data: &[u8], doc: &[u8], rebases: &[usize], bindings: &[usize],
+            constants: &Region, strings: &Region, address: u64) -> Option<Location> uses io {
+    if address < constants.addr || address > u64::MAX-24 || address%8 != 0 ||
+       address-constants.addr > 1048576 || address-constants.addr+24 > (constants.size as u64) {
+        reject(b"Rust location outside constants");
+        return None;
+    }
+    if !member(&doc,&rebases,address)? || member(&doc,&bindings,address)? ||
+       member(&doc,&rebases,address+8)? || member(&doc,&bindings,address+8)? ||
+       member(&doc,&rebases,address+16)? || member(&doc,&bindings,address+16)? {
+        reject(b"Rust location fixups");
+        return None;
+    }
+    if constants.offset > 1048576 || strings.offset > 1048576 { return None; }
+    let slot = (address-constants.addr) as usize;
+    if slot > 1048576 { return None; }
+    let at = constants.offset+slot;
+    let name = load64(&data,at);
+    if name < strings.addr || name-strings.addr > 1048576 ||
+       name-strings.addr+12 > (strings.size as u64) || load64(&data,at+8) != 12 {
+        reject(b"wrong Rust location file");
+        return None;
+    }
+    let source = (name-strings.addr) as usize;
+    if source > 1048576 { return None; }
+    let pos = strings.offset+source;
+    if pos+12 > data.len() || !equal(&data[pos..pos+12],b"selfcheck.rs") {
+        reject(b"wrong Rust location file");
+        return None;
+    }
+    Some(Location { slot:slot, source:source, line:load32(&data,at+16), column:load32(&data,at+20) })
+}
+
+// Compare each formatter's target address, unique symbol spelling and
+// exact bytes. Its offset within the file may legitimately move.
+fn formatter(data: &[u8], doc: &[u8], symbols: &[usize], target: u64,
+             out: &mut Writer) -> Option<usize> uses alloc,io {
+    let mut found = false;
+    let mut offset = 0usize;
+    for i in 0usize..symbols.len() {
+        let fields = array_offsets(&doc,symbols[i])?;
+        if fields.len() < 2 { return None; }
+        if unsigned(&doc,fields[0])? == target {
+            if found { reject(b"ambiguous or missing function name"); return None; }
+            if fields.len() != 4 {
+                reject(b"data-in-code or unmapped bytes in selected function");
+                return None;
+            }
+            let name = string(&doc,fields[1])?;
+            let pos = unsigned(&doc,fields[2])?;
+            let size = unsigned(&doc,fields[3])?;
+            if pos > 1048576 || size > 1048576 { return None; }
+            offset = pos as usize;
+            let end = offset+(size as usize);
+            if end > data.len() { return None; }
+            number(&mut out,target);
+            put(&mut out,b":");
+            hex_bytes(&mut out,&name,false);
+            put(&mut out,b":");
+            hex_bytes(&mut out,&data[offset..end],false);
+            put(&mut out,b";");
+            found = true;
+        }
+    }
+    if !found { reject(b"ambiguous or missing function name"); return None; }
+    Some(offset)
+}
+
+struct View {
+    record: Region,
+    fail: Region,
+    panic: u64,
+    strings: Region,
+    constants: Region,
+    locations: Vec<Location>,
+    messages: [usize;3],
+    formatters: Vec<u8>,
+    first: usize,
+}
+
+fn inspect(data: &[u8], index: &[u8]) -> Option<View> uses alloc,io {
+    let doc = compact(&index)?;
+    let fields = array_offsets(&doc,0)?;
+    if fields.len() != 17 { return None; }
+    let record = region(&doc,&fields,0,data.len())?;
+    let fail = region(&doc,&fields,3,data.len())?;
+    let panic = unsigned(&doc,fields[6])?;
+    let strings = region(&doc,&fields,7,data.len())?;
+    let constants = region(&doc,&fields,10,data.len())?;
+    let backed = boolean(&doc,fields[13])?;
+    let rebases = array_offsets(&doc,fields[14])?;
+    let bindings = array_offsets(&doc,fields[15])?;
+    let symbols = array_offsets(&doc,fields[16])?;
+    if !body(&record,4404,&doc,&rebases)? || !body(&record,4404,&doc,&bindings)? ||
+       !body(&fail,180,&doc,&rebases)? || !body(&fail,180,&doc,&bindings)? {
+        reject(b"unexpected Rust function extent or runtime patch");
+        return None;
+    }
+    let mut locations: Vec<Location> = vec_new();
+    for i in 0usize..8usize {
+        call(&data,&record,1051+7*i,fail.addr)?;
+        let addr = pointer(&data,&record,1045+7*i,9)?;
+        if !backed {
+            reject(b"Rust location outside constants");
+            return None;
+        }
+        let loc = location(&data,&doc,&rebases,&bindings,&constants,&strings,addr)?;
+        let saved = vec_try_reserve(&mut locations,1);
+        if !saved { return None; }
+        vec_push(&mut locations,loc);
+    }
+    let mut formats = writer();
+    let mut first = 0usize;
+    let mut messages = [0usize;3];
+    let sites = [6usize,22,34];
+    for i in 0usize..3usize {
+        let site = sites[i];
+        if site > 34 { return None; }
+        call(&data,&fail,site+10,panic)?;
+        let target = pointer(&data,&fail,site,8)?;
+        let pos = formatter(&data,&doc,&symbols,target,&mut formats)?;
+        if i == 0 { first = pos; }
+        let message = pointer(&data,&fail,site+6,0)?;
+        if message < strings.addr || message-strings.addr >= (strings.size as u64) ||
+           message-strings.addr > 1048576 {
+            reject(b"message outside __cstring");
+            return None;
+        }
+        messages[i] = (message-strings.addr) as usize;
+    }
+    let formatters = finish(formats)?;
+    Some(View { record:record, fail:fail, panic:panic, strings:strings, constants:constants,
+                locations:locations, messages:messages, formatters:formatters, first:first })
+}
+
+fn moved(a: u64, b: u64, shift: u64) -> bool {
+    b >= a && b-a == shift
+}
+
+fn same_text(a: &Region, left: &[u8], b: &Region, right: &[u8]) -> bool {
+    if a.offset > left.len() || a.size > left.len()-a.offset ||
+       b.offset > right.len() || b.size > right.len()-b.offset { return false; }
+    equal(&left[a.offset..a.offset+a.size],&right[b.offset..b.offset+b.size])
+}
+
+fn describe(out: &mut Writer, data: &[u8], view: &View) -> Option<()> uses alloc {
+    let start = view.record.offset;
+    if start > data.len() || data.len()-start < 4404 { return None; }
+    let whole = hex(&data);
+    let code = hex(&data[start..start+4404]);
+    put(&mut out,b"{\"fail\":");
+    number(&mut out,view.fail.addr);
+    put(&mut out,b",\"image_sha256\":\"");
+    put(&mut out,&whole);
+    put(&mut out,b"\",\"locations\":");
+    number(&mut out,view.constants.addr);
+    put(&mut out,b",\"panic\":");
+    number(&mut out,view.panic);
+    put(&mut out,b",\"rust_sha256\":\"");
+    put(&mut out,&code);
+    put(&mut out,b"\",\"strings\":");
+    number(&mut out,view.strings.addr);
+    put(&mut out,b"}");
+    Some(())
+}
+
+fn changes(before: &[u8], a: &Region, after: &[u8], b: &Region,
+           cold: bool, slices: bool) -> Option<Vec<u8>> uses alloc,io {
+    if a.offset > 1048576 || b.offset > 1048576 { return None; }
+    let count = if cold { 45usize } else { 1101usize };
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..count {
+        if i >= 1101 { return None; }
+        let changed = load32(&before,a.offset+4*i) != load32(&after,b.offset+4*i);
+        let expected = if cold {
+            i == 6 || i == 13 || i == 22 || i == 29 || i == 34 || i == 41
+        } else {
+            (i >= 1051 && (i-1051)%7 == 0) ||
+            (slices && i >= 1045 && i <= 1094 && (i-1045)%7 == 0)
+        };
+        if changed != expected {
+            if cold { reject(b"unexpected slice failure instructions"); }
+            else { reject(b"unexpected Rust loop difference"); }
+            return None;
+        }
+        if changed {
+            if comma { put(&mut out,b","); }
+            number(&mut out,i as u64);
+            comma = true;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn compare(before: &[u8], left: &[u8], after: &[u8], right: &[u8],
+               slices: bool) -> Option<Vec<u8>> {
+    if before.len() < 4404 || after.len() < 4404 { return None; }
+    let a = inspect(&before,&left)?;
+    let b = inspect(&after,&right)?;
+    if a.record.addr != b.record.addr { reject(b"Rust loop moved"); return None; }
+    let loop_edits = changes(&before,&a.record,&after,&b.record,false,slices)?;
+    let shift = if slices { 0x4000u64 } else { 0u64 };
+    if !moved(a.fail.addr,b.fail.addr,0xf00) || !moved(a.panic,b.panic,0xf00) ||
+       !moved(a.strings.addr,b.strings.addr,0xf00) || !moved(a.constants.addr,b.constants.addr,shift) {
+        reject(b"unexpected relocation");
+        return None;
+    }
+    let mut positions = writer();
+    for i in 0usize..8usize {
+        if i >= a.locations.len() || i >= b.locations.len() { return None; }
+        if a.locations[i].slot != b.locations[i].slot || a.locations[i].source != b.locations[i].source ||
+           a.locations[i].line != b.locations[i].line || a.locations[i].column != b.locations[i].column {
+            reject(b"different Rust location metadata");
+            return None;
+        }
+        if i > 0 { put(&mut positions,b","); }
+        put(&mut positions,b"[");
+        number(&mut positions,a.locations[i].line as u64);
+        put(&mut positions,b",");
+        number(&mut positions,a.locations[i].column as u64);
+        put(&mut positions,b"]");
+    }
+    if !same_text(&a.strings,&before,&b.strings,&after) || a.messages != b.messages {
+        reject(b"different Rust panic text");
+        return None;
+    }
+    if !equal(&a.formatters,&b.formatters) {
+        reject(b"different Rust number formatter");
+        return None;
+    }
+    let fail_edits = changes(&before,&a.fail,&after,&b.fail,true,slices)?;
+    let rows = finish(positions)?;
+    let mut out = writer();
+    put(&mut out,b"{\"after\":");
+    describe(&mut out,&after,&b)?;
+    put(&mut out,b",\"before\":");
+    describe(&mut out,&before,&a)?;
+    put(&mut out,b",\"calls\":[");
+    for i in 0u64..8u64 {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,1051+7*i);
+    }
+    put(&mut out,b"],\"changed\":");
+    put(&mut out,&loop_edits);
+    put(&mut out,b",\"failure_changed\":");
+    put(&mut out,&fail_edits);
+    put(&mut out,b",\"failure_words\":45,\"kind\":\"");
+    if slices { put(&mut out,b"slices"); } else { put(&mut out,b"chain"); }
+    put(&mut out,b"\",\"positions\":[");
+    put(&mut out,&rows);
+    put(&mut out,b"],\"source\":\"selfcheck.rs\",\"start\":");
+    number(&mut out,a.record.addr);
+    put(&mut out,b",\"words\":1101}");
+    finish(out)
+}
+
+fn edit(out: &mut Writer, pos: usize, bit: u64, reason: &[u8]) uses alloc {
+    put(&mut out,b"[");
+    number(&mut out,pos as u64);
+    put(&mut out,b",");
+    number(&mut out,bit);
+    put(&mut out,b",\"");
+    put(&mut out,&reason);
+    put(&mut out,b"\"],");
+}
+
+pub fn edits(data: &[u8], index: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 4404 { return None; }
+    let view = inspect(&data,&index)?;
+    let start = view.record.offset;
+    let fail = view.fail.offset;
+    if view.locations.len() != 8 || start > 1048576 || fail > 1048576 ||
+       view.constants.offset > 1048576 || view.locations[0].slot > 1048576 ||
+       view.strings.offset > 1048576 || view.locations[0].source > 1048576 ||
+       view.messages[0] > 1048576 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    edit(&mut out,start+4*200,0,b"unexpected Rust loop difference");
+    edit(&mut out,start+4*1051,0,b"different Rust call destination");
+    edit(&mut out,start+4*1045,21,b"Rust location outside constants");
+    edit(&mut out,start+4*1045,0,b"different pointer calculation");
+    edit(&mut out,view.constants.offset+view.locations[0].slot+16,0,b"different Rust location metadata");
+    edit(&mut out,view.strings.offset+view.locations[0].source,0,b"wrong Rust location file");
+    edit(&mut out,view.first,0,b"different Rust number formatter");
+    edit(&mut out,view.strings.offset+view.messages[0]+1,0,b"different Rust panic text");
+    edit(&mut out,fail+4*2,0,b"unexpected slice failure instructions");
+    edit(&mut out,fail+4*16,0,b"different Rust call destination");
+    put(&mut out,b"[3000,0,\"code slot 0\"]]");
+    finish(out)
+}

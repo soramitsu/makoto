@@ -1,0 +1,194 @@
+use graph::load;
+use graph::lean_path;
+use std::byte_fields::word;
+use std::bytes::append;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::file_tree::files;
+use std::fs::create_dir_all;
+use std::fs::write_new;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use std::json_text::indented;
+use std::path::join;
+use std::sha256::hex;
+use std::source_text::find_last;
+use std::source_text::replace_unique;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+pub fn pretty(text: &[u8]) -> Option<Vec<u8>> {
+    if text.len() == 0 { return None; }
+    let sorted = sorted_ascii(&text)?;
+    let formatted = indented(&sorted,2)?;
+    concat(&formatted,b"\n")
+}
+
+// Append one member of an object under construction. The caller writes
+// its opening and closing braces. Emit duplicate keys only to be refused
+// by the canonical writer.
+pub fn member(out: &mut Vec<u8>, key: &[u8], value: &[u8]) -> Option<()> {
+    if key.len() == 0 || out.len() == 0 { return None; }
+    if out.len() > 1 {
+        let ok = append(&mut out,b",");
+        if !ok { return None; }
+    }
+    let name = encode(&key)?;
+    let data = render_two(b"@0@:@1@",&name,&value)?;
+    let ok = append(&mut out,&data);
+    if !ok { return None; }
+    Some(())
+}
+
+pub fn digest(out: &mut Vec<u8>, key: &[u8], data: &[u8]) -> Option<()> {
+    if key.len() == 0 { return None; }
+    let sum = hex(&data);
+    let value = encode(&sum)?;
+    let ok = member(&mut out,&key,&value);
+    ok
+}
+
+fn save(dest: &[u8], relative: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    if dest.len() == 0 { return Some(()); }
+    let path = match join(&dest,&relative) { Ok(p) => p, Err(_) => { return None; }, };
+    let slash = find_last(&path,b"/");
+    if slash == 0 || slash >= path.len() { return None; }
+    match create_dir_all(&path[0..slash]) { Ok(_) => {}, Err(_) => { return None; }, }
+    match write_new(&path,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn bind(out: &mut Vec<u8>, root: &[u8], dest: &[u8], path: &[u8]) -> Option<()> uses alloc,fs {
+    let data = load(&root,&path)?;
+    save(&dest,&path,&data)?;
+    let ok = digest(&mut out,&path,&data);
+    ok
+}
+
+fn list(out: &mut Vec<u8>, root: &[u8], dest: &[u8], prefix: &[u8], entries: &[u8]) -> Option<()> uses alloc,fs {
+    let mut p = 0usize;
+    while p < entries.len()
+        decreases entries.len()-p
+    {
+        let item = word(&entries,p)?;
+        let file = concat(&prefix,&entries[item.start..item.end])?;
+        let ok = bind(&mut out,&root,&dest,&file);
+        ok?;
+        p = item.next;
+    }
+    Some(())
+}
+
+fn include(name: &[u8], rust: bool) -> bool {
+    if rust { return ends_with(&name,b".rs"); }
+    if starts_with(&name,b"src/") { return ends_with(&name,b".mkt"); }
+    if find(&name,b"/",0) < name.len() { return false; }
+    equal(&name,b"Kamotsu.toml") || ends_with(&name,b".in") || ends_with(&name,b".sh")
+        || ends_with(&name,b".txt") || ends_with(&name,b".json")
+}
+
+fn directory(out: &mut Vec<u8>, root: &[u8], dest: &[u8], prefix: &[u8], rust: bool) -> Option<()> uses alloc,fs {
+    let dir = match join(&root,&prefix) { Ok(p) => p, Err(_) => { return None; }, };
+    let paths = files(&dir,4096,32)?;
+    let mut seen = false;
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        if include(&paths[i],rust) {
+            let relative = render_two(b"@0@/@1@",&prefix,&paths[i])?;
+            let ok = bind(&mut out,&root,&dest,&relative);
+            ok?;
+            seen = true;
+        }
+    }
+    if !seen { return None; }
+    Some(())
+}
+
+fn sources(root: &[u8], dest: &[u8], modules: &[Module], history: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let mut out = copy(b"{")?;
+    let prefix = b"formal/lean/audit/NativeProof/";
+    let kernel = bind(&mut out,&root,&dest,b"crates/kamotsu/src/native_proof/kernel.rs");
+    kernel?;
+    let core = directory(&mut out,&root,&dest,b"crates/makoto-core/src",true);
+    core?;
+    let interp = directory(&mut out,&root,&dest,b"crates/makoto-interp/src",true);
+    interp?;
+    if history {
+        let ok = list(&mut out,&root,&dest,&prefix,b"runtime_arithmetic.py runtime_frames.py runtime_rvalues.py runtime_entry.py runtime_refinement.py runtime_arithmetic.rs rust_lexical.py source_mutations.py CoreDecode.lean");
+        ok?;
+    } else {
+        let ok = list(&mut out,&root,&dest,&prefix,b"runtime_arithmetic.sh runtime_frames.sh runtime_rvalues.sh runtime_entry.sh runtime_refinement.sh runtime_arithmetic.rs run_mutations.sh CoreDecode.lean");
+        ok?;
+        let replay = directory(&mut out,&root,&dest,b"formal/lean/audit/S1/frame_replay",false);
+        replay?;
+        let packages = b"runtime_arithmetic runtime_frames runtime_rvalues runtime_refinement";
+        let mut p = 0usize;
+        while p < packages.len()
+            decreases packages.len()-p
+        {
+            let item = word(&packages,p)?;
+            let path = concat(&prefix,&packages[item.start..item.end])?;
+            let add = directory(&mut out,&root,&dest,&path,false);
+            add?;
+            p = item.next;
+        }
+    }
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let path = lean_path(&modules[i].name)?;
+        let ok = bind(&mut out,&root,&dest,&path);
+        ok?;
+    }
+    concat(&out,b"}")
+}
+
+// The original archive committed to inspect.getsource of four top-level
+// functions. Recover their exact lines from the historical blobs, without
+// evaluating any historical code. All four end before a blank module gap.
+fn helper(out: &mut Vec<u8>, text: &[u8], name: &[u8]) -> Option<()> uses alloc {
+    let signature = render_one(b"\ndef @0@(",&name)?;
+    let start = find(&text,&signature,0);
+    if start >= text.len() { return None; }
+    let end = find(&text,b"\n\n\n",start+1);
+    if end <= start || end >= text.len() { return None; }
+    let ok = digest(&mut out,&name,&text[start+1..end+1]);
+    ok
+}
+
+fn legacy_helpers(root: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let machine = load(&root,b"formal/lean/audit/S1/loan_machine.py")?;
+    let scalar = load(&root,b"formal/lean/audit/S1/corevc_mixed.py")?;
+    let loan = load(&root,b"formal/lean/audit/S1/nested_loan/borrow_cert_replay.py")?;
+    let mut out = copy(b"{")?;
+    let a = helper(&mut out,&machine,b"replay");
+    a?;
+    let b = helper(&mut out,&scalar,b"canonical");
+    b?;
+    let c = helper(&mut out,&scalar,b"imports");
+    c?;
+    let d = helper(&mut out,&loan,b"file");
+    d?;
+    concat(&out,b"}")
+}
+
+pub fn inputs(root: &[u8], dest: &[u8], modules: &[Module], history: bool) -> Option<Vec<u8>> {
+    if root.len() == 0 || modules.len() != 43 || (history && dest.len() != 0) { return None; }
+    let files = sources(&root,&dest,&modules,history)?;
+    let tools = if history { legacy_helpers(&root)? } else { copy(b"{}")? };
+    let driver = if history {
+        let original = load(&root,b"formal/lean/audit/S1/frame_replay.py")?;
+        replace_unique(&original,b"PIN = \"ec933f3323306b8f5da0094b3832aec4dbf6976c78e2a4ab39455b15cd44da99\"",b"PIN = \"\"")?
+    } else {
+        let path = b"formal/lean/audit/S1/frame_replay.sh";
+        let script = load(&root,&path)?;
+        save(&dest,&path,&script)?;
+        script
+    };
+    let sum = hex(&driver);
+    let payload = render_three(b"{\"sources\":@0@,\"helpers\":@1@,\"driver\":\"@2@\"}",&files,&tools,&sum)?;
+    sorted_ascii(&payload)
+}

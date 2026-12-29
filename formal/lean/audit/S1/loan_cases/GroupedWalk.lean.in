@@ -1,0 +1,25 @@
+import Lean
+import LoanCanonicalRelease
+open Lean
+set_option maxHeartbeats 200000000 in
+run_cmd do
+  let env := (← getEnv).setExporting false
+  let required := #[REQUIRED]
+  let excluded := #[EXCLUDED]
+  let mut seen : NameSet := {}
+  let mut q := [ROOT]
+  for _ in [:1000000] do
+    let key :: tail := q | break
+    q := tail
+    if seen.contains key then continue
+    let some decl := env.find? key | throwError "unknown declaration {key}"
+    seen := seen.insert key
+    for dep in decl.getUsedConstantsAsSet do
+      unless seen.contains dep do q := dep :: q
+  unless q.isEmpty do throwError "incomplete dependency scan"
+  for n in required do
+    unless seen.contains n do throwError "missing dependency {n}"
+  for n in excluded do
+    unless env.contains n do throwError "missing control {n}"
+    if seen.contains n then throwError "unexpected dependency {n}"
+  logInfo m!"Verified {required.size} required dependencies and {excluded.size} exclusions."

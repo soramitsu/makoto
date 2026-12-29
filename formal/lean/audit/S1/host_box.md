@@ -45,19 +45,21 @@ interleavings. The following extension handles vector reservations.
 
 Use Lean 4.30.0, a built `target/release/makotoc`, and trusted matching
 objects. Set `S1_CACHE` to the output directory of a successful
-[data_package.py](data_package.md) replay and `HOST_CACHE` to the
-`proof` subdirectory of [windows_host.py](windows_host.py)'s work tree.
+[data_package.sh](data_package.md) replay and `HOST_CACHE` to the
+`proof` subdirectory of [windows_host.sh](windows_host.sh)'s work tree.
 Run from the repository root.
 
 ~~~sh
 set -eu
 work=$(mktemp -d)
-python3 -B formal/lean/audit/S1/host_box.py \
+sh formal/lean/audit/S1/service.sh host_box \
   --checked "$S1_CACHE" --host "$HOST_CACHE" \
   --compiler "$PWD/target/release/makotoc" --work "$work/mixed"
 ~~~
 
-The [driver](host_box.py) reconstructs a disposable source package from
+The [service planner](real_goals.md#shared-service-replay-driver) selects
+the parent proof directory for each dependency. The [driver](service.sh)
+reconstructs a disposable source package from
 [HostBox.mkt](HostBox.mkt) and asks the compiler to emit canonical Core.
 This fixture generates zero native obligations. The driver compares
 adjacent source files with the current imported sources before reusing
@@ -156,7 +158,7 @@ value. Requiring return also establishes successful return at every
 fuel value at or above the bound. Steps and depth still constrain
 execution. Reaching a host call still requires a separate proof.
 
-The expanded `host_box.py` run checked 454 theorem declarations.
+The expanded `service.sh host_box` run checked 454 theorem declarations.
 With 30 steps the cutoff is 304. For each of the ten inputs, the
 observer checked safety at 0, 1, 303, 304, 305 and 608 and return
 at the last three. All 27 omitted outcomes and ten policies observing

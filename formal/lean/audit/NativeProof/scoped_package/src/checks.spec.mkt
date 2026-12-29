@@ -1,0 +1,48 @@
+pub struct Case {
+    pub assertion: Vec<u8>,
+    pub original: Vec<u8>,
+    pub changed: Vec<u8>,
+    pub recursive: bool,
+    pub scoped: bool,
+}
+
+pub fn fixture(name: &[u8]) -> Option<Case>
+    uses alloc
+    ensures match result { Some(_) => name.len() > 0, None => true, };
+
+example fixture(b"other") == None;
+example fixture(b"") == None;
+
+/// Check both the outer parameter and the two distinct, linked local
+/// binders in the emitted recursive declaration. No binder spelling is fixed.
+pub fn linked(definition: &[u8]) -> bool
+    uses alloc
+    ensures result ==> definition.len() > 0;
+
+example linked(b"def m_main.sf_down (n : Int) : Int := let a : Int := n; let b : Int := a - (1 : Int); MakotoPkg.m_main.sf_down b") == true;
+example linked(b"def m_main.sf_down (n : Int) : Int := let a : Int := n; let a : Int := a - (1 : Int); MakotoPkg.m_main.sf_down a") == false;
+example linked(b"def m_main.sf_down (n : Int) : Int := let a : Int := n; let b : Int := n - (1 : Int); MakotoPkg.m_main.sf_down b") == false;
+example linked([]) != true;
+
+/// All obligations must appear in order and have native proofs without assumptions.
+pub fn certificate(raw: &[u8], case: &Case) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => raw.len() > 0, None => true, };
+
+example certificate([],Case { assertion:[],original:[],changed:[],recursive:false,scoped:false }) != Some(());
+
+/// Check the original assertion, its normalized statement, and the
+/// unnormalized local binders and definitions that the export preserves.
+pub fn request(raw: &[u8], case: &Case) -> Option<()>
+    uses alloc
+    ensures match result { Some(_) => raw.len() > 0, None => true, };
+
+example request([],Case { assertion:[],original:[],changed:[],recursive:false,scoped:false }) != Some(());
+
+example fixture([]) != Some(Case { assertion:[],original:[],changed:[],recursive:false,scoped:false });
+example certificate(b"{\"assumptions\":[],\"toolchain\":{\"saniwa_profile\":\"makoto-linear/4\"},\"obligations\":[{\"id\":\"x\",\"status\":\"proved\",\"axioms\":[]}]}",
+    Case { assertion:[120],original:[],changed:[],recursive:false,scoped:false }) == Some(());
+example request(b"{\"obligation\":{\"id\":\"x\"},\"goal\":{\"statement\":\"True\"}}",
+    Case { assertion:[120],original:[],changed:[],recursive:false,scoped:false }) == Some(());
+example request(b"{\"obligation\":{\"id\":\"x\"},\"goal\":{\"statement\":\"let n := 1; True\"}}",
+    Case { assertion:[120],original:[],changed:[],recursive:false,scoped:false }) == None;

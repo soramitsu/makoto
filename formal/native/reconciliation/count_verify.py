@@ -13,12 +13,11 @@ import sys
 import tempfile
 
 if __package__:
-    from . import adapter_call, count_arm, count_core, count_run, grouped_verify as audit
+    from . import adapter_call, count_core, carry_run, grouped_verify as audit
 else:
     import adapter_call
-    import count_arm
     import count_core
-    import count_run
+    import carry_run
     import grouped_verify as audit
 
 import mixes
@@ -57,6 +56,34 @@ def checked(name, out, *, prints=PRINTS):
     return lines
 
 
+COUNT_BODY = "1e3ec42918302897c0de240cc068e0180907b79e66deb7f875d41d879dc0fee9"
+COUNT_OPERATION = verify.arm.llvm_operation(3, 299)
+
+
+def count_listing(text, base, raw):
+    return verify.arm.llvm_listing(text, base, raw, count=299, parse=COUNT_OPERATION)
+
+
+def count_machine(image, out, objdump=None, *, saved=None):
+    """Observe LLVM separately from the Makoto lifter and the Lean word interpreter."""
+    binary = verify.arm.Image(image)
+    base, raw = binary.symbol(verify.arm.SYMBOL)
+    require(raw == verify.arm.linked(image) and verify.digest(raw) == COUNT_BODY, "different count body")
+    path = out / "count-llvm.txt"
+    if saved is not None:
+        text = saved.read_text(encoding="utf-8")
+        ops = count_listing(text, base, raw)
+        path.write_text(text, encoding="utf-8")
+    else:
+        if not objdump:
+            objdump = shutil.which("llvm-objdump") or subprocess.check_output(
+                ["xcrun", "--find", "llvm-objdump"], text=True).strip()
+        ops = verify.arm.disassemble(objdump, binary.data, base, raw, path, count=299, parse=COUNT_OPERATION)
+    code, report = verify.arm.generated("count", raw, "CountMachine.lean.in", verify.encoded(ops))
+    (out / "CountMachine.lean").write_text(code, encoding="utf-8")
+    return report
+
+
 def generate(root, prev, out, objdump=None, *, saved=None):
     primary, previous = root / "count-run", root / "grouped-run"
     image = primary / "measure"
@@ -64,22 +91,22 @@ def generate(root, prev, out, objdump=None, *, saved=None):
     expect("earlier manifest", mixes.digest(previous / "manifest.json"), meta["grouped"]["manifest_sha256"])
     mixes.check_inputs(primary, mixes.count_fixture(primary))
     code, core = count_core.generate(primary / "package", previous / "package")
-    expect("Core pins", [core["core"], core["baseline"]], [count_run.CORE, count_run.old.CORE])
+    expect("Core pins", [core["core"], core["baseline"]], [carry_run.RELEASES["count"]["core"], carry_run.RELEASES["grouped"]["core"]])
     expect("count projection", [sum(core["sites"].values()), core["bounds_checks"],
                                 len(core["controls"])], [450, 16, 31])
     (out / "CountCore.lean").write_text(code)
     for name in ("CountExecution.lean", "CountStores.lean", "CountTrace.lean",
                  "CountReturns.lean", "CountLedger.lean"):
         shutil.copyfile(HERE / name, out / name)
-    machine = count_arm.generate(image, out, objdump, saved=saved)
+    machine = count_machine(image, out, objdump, saved=saved)
     expect("ARM64 paths", [machine["fast"]["paths"], machine["slow"]["paths"],
                            machine["loop_sites"]], [13, 20, 226])
     # Check the concrete call site, destination and entire adapter, not just
     # the shape of two independently generated guards. entryEq in CountMachine
     # relates the two different callees after decoding both sets of bytes.
     prior = previous / "measure"
-    linked = verify.wrapper.linked(image)
-    require(linked == verify.wrapper.linked(prior), "different adapter bytes or addresses")
+    linked = verify.arm.adapter_link(image)
+    require(linked == verify.arm.adapter_link(prior), "different adapter bytes or addresses")
     for name, digest in adapter_call.IMAGES.items():
         expect("prior image", mixes.digest(root / name / "measure"), digest)
     call = adapter_call.generate(image, out, {"address": hex(linked[1]),
@@ -88,7 +115,7 @@ def generate(root, prev, out, objdump=None, *, saved=None):
     expect("adapter", audit.check_adapter(image, prev), meta["grouped"]["adapter"])
     report = {"manifest_sha256": mixes.digest(primary / "manifest.json"), "core": core,
               "machine": machine, "call": call, "source": verify.inventory(out)}
-    audit.compare_batches.check_driver(primary, report, prev)
+    verify.check_driver(primary, report, prev)
     expect("entry from driver", report["wrapper"]["target"], call["batch"])
     expect("same ranges", report["driver"]["calls"], meta["grouped"]["driver"]["calls"])
     return report
@@ -104,11 +131,11 @@ def extend(bundle, tools, parent, lean_bin, objdump=None):
         expect("earlier source " + name, mixes.digest(prev / name), digest)
     with tempfile.TemporaryDirectory(prefix="count-audit-") as tmp:
         work = Path(tmp)
-        for name, total in (("run", 844), ("grouped-run", count_run.old.TOTAL),
-                            ("count-run", count_run.TOTAL)):
+        for name, total in (("run", 844), ("grouped-run", carry_run.RELEASES["grouped"]["total"]),
+                            ("count-run", carry_run.RELEASES["count"]["total"])):
             copy = shutil.copytree(bundle / name, work / name, symlinks=True)
             verify.inputs(copy, tools, expected_obligations=total)
-        projection = count_run.check_source(work / "count-run/package", work / "run",
+        projection = carry_run.project("count", work / "count-run/package", work / "run",
                                             work / "expected", work / "grouped-run")
         report = generate(work, prev, out, objdump)
         report["projection"] = projection

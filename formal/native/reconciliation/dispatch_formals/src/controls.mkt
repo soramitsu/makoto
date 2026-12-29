@@ -1,0 +1,184 @@
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_edit::swap_values;
+use std::json_edit::replace_value;
+use std::json_members::add;
+use std::json_members::ordered_object;
+use std::template::render_one;
+
+fn at(row: &[u8], n: usize, key: &[u8]) -> usize {
+    field(&row,item(&row,0,n),&key)
+}
+
+pub fn select(cases: &mut Cases, row: &[u8]) -> Option<()> {
+    if row.len() == 0 { return None; }
+    let args = array_offsets(&row,at(&row,3,b"args"))?;
+    if args.len() == 0 && cases.empty.len() == 0 { cases.empty = copy(&row)?; }
+    if args.len() == 1 && cases.single.len() == 0 { cases.single = copy(&row)?; }
+    if args.len() >= 2 && cases.equal_width.len() == 0 {
+        let pairs = at(&row,3,b"slices");
+        let a = item(&row,pairs,0);
+        let b = item(&row,pairs,1);
+        if !std::json_value::same(&row,a,b) &&
+           std::json_value::same(&row,item(&row,a,1),item(&row,b,1)) {
+            cases.equal_width = copy(&row)?;
+        }
+    }
+    if cases.escaped.len() == 0 {
+        for i in 0usize..args.len() {
+            if i >= args.len() { return None; }
+            let name = string(&row,args[i])?;
+            if find(&name,b"z",0) < name.len() { cases.escaped = copy(&row)?; break; }
+        }
+    }
+    Some(())
+}
+
+fn swap(row: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let first = item(&row,pos,0);
+    let second = item(&row,pos,1);
+    swap_values(&row,first,second)
+}
+
+fn named(row: &[u8], pos: usize, value: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let text = std::json_string::encode(&value)?;
+    replace_value(&row,pos,&text)
+}
+
+fn other(row: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let text = string(&row,pos)?;
+    let bad = concat(&text,b"_other")?;
+    named(&row,pos,&bad)
+}
+
+fn definition(row: &[u8], pos: usize, kind: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if kind == 15 {
+        let names = array_offsets(&row,at(&row,3,b"args"))?;
+        for j in 0usize..names.len() {
+            if j >= names.len() { return None; }
+            if j != 0 { put(&mut out,b", "); }
+            let name = string(&row,names[j])?;
+            put(&mut out,b"uint64_t z");
+            put(&mut out,&name);
+        }
+    } else {
+        let raw = string(&row,pos)?;
+        let parts = std::byte_fields::split_ranges(&raw,b", ")?;
+        if parts.len() < 2 { return None; }
+        let n = if kind == 14 { parts.len()-1 } else { parts.len() };
+        for j in 0usize..n {
+            let k = if j == 0 && kind == 12 { 1usize }
+                    else if j == 1 { 0usize } else { j };
+            if k >= parts.len() { return None; }
+            let a = parts[k].start;
+            let b = parts[k].end;
+            if a > b || b > raw.len() { return None; }
+            if j != 0 { put(&mut out,b", "); }
+            put(&mut out,&raw[a..b]);
+        }
+    }
+    let value = finish(out)?;
+    named(&row,pos,&value)
+}
+
+fn change(row: &[u8], k: usize) -> Option<Vec<u8>> uses alloc {
+    let args = at(&row,4,b"args");
+    let def = at(&row,4,b"definition");
+    let proto = at(&row,4,b"prototype");
+    let pattern = at(&row,3,b"pattern");
+    let sig = at(&row,3,b"signature");
+    if k == 0 { return replace_value(&row,args,b"[]"); }
+    if k == 1 { return replace_value(&row,args,b"[\"0\"]"); }
+    if k == 2 { return named(&row,def,b"uint64_t zgsz300"); }
+    if k == 3 { return named(&row,proto,b""); }
+    if k == 4 { return named(&row,pattern,b"x"); }
+    if k == 5 { return named(&row,sig,b"unit -> bool"); }
+    if k == 6 {
+        let x = string(&row,pattern)?;
+        let value = render_one(b"(@0@)",&x)?;
+        return named(&row,pattern,&value);
+    }
+    if k == 7 { return other(&row,at(&row,3,b"name")); }
+    if k == 8 {
+        let names = at(&row,3,b"args");
+        let doc = swap(&row,names)?;
+        let value = checks::shape(&doc,names)?;
+        return named(&row,pattern,&value);
+    }
+    if k == 9 {
+        let types = string(&row,sig)?;
+        let hit = std::byte_pattern::search(&types,b"bits(@d@)",0)?;
+        if hit.start == hit.end { return None; }
+        let value = std::source_text::replace_span(&types,hit.start,hit.end,b"bits(0)")?;
+        return named(&row,sig,&value);
+    }
+    if k == 10 || k == 11 {
+        let pos = if k == 10 { proto } else { def };
+        let x = string(&row,pos)?;
+        let value = std::source_text::replace_first(&x,b"uint64_t",b"int64_t")?;
+        return named(&row,pos,&value);
+    }
+    if k <= 15 { return definition(&row,def,k); }
+    if k == 16 {
+        let doc = swap(&row,args)?;
+        return swap(&doc,at(&doc,4,b"slices"));
+    }
+    if k == 17 {
+        let first = string(&row,item(&row,args,0))?;
+        return named(&row,item(&row,args,1),&first);
+    }
+    if k == 18 { return swap(&row,at(&row,1,b"fields")); }
+    if k == 19 { return swap(&row,at(&row,2,b"fields")); }
+    if k == 20 {
+        let pos = at(&row,2,b"tag");
+        let n = unsigned(&row,pos)?;
+        if n == u64::MAX { return None; }
+        let data = std::decimal::digits(n+1)?;
+        return replace_value(&row,pos,&data);
+    }
+    other(&row,at(&row,1,b"target"))
+}
+
+fn reject(out: &mut Vec<u8>, title: &[u8], row: &[u8], k: usize) -> Option<()> uses alloc {
+    let changed = change(&row,k)?;
+    if equal(&changed,&row) { return None; }
+    let reason = checks::bind(&changed)?;
+    if reason.len() == 0 || reason[0] == 91 { return None; }
+    let target = string(&row,at(&row,1,b"target"))?;
+    let mut entry: Vec<u8> = vec_new();
+    add(&mut entry,b"target",&target,true)?;
+    add(&mut entry,b"reason",&reason,true)?;
+    let data = ordered_object(&entry)?;
+    add(&mut out,&title,&data,false)
+}
+
+pub fn run(cases: &Cases) -> Option<Vec<u8>> {
+    let labels = b"missing unit actual|wrong unit actual|unit represented as word|unit prototype omitted|unit source pattern|unit source result|singleton as tuple|different entry name|swapped equal-width source formals|wrong source width|C prototype signed|C definition signed|swapped equal-width C formals|repeated C formal|shortened C definition|incorrect z escaping|swapped actual slices|alias at C call|wrong source dispatch slices|wrong C dispatch slices|changed C SEE|changed dispatch target";
+    let titles = std::byte_fields::split_ranges(&labels,b"|")?;
+    if titles.len() != 22 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..titles.len() {
+        if i >= titles.len() { return None; }
+        let a = titles[i].start;
+        let b = titles[i].end;
+        if a >= b || b > labels.len() { return None; }
+        if i < 6 { reject(&mut out,&labels[a..b],&cases.empty,i)?; }
+        else if i == 6 { reject(&mut out,&labels[a..b],&cases.single,i)?; }
+        else if i == 15 { reject(&mut out,&labels[a..b],&cases.escaped,i)?; }
+        else { reject(&mut out,&labels[a..b],&cases.equal_width,i)?; }
+    }
+    let data = ordered_object(&out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

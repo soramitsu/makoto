@@ -1,0 +1,153 @@
+use storage::read;
+use storage::document;
+use storage::digest;
+use storage::join;
+use storage::sorted;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json::count;
+use std::json_members::add;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same_encoded;
+
+fn lines(logs: &[u8], key: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let bytes = read(&logs,&key)?;
+    let text = std::unicode::trim(&bytes)?;
+    std::json_lines::strings(&text)
+}
+
+fn goal_stage(plan: &[u8]) -> Option<bool> uses alloc {
+    let root = string(&plan,field(&plan,0,b"root"))?;
+    if equal(&root,b"CounterPacket") { return Some(false); }
+    if equal(&root,b"CounterGoalPacket") { return Some(true); }
+    None
+}
+
+fn generated(folder: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let group = join(&folder,b"original")?;
+    let data = document(&group,b"data")?;
+    let src = read(&group,b"CounterOriginal.lean")?;
+    let audit = read(&group,b"audit")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"data",&data,false)?;
+    digest(&mut fields,b"original",&src)?;
+    digest(&mut fields,b"audit",&audit)?;
+    sorted(&fields)
+}
+
+fn coverage(doc: &[u8], key: &[u8], n: usize, prefix: &[u8]) -> Option<()> uses alloc {
+    let entries = array_offsets(&doc,field(&doc,0,&key))?;
+    if entries.len() != n { return None; }
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let msg = string(&doc,entries[i])?;
+        if !starts_with(&msg,&prefix) { return None; }
+    }
+    Some(())
+}
+
+fn check_unified(inputs: &[u8], doc: &[u8]) -> Option<()> uses alloc {
+    let replay = field(&doc,0,b"replay");
+    let checked_proof = field(&inputs,0,b"proof");
+    let modules = std::json_value::member_offsets(&inputs,checked_proof)?;
+    if modules.len() != 4 || count(&doc,replay)? != modules.len() { return None; }
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let key = string(&inputs,modules[i].key)?;
+        if field(&doc,replay,&key) >= doc.len() { return None; }
+    }
+    coverage(&doc,b"assumptions",2,b"Audited ")?;
+    coverage(&doc,b"dependencies",3,b"Verified ")?;
+    let expected = unified::census(&inputs)?;
+    if !same_encoded(&doc,field(&doc,0,b"verdicts"),&expected,0) { return None; }
+    Some(())
+}
+
+fn validate(plan: &[u8], folder: &[u8], doc: &[u8], fresh: bool) -> Option<()> uses alloc,fs {
+    let root = string(&plan,field(&plan,0,b"root"))?;
+    let inputs = document(&folder,b"inputs")?;
+    if !same_encoded(&doc,field(&doc,0,b"inputs"),&inputs,0) { return None; }
+    if equal(&root,b"Unified") { return check_unified(&inputs,&doc); }
+    let aggregate_stage = equal(&root,b"Aggregate");
+    if !aggregate_stage &&
+        !same_encoded(&doc,field(&doc,0,b"controls"),&plan,field(&plan,0,b"controls")) { return None; }
+    let modules = array_offsets(&plan,field(&plan,0,b"modules"))?;
+    let replay = field(&doc,0,b"replay");
+    let n = count(&doc,replay)?;
+    if replay >= doc.len() || doc[replay] != 123 { return None; }
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let name = string(&plan,modules[i])?;
+        if field(&doc,replay,&name) >= doc.len() { return None; }
+    }
+    if aggregate_stage {
+        if n != modules.len() { return None; }
+        if fresh {
+            coverage(&doc,b"assumptions",1,b"Audited ")?;
+            coverage(&doc,b"dependencies",6,b"Verified ")?;
+        }
+        return aggregate::validate(&folder,&inputs,&doc,fresh);
+    }
+    if goal_stage(&plan)? {
+        if n == 0 || n-1 != modules.len() || field(&doc,replay,b"CounterOriginal") >= doc.len() ||
+           !same_encoded(&doc,field(&doc,0,b"goals"),&plan,field(&plan,0,b"generated")) { return None; }
+        let expected = generated(&folder)?;
+        if !same_encoded(&doc,field(&doc,0,b"generated"),&expected,0) { return None; }
+        coverage(&doc,b"assumptions",2,b"Audited ")?;
+        coverage(&doc,b"dependencies",3,b"Verified ")?;
+    } else {
+        if n != modules.len() { return None; }
+        if fresh {
+            coverage(&doc,b"assumptions",1,b"Audited ")?;
+            coverage(&doc,b"dependencies",5,b"Verified ")?;
+        }
+    }
+    Some(())
+}
+
+pub fn body(plan: &[u8], folder: &[u8], logs: &[u8]) -> Option<Vec<u8>> {
+    let root = string(&plan,field(&plan,0,b"root"))?;
+    let inputs = document(&folder,b"inputs")?;
+    let compiled = document(&logs,b"replay")?;
+    let assumptions = lines(&logs,b"assumptions")?;
+    let dependencies = lines(&logs,b"dependencies")?;
+    let controls = lines(&logs,b"controls")?;
+    let mut fields: Vec<u8> = vec_new();
+    if equal(&root,b"Unified") {
+        let observed = unified::verdicts(&folder,&controls)?;
+        add(&mut fields,b"verdicts",&observed,false)?;
+        add(&mut fields,b"replay",&compiled,false)?;
+    } else if equal(&root,b"Aggregate") {
+        let lines = lines(&logs,b"observations")?;
+        let observed = unified::verdicts(&folder,&lines)?;
+        add(&mut fields,b"census",&observed,false)?;
+        add(&mut fields,b"replay",&compiled,false)?;
+    } else if goal_stage(&plan)? {
+        let data = generated(&folder)?;
+        let emitted = lines(&logs,b"goals")?;
+        let extra = document(&logs,b"extra")?;
+        let replay = std::json_edit::overlay(&compiled,&extra)?;
+        add(&mut fields,b"generated",&data,false)?;
+        add(&mut fields,b"goals",&emitted,false)?;
+        add(&mut fields,b"replay",&replay,false)?;
+    } else { add(&mut fields,b"replay",&compiled,false)?; }
+    add(&mut fields,b"inputs",&inputs,false)?;
+    add(&mut fields,b"assumptions",&assumptions,false)?;
+    add(&mut fields,b"dependencies",&dependencies,false)?;
+    if !equal(&root,b"Unified") { add(&mut fields,b"controls",&controls,false)?; }
+    let doc = sorted(&fields)?;
+    validate(&plan,&folder,&doc,true)?;
+    Some(doc)
+}
+
+pub fn verify(plan: &[u8], folder: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    let hash = std::sha256::hex(&raw);
+    let pin = string(&plan,field(&plan,0,b"pin"))?;
+    if pin.len() != 64 || !equal(&hash,&pin) { return None; }
+    let checked = std::json_object::checked(&raw)?;
+    let doc = std::json_order::sorted_utf8(&checked)?;
+    validate(&plan,&folder,&doc,false)?;
+    Some(pin)
+}

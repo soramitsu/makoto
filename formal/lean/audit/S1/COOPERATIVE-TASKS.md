@@ -4,8 +4,8 @@ From the workspace root, check the archived transcripts and source bindings usin
 
 ```sh
 packet=target/services-02/qualification-semantics-20261222/tasks
-driver=formal/lean/audit/S1/cooperative_tasks.py
-python3.12 -OBS "$driver" --archive "$packet"
+driver=formal/lean/audit/S1/cooperative_tasks.sh
+sh "$driver" --archive "$packet"
 ```
 
 To run the Rust observer, Lean checks, negative controls and Lean VM again,
@@ -15,16 +15,26 @@ offline. The output must be a new directory.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$driver" --snapshot "$packet" \
+sh "$driver" --snapshot "$packet" \
   --lean-bin "$(dirname "$(command -v lean)")" --out "$work/tasks"
-python3.12 -OBS "$driver" --archive "$work/tasks"
+sh "$driver" --archive "$work/tasks"
+mkdir "$work/fixed"
+git archive 75826d8b | tar -x -C "$work/fixed"
+sh "$driver" --archive "$work/tasks" --repair "$work/fixed"
 ```
 
 This packet records the interpreter **before the return conformance repair**.
 Both commands authenticate the interpreter manifest and source files in
-`interpreter.json` before using them. The other Rust and Lean inputs come
-from the checkout. Omit `--snapshot` to require the same interpreter in the
-checkout too. The archive check verifies the exact file set, report and source
+`interpreter.json` before using them. Build Kamotsu from this checkout.
+The [Makoto reader](../../../native/cooperative/src/inputs.mkt) measures
+the other Rust and Lean inputs at `75826d8b`, including the historical
+driver as inert bytes. By default the launcher extracts them with
+`git archive`. Supply `--sources ROOT` to use a local copy of those
+sources. Omitting `--snapshot` in a fresh run requires a source tree
+with the pre-repair interpreter. The repair check requires the one
+reviewed change in `exec.rs` and reruns the Rust observer against the
+archived Lean transcript and Core. The archive check verifies the exact
+file set, report and source
 hashes and compares the entire pair of transcripts again. A new execution
 also builds 19 modules from source, runs `leanchecker` on each, audits the
 dependencies of 460 theorem declarations and requires Lean to reject eight

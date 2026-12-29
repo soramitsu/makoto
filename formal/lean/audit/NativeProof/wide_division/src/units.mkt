@@ -1,0 +1,142 @@
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::c_tokens::statement_words;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+use std::template::render_one;
+use std::template::render_three;
+
+fn name(mode: usize) -> Option<Vec<u8>> uses alloc {
+    if mode == 0 { return copy(b"none"); }
+    if mode == 1 { return copy(b"div"); }
+    if mode == 2 { return copy(b"rem"); }
+    if mode == 3 { return copy(b"pair"); }
+    None
+}
+
+pub fn filename(mode: usize, signed: bool, checked: bool) -> Option<Vec<u8>> {
+    if mode > 3 { return None; }
+    let ty = if signed { copy(b"i128")? } else { copy(b"u128")? };
+    let op = name(mode)?;
+    let variant = if checked { copy(b"Checked")? } else { copy(b"Release")? };
+    render_three(b"@0@-@1@-@2@.c",&ty,&op,&variant)
+}
+
+// Pin only the includes, platform checks and wrapper. The integer
+// declarations, arithmetic, call sites and fault paths are reconstructed.
+fn bounds(unit: &[u8]) -> Option<[usize;3]> uses alloc {
+    let prefix = b"typedef unsigned __int128";
+    let suffix = b"static uint8_t mk_fn6(void) {";
+    let start = find(&unit,&prefix,0);
+    if start >= unit.len() || prefix.len() > unit.len()-start { return None; }
+    let stop = find(&unit,&suffix,start+prefix.len());
+    if stop < start || stop >= unit.len() || suffix.len() > unit.len()-stop { return None; }
+    let header = hex(&unit[0..start]);
+    let tail = hex(&unit[stop+suffix.len()..unit.len()]);
+    if !equal(&header,b"0baefe673d3409f9c1b2e846a6445d250dc4dcfb4bf95268478265d59ac2e6e5")
+        || !equal(&tail,b"5e63827455d1db89d76eea2a7c6f22b42a609bf25239dbbe6ee0b880a9d3362b") { return None; }
+    let probe = reference::probe()?;
+    let opening = concat(&probe,b" {")?;
+    let caller = find(&unit[start..stop],&opening,0);
+    if caller > stop-start { return None; }
+    Some([start,start+caller,stop])
+}
+
+fn matches(actual: &[u8], expected: &[u8]) -> Option<bool> uses alloc {
+    let a = statement_words(&actual)?;
+    let b = statement_words(&expected)?;
+    Some(equal(&a,&b))
+}
+
+pub fn compare(unit: &[u8], template: &[u8], mode: usize, signed: bool, checked: bool) -> Option<usize> {
+    if mode > 3 { return None; }
+    let positions = bounds(&unit)?;
+    let start = positions[0];
+    let body = positions[1];
+    let stop = positions[2];
+    if start > body || body > stop || stop > unit.len() { return None; }
+    let helpers = reference::helpers(&template,mode,checked)?;
+    if !matches(&unit[start..body],&helpers)? { return Some(1); }
+    let caller = reference::caller(mode,signed,checked)?;
+    if !matches(&unit[body..stop],&caller)? { return Some(2); }
+    Some(0)
+}
+
+fn refuse(unit: &[u8], template: &[u8], mode: usize, signed: bool, checked: bool, before: &[u8],
+          after: &[u8], reason: usize) -> Option<()> uses alloc {
+    if equal(&before,&after) { return None; }
+    let changed = replace_unique(&unit,&before,&after)?;
+    if compare(&changed,&template,mode,signed,checked)? != reason { return None; }
+    Some(())
+}
+
+fn arithmetic(unit: &[u8], template: &[u8], edits: &[u8]) -> Option<()> uses alloc {
+    let rows = array_offsets(&edits,0)?;
+    if rows.len() != 31 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let fields = array_offsets(&edits,rows[i])?;
+        if fields.len() != 3 { return None; }
+        let label = string(&edits,fields[0])?;
+        let before = string(&edits,fields[1])?;
+        let after = string(&edits,fields[2])?;
+        if label.len() == 0 { return None; }
+        refuse(&unit,&template,3,true,true,&before,&after,1)?;
+    }
+    let correction = b"if (r >> 127) { --digit; r += d; }";
+    let both = render_one(b"@0@\n        @0@",&correction)?;
+    refuse(&unit,&template,3,true,true,&both,&correction,1)
+}
+
+fn unsigned_edits(unit: &[u8], template: &[u8], mode: usize) -> Option<()> uses alloc {
+    refuse(&unit,&template,mode,false,true,b"if (b == 0)",b"if (a == 0)",1)?;
+    refuse(&unit,&template,mode,false,true,b"(a | b) >> 64",b"(a & b) >> 64",1)?;
+    let symbol = if mode == 1 { copy(b"/")? } else { copy(b"%")? };
+    let before = render_one(b"(uint64_t)a @0@",&symbol)?;
+    let after = render_one(b"(uint32_t)a @0@",&symbol)?;
+    refuse(&unit,&template,mode,false,true,&before,&after,1)?;
+    refuse(&unit,&template,mode,false,true,b"(v1)) == 0",b"(v0)) == 0",2)
+}
+
+pub fn controls(unit: &[u8], template: &[u8], edits: &[u8], mode: usize, signed: bool,
+                checked: bool) -> Option<usize> {
+    if mode > 3 { return None; }
+    if mode == 3 && signed && checked {
+        arithmetic(&unit,&template,&edits)?;
+        return Some(32);
+    }
+    if mode == 0 && !signed && !checked {
+        let probe = reference::probe()?;
+        let opening = concat(&probe,b" {")?;
+        let extra = reference::route(1)?;
+        let added = concat(&extra,&opening)?;
+        refuse(&unit,&template,0,false,false,&opening,&added,1)?;
+        return Some(1);
+    }
+    if mode != 1 && mode != 2 { return Some(0); }
+    if !signed && checked {
+        unsigned_edits(&unit,&template,mode)?;
+        if mode == 1 {
+            refuse(&unit,&template,1,false,true,b"\"\\155",b"\"/* */\\155",2)?;
+            return Some(5);
+        }
+        return Some(4);
+    }
+    if signed && checked {
+        refuse(&unit,&template,mode,true,true,b"1 << 127",b"1 << 126",2)?;
+        refuse(&unit,&template,mode,true,true,b"(v1)), 1);",b"(v1)), 0);",2)?;
+        refuse(&unit,&template,mode,true,true,b", 103);",b", 102);",2)?;
+        return Some(3);
+    }
+    if signed {
+        let op = name(mode)?;
+        let call = render_one(b"v2 = mk_w_@0@(",&op)?;
+        refuse(&unit,&template,mode,true,false,&call,b"v2 = mk_w_quotient(",2)?;
+        return Some(1);
+    }
+    Some(0)
+}

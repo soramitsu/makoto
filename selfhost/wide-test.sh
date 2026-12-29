@@ -8,6 +8,12 @@ trap 'exit 1' HUP INT TERM
 cat > "$tmp/good" <<'MKT'
 const FULL: u128 = 340_282_366_920_938_463_463_374_607_431_768_211_455u128;
 const HIGH: u128 = 0x80000000_00000000_00000000_00000000u128;
+const LAST: u128 = 340282366920938463463374607431768211455;
+fn widen(x: u128) -> u128
+    ensures result as int == 18446744073709551616
+{
+    return x;
+}
 fn grow(n: usize) -> u128
     ensures result as int == (n as int) * 8
 {
@@ -31,6 +37,12 @@ fn read(x: u128) -> u128
 }
 fn main() {
     let mut v: u128 = HIGH;
+    let inferred = 18446744073709551616;
+    assert inferred == widen(0x1_00000000_00000000);
+    assert LAST == FULL;
+    assert 0o3777777777777777777777777777777777777777777 == LAST;
+    assert 0b1_00000000000000000000000000000000_00000000000000000000000000000000 == inferred;
+    assert inferred + 3 == 18446744073709551619u128;
     v += 7;
     v -= 6;
     assert v == HIGH + 1;
@@ -79,15 +91,27 @@ for compiler do
         "$tmp/program" > "$tmp/out" 2>&1 || status=$?
         if [ "$status" != 101 ]; then echo "Unexpected result for $expression" >&2;exit 1;fi
     done
-    for expression in '340282366920938463463374607431768211456u128' \
+    for source in 'const N: u64 = 18446744073709551616; fn main() {}' \
+        'fn main() { let n: u64 = 18446744073709551616; }' \
+        'fn main() { let a: [u8; 18446744073709551616] = [0; 0]; }' \
+        'fn main() { let a: [u8; 1] = [0; 18446744073709551616]; }'; do
+        printf '%s\n' "$source" > "$tmp/input"
+        status=0
+        "$compiler" < "$tmp/input" > "$tmp/out" 2>&1 || status=$?
+        if [ "$status" != 1 ]; then echo "Failed to reject $source" >&2;exit 1;fi
+    done
+    for expression in '340282366920938463463374607431768211456' \
+        '256u8' '18446744073709551616 + 1u64' '18446744073709551616u64' \
+        '0x1_00000000_00000000_00000000_00000000' \
+        '340282366920938463463374607431768211456u128' \
         '0x1_00000000_00000000_00000000_00000000u128' \
         '0o4000000000000000000000000000000000000000000u128' \
         '0b100000000000000000000000000000000_00000000000000000000000000000000_00000000000000000000000000000000_00000000000000000000000000000000u128' \
-        '1u128 + 1u64' '1u64 + 1u128' '1u128 << 1u128' '0o8u128' '1_u128' '1u128u64' '1i128'; do
+        '1u128 + 1u64' '1u64 + 1u128' '1u128 << 1u128' '0o8u128' '1_u128' '1u128u64' '1i128u128'; do
         printf 'fn main() { if false { let n: u128 = %s; } }\n' "$expression" > "$tmp/input"
         status=0
         "$compiler" < "$tmp/input" > "$tmp/out" 2>&1 || status=$?
         if [ "$status" != 1 ]; then echo "Failed to reject $expression" >&2;exit 1;fi
     done
 done
-echo 'Unsigned 128-bit words, four radices, 12 runtime checks and 11 rejections passed.'
+echo 'Unsigned 128-bit words, four radices, 12 runtime checks and 20 rejections passed.'

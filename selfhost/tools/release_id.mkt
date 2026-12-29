@@ -1,0 +1,111 @@
+mod digest;
+mod files;
+
+use digest::digest_append;
+use files::argument;
+use files::argument_absent;
+use files::append_bytes;
+use files::bytes_equal;
+
+// Read through EOF. Probe once more at the exact bound and reject a
+// trailing byte. The wrapper owns the staging directory and ensures
+// that all paths refer to stable, regular files throughout the build.
+fn contents(fd: i64, limit: usize, out: &mut Vec<u8>) -> bool
+    uses fs, alloc
+    ensures result ==> out.len() > 0 && out.len() <= limit
+{
+    if fd <= 0 || limit == 0 || limit > 201326592 || out.len() != 0 { return false; }
+    let mut buffer = [0u8; 16384];
+    let mut left = limit + 1;
+    while left > 0
+        decreases left
+    {
+        let got = os_read(fd, &mut buffer, 0, 16384);
+        if got == 0 { return out.len() > 0 && out.len() <= limit; }
+        if got < 0 || got > 16384 { return false; }
+        let n = got as usize;
+        if n == 0 || n >= left || n > 16384 { return false; }
+        let room = vec_try_reserve(&mut out, n);
+        if !room { return false; }
+        vec_extend_from_slice(&mut out, &buffer[0..n]);
+        left -= n;
+    }
+    false
+}
+
+// Hash exactly one file at a time, then drop its buffer. A malformed
+// request or failed read never emits a partial identity.
+fn record(out: &mut Vec<u8>, label: &[u8], index: usize, limit: usize) -> bool
+    uses env, fs, alloc
+{
+    let mut path: Vec<u8> = vec_new();
+    let ok = argument(index, &mut path);
+    if !ok || path.len() == 0 { return false; }
+    let fd = os_open(&path, path.len(), 0);
+    if fd <= 0 { return false; }
+    let mut data: Vec<u8> = vec_new();
+    let loaded = contents(fd, limit, &mut data);
+    let closed = os_close(fd);
+    if !loaded || closed != 0 { return false; }
+    let key = append_bytes(&mut out, &label);
+    if !key { return false; }
+    let result_ok = digest_append(&data, &mut out);
+    if !result_ok { return false; }
+    append_bytes(&mut out, b"\n")
+}
+
+// Bind the exact verified inputs and outputs. All paths remain outside
+// the format. The caller-chosen output basename can affect executable
+// bytes, so include its digest even on linkers where it has no effect.
+fn write_record(mode: &[u8], name: &[u8], out: &mut Vec<u8>) -> bool
+    uses env, fs, alloc
+{
+    if !bytes_equal(&mode, b"build") && !bytes_equal(&mode, b"build-checked") { return false; }
+    if name.len() == 0 { return false; }
+    let start = append_bytes(&mut out, b"makoto-grouped-release/1\nmode ");
+    if !start { return false; }
+    let action = append_bytes(&mut out, &mode);
+    if !action { return false; }
+    let tag = append_bytes(&mut out, b"\nname sha256:");
+    if !tag { return false; }
+    let link = digest_append(&name, &mut out);
+    if !link { return false; }
+    let newline = append_bytes(&mut out, b"\n");
+    if !newline { return false; }
+    let lock = record(&mut out, b"source sha256:", 3, 86);
+    if !lock { return false; }
+    let pin = record(&mut out, b"inventory sha256:", 4, 119);
+    if !pin { return false; }
+    let wire = record(&mut out, b"proof sha256:", 5, 134217728);
+    if !wire { return false; }
+    let source = record(&mut out, b"translation sha256:", 6, 201326592);
+    if !source { return false; }
+    record(&mut out, b"program sha256:", 7, 201326592)
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode: Vec<u8> = vec_new();
+    let mut name: Vec<u8> = vec_new();
+    let mut expected: Vec<u8> = vec_new();
+    let mut text: Vec<u8> = vec_new();
+    let mut id: Vec<u8> = vec_new();
+    let first = argument(1, &mut mode);
+    if !first { return 1; }
+    let second = argument(2, &mut name);
+    if !second || !argument_absent(9) { return 1; }
+    let verify = !argument_absent(8);
+    if verify {
+        let last = argument(8, &mut expected);
+        if !last || expected.len() != 71 { return 1; }
+    }
+    let saved = write_record(&mode, &name, &mut text);
+    if !saved { return 1; }
+    let prefix = append_bytes(&mut id, b"sha256:");
+    if !prefix { return 1; }
+    let hashed = digest_append(&text, &mut id);
+    if !hashed || id.len() != 71 { return 1; }
+    if verify && !bytes_equal(&expected, &id) { return 1; }
+    print_bytes(&id);
+    print_str("\n");
+    0
+}

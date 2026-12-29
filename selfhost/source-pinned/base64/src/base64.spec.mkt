@@ -1,0 +1,157 @@
+/// RFC 4648 alphabets and padding policies. Decoding is strict in every
+/// profile: no whitespace or other bytes outside the alphabet, zero unused
+/// trailing bits, and padding exactly where the profile requires it, so each
+/// accepted string is the canonical encoding of its bytes.
+pub enum Profile {
+    /// `+/` alphabet, padded to a multiple of four. Rust base64 0.22
+    /// `general_purpose::STANDARD`, whose decoder requires canonical padding.
+    Standard,
+    /// `-_` alphabet without padding, as JWT, WebAuthn and DPoP use it. Rust
+    /// base64 0.22 `general_purpose::URL_SAFE_NO_PAD`, which refuses padding.
+    UrlSafeNoPad,
+    /// `+/` alphabet without padding. Rust base64 0.22
+    /// `general_purpose::STANDARD_NO_PAD`, which refuses padding.
+    StandardNoPad,
+}
+
+pub spec fn encoded_size(size: int, profile: Profile) -> int {
+    4 * (size / 3) + (if size % 3 == 0 { 0 } else if profile == Profile::Standard { 4 } else { size % 3 + 1 })
+}
+
+spec fn alphabet(profile: Profile) -> [u8; 64] {
+    if profile != Profile::UrlSafeNoPad {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    } else {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    }
+}
+
+pub spec fn encoded_byte(input: Seq<u8>, profile: Profile, k: int) -> u8
+    requires k >= 0
+{
+    let digits = alphabet(profile);
+    let i = (k / 4) * 3;
+    let pos = k % 4;
+    let a = if i < input.len() { input[i] } else { 0u8 };
+    let b = if i + 1 < input.len() { input[i + 1] } else { 0u8 };
+    let c = if i + 2 < input.len() { input[i + 2] } else { 0u8 };
+    if pos == 0 {
+        digits[(a >> 2) as int]
+    } else if pos == 1 {
+        digits[(((a & 3) << 4) | (b >> 4)) as int]
+    } else if pos == 2 {
+        if i + 1 >= input.len() { 61u8 } else { digits[(((b & 15) << 2) | (c >> 6)) as int] }
+    } else {
+        if i + 2 >= input.len() { 61u8 } else { digits[(c & 63) as int] }
+    }
+}
+
+/// Exact encoded length, or None if the size would overflow usize.
+pub fn encoded_len(size: usize, profile: Profile) -> Option<usize>
+    ensures match result {
+        Some(n) => n == encoded_size(size as int, profile),
+        None => encoded_size(size as int, profile) > usize::MAX,
+    };
+
+/// Write the canonical encoding to the beginning of output, returning the number written.
+pub fn encode(input: &[u8], output: &mut [u8], profile: Profile) -> Option<usize>
+    ensures match result {
+        Some(n) => n == encoded_size(input.len(), profile) && n <= output.len(),
+        None => output == old(output) && encoded_size(input.len(), profile) > output.len(),
+    }
+    ensures forall |i in 0..output.len()| (match result { Some(n) => i >= n, None => false }) ==> output[i] == old(output)[i]
+    ensures forall |i in 0..output.len()| (match result { Some(n) => i < n, None => false }) ==> output[i] == encoded_byte(input, profile, i);
+
+spec fn code(c: u8, profile: Profile) -> u8 {
+    if 65 <= c && c <= 90 {
+        (c - 65) as u8
+    } else if 97 <= c && c <= 122 {
+        (c - 71) as u8
+    } else if 48 <= c && c <= 57 {
+        (c + 4) as u8
+    } else if profile != Profile::UrlSafeNoPad {
+        if c == 43 { 62 } else if c == 47 { 63 } else { 64 }
+    } else {
+        if c == 45 { 62 } else if c == 95 { 63 } else { 64 }
+    }
+}
+
+spec fn symbol_count(input: Seq<u8>, profile: Profile) -> int {
+    let n = input.len();
+    if profile == Profile::Standard && n > 0 && input[n - 1] == 61 {
+        if n > 1 && input[n - 2] == 61 { n - 2 } else { n - 1 }
+    } else {
+        n
+    }
+}
+
+spec fn admissible(value: u8, tail: int, last: bool) -> bool {
+    value < 64 && !(last && ((tail == 2 && (value & 15) != 0) || (tail == 3 && (value & 3) != 0)))
+}
+
+spec fn valid_suffix(input: Seq<u8>, profile: Profile, symbols: int, n: int) -> bool
+    requires 0 <= n <= symbols <= input.len()
+    decreases n
+{
+    n == 0 || (admissible(code(input[symbols - n], profile), symbols % 4, n == 1)
+        && valid_suffix(input, profile, symbols, n - 1))
+}
+
+pub spec fn valid(input: Seq<u8>, profile: Profile) -> bool {
+    let symbols = symbol_count(input, profile);
+    (profile != Profile::Standard || input.len() % 4 == 0)
+        && symbols % 4 != 1
+        && valid_suffix(input, profile, symbols, symbols)
+}
+
+pub spec fn decoded_size(input: Seq<u8>, profile: Profile) -> int {
+    let symbols = symbol_count(input, profile);
+    let tail = symbols % 4;
+    (symbols / 4) * 3 + (if tail == 0 { 0 } else { tail - 1 })
+}
+
+pub spec fn decoded_byte(input: Seq<u8>, profile: Profile, k: int) -> u8
+    requires 0 <= k
+{
+    let i = k + k / 3;
+    if i + 1 >= input.len() {
+        0u8
+    } else {
+        let a = code(input[i], profile);
+        let b = code(input[i + 1], profile);
+        if k % 3 == 0 {
+            ((a & 63) << 2) | (b >> 4)
+        } else if k % 3 == 1 {
+            ((a & 15) << 4) | (b >> 2)
+        } else {
+            ((a & 3) << 6) | b
+        }
+    }
+}
+
+/// The exact number of bytes that decode writes for a complete canonical
+/// string, or None when decode refuses the string at every capacity.
+pub fn decoded_len(input: &[u8], profile: Profile) -> Option<usize>
+    ensures match result {
+        Some(n) => valid(input, profile) && n == decoded_size(input, profile),
+        None => !valid(input, profile),
+    };
+
+/// Decode one complete canonical string. Invalid bytes, padding, unused tail bits
+/// or insufficient capacity leave all of output intact.
+pub fn decode(input: &[u8], output: &mut [u8], profile: Profile) -> Option<usize>
+    ensures match result {
+        Some(n) => valid(input, profile) && n == decoded_size(input, profile) && n <= output.len(),
+        None => output == old(output) && (!valid(input, profile) || decoded_size(input, profile) > output.len()),
+    }
+    ensures forall |i in 0..output.len()| (match result { Some(n) => i >= n, None => false }) ==> output[i] == old(output)[i]
+    ensures forall |i in 0..output.len()| (match result { Some(n) => i < n, None => false }) ==> output[i] == decoded_byte(input, profile, i);
+
+example encoded_len(1, Profile::Standard) == Some(4usize);
+example encoded_len(1, Profile::UrlSafeNoPad) != Some(4usize);
+example encode(b"f", [0u8; 5] => [90u8, 103, 61, 61, 0], Profile::Standard) == Some(4usize);
+example encode(b"f", [0u8; 5] => [90u8, 103, 61, 61, 1], Profile::Standard) != Some(4usize);
+example decode(b"Zg==", [0u8; 2] => [102u8, 0], Profile::Standard) == Some(1usize);
+example decode(b"Zg==", [0u8; 2] => [102u8, 1], Profile::Standard) != Some(1usize);
+example decoded_len(b"Zg==", Profile::Standard) == Some(1usize);
+example decoded_len(b"Zh==", Profile::Standard) != Some(1usize);

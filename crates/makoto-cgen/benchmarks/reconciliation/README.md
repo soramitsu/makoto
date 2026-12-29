@@ -197,10 +197,11 @@ For the 844-goal services fixture on Darwin ARM64, the
 replays the release, rebuilds the executable, checks the loop and
 recomputes both clocks' reported statistics. The
 [Linux driver](linux.md) runs correctness checks in diskless guests.
-To check the timing arithmetic alone, use
+To check the timing arithmetic alone, use a Kamotsu built from this
+checkout on PATH or pass its path with `--kamotsu`.
 
 ```sh
-python3 -B formal/native/reconciliation/timing.py --archive DIR
+formal/native/reconciliation/timing.sh --archive DIR
 ```
 
 The retained Apple M1 Ultra run of `7f2d9dfc` used 120 trials on

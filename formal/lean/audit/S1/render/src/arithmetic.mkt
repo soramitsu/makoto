@@ -1,0 +1,232 @@
+use terms::straight_inventory;
+use terms::flow_inventory;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::hex_bytes;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::end;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_value::at_path;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::sha256::hex;
+use std::source_text::replace_span;
+use std::template::render;
+
+fn text(doc: &[u8], obj: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,obj,&name))
+}
+
+fn arg(values: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut values,1);
+    if !ok { return None; }
+    vec_push(&mut values,value);
+    Some(())
+}
+
+fn code(out: &mut Writer, doc: &[u8], name: &[u8], args: &[Vec<u8>]) -> Option<()> uses alloc {
+    let src = text(&doc,field(&doc,0,b"templates"),&name)?;
+    let printed = render(&src,&args)?;
+    put(&mut out,&printed);
+    Some(())
+}
+
+// Challenge the two independent checks in the closed addition schema.
+// The host passes the changed Core to the independent tree serializer.
+fn change(raw: &[u8], extra: bool) -> Option<Vec<u8>> uses alloc {
+    let s = compact(&raw)?;
+    let functions = field(&s,0,b"fns");
+    if count(&s,functions)? != 7 { return None; }
+    let f = item(&s,functions,5);
+    if extra {
+        let last = end(&s,f);
+        let stop = end(&s,functions);
+        if f >= last || last >= stop || stop > s.len() || stop == 0 || s[stop-1] != 93 { return None; }
+        let clause = concat(b",",&s[f..last])?;
+        return replace_span(&s,stop-1,stop-1,&clause);
+    }
+    let path = b"[\"ensures\",0,\"prop\",\"kind\",\"Binary\",0]";
+    let op = at_path(&s,f,&path,0)?;
+    if !is_value(&s,op,b"\"Eq\"") { return None; }
+    replace_span(&s,op,end(&s,op),b"\"Le\"")
+}
+
+// Only the addition proofs use the raw statement as a theorem type.
+// Other proof modules store each type as a quoted Lean string.
+fn vocabulary(src: &[u8]) -> bool {
+    if src.len() == 0 { return false; }
+    let mut i = 0usize;
+    while i < src.len()
+        decreases src.len()-i
+    {
+        let c = src[i];
+        if (48 <= c && c <= 57) || c == 32 || c == 40 || c == 41 || c == 43 || c == 44
+            || c == 61 || c == 58 || c == 10 { i += 1; continue; }
+        if starts_with(&src[i..src.len()],b"x0_x") || starts_with(&src[i..src.len()],b"x0_y")
+            || starts_with(&src[i..src.len()],b"t0_0") {
+            if src.len()-i < 4 { return false; }
+            i += 4;
+        } else if starts_with(&src[i..src.len()],b"Int") || starts_with(&src[i..src.len()],b"∀") || starts_with(&src[i..src.len()],b"≤")
+            || starts_with(&src[i..src.len()],b"→") || starts_with(&src[i..src.len()],b"∧") {
+            if src.len()-i < 3 { return false; }
+            i += 3;
+        } else if starts_with(&src[i..src.len()],b"¬")
+            || (c == 104 && i+1 < src.len() && src[i+1] >= 49 && src[i+1] <= 53) {
+            if src.len()-i < 2 { return false; }
+            i += 2;
+        } else { return false; }
+    }
+    true
+}
+
+fn statement(doc: &[u8], goal: usize) -> Option<Vec<u8>> uses alloc {
+    let src = text(&doc,goal,b"statement")?;
+    if !vocabulary(&src) { return None; }
+    Some(src)
+}
+
+fn checked(doc: &[u8], pos: usize, n: usize) -> Option<Vec<u8>> uses alloc {
+    let raw = text(&doc,pos,b"raw")?;
+    let info = field(&doc,pos,b"info");
+    let tag = concat(b"makoto.core.v1\0",&raw)?;
+    let digest = hex(&tag);
+    let expected = concat(b"sha256:",&digest)?;
+    let actual = text(&doc,info,b"core")?;
+    if !equal(&expected,&actual) || count(&doc,field(&doc,info,b"goals"))? != n { return None; }
+    Some(raw)
+}
+
+fn data(doc: &[u8], pos: usize, n: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    let raw = checked(&doc,pos,n)?;
+    let info = field(&doc,pos,b"info");
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,text(&doc,pos,b"tree")?)?;
+    arg(&mut args,digits(raw.len() as u64)?)?;
+    let mut encoded = writer();
+    hex_bytes(&mut encoded,&raw,true);
+    arg(&mut args,finish(encoded)?)?;
+    if n == 7 { arg(&mut args,flow_inventory(&doc,info)?)?; }
+    else { arg(&mut args,straight_inventory(&doc,info,n == 33)?)?; }
+    Some(args)
+}
+
+fn bit(value: bool) -> Option<Vec<u8>> uses alloc {
+    if value { return copy(b"true"); }
+    copy(b"false")
+}
+
+fn proposition(out: &mut Writer, doc: &[u8], pos: usize, index: usize)
+    -> Option<()> uses alloc
+{
+    let mut args = data(&doc,pos,8)?;
+    let goals = array_offsets(&doc,field(&doc,field(&doc,pos,b"info"),b"goals"))?;
+    if goals.len() != 8 { return None; }
+    // Original, commuted, repeated left operand, weakened input bound.
+    arg(&mut args,bit(index == 1)?)?;
+    arg(&mut args,bit(index == 0 || index == 3)?)?;
+    if index == 3 { arg(&mut args,copy(b"4294967296")?)?; }
+    else { arg(&mut args,copy(b"4294967295")?)?; }
+    let mut examples = writer();
+    for i in 2usize..goals.len() {
+        if i >= goals.len() { return None; }
+        if i > 2 { put(&mut examples,b"\n"); }
+        let line = statement(&doc,goals[i])?;
+        put(&mut examples,b"example : ");
+        put(&mut examples,&line);
+        put(&mut examples,b" := by decide +kernel");
+    }
+    arg(&mut args,finish(examples)?)?;
+    code(&mut out,&doc,b"Evidence",&args)?;
+    let mut proofs: Vec<Vec<u8>> = vec_new();
+    if goals.len() < 2 { return None; }
+    arg(&mut proofs,statement(&doc,goals[0])?)?;
+    let post = statement(&doc,goals[1])?;
+    if index < 2 {
+        arg(&mut proofs,post)?;
+        return code(&mut out,&doc,b"Valid",&proofs);
+    }
+    arg(&mut proofs,digits(if index == 2 { 0u64 } else { 1u64 })?)?;
+    code(&mut out,&doc,b"Invalid",&proofs)?;
+    if index == 2 {
+        let mut bad: Vec<Vec<u8>> = vec_new();
+        arg(&mut bad,post)?;
+        code(&mut out,&doc,b"Repeated",&bad)?;
+    }
+    Some(())
+}
+
+fn label(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 1 { return copy(b"Commuted"); }
+    if i == 2 { return copy(b"Repeated"); }
+    if i == 3 { return copy(b"Weakened"); }
+    None
+}
+
+fn addition(doc: &[u8], cases: &[usize]) -> Option<Vec<u8>> uses alloc {
+    if cases.len() != 1 && cases.len() != 4 { return None; }
+    let none: Vec<Vec<u8>> = vec_new();
+    let mut out = writer();
+    code(&mut out,&doc,b"Header",&none)?;
+    proposition(&mut out,&doc,cases[0],0)?;
+    code(&mut out,&doc,b"Typed",&none)?;
+    if cases.len() == 4 {
+        let mut controls: Vec<Vec<u8>> = vec_new();
+        arg(&mut controls,text(&doc,0,b"extra")?)?;
+        arg(&mut controls,text(&doc,0,b"altered")?)?;
+        code(&mut out,&doc,b"Changes",&controls)?;
+        for i in 1usize..cases.len() {
+            if i >= cases.len() { return None; }
+            let name = label(i)?;
+            put(&mut out,b"\nnamespace ");
+            put(&mut out,&name);
+            put(&mut out,b"\n");
+            proposition(&mut out,&doc,cases[i],i)?;
+            let mut args: Vec<Vec<u8>> = vec_new();
+            arg(&mut args,name)?;
+            code(&mut out,&doc,b"Compare",&args)?;
+        }
+    }
+    put(&mut out,b"\nend Makoto.S1.Production\n");
+    finish(out)
+}
+
+pub fn arithmetic(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let mode = text(&doc,0,b"mode")?;
+    let extra = equal(&mode,b"extra");
+    if extra || equal(&mode,b"altered") {
+        let raw = text(&doc,0,b"raw")?;
+        return change(&raw,extra);
+    }
+    let cases = array_offsets(&doc,field(&doc,0,b"cases"))?;
+    if equal(&mode,b"addition") { return addition(&doc,&cases); }
+    if cases.len() < 1 || cases.len() > 2 { return None; }
+    let mut out = writer();
+    if equal(&mode,b"flow") && cases.len() == 1 {
+        let args = data(&doc,cases[0],7)?;
+        code(&mut out,&doc,b"Flow",&args)?;
+    } else if equal(&mode,b"scalar") {
+        let args = data(&doc,cases[0],33)?;
+        code(&mut out,&doc,b"Scalar",&args)?;
+        if cases.len() == 2 {
+            let pos = cases[1];
+            checked(&doc,pos,33)?;
+            let mut alt: Vec<Vec<u8>> = vec_new();
+            arg(&mut alt,text(&doc,pos,b"tree")?)?;
+            arg(&mut alt,straight_inventory(&doc,field(&doc,pos,b"info"),true)?)?;
+            code(&mut out,&doc,b"Changed",&alt)?;
+        }
+        put(&mut out,b"\nend Makoto.S1.Straight\n");
+    } else { return None; }
+    finish(out)
+}

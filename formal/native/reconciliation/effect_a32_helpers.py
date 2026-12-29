@@ -1,10 +1,12 @@
 """Derive the addition recipe and the complete byte-indexed shift wirings."""
+import json
 import re
 
 import execution_helpers_paths as lang
-from effect_a32_reader import KINDS,MASK,Run,cut,pack
+import operand_proofs as proof
 from open_operands import check
 
+KINDS = ("LSL","LSR","ASR","ROR","RRX")
 SHIFTS = ("Shift","Shift_C",*(x+"_C" for x in KINDS))
 BOTH = (*SHIFTS,"AddWithCarry","IsZeroBit")
 
@@ -108,60 +110,24 @@ def shifts(sail,c):
     return result
 
 
-class Adder(Run):
-    def call(self,k,args):
-        if k=="zeros":
-            check(args==[32],"width")
-            return 0
-        if k=="eq_bits":
-            check(args[1]==0,"zero comparison")
-            return "zero",args[0]
-        return super().call(k,args)
+def native(mode,raw):
+    return proof.run_checker("reconciliation/a32_reader",[mode],[raw])
+
+
+def project(key,s,c,sig):
+    rd = lang.HelperReader("{"+s+"}",False)
+    code = lang.flatten(rd.block())
+    check(rd.peek()=="<end>","trailing source syntax")
+    generated = proof.helper_c(key,native("prepare",c.encode()).decode())
+    row = json.loads(native("project",proof.serialized([key,sig,code,generated])))
+    for side in ("source","generated"):
+        row[side] = proof.freeze(row[side])
+    row["conversions"] = list(map(tuple,row["conversions"]))
+    return row
 
 
 def arithmetic(sail,c):
-    check(sail["IsZero"]=="function IsZero(x) = (x == sail_zeros('n))","zero test")
-    check(sail["IsZeroBit"].split()=="function IsZeroBit x = { return(if IsZero(x) then 0b1 else 0b0) }".split(),
-          "source flag convention")
-    x,y,ci = ("arg",0,MASK),("arg",1,MASK),("arg",2,1)
-    for k in ("IsZero","IsZeroBit"):
-        p = lang.parse(c[k],k,True)
-        r = Adder(True,p.code,dict(zip(p.params,[x],strict=True)),True)
-        v = r.path()
-        zero = ("zero",x)
-        check(v==(zero if k=="IsZero" else ("branch",zero,1,0)) and not r.effects,
-              "generated zero result")
-    def one(side):
-        k = "AddWithCarry"
-        p = lang.parse((c if side else sail)[k],k,side)
-        env = dict(zip(p.params,[x,y,ci],strict=True))
-        code = p.code
-        if side:
-            env[p.out] = None
-        else:
-            env["N"] = 32
-            def expand(st):
-                if st[0]!="assign" or st[2][0]!="if":
-                    return st
-                _,name,(_,cond,a,b),mode = st
-                return "if",cond,(("assign",name,a,mode),),(("assign",name,b,mode),)
-            code = lang.flatten([expand(s) for s in code])
-        return Adder(side,code,env,p.out or True).path()
-    # Check every combination, also the branches inconsistent with
-    # one another on actual integers. Each terminal must pack NZCV.
-    def signed(x):
-        return "signed",32,x
-    def total(x,y):
-        return "plus",("plus",x,y),ci
-    u = total(x,y)
-    s = total(signed(x),signed(y))
-    z = cut(u,31,0)
-    n = cut(z,31,31)
-    def overflow(head):
-        return "branch",("equal",signed(z),s),(z,pack(head,0,1)),(z,pack(head,1,1))
-    def carry(head):
-        return "branch",("equal",z,u),overflow(pack(head,0,1)),overflow(pack(head,1,1))
-    tree = "branch",("zero",z),carry(pack(n,1,1)),carry(pack(n,0,1))
-    a,b = one(False),one(True)
-    check(a==b==tree,"addition result, packing or flag test")
-    return a,b
+    p = lang.parse(sail["AddWithCarry"],"AddWithCarry",False)
+    data = [sail["IsZero"],sail["IsZeroBit"],p.params,lang.flatten(p.code)]
+    data.extend(proof.helper_c("z"+k,c[k]) for k in ("IsZero","IsZeroBit","AddWithCarry"))
+    return proof.freeze(json.loads(native("arithmetic",proof.serialized(data))))

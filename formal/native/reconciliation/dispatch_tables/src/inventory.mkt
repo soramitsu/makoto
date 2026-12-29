@@ -1,0 +1,153 @@
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_pattern::all;
+use std::json::field;
+use std::json::item;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::decimal::digits;
+use std::decimal::parse_u64;
+
+fn contradicts(doc: &[u8], tests: &[usize], bit: u64, expected: u64) -> Option<bool> uses alloc {
+    if bit >= 32 || expected > 1 { return None; }
+    for i in 0usize..tests.len() {
+        if i >= tests.len() { return None; }
+        let test = tests[i];
+        let lo = unsigned(&doc,item(&doc,test,0))?;
+        let width = unsigned(&doc,item(&doc,test,1))?;
+        let value = unsigned(&doc,item(&doc,test,2))?;
+        if lo > 31 || width > 32-lo || (width == 0 && lo != 0) { return None; }
+        if lo > bit || (width > 0 && bit-lo >= width) { continue; }
+        if bit < lo || bit-lo >= 32 { return None; }
+        if ((value >> ((bit-lo) as u32)) & 1) != expected { return Some(true); }
+    }
+    Some(false)
+}
+
+fn raises(doc: &[u8], row: usize) -> Option<bool> uses alloc {
+    let invalid = array_offsets(&doc,field(&doc,row,b"invalid"))?;
+    if invalid.len() == 0 { return Some(false); }
+    let tests = array_offsets(&doc,field(&doc,row,b"need"))?;
+    for i in 0usize..invalid.len() {
+        if i >= invalid.len() { return None; }
+        let bit = unsigned(&doc,item(&doc,invalid[i],0))?;
+        let expected = unsigned(&doc,item(&doc,invalid[i],1))?;
+        if contradicts(&doc,&tests,bit,expected)? { return Some(true); }
+    }
+    Some(false)
+}
+
+pub fn forced(doc: &[u8], tables: usize) -> Option<Vec<u8>> {
+    let groups = member_offsets(&doc,tables)?;
+    let mut tags = [0u64;26];
+    let mut n = 0usize;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let rows = array_offsets(&doc,groups[i].value)?;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let pos = rows[j];
+            if !raises(&doc,pos)? { continue; }
+            if n >= 26 { return None; }
+            let tag = unsigned(&doc,field(&doc,pos,b"tag"))?;
+            let mut k = n;
+            while k > 0 && tags[k-1] > tag
+                invariant k <= 25
+                decreases k
+            {
+                tags[k] = tags[k-1];
+                k -= 1;
+            }
+            tags[k] = tag;
+            n += 1;
+        }
+    }
+    if n != 26 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..26 {
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,tags[i]);
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}
+
+fn calls(functions: &[u8], pattern: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let hits = all(&functions,&pattern)?;
+    if hits.len() != 62 { return None; }
+    let mut tags: Vec<u64> = vec_new();
+    for i in 0usize..hits.len() {
+        if i >= hits.len() || hits[i].captures.len() != 2 { return None; }
+        if !equal(&hits[i].captures[0],&hits[i].captures[1]) { return None; }
+        let key = parse_u64(&hits[i].captures[0])?;
+        for j in 0usize..tags.len() {
+            if j >= tags.len() || tags[j] == key { return None; }
+        }
+        let room = vec_try_reserve(&mut tags,1);
+        if !room { return None; }
+        vec_push(&mut tags,key);
+    }
+    Some(tags)
+}
+
+pub fn handlers(doc: &[u8], functions: &[u8], bindings: &[u8]) -> Option<Vec<u8>> {
+    let source = calls(&functions,b"| (@d@,xs) => source@d@ xs")?;
+    let emitted = calls(&functions,b"| (@d@,xs) => generated@d@ xs")?;
+    let links = index(&bindings,0)?;
+    if source.len() != 62 || emitted.len() != 62 || links.keys.len() != 62 { return None; }
+    let groups = member_offsets(&doc,0)?;
+    let mut seen = [false;62];
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let name = string(&doc,groups[i].key)?;
+        if !starts_with(&name,b"A64") { continue; }
+        let rows = array_offsets(&doc,groups[i].value)?;
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let pos = rows[j];
+            let tag = unsigned(&doc,field(&doc,pos,b"tag"))?;
+            for k in 0usize..62 {
+                if k >= source.len() { return None; }
+                if source[k] != tag { continue; }
+                if seen[k] { return None; }
+                seen[k] = true;
+                let target = string(&doc,field(&doc,pos,b"target"))?;
+                let token = std::byte_fields::identifier(&target,0)?;
+                if token.start != 0 || token.end != target.len() { return None; }
+                let key = digits(tag)?;
+                let link = get(&links,&key)?;
+                let symbol = string(&bindings,item(&bindings,link,0))?;
+                if !equal(&target,&symbol) { return None; }
+            }
+        }
+    }
+    let mut out = writer();
+    put(&mut out,b"import DispatchProgram\nnamespace NiuePay.FullRetail\n");
+    put(&mut out,b"def handler : Nat → Option String\n");
+    for i in 0usize..62 {
+        if !seen[i] || i >= source.len() || i >= emitted.len() || source[i] != emitted[i] { return None; }
+        let key = digits(source[i])?;
+        let link = get(&links,&key)?;
+        let symbol = string(&bindings,item(&bindings,link,0))?;
+        put(&mut out,b"  | ");
+        put(&mut out,&key);
+        put(&mut out,b" => some \"");
+        put(&mut out,&symbol);
+        put(&mut out,b"\"\n");
+    }
+    put(&mut out,b"  | _ => none\nend NiuePay.FullRetail\n");
+    let data = finish(out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

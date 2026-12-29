@@ -1,0 +1,116 @@
+// Every mutation is checked by the same independent projection used for
+// the eight admitted rows. The host also binds the trace bytes to its pin.
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_pointer::resolve;
+use std::json_edit::replace_value;
+use storage::save;
+use storage::indexed;
+
+fn change(traces: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return replace_value(&traces,resolve(&traces,0,b"/0/weights/0/0")?,b"1"); }
+    if i == 1 {
+        let at = resolve(&traces,0,b"/0/weights/0")?;
+        let n = count(&traces,at)?;
+        if n == 0 { return None; }
+        return std::json_edit::remove_item(&traces,at,n-1);
+    }
+    if i == 2 { return replace_value(&traces,resolve(&traces,0,b"/0/branches/0/1/0")?,b"\"256\""); }
+    if i == 3 || i == 7 {
+        let pos = if i == 3 { resolve(&traces,0,b"/0/dags/0/columns")? } else {
+            resolve(&traces,0,b"/0/goal/binders")?
+        };
+        let reversed = std::json_array::reverse(&traces,pos)?;
+        return replace_value(&traces,pos,&reversed);
+    }
+    if i == 4 { return replace_value(&traces,resolve(&traces,0,b"/0/dags/0/included/1")?,b"true"); }
+    if i == 5 { return replace_value(&traces,resolve(&traces,0,b"/0/calls/0/cells/0")?,b"1"); }
+    if i == 6 { return replace_value(&traces,resolve(&traces,0,b"/0/calls/0/weights/0")?,b"0"); }
+    if i == 8 { return replace_value(&traces,resolve(&traces,0,b"/0/expected/goal")?,b"\"other\""); }
+    if i == 9 { return replace_value(&traces,resolve(&traces,0,b"/0/kernel/entry")?,b"0"); }
+    None
+}
+
+pub fn controls(job: &[u8], traces: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || traces.len() == 0 || count(&traces,0)? != 8 { return None; }
+    for i in 0usize..10usize {
+        let altered = change(&traces,i)?;
+        if equal(&traces,&altered) { return None; }
+        let name = indexed(i,b".mutant")?;
+        save(&job,&name,&altered)?;
+    }
+    concat(b"[\"aggregate weight\",\"missing weight\",\"matrix\",\"column order\",\"premise\",",
+        b"\"host cell\",\"host weight\",\"binder\",\"identity\",\"checker\"]")
+}
+
+fn bounded(doc: &[u8], pos: usize, key: &[u8]) -> Option<u64> uses alloc {
+    let n = unsigned(&doc,field(&doc,pos,&key))?;
+    if n > 67108864 { return None; }
+    Some(n)
+}
+
+fn plus(x: u64, y: u64) -> Option<u64> {
+    if x > u64::MAX-y { return None; }
+    Some(x+y)
+}
+
+pub fn modules(job: &[u8], projection: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 || projection.len() == 0 { return None; }
+    let pairs = array_offsets(&projection,0)?;
+    if pairs.len() != 8 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    let mut rows = writer();
+    put(&mut rows,b"[");
+    let mut branches = 0u64;
+    let mut full = 0u64;
+    let mut projected = 0u64;
+    let mut dropped = 0u64;
+    let mut selected = 0u64;
+    for i in 0usize..8usize {
+        if i >= pairs.len() || count(&projection,pairs[i])? != 2 { return None; }
+        let stats = encoded(&projection,item(&projection,pairs[i],0))?;
+        let code = string(&projection,item(&projection,pairs[i],1))?;
+        let index = std::decimal::digits(17+i as u64)?;
+        let key = concat(b"LoanWeightsRow",&index)?;
+        add(&mut fields,&key,&code,true)?;
+        if i != 0 { put(&mut rows,b","); }
+        put(&mut rows,&stats);
+        let parts = array_offsets(&stats,field(&stats,0,b"branches"))?;
+        branches = plus(branches,parts.len() as u64)?;
+        for j in 0usize..parts.len() {
+            if j >= parts.len() { return None; }
+            let start = parts[j];
+            full = plus(full,bounded(&stats,start,b"rows")?)?;
+            projected = plus(projected,bounded(&stats,start,b"projected")?)?;
+            selected = plus(selected,bounded(&stats,start,b"selected")?)?;
+            let n = count(&stats,field(&stats,start,b"dropped"))?;
+            dropped = plus(dropped,n as u64)?;
+        }
+    }
+    put(&mut rows,b"]");
+    let table = finish(rows)?;
+    save(&job,b"rows",&table)?;
+    let mut out = writer();
+    put(&mut out,b"{\"active\":"); number(&mut out,selected);
+    put(&mut out,b",\"branches\":"); number(&mut out,branches);
+    put(&mut out,b",\"dropped\":"); number(&mut out,dropped);
+    put(&mut out,b",\"full\":"); number(&mut out,full);
+    put(&mut out,b",\"goals\":8,\"projected\":"); number(&mut out,projected);
+    put(&mut out,b"}");
+    let summary = finish(out)?;
+    save(&job,b"summary",&summary)?;
+    object(&fields)
+}

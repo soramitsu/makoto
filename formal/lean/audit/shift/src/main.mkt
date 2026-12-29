@@ -1,0 +1,410 @@
+// Read the checked caller, wrapper and callback as one plan. Only the bounds,
+// captured arguments, directions and masks vary. Lean checks their meaning.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::argument;
+use std::fs::read;
+
+fn unique(code: &[u8], text: &[u8]) -> Option<usize> {
+    let i = find(&code, &text, 0);
+    if i >= code.len() || find(&code, &text, i + 1) != code.len() {
+        return None;
+    }
+    Some(i)
+}
+
+fn expect(code: &[u8], i: usize, text: &[u8]) -> Option<usize> {
+    if i > code.len() || text.len() > code.len() - i || !equal(&code[i..i + text.len()], &text) {
+        return None;
+    }
+    Some(i + text.len())
+}
+
+fn digits(code: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i < code.len() && code[i] >= 48 && code[i] <= 57
+        decreases code.len() - i
+    {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    Some(i)
+}
+
+// @ denotes the element width and # the actual wrapper name, including its id.
+fn expand(pattern: &[u8], width: u64, name: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..pattern.len() {
+        let ok = if pattern[i] == 64 {
+            append_decimal(&mut out, width)
+        } else if pattern[i] == 35 {
+            append(&mut out, &name)
+        } else {
+            append(&mut out, &pattern[i..i + 1])
+        };
+        if !ok {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn locals(code: &[u8], start: usize, width: u64) -> Option<usize>
+    uses alloc
+{
+    unique(
+        &code,
+        b"#if defined(__clang__) || defined(__GNUC__)\n#define MK_UNUSED_LOCAL __attribute__((unused))\n#else\n#define MK_UNUSED_LOCAL\n#endif\n",
+    )?;
+    let mut pos = 0usize;
+    let count = if width == 8 || width == 64 { 4usize } else { 5usize };
+    for _n in 0usize..count {
+        let i = find(&code, b"MK_UNUSED_LOCAL", pos);
+        if i >= code.len() {
+            return None;
+        }
+        pos = i + 1;
+    }
+    if find(&code, b"MK_UNUSED_LOCAL", pos) < code.len() {
+        return None;
+    }
+
+    if width == 64 {
+        return expect(
+            &code,
+            start,
+            b"    MK_UNUSED_LOCAL uint64_t v4, v5, v7, v8, v9, v10, v11, v12, v13, v14;\n    MK_UNUSED_LOCAL uint8_t v6;\n",
+        );
+    }
+    let mut i = start;
+    if width != 8 {
+        let words = expand(b"    MK_UNUSED_LOCAL uint@_t v9, v10, v11, v12;\n", width, b"")?;
+        i = expect(&code, i, &words)?;
+    }
+    i = expect(&code, i, b"    MK_UNUSED_LOCAL uint64_t v4, v5, v7, v8, v13, v14;\n")?;
+    if width == 8 {
+        return expect(&code, i, b"    MK_UNUSED_LOCAL uint8_t v6, v9, v10, v11, v12;\n");
+    }
+    expect(&code, i, b"    MK_UNUSED_LOCAL uint8_t v6;\n")
+}
+
+fn number(code: &[u8], i: usize) -> Option<usize>
+    uses io
+{
+    let end = digits(&code, i)?;
+    if i >= end || end > code.len() || (code[i] == 48 && end - i > 1) {
+        return None;
+    }
+    print_bytes(&code[i..end]);
+    Some(end)
+}
+
+fn parameter(c: u8) -> Option<()>
+    uses io
+{
+    if c == 50 {
+        print_str(".first");
+    } else if c == 51 {
+        print_str(".second");
+    } else {
+        return None;
+    }
+    Some(())
+}
+
+fn caller(code: &[u8], width: u64, name: &[u8]) -> Option<[u8; 2]>
+    uses alloc, io
+{
+    let params = expand(
+        b"(mk_slice_uint@_t *v0, mk_slice_uint@_t *v1, uint32_t v2, uint32_t v3) {\n",
+        width,
+        b"",
+    )?;
+    let at = unique(&code, &params)?;
+    if at >= code.len() {
+        return None;
+    }
+    let mut first = at;
+    while first > 0 && code[first - 1] >= 48 && code[first - 1] <= 57
+        invariant first <= code.len()
+        decreases first
+    {
+        first -= 1;
+    }
+    let signature = b"\nstatic mk_unit mk_fn";
+    if first < signature.len()
+        || first >= at
+        || !equal(&code[first - signature.len()..first], &signature) {
+        return None;
+    }
+    print_str("mk_fn");
+    print_bytes(&code[first..at]);
+    println();
+    let mut i = expect(&code, at, &params)?;
+    let views = expand(
+        b"    mk_slice_uint@_t view0 = *v0;\n    v0 = &view0;\n    mk_slice_uint@_t view1 = *v1;\n    v1 = &view1;\n",
+        width,
+        b"",
+    )?;
+    i = expect(&code, i, &views)?;
+    i = expect(&code, i, b"    (void)&v0;\n    (void)&v1;\n    (void)&v2;\n    (void)&v3;\n")?;
+    i = locals(&code, i, width)?;
+    i = expect(
+        &code,
+        i,
+        b"    v4 = UINT64_C(0);\n    if (v4 < (*v0).len && (*v0).len <= (*v1).len && ",
+    )?;
+    print_str("⟨[");
+    let mut comma = false;
+    while i < code.len() && code[i] == 118
+        decreases code.len() - i
+    {
+        if code.len() - i < 2 {
+            return None;
+        }
+        if comma {
+            print_str(", ");
+        }
+        comma = true;
+        print_str("(");
+        parameter(code[i + 1])?;
+        print_str(", ");
+        let begin = expect(&code, i + 2, b" < ")?;
+        let end = number(&code, begin)?;
+        let next = expect(&code, end, b"U && ")?;
+        if next <= i || next > code.len() {
+            return None;
+        }
+        i = next;
+        print_str(")");
+    }
+    print_str("], [");
+    i = expect(&code, i, &name)?;
+    i = expect(
+        &code,
+        i,
+        b"(((*v0).data + v4), ((*v1).data + v4), (*v0).len - v4, (const uint64_t[]){v",
+    )?;
+    if i >= code.len() {
+        return None;
+    }
+    let left = code[i];
+    i = expect(&code, i + 1, b", v")?;
+    if i >= code.len() {
+        return None;
+    }
+    let right = code[i];
+    if (left != 50 && left != 51) || (right != 50 && right != 51) {
+        return None;
+    }
+    i = expect(&code, i + 1, b"})) v4 = (*v0).len;\n    for (;;) {\n        v5 = (*v0).len;\n")?;
+    expect(
+        &code,
+        i,
+        b"        v6 = ((uint64_t)(v4) < (uint64_t)(v5));\n        if (!(v6)) break;\n",
+    )?;
+    Some([left, right])
+}
+
+fn step(code: &[u8], i: usize, args: [u8; 2]) -> Option<usize>
+    uses io
+{
+    if i > code.len() || code.len() - i < 6 || code[i] != code[i + 1] {
+        return None;
+    }
+    if code[i] == 62 {
+        print_str("⟨.right, ");
+    } else if code[i] == 60 {
+        print_str("⟨.left, ");
+    } else {
+        return None;
+    }
+    expect(&code, i + 2, b" (a")?;
+    let slot = code[i + 5];
+    if slot == 48 {
+        parameter(args[0])?;
+    } else if slot == 49 {
+        parameter(args[1])?;
+    } else {
+        return None;
+    }
+    print_str(", ");
+    let start = expect(&code, i + 6, b" & ")?;
+    let end = number(&code, start)?;
+    print_str("⟩");
+    expect(&code, end, b"U));\n")
+}
+
+fn extract(code: &[u8], width: u64) -> Option<()>
+    uses io, alloc
+{
+    let prefix = expand(b"\nstatic inline int mk_bulk_map@_", width, b"")?;
+    let start = unique(&code, &prefix)?;
+    let begin = expect(&code, start, b"\nstatic inline int ")?;
+    let id = expect(&code, start, &prefix)?;
+    let end = digits(&code, id)?;
+    if begin >= end || end > code.len() {
+        return None;
+    }
+    let wrapper = expand(
+        b"\nstatic inline int #(uint@_t *out, const uint@_t *in, size_t count, const uint64_t *args) {\n    if (count > SIZE_MAX / sizeof(uint@_t)) return 0;\n    uintptr_t d = (uintptr_t)out;\n    uintptr_t s0 = (uintptr_t)in;\n    if (d != s0 && (d > s0 ? d - s0 : s0 - d) < count * sizeof(uint@_t)) return 0;\n    #_chunk(out, in, 0, count, args);\n    return 1;\n}\n",
+        width,
+        &code[begin..end],
+    )?;
+    expect(&code, start, &wrapper)?;
+    let args = caller(&code, width, &code[begin..end])?;
+    let callback = expand(
+        b"\nstatic void #_chunk(void *out, const void *in, size_t first, size_t count, const uint64_t *args) {\n    uint@_t *dst = (uint@_t *)out + first;\n    const uint@_t *src0 = (const uint@_t *)in + first;\n    (void)args;\n    const uint64_t a0 = args[0];\n    const uint64_t a1 = args[1];\n    size_t i = 0;\n    for (; i < count; ++i) {\n        uint64_t x0_0 = src0[i + 0];\n",
+        width,
+        &code[begin..end],
+    )?;
+    let chunk = unique(&code, &callback)?;
+    let mut i = expect(&code, chunk, &callback)?;
+    for n in 0usize..3 {
+        let op = if n == 0 {
+            expand(b"        uint64_t t0_0 = (uint@_t)(x0_0 ", width, b"")?
+        } else if n == 1 {
+            expand(b"        uint64_t t1_0 = (uint@_t)(t0_0 ", width, b"")?
+        } else {
+            expand(b"        uint64_t t2_0 = (uint@_t)(t1_0 ", width, b"")?
+        };
+        if n > 0 {
+            print_str(", ");
+        }
+        i = expect(&code, i, &op)?;
+        i = step(&code, i, args)?;
+    }
+    let tail = expand(b"        dst[i + 0] = (uint@_t)t2_0;\n    }\n}\n", width, b"")?;
+    expect(&code, i, &tail)?;
+    print_str("]⟩");
+    println();
+    Some(())
+}
+
+fn change(code: &[u8], before: &[u8], after: &[u8]) -> Option<()>
+    uses io
+{
+    let i = unique(&code, &before)?;
+    if i > code.len() || before.len() > code.len() - i {
+        return None;
+    }
+    print_bytes(&code[0..i]);
+    print_bytes(&after);
+    print_bytes(&code[i + before.len()..code.len()]);
+    Some(())
+}
+
+fn mutate(code: &[u8], n: u64) -> Option<()>
+    uses io
+{
+    if n == 1 {
+        return change(&code, b"uint16_t v9, v10", b"uint8_t v9, v10");
+    }
+    if n == 2 {
+        return change(&code, b"v9, v10, v11, v12;", b"v9, v10, v10, v12;");
+    }
+    if n == 3 {
+        return change(&code, b"v4 = UINT64_C(0);", b"v4 = UINT64_C(1);");
+    }
+    if n == 4 {
+        return change(
+            &code,
+            b"#define MK_UNUSED_LOCAL __attribute__((unused))",
+            b"#define MK_UNUSED_LOCAL static",
+        );
+    }
+    if n == 5 {
+        return change(&code, b" && v3 < 16U", b"");
+    }
+    if n == 6 {
+        return change(&code, b"(const uint64_t[]){v2, v3}", b"(const uint64_t[]){v3, v2}");
+    }
+    if n == 7 {
+        return change(&code, b"(t0_0 << (a1 & 15U))", b"(t0_0 << (a1 & 7U))");
+    }
+    None
+}
+
+// Independent scalar oracle for compiled samples, including both checked faults.
+fn sample(width: u64, x: u64, a: u64, b: u64) -> Option<()>
+    uses io, alloc
+{
+    if a >= width || b >= width {
+        print_str("fault");
+        return Some(());
+    }
+    if a >= 64 || b >= 64 || width == 0 || width > 64 {
+        return None;
+    }
+    let mask = u64::MAX >> ((64u64 - width) as u32);
+    let mid = ((x >> (a as u32)) <<% (b as u32)) & mask;
+    let mut out: Vec<u8> = vec_new();
+    let ok = append_decimal(&mut out, mid >> (a as u32));
+    if !ok {
+        return None;
+    }
+    print_bytes(&out);
+    Some(())
+}
+
+fn run() -> Option<()>
+    uses env, io, alloc, fs
+{
+    let mut mode = [0u8; 32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 {
+        return None;
+    }
+    let value = argument(2, 64)?;
+    let mut path = [0u8; 4096];
+    let width = value == 8 || value == 16 || value == 32 || value == 64;
+    if width && equal(&mode[0..n as usize], b"sample") {
+        let x = argument(3, u64::MAX)?;
+        let a = argument(4, 4294967295)?;
+        let b = argument(5, 4294967295)?;
+        let extra = os_arg(6, &mut path);
+        if extra != -2 {
+            return None;
+        }
+        return sample(value, x, a, b);
+    }
+    let extra = os_arg(4, &mut path);
+    if extra != -2 {
+        return None;
+    }
+    let len = os_arg(3, &mut path);
+    if len <= 0 {
+        return None;
+    }
+    let code = match read(&path[0..len as usize], 16777216) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return None;
+        },
+    };
+    if equal(&mode[0..n as usize], b"mutate") {
+        return mutate(&code, value);
+    }
+    if width && equal(&mode[0..n as usize], b"plan") {
+        return extract(&code, value);
+    }
+    None
+}
+
+fn main() -> u8
+    uses env, io, fs, alloc
+{
+    match run() {
+        Some(_) => 0,
+        None => {
+            eprint_bytes(b"unrecognized shift audit input or changed emitted C\n");
+            1
+        },
+    }
+}

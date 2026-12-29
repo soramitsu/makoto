@@ -1,0 +1,134 @@
+// Read the same toolchain and goal identities from generated Kamotsu.lock
+// that an Ofuda carries in its toolchain and obligation list.
+use tomlv1_tree::Node;
+use tomlv1_scan::RULES_08;
+use tomlv1_read::ABSENT;
+use tomlv1_read::first;
+use tomlv1_read::next;
+use std::json_members::add;
+use storage::sorted;
+
+struct Document {
+    bytes: Vec<u8>,
+    nodes: Vec<Node>,
+}
+
+fn get(doc: &Document, table: usize, key: &[u8]) -> usize {
+    tomlv1_read::get(&doc.bytes,&doc.nodes,table,&key)
+}
+
+fn text(doc: &Document, table: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let at = get(&doc,table,&key);
+    let mut bytes: Vec<u8> = vec_new();
+    let ok = tomlv1_read::string_vec(&doc.bytes,&doc.nodes,at,RULES_08,&mut bytes);
+    if !ok { return None; }
+    Some(bytes)
+}
+
+fn field(out: &mut Vec<u8>, doc: &Document, table: usize, key: &[u8]) -> Option<()> uses alloc {
+    let value = text(&doc,table,&key)?;
+    add(&mut out,&key,&value,true)
+}
+
+fn size(doc: &Document, table: usize, expected: usize) -> bool {
+    let mut at = first(&doc.nodes,table);
+    for i in 0usize..expected {
+        if at == ABSENT { return false; }
+        at = next(&doc.nodes,at);
+    }
+    at == ABSENT
+}
+
+fn toolchain(doc: &Document, current: bool) -> Option<Vec<u8>> uses alloc {
+    let tc = get(&doc,0,b"toolchain");
+    let kernel = get(&doc,tc,b"kernel");
+    let mut values: Vec<u8> = vec_new();
+    field(&mut values,&doc,kernel,b"name")?;
+    field(&mut values,&doc,kernel,b"build")?;
+    field(&mut values,&doc,kernel,b"version")?;
+    let model = sorted(&values)?;
+    let rules = tomlv1_read::integer(&doc.bytes,&doc.nodes,get(&doc,tc,b"ukehi_rules"))?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"kernel",&model,false)?;
+    if current {
+        if rules != 2 || !size(&doc,tc,8) || !size(&doc,kernel,3) { return None; }
+        add(&mut fields,b"ukehi_rules",b"2",false)?;
+        field(&mut fields,&doc,tc,b"proof_library")?;
+    } else {
+        if rules != 1 { return None; }
+        add(&mut fields,b"ukehi_rules",b"1",false)?;
+    }
+    field(&mut fields,&doc,tc,b"makoto")?;
+    field(&mut fields,&doc,tc,b"prelude")?;
+    field(&mut fields,&doc,tc,b"portfolio")?;
+    field(&mut fields,&doc,tc,b"saniwa_profile")?;
+    field(&mut fields,&doc,tc,b"build")?;
+    sorted(&fields)
+}
+
+fn parse(source: &[u8]) -> Option<Document> uses alloc {
+    let bytes = std::bytes::copy(&source)?;
+    let mut nodes: Vec<Node> = vec_new();
+    let status = tomlv1_doc::parse_vec(&bytes,RULES_08,&mut nodes);
+    if status.status != tomlv1_scan::STATUS_OK || status.used == 0 || status.used > nodes.len() { return None; }
+    Some(Document { bytes:bytes,nodes:nodes })
+}
+
+pub fn manifest(source: &[u8]) -> Option<Vec<u8>> {
+    if source.len() == 0 { return None; }
+    let doc = parse(&source)?;
+    let tool = toolchain(&doc,false)?;
+    let goals = get(&doc,0,b"obligation");
+    if !tomlv1_read::is_array(&doc.nodes,goals) { return None; }
+    let mut at = first(&doc.nodes,goals);
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..doc.nodes.len() {
+        if at == ABSENT { break; }
+        let id = text(&doc,at,b"id")?;
+        let goal = text(&doc,at,b"goal")?;
+        add(&mut fields,&id,&goal,true)?;
+        at = next(&doc.nodes,at);
+    }
+    if at != ABSENT || fields.len() == 0 { return None; }
+    let locked = sorted(&fields)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"toolchain",&tool,false)?;
+    add(&mut out,b"locked",&locked,false)?;
+    sorted(&out)
+}
+
+// The borrowed receipt audit compares every lock field, including the
+// proof route. Preserve the producer's identifier order for that check.
+pub fn ordered(source: &[u8]) -> Option<Vec<u8>> {
+    if source.len() == 0 { return None; }
+    let doc = parse(&source)?;
+    let version = tomlv1_read::integer(&doc.bytes,&doc.nodes,get(&doc,0,b"lock"))?;
+    if version != 1 || !size(&doc,0,3) { return None; }
+    let tool = toolchain(&doc,true)?;
+    let goals = get(&doc,0,b"obligation");
+    if !tomlv1_read::is_array(&doc.nodes,goals) { return None; }
+    let mut at = first(&doc.nodes,goals);
+    if at == ABSENT { return None; }
+    let mut rows = std::byte_writer::writer();
+    std::byte_writer::put(&mut rows,b"[");
+    for i in 0usize..doc.nodes.len() {
+        if at == ABSENT { break; }
+        if !size(&doc,at,3) { return None; }
+        let mut fields: Vec<u8> = vec_new();
+        field(&mut fields,&doc,at,b"id")?;
+        field(&mut fields,&doc,at,b"goal")?;
+        field(&mut fields,&doc,at,b"proof")?;
+        let row = sorted(&fields)?;
+        if i > 0 { std::byte_writer::put(&mut rows,b","); }
+        std::byte_writer::put(&mut rows,&row);
+        at = next(&doc.nodes,at);
+    }
+    if at != ABSENT { return None; }
+    std::byte_writer::put(&mut rows,b"]");
+    let items = std::byte_writer::finish(rows)?;
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out,b"lock",b"1",false)?;
+    add(&mut out,b"toolchain",&tool,false)?;
+    add(&mut out,b"obligation",&items,false)?;
+    sorted(&out)
+}

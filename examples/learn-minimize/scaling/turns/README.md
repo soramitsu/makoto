@@ -102,7 +102,7 @@ the rejected alternatives allow worse incumbent values.
 
 ## Coverage and remaining misses
 
-The [comparison](../turns.py) counts each problem once. It checks the
+The [comparison](../study.sh) counts each problem once. It checks the
 best cost after every evaluation, all recorded gap fractions, final
 cost and the calls needed to close 50%, 90% and 99% of the gap. A
 miss is charged the entire budget. Fixed results use the first 1,024
@@ -141,7 +141,7 @@ so they can be tracked separately from the six on unseen cases.
 
 ## Time to return a solution
 
-The [direct test](../target_time.py) supplies the 50% ceiling to
+The [direct test](../target_time.sh) supplies the 50% ceiling to
 [Learn's native API](../plateau/target.rs). It checks the exact
 termination count and includes evaluating the objective, returning
 and dropping the model. Each version warmed up once per case, then
@@ -284,8 +284,8 @@ at the fixed cap and 77 with the scaled budget.
 
 ## Reproduce
 
-Start in `examples/learn-minimize/scaling`. The [archive audit](../turns.py)
-uses only the Python standard library. To verify the actual trajectories,
+Start in `examples/learn-minimize/scaling`. The [archive audit](../study.sh)
+uses Kamotsu, gzip and shell utilities. To verify the actual trajectories,
 build both solvers from source with the [pinned packages](../requirements.txt).
 The live replay reconstructs each changed probe batch from the common
 history, checks that each axis has eight steps in each direction and
@@ -293,12 +293,12 @@ compares every incumbent. These runs used Python 3.12.16 and rustc 1.95.0
 on an Apple M2 Ultra.
 
 ```sh
-python3 -S turns.py
+./study.sh turns
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 # Restore both versions in a temporary source tree.
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -323,9 +323,10 @@ patch -d "$src" -p1 < rebound/previous.patch
 patch -d "$src" -p1 < recall/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -p1 < turns/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R turns plateau "$runner/"
-python "$runner/turns.py" --replay "$old"
+"$runner/study.sh" turns --replay "$old"
 ```
 
 The [reverse patch](previous.patch) restores the optimizer measured by

@@ -327,15 +327,23 @@ Two tuning cases start on the lowest terrace and are left out.
 
 ## Reproduce
 
-Check the archives from `examples/learn-minimize/scaling` with the
-Python standard library.
+Check the archives from `examples/learn-minimize/scaling` with a current
+Kamotsu on PATH. The [landscape reader](../landscape/src/main.mkt)
+accepts archived prefix counts or regenerates them from two complete
+sets of curves. Use a fresh `--prefixes` path when regenerating.
+The [regional comparison](../regions.sh) combines the Makoto readers for
+[integer widths](../ranges/src/main.mkt), [COCO](coco/src/main.mkt) and
+[timings](times/src/main.mkt). The regression checks both archived timing
+runs against the original reports, including their rounding.
 
 ```sh
-python3 -S landscapes.py
-python3 -S landscapes.py --by axes
-python3 -S landscapes.py --losses losses.csv --summary summary.csv
-python3 -S regions.py
-python3 -B -S -m unittest test_landscapes test_ranges
+./landscapes.sh
+./landscapes.sh --by axes
+./landscapes.sh --losses losses.csv --summary summary.csv
+./regions.sh
+./test_landscapes.sh
+./regions/test.sh
+./summary/check.sh
 ```
 
 Run the current solver from the repository root.

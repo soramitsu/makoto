@@ -1,6 +1,7 @@
 mod catalog;
 mod tree;
 mod resolver;
+mod standard;
 mod manifest;
 mod digest;
 mod files;
@@ -18,6 +19,8 @@ mod lex;
 
 use tree::tree_digest;
 use catalog::verify_catalog;
+use catalog::source_pins;
+use catalog::port_pins;
 use resolver::resolve;
 use resolver::resolve_locked;
 use digest::print_digest;
@@ -27,6 +30,7 @@ use files::bytes_equal;
 use files::argument;
 use files::argument_absent;
 use compiler::compile;
+use compiler::compile_checked;
 
 // A caller may keep a new source pin without redirecting stdout. Finish
 // the entire resolution and encoding before asking the host to create it.
@@ -66,7 +70,8 @@ fn freeze_pin(log: &[u8], path: &[u8]) -> bool uses alloc, fs {
 
 fn dispatch(mode: &[u8], dir: &[u8], lock: &[u8]) -> u8 uses io, fs, alloc {
     let mut stream: Vec<u8> = vec_new();
-    if bytes_equal(&mode, b"locked") || bytes_equal(&mode, b"build-locked") {
+    let checked_lock = bytes_equal(&mode, b"build-checked-locked");
+    if checked_lock || bytes_equal(&mode, b"locked") || bytes_equal(&mode, b"build-locked") {
         let checked: bool = resolve_locked(&dir, &lock, &mut stream);
         if !checked {
             eprint_bytes(b"makoto-package: cannot resolve package or source lock mismatch\n");
@@ -92,6 +97,7 @@ fn dispatch(mode: &[u8], dir: &[u8], lock: &[u8]) -> u8 uses io, fs, alloc {
             return 0;
         }
     }
+    if checked_lock || bytes_equal(&mode, b"build-checked") { return compile_checked(&stream); }
     if bytes_equal(&mode, b"build") || bytes_equal(&mode, b"build-locked") { return compile(&stream); }
     print_bytes(&stream);
     return 0;
@@ -106,6 +112,26 @@ fn main() -> u8 uses env, fs, alloc, io {
     if has_mode && has_dir && dir.len() > 0 {
         let has_lock: bool = argument(3, &mut lock);
         if !argument_absent(4) || (!has_lock && !argument_absent(3)) { return 2; }
+        if !has_lock && bytes_equal(&mode, b"source-pins") {
+            let mut pins: Vec<u8> = vec_new();
+            let count = source_pins(&dir, &mut pins);
+            if count == 0 {
+                eprint_bytes(b"makoto-package: invalid library source list\n");
+                return 1;
+            }
+            print_bytes(&pins);
+            return 0;
+        }
+        if has_lock && bytes_equal(&mode, b"port-pins") {
+            let mut pins: Vec<u8> = vec_new();
+            let count = port_pins(&dir, &lock, &mut pins);
+            if count == 0 {
+                eprint_bytes(b"makoto-package: invalid development patch list, revision or digest\n");
+                return 1;
+            }
+            print_bytes(&pins);
+            return 0;
+        }
         if has_lock && bytes_equal(&mode, b"verify-catalog") {
             let count: usize = verify_catalog(&dir, &lock);
             if count == 0 {
@@ -127,13 +153,15 @@ fn main() -> u8 uses env, fs, alloc, io {
             println();
             return 0;
         }
-        if !has_lock && (bytes_equal(&mode, b"lock") || bytes_equal(&mode, b"source") || bytes_equal(&mode, b"build")) {
+        if !has_lock && (bytes_equal(&mode, b"lock") || bytes_equal(&mode, b"source")
+            || bytes_equal(&mode, b"build") || bytes_equal(&mode, b"build-checked")) {
             return dispatch(&mode, &dir, &lock);
         }
-        if has_lock && (bytes_equal(&mode, b"freeze") || bytes_equal(&mode, b"locked") || bytes_equal(&mode, b"build-locked")) {
+        if has_lock && (bytes_equal(&mode, b"freeze") || bytes_equal(&mode, b"locked")
+            || bytes_equal(&mode, b"build-locked") || bytes_equal(&mode, b"build-checked-locked")) {
             return dispatch(&mode, &dir, &lock);
         }
     }
-    eprint_bytes(b"usage: makoto-package (tree DIR | verify-tree DIR SHA256 | verify-catalog DIR EXPORTS | source DIR | lock DIR | freeze DIR NEW_LOCK | locked DIR FILE | build DIR | build-locked DIR FILE)\n");
+    eprint_bytes(b"usage: makoto-package (tree DIR | verify-tree DIR SHA256 | source-pins SOURCES | port-pins SOURCES PATCH_DIR | verify-catalog DIR EXPORTS | source DIR | lock DIR | freeze DIR NEW_LOCK | locked DIR FILE | build DIR | build-locked DIR FILE | build-checked DIR | build-checked-locked DIR FILE)\n");
     return 2;
 }

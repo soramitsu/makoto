@@ -1,0 +1,118 @@
+// Stack bounds for the timing caller only. The batch and the fallback
+// have independent instruction checks outside this reader.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::sha256::hex;
+use std::little_endian::load32;
+use std::decimal::digits;
+use std::decimal::argument;
+use std::file_args::read_argument;
+
+// A frameless early exit precedes an STP that saves 160 bytes. Match the
+// private allocation and both releases in each digest-pinned split frame.
+fn split(raw: &[u8], count: usize, save: usize, release: usize, local: u32) -> Option<u64> {
+    if count > 1527 || raw.len() != count*4 || save > 24 || release > 1511 || local > 512 {
+        return None;
+    }
+    if load32(&raw,4*save) != 0x6db63bef || load32(&raw,4*(release+10)) != 0x6cca3bef ||
+       load32(&raw,4*(save+10)) != 0xd10003ff + 1024*local ||
+       load32(&raw,4*release) != 0x910003ff + 1024*local { return None; }
+    Some(160+(local as u64))
+}
+
+fn batch(raw: &[u8], h: &[u8]) -> Option<u64> {
+    if equal(&h,b"d2b003f65dc8477d59f9f1b4d179100ed50fc7d04dda65b5062df362cf4d5180") ||
+       equal(&h,b"c14b21ecaa8efea63cb66b492cf792366a5e9041b2ac6889e5c48d3dbeab4760") ||
+       equal(&h,b"9baf39932e17a3bc5dd23e142d7857de4ec81f5c544c26f7792f59b8c6a367e1") ||
+       equal(&h,b"6ed1ba9ee33c19c0bc461e68286f27493caf2a75333586ff72831f9a99062c59") ||
+       equal(&h,b"7ad0eb7915a529374aa2e46547edee2d56fe479d8a5eeaac6c41d181a68e15ef") {
+        return split(&raw,989,24,976,384);
+    }
+    if equal(&h,b"b2d62bfa628084d23e615bc08874a09f99018aab9abc3c8a5853b52ab8f99426") {
+        return split(&raw,1083,6,1068,512);
+    }
+    if equal(&h,b"11f2ab8bf5d8b3e06aee609b7ccefc01f9f9307f8c274ab1b715f56f5a94c8bc") {
+        return split(&raw,1001,24,988,400);
+    }
+    if equal(&h,b"c5933ac35ad5e54bf46adfb3937af27d4b5ddf22109d44f1760ce740cedd1644") {
+        return split(&raw,1008,24,995,384);
+    }
+    let count = raw.len()/4;
+    let n = if count == 182 || count == 187 || count == 290 { 112u32 }
+        else if count == 179 || count == 280 || count == 299 { 128u32 }
+        else if raw.len() == 1416 && equal(&h,b"61b09af387cde41e7e63abfae5aa5bdc12e86409abc4313c2f09a13fead815c2") {
+            144u32
+        } else { return None; };
+    if n > 144 || load32(&raw,0) != 0xd10003ff + 1024*n { return None; }
+    Some(n as u64)
+}
+
+fn grouped(raw: &[u8]) -> Option<Vec<u8>> uses alloc,env,io,fs {
+    let scalar = read_argument(3,1048576)?;
+    let entry = argument(4,u64::MAX)?;
+    let target = argument(5,u64::MAX)?;
+    let digest = hex(&scalar);
+    if !equal(&digest,b"ad500d25456fffa9659fc96a605158d282706fb24eef6b3bed05a72f7aa52809") {
+        eprint_bytes(b"different grouped fallback\n");
+        return None;
+    }
+    if raw.len() != 1688 || scalar.len() != 6108 || entry > u64::MAX-1644 { return None; }
+    let call = load32(&raw,1644);
+    if load32(&raw,0) != 0xd10003ff + 1024*448 || load32(&raw,244) != 0x910003ff + 1024*448 ||
+       call >> 26 != 37 || std::bit_fields::relative(entry+1644,(call & 0x3ffffff) as u64,26,2) != Some(target) {
+        eprint_bytes(b"unexpected grouped stack frame or call\n");
+        return None;
+    }
+    let nested = split(&scalar,1527,0,1511,480)?;
+    if nested > 640 { return None; }
+    digits(448+nested)
+}
+
+// Recheck all candidate bodies after a one-bit change per instruction.
+// A change passing the original reader is a failed control.
+fn mutations(raw: &[u8], size: u64) -> Option<Vec<u8>> uses alloc,io {
+    if raw.len()%4 != 0 { return None; }
+    let mut data = copy(&raw)?;
+    for i in 0usize..raw.len()/4 {
+        if i >= raw.len()/4 || i >= data.len()/4 { return None; }
+        data[i*4] = raw[i*4] ^ 1;
+        let h = hex(&data);
+        match batch(&data,&h) {
+            Some(_) => {
+                let id = digits(i as u64)?;
+                eprint_bytes(b"accepted changed adaptive instruction ");
+                eprint_bytes(&id);
+                eprint_bytes(b"\n");
+                return None;
+            },
+            None => {},
+        }
+        if i >= raw.len()/4 || i >= data.len()/4 { return None; }
+        data[i*4] = raw[i*4];
+    }
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    std::byte_writer::number(&mut out,size);
+    std::byte_writer::put(&mut out,b",");
+    std::byte_writer::number(&mut out,(raw.len()/4) as u64);
+    std::byte_writer::put(&mut out,b"]");
+    std::byte_writer::finish(out)
+}
+
+pub fn inspect(mode: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 4 { return None; }
+    if equal(&mode,b"grouped-frame") { return grouped(&raw); }
+    let h = hex(&raw);
+    if equal(&mode,b"frame") &&
+        (equal(&h,b"22376febd1da629fd9247640c5f3591c03f9e3c8e35d24a6d197c6f4cef23814") ||
+         equal(&h,b"f64bd79044fdaa23181b7fc7f4b5566fda343d8e1c47e4facb594387354c872d")) {
+        return digits(0);
+    }
+    let size = match batch(&raw,&h) {
+        Some(n) => n,
+        None => { eprint_bytes(b"unrecognized batch stack frame\n"); return None; },
+    };
+    if equal(&mode,b"frame-edits") { return mutations(&raw,size); }
+    if equal(&mode,b"batch-frame") || equal(&mode,b"frame") { return digits(size); }
+    None
+}

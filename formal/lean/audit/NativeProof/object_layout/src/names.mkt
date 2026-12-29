@@ -1,0 +1,45 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_fields::identifier;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::source_text::words;
+use std::source_text::replace_span;
+
+pub fn clean(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut w = writer();
+    let mut p = 0usize;
+    while p < raw.len()
+        invariant p <= raw.len()
+        decreases raw.len()-p
+    {
+        match identifier(&raw,p) {
+            Some(id) => {
+                if id.start < p || id.start >= id.end || id.end > raw.len() { return None; }
+                put(&mut w,&raw[p..id.start]);
+                if !equal(&raw[id.start..id.end],b"const") && !equal(&raw[id.start..id.end],b"restrict") {
+                    put(&mut w,&raw[id.start..id.end]);
+                }
+                p = id.end;
+            },
+            None => { put(&mut w,&raw[p..raw.len()]); break; },
+        }
+    }
+    let text = finish(w)?;
+    if text.len() > raw.len() { return None; }
+    let normalized = words(&text)?;
+    if normalized.len() > raw.len() { return None; }
+    let at = find(&normalized,b" at ",0);
+    if at >= normalized.len() || normalized.len()-at <= 4 { return Some(normalized); }
+    let start = at+4;
+    let end = find(&normalized,b"/process.c:",start);
+    if end >= normalized.len() || end < start { return Some(normalized); }
+    for i in start..end {
+        if i >= normalized.len() || normalized.len() > raw.len() { return None; }
+        if normalized[i] == 40 || normalized[i] == 41 { return Some(normalized); }
+    }
+    let name = replace_span(&normalized,start,end+1,b"")?;
+    if name.len() > raw.len() { return None; }
+    Some(name)
+}

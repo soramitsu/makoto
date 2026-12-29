@@ -23,4 +23,4 @@ cat "$(dirname "$0")/tests/kernel.mkt" >> "$tmp/tests.mkt"
     printf 'Kernel execution failed with status %d\n' "$status" >&2
     exit "$status"
 }
-echo 'All 14 arithmetic kernel execution cases passed'
+echo 'All 18 arithmetic kernel execution cases passed'

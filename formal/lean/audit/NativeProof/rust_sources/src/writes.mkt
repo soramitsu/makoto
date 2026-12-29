@@ -1,0 +1,206 @@
+use lexical::at;
+use lexical::prefix;
+use lexical::tokens;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_string::encode;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn append(values: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc {
+    let value = copy(&text)?;
+    let room = vec_try_reserve(&mut values,1);
+    if !room { return None; }
+    vec_push(&mut values,value);
+    Some(())
+}
+
+pub fn bind(env: &mut Variant, name: &[u8], ty: &[u8]) -> Option<()> {
+    if name.len() == 0 || ty.len() == 0 || !patterns::procedure(&name) { return None; }
+    append(&mut env.fields,&name)?;
+    append(&mut env.types,&ty)?;
+    Some(())
+}
+
+pub fn has(env: &Variant, name: &[u8], ty: &[u8]) -> bool {
+    if env.fields.len() == 0 { return false; }
+    let mut i = env.fields.len();
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if at(&env.fields,i,&name) { return at(&env.types,i,&ty); }
+    }
+    false
+}
+
+fn literal(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if find(&d,b"\\u",0) < d.len() || find(&d,b"\\x",0) < d.len() { return None; }
+    let token = std::json_text::compact(&d)?;
+    std::json_value::string(&token,0)
+}
+
+fn interpolation(d: &[u8], env: &Variant) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut p = 0usize;
+    put(&mut out,b"(");
+    while p < d.len()
+        decreases d.len()-p
+    {
+        if p > 0 { put(&mut out,b" ++ "); }
+        if d[p] == 123 {
+            let q = find(&d,b"}",p+1);
+            if q <= p+1 || q >= d.len() { return None; }
+            if has(&env,&d[p+1..q],b"BigInt") { put(&mut out,b"toString "); }
+            else if !has(&env,&d[p+1..q],b"String") { return None; }
+            put(&mut out,&d[p+1..q]);
+            p = q+1;
+        } else {
+            let q = find(&d,b"{",p);
+            if q <= p || q > d.len() || find(&d,b"}",p) < q { return None; }
+            let value = encode(&d[p..q])?;
+            put(&mut out,&value);
+            p = q;
+        }
+    }
+    put(&mut out,b")");
+    finish(out)
+}
+
+fn conditional(t: &[Vec<u8>], variants: &[Variant]) -> Option<Vec<u8>> uses alloc {
+    let arm = prefix(&t,0,b"if matches!(t, Term::")?;
+    if arm >= t.len() { return None; }
+    definitions::locate(&variants,&t[arm])?;
+    let left = prefix(&t,arm+1,b"(..)) {")?;
+    if left >= t.len() { return None; }
+    let right = prefix(&t,left+1,b"} else {")?;
+    if right >= t.len() || t.len()-right != 2 || !at(&t,right+1,b"}") { return None; }
+    let a = literal(&t[left])?;
+    let b = literal(&t[right])?;
+    let x = encode(&a)?;
+    let y = encode(&b)?;
+    render_three(b"(if (match t with | .@0@ .. => true | _ => false) then @1@ else @2@)",&t[arm],&x,&y)
+}
+
+fn expression(t: &[Vec<u8>], env: &Variant, variants: &[Variant]) -> Option<Vec<u8>> uses alloc {
+    if t.len() == 0 { return None; }
+    if t.len() == 1 {
+        let n = t[0].len();
+        if n >= 2 && t[0][0] == 34 {
+            let text = literal(&t[0])?;
+            return encode(&text);
+        }
+        if n >= 3 && t[0][0] == 39 && t[0][n-1] == 39 && t[0][1] != 92 {
+            let chars = std::utf8::scalars(&t[0][1..n-1])?;
+            if chars.len() != 1 { return None; }
+            return encode(&t[0][1..n-1]);
+        }
+        if has(&env,&t[0],b"String") || has(&env,&t[0],b"&'static str") { return copy(&t[0]); }
+    }
+    if t.len() == 2 && at(&t,0,b"&") && has(&env,&t[1],b"String") { return copy(&t[1]); }
+    if t.len() == 5 && has(&env,&t[0],b"Op") {
+        prefix(&t,1,b".symbol()")?;
+        return render_one(b"(operator @0@)",&t[0]);
+    }
+    if t.len() == 6 && at(&t,0,b"&") && at(&t,5,b")") {
+        prefix(&t,0,b"&format!(")?;
+        let format = literal(&t[4])?;
+        return interpolation(&format,&env);
+    }
+    conditional(&t,&variants)
+}
+
+fn atomic(value: &[u8], delimiters: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    if delimiters.len() != 2 { return None; }
+    render_three(b"(if isAtomic @0@ then term @0@ else push @1@ *> term @0@ *> push @2@)",
+        &value,&delimiters[0],&delimiters[1])
+}
+
+fn term(env: &Variant, name: &[u8]) -> bool {
+    has(&env,&name,b"Term") || has(&env,&name,b"Box<Term>")
+}
+
+fn assignment(t: &[Vec<u8>], env: &mut Variant, delimiters: &[Vec<u8>])
+    -> Option<Vec<u8>> uses alloc
+{
+    if t.len() < 10 || !at(&t,2,b"=") || !at(&t,t.len()-1,b";") || !patterns::procedure(&t[1]) { return None; }
+    prefix(&t,3,b"self.")?;
+    if at(&t,5,b"lookup") {
+        let value = prefix(&t,5,b"lookup(*")?;
+        if value >= t.len() || !has(&env,&t[value],b"Bid") { return None; }
+        let last = prefix(&t,value+1,b")?.to_string();")?;
+        if last != t.len() { return None; }
+        bind(&mut env,&t[1],b"String")?;
+        return render_two(b"let @0@ \xe2\x86\x90 lookup @1@",&t[1],&t[value]);
+    }
+    if t.len() != 10 || !at(&t,6,b"(") || !at(&t,8,b")") { return None; }
+    if at(&t,5,b"open") || at(&t,5,b"choose") {
+        if !has(&env,&t[7],b"Bv") { return None; }
+        bind(&mut env,&t[1],b"String")?;
+        if at(&t,5,b"open") { return render_two(b"let @0@ \xe2\x86\x90 openB @1@",&t[1],&t[7]); }
+        return render_two(b"let @0@ \xe2\x86\x90 choose @1@",&t[1],&t[7]);
+    }
+    if !at(&t,1,b"r") || !term(&env,&t[7]) { return None; }
+    if at(&t,5,b"term") { return render_one(b"let r \xe2\x86\x90 capture (term @0@)",&t[7]); }
+    if at(&t,5,b"atomic") {
+        let call = atomic(&t[7],&delimiters)?;
+        return render_one(b"let r \xe2\x86\x90 capture @0@",&call);
+    }
+    None
+}
+
+fn push_scope(t: &[Vec<u8>], env: &Variant) -> Option<Vec<u8>> uses alloc {
+    let b = prefix(&t,0,b"self.scope.push((")?;
+    if b >= t.len() || !has(&env,&t[b],b"Bv") { return None; }
+    let name = prefix(&t,b+1,b".id,")?;
+    if name >= t.len() || !has(&env,&t[name],b"String") { return None; }
+    let mut p = name+1;
+    if at(&t,p,b".") { p = prefix(&t,p,b".clone()")?; }
+    let last = prefix(&t,p,b"));")?;
+    if last != t.len() { return None; }
+    render_two(b"scopePush @0@.id @1@",&t[b],&t[name])
+}
+
+fn count(d: &[u8]) -> bool {
+    match std::byte_fields::digit_run(&d,0,10) { Some(s) => s.end == d.len(), None => false, }
+}
+
+pub fn simple(line: &[u8], env: &mut Variant, variants: &[Variant], delimiters: &[Vec<u8>])
+    -> Option<Vec<u8>>
+{
+    if line.len() == 0 { return None; }
+    if equal(&line,b"let name = crate::names::spec_spelling(name);") {
+        if !has(&env,b"name",b"String") { return None; }
+        return copy(b"let name := StatementOperandTextSource.specSpelling name");
+    }
+    if equal(&line,b"r?;") { return copy(b"propagate r"); }
+    let t = tokens(&line,false)?;
+    if at(&t,0,b"let") { return assignment(&t,&mut env,&delimiters); }
+    if t.len() < 7 || !at(&t,t.len()-1,b";") { return None; }
+    prefix(&t,0,b"self.")?;
+    if at(&t,2,b"scope") { return push_scope(&t,&env); }
+    if at(&t,2,b"out") {
+        if t.len() < 9 || !at(&t,3,b".") || !(at(&t,4,b"push") || at(&t,4,b"push_str"))
+            || !at(&t,5,b"(") || !at(&t,t.len()-2,b")") { return None; }
+        let value = expression(&t[6..t.len()-2],&env,&variants)?;
+        return render_one(b"push @0@",&value);
+    }
+    if !at(&t,3,b"(") || !at(&t,5,b")") { return None; }
+    if t.len() == 8 && at(&t,6,b"?") && term(&env,&t[4]) {
+        if at(&t,2,b"atomic") { return atomic(&t[4],&delimiters); }
+        if at(&t,2,b"term") { return render_one(b"term @0@",&t[4]); }
+    }
+    if t.len() == 7 && has(&env,&t[4],b"Carrier") {
+        if at(&t,2,b"carrier") { return render_one(b"carrier @0@",&t[4]); }
+        if at(&t,2,b"carrier_atomic") { return render_one(b"carrierAtomic @0@",&t[4]); }
+    }
+    if t.len() == 7 && at(&t,2,b"close") && (count(&t[4]) || has(&env,&t[4],b"usize")) {
+        return render_one(b"close @0@",&t[4]);
+    }
+    None
+}

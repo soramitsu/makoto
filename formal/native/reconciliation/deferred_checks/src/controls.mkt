@@ -1,0 +1,150 @@
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::find;
+use std::json_string::encode;
+use std::source_text::find_last;
+use std::source_text::replace_first;
+
+fn change(out: &mut Writer, label: &[u8], reason: &[u8], text: &[u8]) -> Option<()> uses alloc {
+    let quoted = encode(&text)?;
+    put(&mut out,b"[\"");
+    put(&mut out,&label);
+    put(&mut out,b"\",\"");
+    put(&mut out,&reason);
+    put(&mut out,b"\",");
+    put(&mut out,&quoted);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn position(n: u64, kind: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if kind == 2 { put(&mut out,b"x10, 0x"); }
+    let width = if kind == 0 { 16usize } else { 1usize };
+    hexadecimal(&mut out,n,width);
+    if kind == 0 { put(&mut out,b" <"); }
+    if kind == 1 { put(&mut out,b":"); }
+    finish(out)
+}
+
+fn listing_changes(out: &mut Writer, log: &[u8], base: u64) -> Option<()> uses alloc {
+    if base > u64::MAX-1416 { return None; }
+    let mut end = log.len();
+    while end > 0
+        invariant end <= log.len()
+        decreases end
+    {
+        let ch = log[end-1];
+        if ch != 32 && !(9 <= ch && ch <= 13) { break; }
+        end -= 1;
+    }
+    let split = find_last(&log[0..end],b"\n");
+    if split >= end { return None; }
+    let extra = concat(&log[0..end],&log[split..end])?;
+    change(&mut out,b"short listing",b"wrong LLVM row count",&log[0..split])?;
+    put(&mut out,b",");
+    change(&mut out,b"extra instruction",b"wrong LLVM row count",&extra)?;
+    let original = position(base,0)?;
+    let wrong = position(base+4,0)?;
+    let symbol = replace_first(&log,&original,&wrong)?;
+    put(&mut out,b",");
+    change(&mut out,b"wrong origin",b"LLVM symbol mismatch",&symbol)?;
+    let addr = position(base,1)?;
+    let next = position(base+4,1)?;
+    let first = replace_first(&log,&addr,&next)?;
+    put(&mut out,b",");
+    change(&mut out,b"address",b"bad LLVM row 0",&first)?;
+    put(&mut out,b"],\"operands\":[");
+    let pair = replace_first(&log,b"x28, x27, [sp",b"x28, x26, [sp")?;
+    change(&mut out,b"operand",b"changed deferred LLVM operands",&pair)?;
+    let target = position(base+345*4,2)?;
+    let shifted = position(base+346*4,2)?;
+    let unaligned = position(base+1,2)?;
+    let branch = replace_first(&log,&target,&shifted)?;
+    let broken = replace_first(&log,&target,&unaligned)?;
+    put(&mut out,b",");
+    change(&mut out,b"branch",b"changed deferred LLVM operands",&branch)?;
+    put(&mut out,b",");
+    change(&mut out,b"unaligned",b"bad deferred branch",&broken)
+}
+
+pub fn llvm(raw: &[u8], listing: &[u8], base: u64) -> Option<Vec<u8>> {
+    if raw.len() != 1416 || listing.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"words\":[");
+    for pc in 0usize..354usize {
+        let mut changed = copy(&raw)?;
+        let offset = 4*pc;
+        if offset >= changed.len() { return None; }
+        changed[offset] = changed[offset]^1;
+        if pc > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        hex_bytes(&mut out,&changed,false);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b"],\"listings\":[");
+    listing_changes(&mut out,&listing,base)?;
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn timing(out: &mut Writer, trials: &[u8]) -> Option<()> uses alloc {
+    // Preserve the original trial bytes after the fixed mix field.
+    // These holdout ledgers use unquoted distribution names.
+    let mut renamed = writer();
+    let mut short = writer();
+    let mut pos = 0usize;
+    while pos < trials.len()
+        decreases trials.len()-pos
+    {
+        let row = line(&trials,pos)?;
+        if row.start > row.end || row.end > trials.len() { return None; }
+        if pos == 0 {
+            put(&mut renamed,&trials[row.start..row.end]);
+        } else {
+            let comma = find(&trials,b",",row.start);
+            if comma >= row.end { return None; }
+            put(&mut renamed,b"other");
+            put(&mut renamed,&trials[comma..row.end]);
+        }
+        put(&mut renamed,b"\n");
+        if row.next < trials.len() {
+            put(&mut short,&trials[row.start..row.end]);
+            put(&mut short,b"\n");
+        }
+        pos = row.next;
+    }
+    let recycled = finish(renamed)?;
+    let missing = finish(short)?;
+    change(&mut out,b"reused block",b"incomplete or repeated clocks",&recycled)?;
+    put(&mut out,b",");
+    change(&mut out,b"short block",b"incomplete or repeated clocks",&missing)
+}
+
+pub fn reader(source: &[u8], linked: &[u8], output: &[u8], trials: &[u8])
+    -> Option<Vec<u8>>
+{
+    if source.len() == 0 || trials.len() == 0 { return None; }
+    let mut out = writer();
+    let changed = concat(&source,b"\n")?;
+    let next = line(&linked,0)?.next;
+    if next > linked.len() { return None; }
+    let wrong = replace_first(&output,b"propext",b"sorryAx")?;
+    put(&mut out,b"{\"proof\":[");
+    change(&mut out,b"source",b"source differs",&changed)?;
+    put(&mut out,b",");
+    change(&mut out,b"omitted",b"output count",&linked[next..linked.len()])?;
+    put(&mut out,b",");
+    change(&mut out,b"unexpected axiom",b"unexpected dependencies",&wrong)?;
+    put(&mut out,b"],\"clocks\":[");
+    timing(&mut out,&trials)?;
+    put(&mut out,b"]}");
+    finish(out)
+}

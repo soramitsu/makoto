@@ -1,0 +1,358 @@
+// The local guards use the caller's branch sites and the callee's Core
+// operands. A local theorem is conditional on its register bindings.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::find;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_string::encode;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::little_endian::load32;
+use live::exact;
+
+// Read the signed declaration by its retained ID.
+fn declaration(core: &[u8], d: &[u8], routine: usize) -> Option<usize> {
+    let fid = unsigned(&d,item(&d,routine,1))?;
+    let pos = item(&core,field(&core,0,b"fns"),fid as usize);
+    if pos >= core.len() { return None; }
+    Some(pos)
+}
+
+fn ty(core: &[u8], f: usize, i: u64) -> usize {
+    let local = item(&core,field(&core,f,b"locals"),i as usize);
+    field(&core,local,b"ty")
+}
+
+fn operand(x: u64) -> Option<Vec<u8>> uses alloc {
+    let value = digits(x)?;
+    render_one(b"{\"Copy\":@0@}",&value)
+}
+
+fn constant(k: u64, wide: bool) -> Option<Vec<u8>> uses alloc {
+    let value = digits(k)?;
+    if wide { return render_one(b"{\"Const\":{\"Int\":{\"ty\":\"U64\",\"value\":\"@0@\"}}}",&value); }
+    render_one(b"{\"Const\":{\"Int\":{\"ty\":\"Usize\",\"value\":\"@0@\"}}}",&value)
+}
+
+fn check_index(core: &[u8], node: usize, a: u64, index: &[u8]) -> Option<()> uses alloc {
+    let check = field(&core,node,b"BoundsCheck");
+    let n = digits(a)?;
+    let place = render_one(b"{\"local\":@0@,\"proj\":[]}",&n)?;
+    exact(&core,field(&core,check,b"place"),&place)?;
+    exact(&core,field(&core,check,b"index"),&index)
+}
+
+fn binary(core: &[u8], assign: usize, op: &[u8], a: u64, rhs: &[u8]) -> Option<()> uses alloc {
+    let left = operand(a)?;
+    let expr = render_three(b"{\"Binary\":{\"lhs\":@0@,\"op\":\"@1@\",\"rhs\":@2@}}",&left,&op,&rhs)?;
+    exact(&core,field(&core,assign,b"rv"),&expr)
+}
+
+fn arithmetic(core: &[u8], f: usize, node: usize, op: &[u8], a: u64, plan: &[u8], b: usize)
+    -> Option<Vec<u8>> uses alloc {
+    let assign = field(&core,node,b"Let");
+    let dest = unsigned(&core,field(&core,assign,b"dst"))?;
+    let carrier = ty(&core,f,dest);
+    let wide = is_value(&core,carrier,b"{\"Int\":\"U64\"}");
+    if !wide { exact(&core,carrier,b"{\"Int\":\"Usize\"}")?; }
+    let rhs = if is_value(&plan,b,b"null") { constant(1,wide)? } else { operand(unsigned(&plan,b)?)? };
+    if equal(&op,b"add") { binary(&core,assign,b"Add",a,&rhs)?; }
+    else if equal(&op,b"mul") { binary(&core,assign,b"Mul",a,&rhs)?; }
+    else if equal(&op,b"sub") || equal(&op,b"dec") { binary(&core,assign,b"Sub",a,&rhs)?; }
+    else { return None; }
+    Some(rhs)
+}
+
+// The inlined word writer receives its width as a literal from the
+// payload wrapper. Check both the literal and the offset argument.
+fn inlined(core: &[u8], d: &[u8], caller: &[u8], owner: usize, value: &[u8]) -> Option<()> uses alloc {
+    let cut = find(&caller,b"::",0);
+    if cut >= caller.len() { return None; }
+    let inner = concat(b"payload",&caller[cut..caller.len()])?;
+    let routine = field(&d,field(&d,0,b"functions"),&inner);
+    let f = declaration(&core,&d,routine)?;
+    let fid = unsigned(&d,item(&d,owner,1))?;
+    let id = digits(fid)?;
+    let expected = render_one(b"{\"Fn\":@0@}",&id)?;
+    let width = render_one(b"{\"Value\":@0@}",&value)?;
+    let sites = std::json_filter::object_offsets(&core,field(&core,f,b"body"))?;
+    let mut seen = false;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let pos = sites[i];
+        if field(&core,pos,b"site") >= core.len() { continue; }
+        let call = field(&core,field(&core,pos,b"kind"),b"Call");
+        let callee = field(&core,call,b"callee");
+        if !is_value(&core,callee,&expected) { continue; }
+        if seen { return None; }
+        seen = true;
+        let params = field(&core,call,b"args");
+        exact(&core,item(&core,params,2),&width)?;
+        exact(&core,item(&core,params,1),b"{\"Value\":{\"Copy\":1}}")?;
+    }
+    if !seen { return None; }
+    Some(())
+}
+
+fn immediate(core: &[u8], f: usize, node: usize, d: &[u8], caller: &[u8], owner: usize,
+             op: &[u8], a: u64, k: u64) -> Option<()> uses alloc {
+    let val = constant(k,false)?;
+    let parent = field(&d,field(&d,0,b"functions"),&caller);
+    let inlined_word = parent != owner;
+    if inlined_word { inlined(&core,&d,&caller,owner,&val)?; }
+    if equal(&op,b"limit") { return check_index(&core,node,a,&val); }
+    if !equal(&op,b"carry") && !equal(&op,b"zeroSum") { return None; }
+    let assign = field(&core,node,b"Let");
+    let dest = unsigned(&core,field(&core,assign,b"dst"))?;
+    exact(&core,ty(&core,f,dest),b"{\"Int\":\"Usize\"}")?;
+    if inlined_word {
+        let width = operand(2)?;
+        return binary(&core,assign,b"Add",a,&width);
+    }
+    binary(&core,assign,b"Add",a,&val)
+}
+
+fn add(args: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut args,1);
+    if !ok { return None; }
+    vec_push(&mut args,value);
+    Some(())
+}
+
+fn step(out: &mut Writer, body: &mut Writer, plan: &[u8], rule: usize, op: &[u8], template: &[u8],
+        mode: usize, pc: u64, prior: u32, branch: u32, dest: u64, frame: u64, reg: u64, second: u64)
+    -> Option<()> uses alloc {
+    let serial = digits(pc)?;
+    let mut expr = writer();
+    let mut label = writer();
+    if mode == 0 {
+        put(&mut expr,b"arithmeticGuard ");
+        put(&mut label,b"arithmetic");
+    } else if mode == 1 {
+        put(&mut expr,b"indexGuard ");
+        put(&mut label,b"bound");
+    } else {
+        put(&mut expr,b"immediateGuard ");
+        put(&mut label,b"constant");
+    }
+    put(&mut expr,&serial);
+    put(&mut expr,b" ");
+    number(&mut expr,prior as u64);
+    put(&mut expr,b" ");
+    number(&mut expr,branch as u64);
+    put(&mut label,&serial);
+    let name = finish(label)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    add(&mut args,serial)?;
+    add(&mut args,finish(expr)?)?;
+    add(&mut args,copy(&name)?)?;
+    add(&mut args,digits(dest)?)?;
+    add(&mut args,digits(reg)?)?;
+    add(&mut args,digits(second)?)?;
+    let a = digits(unsigned(&plan,field(&plan,rule,b"a"))?)?;
+    let b = field(&plan,rule,b"b");
+    let k = digits(second)?;
+    put(&mut out,b"{\"pc\":");
+    number(&mut out,pc);
+    put(&mut out,b",\"theorem\":\"");
+    put(&mut out,&name);
+    put(&mut out,b"\"");
+    if mode == 0 {
+        add(&mut args,copy(&op)?)?;
+        add(&mut args,concat(b"locals ",&a)?)?;
+        if is_value(&plan,b,b"null") {
+            add(&mut args,copy(b"(1 : BitVec 64)")?)?;
+        } else {
+            let right = digits(unsigned(&plan,b)?)?;
+            add(&mut args,concat(b"locals ",&right)?)?;
+        }
+        put(&mut out,b",\"register_operands\":[");
+        number(&mut out,reg);
+        if !equal(&op,b"dec") { put(&mut out,b","); number(&mut out,second); }
+        put(&mut out,b"]");
+    } else if mode == 1 {
+        add(&mut args,copy(&a)?)?;
+        add(&mut args,digits(unsigned(&plan,b)?)?)?;
+        put(&mut out,b",\"index_register\":");
+        number(&mut out,reg);
+        put(&mut out,b",\"length_register\":");
+        number(&mut out,second);
+    } else {
+        if dest < frame { return None; }
+        add(&mut args,copy(&op)?)?;
+        add(&mut args,copy(&a)?)?;
+        add(&mut args,digits(dest-frame)?)?;
+        add(&mut args,digits(frame)?)?;
+        let cmp = if equal(&op,b"limit") { render_two(b"((vals @0@).toNat \xe2\x89\xa4 @1@)",&a,&k)? }
+                  else { render_two(b"(2^64 \xe2\x89\xa4 (vals @0@).toNat+@1@)",&a,&k)? };
+        add(&mut args,cmp)?;
+    }
+    put(&mut out,b"}");
+    let text = std::template::render(&template,&args)?;
+    put(&mut body,&text);
+    if mode == 2 {
+        if equal(&op,b"limit") { put(&mut body,b"  simp [immediateTaken]\n"); }
+        else if equal(&op,b"zeroSum") { put(&mut body,b"  rw [unitCarry]; simp\n"); }
+        else {
+            let tactic = render_two(b"  have h := immediateCarry (vals @0@) (@1@ : BitVec 64)\n  change immediateTaken .carry (vals @0@).toNat @1@ = decide (2^64 \xe2\x89\xa4 (vals @0@).toNat + @1@) at h\n  rw [h]; simp\n",&a,&k)?;
+            put(&mut body,&tactic);
+        }
+    }
+    Some(())
+}
+
+fn guards(out: &mut Writer, body: &mut Writer, plan: &[u8], rule: usize, mode: usize,
+          op: &[u8], template: &[u8], entry: u64, code: &[u8], dest: u64,
+          incoming: &[u64]) -> Option<()> uses alloc {
+    let frame = if mode == 2 { unsigned(&plan,field(&plan,rule,b"frame"))? } else { 0u64 };
+    if dest < entry || dest-entry < frame || dest-entry > code.len() as u64 { return None; }
+    if frame != 0 {
+        if frame != 8 || dest < 8 || std::u64_set::contains(&incoming,dest-4) { return None; }
+        let i = (dest-entry) as usize;
+        if i < 8 || i > code.len() || load32(&code,i-8) != 0xa9bf7bfd || load32(&code,i-4) != 0x910003fd {
+            return None;
+        }
+    }
+    if dest < frame { return None; }
+    let pcs = live::edges(&code,entry,dest-frame)?;
+    let pairs = field(&plan,rule,b"pairs");
+    if mode == 2 {
+        if pcs.len() != 1 { return None; }
+    } else if std::json::count(&plan,pairs)? != pcs.len() || pcs.len() == 0 { return None; }
+    for i in 0usize..pcs.len() {
+        if i >= pcs.len() { return None; }
+        let pc = pcs[i];
+        if !equal(&op,b"dec") && std::u64_set::contains(&incoming,pc) { return None; }
+        if pc < entry || pc-entry < 4 { return None; }
+        let index = (pc-entry) as usize;
+        if index < 4 || index > code.len() || code.len()-index < 4 { return None; }
+        let prior = load32(&code,index-4);
+        let branch = load32(&code,index);
+        let pair = item(&plan,pairs,i);
+        let reg = if mode == 2 { unsigned(&plan,field(&plan,rule,b"reg"))? }
+                  else { unsigned(&plan,item(&plan,pair,0))? };
+        let second = if mode == 2 { unsigned(&plan,field(&plan,rule,b"constant"))? }
+                     else { unsigned(&plan,item(&plan,pair,1))? };
+        if i > 0 { put(&mut out,b","); }
+        step(&mut out,&mut body,&plan,rule,&op,&template,mode,pc,prior,branch,dest,frame,reg,second)?;
+    }
+    Some(())
+}
+
+fn check(out: &mut Writer, core: &[u8], f: usize, node: usize, d: &[u8], caller: &[u8], owner: usize,
+         plan: &[u8], rule: usize, op: &[u8], mode: usize) -> Option<()> uses alloc {
+    let a = unsigned(&plan,field(&plan,rule,b"a"))?;
+    let b = field(&plan,rule,b"b");
+    if mode == 0 {
+        let rhs = arithmetic(&core,f,node,&op,a,&plan,b)?;
+        put(&mut out,b",\"source_operands\":[");
+        number(&mut out,a);
+        put(&mut out,b",");
+        put(&mut out,&rhs);
+        put(&mut out,b"],\"domain\":\"At the decoded instruction pair with the indicated Core operands in the native registers\"");
+    } else if mode == 1 {
+        let ix = unsigned(&plan,b)?;
+        let index = operand(ix)?;
+        check_index(&core,node,a,&index)?;
+        exact(&core,ty(&core,f,a),b"{\"Slice\":{\"Int\":\"U8\"}}")?;
+        exact(&core,ty(&core,f,ix),b"{\"Int\":\"Usize\"}")?;
+        put(&mut out,b",\"index_local\":");
+        number(&mut out,ix);
+        put(&mut out,b",\"slice_local\":");
+        number(&mut out,a);
+        put(&mut out,b",\"domain\":\"At the decoded comparison with the Core index and slice extent in the indicated registers\"");
+    } else {
+        let k = unsigned(&plan,field(&plan,rule,b"constant"))?;
+        let reg = unsigned(&plan,field(&plan,rule,b"reg"))?;
+        immediate(&core,f,node,&d,&caller,owner,&op,a,k)?;
+        put(&mut out,b",\"source_local\":");
+        number(&mut out,a);
+        put(&mut out,b",\"register_operand\":");
+        number(&mut out,reg);
+        put(&mut out,b",\"constant\":");
+        number(&mut out,k);
+        put(&mut out,b",\"domain\":\"At the decoded comparison with the identified source extent or offset in its native register\"");
+    }
+    Some(())
+}
+
+fn emit(out: &mut Writer, core: &[u8], d: &[u8], raw: &[u8], plan: &[u8], rule: usize,
+        mode: usize, template: &[u8], incoming: &[u64]) -> Option<()> uses alloc {
+    let caller = string(&plan,field(&plan,rule,b"caller"))?;
+    let owner = string(&plan,field(&plan,rule,b"owner"))?;
+    let site = unsigned(&plan,field(&plan,rule,b"site"))?;
+    let op = if mode == 1 { copy(b"index")? } else { string(&plan,field(&plan,rule,b"op"))? };
+    let functions = field(&d,0,b"functions");
+    let observed = field(&d,functions,&caller);
+    let source = field(&d,functions,&owner);
+    let f = declaration(&core,&d,source)?;
+    let node = live::find_site(&core,field(&core,f,b"body"),site)?;
+    let id = digits(site)?;
+    let key = if mode == 1 || equal(&op,b"limit") { render_two(b"@0@#s@1@.bounds.1",&owner,&id)? }
+              else { render_two(b"@0@#s@1@.overflow.1",&owner,&id)? };
+    let dest = live::destination(&d,observed,&key)?;
+    let pc = unsigned(&d,item(&d,observed,0))?;
+    let base = unsigned(&d,item(&d,observed,3))? as usize;
+    let size = unsigned(&d,item(&d,observed,4))? as usize;
+    if base > raw.len() || size > raw.len()-base || size < 40 || dest < pc
+        || dest-pc > (size-40) as u64 || dest%4 != 0 { return None; }
+    let quoted = encode(&key)?;
+    put(&mut out,b"{\"caller\":");
+    put_json(&mut out,&plan,field(&plan,rule,b"caller"))?;
+    put(&mut out,b",\"source_sites\":[");
+    put(&mut out,&quoted);
+    put(&mut out,b"],\"diagnostic_pcs\":[");
+    number(&mut out,dest);
+    put(&mut out,b"]");
+    check(&mut out,&core,f,node,&d,&caller,source,&plan,rule,&op,mode)?;
+    put(&mut out,b",\"guards\":[");
+    let mut body = writer();
+    guards(&mut out,&mut body,&plan,rule,mode,&op,&template,pc,&raw[base..base+size],dest,&incoming)?;
+    let text = finish(body)?;
+    let lean = encode(&text)?;
+    put(&mut out,b"],\"lean\":");
+    put(&mut out,&lean);
+    put(&mut out,b"}");
+    Some(())
+}
+
+pub fn generate(core: &[u8], d: &[u8], raw: &[u8], plan: &[u8], targets: &[u8], templates: &[u8])
+    -> Option<Vec<u8>> {
+    if core.len() == 0 || raw.len() == 0 { return None; }
+    let incoming = live::targets(&targets)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for mode in 0usize..3 {
+        let key = if mode == 0 { copy(b"arithmetic")? }
+                  else if mode == 1 { copy(b"bounds")? } else { copy(b"immediate")? };
+        let rows = array_offsets(&plan,field(&plan,0,&key))?;
+        let template = string(&templates,field(&templates,0,&key))?;
+        if mode == 0 && rows.len() != 27 || mode == 1 && rows.len() != 18 || mode == 2 && rows.len() != 10 {
+            return None;
+        }
+        if mode > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            if i > 0 { put(&mut out,b","); }
+            emit(&mut out,&core,&d,&raw,&plan,rows[i],mode,&template,&incoming)?;
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

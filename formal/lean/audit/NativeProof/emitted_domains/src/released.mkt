@@ -1,0 +1,126 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_named;
+
+struct Core {
+    id: u64,
+    data: Vec<u8>,
+}
+
+fn select(d: &[u8], name: &[u8]) -> Option<Core> uses alloc {
+    let fns = array_offsets(&d,field(&d,0,b"spec_fns"))?;
+    let mut found = fns.len();
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        if is_value(&d,field(&d,fns[i],b"name"),&name) {
+            if found != fns.len() { return None; }
+            found = i;
+        }
+    }
+    if found >= fns.len() { return None; }
+    let first = fns[found];
+    let stop = end(&d,first);
+    if first >= stop || stop > d.len() { return None; }
+    Some(Core { id:found as u64, data:copy(&d[first..stop])? })
+}
+
+fn definition(ds: &[Declaration], name: &[u8]) -> Option<usize> uses alloc {
+    for i in 0usize..ds.len() {
+        if i < ds.len() && equal(&ds[i].name,&name) { return Some(i); }
+    }
+    None
+}
+
+fn statement(d: &[u8], rows: &[usize], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut at = d.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&d,item(&d,rows[i],0))?;
+        if equal(&key,&name) {
+            if at < d.len() { return None; }
+            at = item(&d,rows[i],1);
+        }
+    }
+    string(&d,at)
+}
+
+fn word_source(template: &[u8], d: &Declaration, core: &Core, statement: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if d.params.len() != 3 { return None; }
+    let mut out = std::byte_writer::writer();
+    for i in 0usize..d.params.len() {
+        if i >= d.params.len() { return None; }
+        let field = render_two(b"(@0@ : @1@)",&d.params[i].name,&d.params[i].kind)?;
+        if i > 0 { std::byte_writer::put(&mut out,b" "); }
+        std::byte_writer::put(&mut out,&field);
+    }
+    let eq = scoped::decode(&core.data,core.id,b"word")?;
+    let keys = [copy(b"PRE")?,copy(b"MEASURE")?,copy(b"BODY")?,copy(b"OPERAND")?,copy(b"INDEX")?,
+        copy(b"BINDERS")?,copy(b"DOMAIN")?,copy(b"RANK")?,copy(b"XS")?,copy(b"OFFSET")?,
+        copy(b"COUNT")?,copy(b"STATEMENT")?];
+    let values = [copy(&eq.pre)?,copy(&eq.rank)?,copy(&eq.body)?,copy(&eq.operand)?,digits(core.id)?,
+        std::byte_writer::finish(out)?,copy(&d.domain)?,copy(&d.rank)?,copy(&d.params[0].name)?,
+        copy(&d.params[1].name)?,copy(&d.params[2].name)?,copy(&statement)?];
+    render_named(&template,&keys,&values)
+}
+
+fn quotient_source(template: &[u8], group: &Declaration, var: &Declaration,
+    groups: &Core, vars: &Core, group_statement: &[u8], var_statement: &[u8]) -> Option<Vec<u8>> uses alloc
+{
+    if group.params.len() != 1 || !equal(&group.params[0].kind,b"Int") || !equal(&group.result_kind,b"Int")
+        || var.params.len() != 3 || !equal(&var.params[0].kind,b"List Int")
+        || !equal(&var.params[1].kind,b"Int") || !equal(&var.params[2].kind,b"Int")
+        || !equal(&var.result_kind,b"Prop") { return None; }
+    let g = scoped::decode(&groups.data,groups.id,b"groups")?;
+    let v = scoped::decode(&vars.data,vars.id,b"var_bytes")?;
+    let names = [copy(b"groups_pre")?,copy(b"groups_rank")?,copy(b"groups_body")?,copy(b"groups_arg")?,
+        copy(b"groups_id")?,copy(b"groups_domain")?,copy(b"groups_emittedrank")?,copy(b"groups_statement")?,
+        copy(b"groups_0")?,copy(b"var_bytes_pre")?,copy(b"var_bytes_rank")?,copy(b"var_bytes_body")?,
+        copy(b"var_bytes_arg")?,copy(b"var_bytes_id")?,copy(b"var_bytes_domain")?,
+        copy(b"var_bytes_emittedrank")?,copy(b"var_bytes_statement")?,copy(b"var_bytes_0")?,
+        copy(b"var_bytes_1")?,copy(b"var_bytes_2")?];
+    let values = [copy(&g.pre)?,copy(&g.rank)?,copy(&g.body)?,copy(&g.operand)?,digits(groups.id)?,
+        copy(&group.domain)?,copy(&group.rank)?,copy(&group_statement)?,copy(&group.params[0].name)?,
+        copy(&v.pre)?,copy(&v.rank)?,copy(&v.body)?,copy(&v.operand)?,digits(vars.id)?,copy(&var.domain)?,
+        copy(&var.rank)?,copy(&var_statement)?,copy(&var.params[0].name)?,copy(&var.params[1].name)?,
+        copy(&var.params[2].name)?];
+    render_named(&template,&names,&values)
+}
+
+pub fn derive(core: &[u8], observed: &[u8], decls: &[Declaration], template: &[u8],
+    edits: &[u8], word: bool) -> Option<Unit>
+{
+    if decls.len() == 0 { return None; }
+    let rows = array_offsets(&observed,field(&observed,0,b"statements"))?;
+    let n = digits(rows.len() as u64)?;
+    if word {
+        let f = select(&core,b"{\"module\":\"frame\",\"name\":\"word\"}")?;
+        let i = definition(&decls,b"m_frame.sf_word")?;
+        let claim = statement(&observed,&rows,b"frame::word#d.termination.1")?;
+        if i >= decls.len() { return None; }
+        let source = word_source(&template,&decls[i],&f,&claim)?;
+        let controls = edits::word(&edits,&f.data,f.id)?;
+        let idx = digits(f.id)?;
+        let report = render_two(b"@0@ ordered signed goals, frame::word#d.termination.1, Core self index @1@. Checked source domain, scoped operand, reached call and primitive safety, measure, complete return equation, and signed termination statement. Four false edits have checked concrete counterexamples. An unbound recursive operand was refused.\n",&n,&idx)?;
+        return Some(Unit { source:source, controls:controls, report:report });
+    }
+    let g = select(&core,b"{\"module\":\"payload\",\"name\":\"groups\"}")?;
+    let v = select(&core,b"{\"module\":\"payload\",\"name\":\"var_bytes\"}")?;
+    let i = definition(&decls,b"m_payload.sf_groups")?;
+    let j = definition(&decls,b"m_payload.sf_var_bytes")?;
+    if i >= decls.len() || j >= decls.len() { return None; }
+    let first = statement(&observed,&rows,b"payload::groups#d.termination.1")?;
+    let second = statement(&observed,&rows,b"payload::var_bytes#d.termination.1")?;
+    let source = quotient_source(&template,&decls[i],&decls[j],&g,&v,&first,&second)?;
+    let controls = edits::quotients(&edits,&g.data,g.id,&v.data,v.id)?;
+    let report = render_one(b"@0@ signed goals. Checked complete source domains, guarded returns, default results, ranks, reached operation safety and original termination for payload::groups and payload::var_bytes. Four concrete counterexamples distinguish changes to the base case, divisor, index bound and callee offset.\n",&n)?;
+    Some(Unit { source:source, controls:controls, report:report })
+}

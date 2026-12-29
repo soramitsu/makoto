@@ -1,0 +1,155 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+
+fn block(code: &[u32], seen: &mut [bool], pc: usize, words: &[u32]) -> Option<bool> {
+    if pc >= 536 || pc%4 != 0 || words.len() > 134 { return None; }
+    for i in 0usize..words.len() {
+        if i >= 134 || i >= words.len() { return None; }
+        let k = pc/4+i;
+        if k >= seen.len() || k >= code.len() || k >= 134 || code[k] != words[i] { return None; }
+        seen[k] = true;
+    }
+    Some(true)
+}
+
+// Registers denote an offset from the input cursor (0..4095), len,
+// the input base, a discarded quotient or remainder, an unset register,
+// or a symbolic bit expression held in the pool.
+fn term(p: &Pool, key: usize) -> Option<Vec<u8>> uses alloc {
+    if key >= 4100 { return entry(&p, key-4100); }
+    // A changed instruction can feed a pointer or a discarded scratch
+    // value into the result. Preserve the original diagnostic expression
+    // so the Lean checker still rejects the malformed projection.
+    let mut out = writer();
+    if key < 4096 {
+        put(&mut out, b"('at', ");
+        number(&mut out, key as u64);
+        put(&mut out, b")");
+    } else if key == 4096 { put(&mut out, b"len"); }
+    else if key == 4097 { put(&mut out, b"data"); }
+    else if key == 4098 { put(&mut out, b"discarded"); }
+    else { return None; }
+    finish(out)
+}
+
+fn symbolic(p: &mut Pool, op: u32, lhs: usize, rhs: usize) -> Option<usize> uses alloc {
+    let mut out = writer();
+    if op & 0xffe0fc00 == 0x38606800 {
+        if lhs != 4097 || rhs >= 8 { return None; }
+        put(&mut out, b"(b");
+        number(&mut out, rhs as u64);
+        put(&mut out, b".zeroExtend 64)");
+    } else {
+        let a = term(&p, lhs)?;
+        put(&mut out, b"(");
+        put(&mut out, &a);
+        if op & 0xffc00000 == 0xd3400000 {
+            let shift = 64-((op >> 16) & 63);
+            if shift != 63-((op >> 10) & 63) { return None; }
+            put(&mut out, b" <<< ");
+            number(&mut out, shift as u64);
+            put(&mut out, b")");
+        } else if op & 0xffe00000 == 0xaa000000 {
+            let b = term(&p, rhs)?;
+            put(&mut out, b" ||| (");
+            put(&mut out, &b);
+            put(&mut out, b" <<< ");
+            number(&mut out, ((op >> 10) & 63) as u64);
+            put(&mut out, b"))");
+        } else { return None; }
+    }
+    let data = finish(out)?;
+    let key = intern(&mut p, &data)?;
+    if key >= 48 { return None; }
+    Some(4100+key)
+}
+
+fn fixed_value(code: &[u32], seen: &mut [bool]) -> Option<Vec<u8>> uses alloc {
+    let mut x = [4099usize;32];
+    x[1] = 0;
+    x[9] = 4097;
+    x[10] = 4096;
+    let mut terms = pool();
+    let mut pc = 0xa0usize;
+    let mut lo = false;
+    for i in 0usize..48 {
+        if pc >= 0x160 { break; }
+        let k = pc/4;
+        if k >= seen.len() || k >= code.len() || k >= 134 { return None; }
+        seen[k] = true;
+        let w = code[k];
+        let d = (w & 31) as usize;
+        let n = ((w >> 5) & 31) as usize;
+        let m = ((w >> 16) & 31) as usize;
+        if d >= 32 || n >= 32 || m >= 32 { return None; }
+        let mut next = pc+4;
+        if w & 0xffc00000 == 0x91000000 {
+            if x[n] != 0 || d >= 18 { return None; }
+            x[d] = ((w >> 10) & 4095) as usize;
+        } else if w & 0xffe0fc1f == 0xeb00001f {
+            if x[m] != 4096 || x[n] >= 8 { return None; }
+            lo = true;
+        } else if w & 0xff000010 == 0x54000000 {
+            let cc = w & 15;
+            if !lo || (cc != 2 && cc != 3) { return None; }
+            if cc == 3 {
+                let delta = ((w >> 5) & 0x7ffff) as usize;
+                if delta == 0 || delta >= 0x40000 { return None; }
+                next = pc+4*delta;
+            }
+        } else if d >= 18 { return None; }
+        else if w & 0xffe0fc00 == 0x9ac00800 || w & 0xffe08000 == 0x9b008000 {
+            // UDIV and MSUB leave flags and memory unchanged.
+            x[d] = 4098;
+        } else if w & 0xffe00c00 == 0x9a800000 || w & 0xffe00c00 == 0x9a800400 {
+            let cc = (w >> 12) & 15;
+            if !lo || (cc != 2 && cc != 3) { return None; }
+            let mut value = x[n];
+            if cc == 2 {
+                value = x[m];
+                if (w >> 10) & 1 == 1 {
+                    if value != 0 { return None; }
+                    value = 1;
+                }
+            }
+            if value == 4099 { return None; }
+            x[d] = value;
+        } else {
+            x[d] = symbolic(&mut terms, w, x[n], x[m])?;
+        }
+        pc = next;
+    }
+    if pc != 0x160 || x[13] != 8 { return None; }
+    // The overlapping private zero stores initialize the reloaded padding.
+    let success = [0x5280002cu32,0xb800b3ff,0xb9000bff,0x3900010c,0xb800111f,0xb840b3e9,
+                   0xb9000509,0xa900b50b,0x910043ff,0xd65f03c0];
+    block(&code, &mut seen, pc, &success)?;
+    term(&terms, x[11])
+}
+
+pub fn decode(code: &[u32], seen: &mut [bool]) -> Option<Vec<u8>> {
+    if seen.len() != 134 || code.len() != 134 { return None; }
+    // Read the descriptor, split by layout and enforce end >= at, end <= len.
+    let init = [0xd10043ffu32,0xa9402809,0x34000323,0xeb01005f,0x54000c03,
+        0xeb0a005f,0x54000bc8,0xeb01004c,0x54000b89,0xd280000d,0xd280000a,0xaa2103eb,0x8b010129];
+    block(&code, &mut seen, 0, &init)?;
+    // The compact loop consumes one byte, checks the tenth group and
+    // branches on the continuation bit before testing the counter.
+    let digit = [0x3840152eu32,0xf100fdbf,0x54000061,0x710005df,0x54000a61,0x924019cf,0x9acd21f0,
+        0xaa0a020a,0x363809ae,0x11001dad,0xd100056b,0xf100058c,0x54fffe81,0x1400004a];
+    block(&code, &mut seen, 0x34, &digit)?;
+    let fail = [0xb400038du32,0x3500036f,0xa9007d1f,0xf900091f,0x910043ff,0xd65f03c0];
+    block(&code, &mut seen, 0x188, &fail)?;
+    let done = [0xcb0b03e9u32,0xb900051f,0xb800111f,0x5280002b,0x3900010b,0xa900a50a,0x910043ff,0xd65f03c0];
+    block(&code, &mut seen, 0x1f8, &done)?;
+    let guards = [0xeb0a005fu32,0x540000a9,0x5280000c,0xd280000b,0xd280000d,0x14000039,0xd280000b,
+        0x5280000c,0xd280000d,0xeb01004e,0x54000683,0xf10021df,0x54000643];
+    block(&code, &mut seen, 0x6c, &guards)?;
+    fixed_value(&code, &mut seen)
+}

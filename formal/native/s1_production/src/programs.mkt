@@ -1,0 +1,222 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::source_text::replace_unique;
+use std::template::render_one;
+
+fn replace(src: &[u8], d: &[u8], at: usize, first: usize) -> Option<Vec<u8>> uses alloc {
+    if first >= usize::MAX { return None; }
+    let before = string(&d,item(&d,at,first))?;
+    let after = string(&d,item(&d,at,first+1))?;
+    replace_unique(&src,&before,&after)
+}
+
+pub fn edited(source: &[u8], descriptor: &[u8], steps: usize, start: usize) -> Option<Vec<u8>> {
+    if steps >= descriptor.len() { return None; }
+    let entries = array_offsets(&descriptor,steps)?;
+    if start > entries.len() { return None; }
+    let mut text = copy(&source)?;
+    for i in start..entries.len() {
+        if i >= entries.len() { return None; }
+        let at = entries[i];
+        let size = count(&descriptor,at)?;
+        if size == 2 || (size == 3 && is_value(&descriptor,item(&descriptor,at,2),b"1")) {
+            let changed = replace(&text,&descriptor,at,0)?;
+            text = changed;
+        } else {
+            if size != 3 || !is_value(&descriptor,item(&descriptor,at,2),b"2") { return None; }
+            let before = string(&descriptor,item(&descriptor,at,0))?;
+            let after = string(&descriptor,item(&descriptor,at,1))?;
+            if std::bytes::occurrences(&text,&before) != 2 { return None; }
+            let changed = std::source_text::replace_first(&text,&before,&after)?;
+            text = changed;
+        }
+    }
+    Some(text)
+}
+
+fn frontend(folder: &[u8], src: &[u8], d: &[u8], label: &[u8], linear: bool) -> Option<()> uses alloc,fs {
+    let at = field(&d,0,&label);
+    let mut w = writer();
+    if at < d.len() {
+        let probes = array_offsets(&d,at)?;
+        for i in 0usize..probes.len() {
+            if i >= probes.len() { return None; }
+            let entry = probes[i];
+            let column = if linear { 2usize } else { 0usize };
+            let code = string(&d,item(&d,entry,column))?;
+            if !batch::identifier(&code) { return None; }
+            let changed = if linear { replace(&src,&d,entry,0)? }
+                          else { edited(&src,&d,entry,1)? };
+            let index = std::decimal::digits(i as u64)?;
+            let file = render_one(b"invalid@0@.mkt",&index)?;
+            files::save(&folder,&file,&changed)?;
+            put(&mut w,&file);
+            put(&mut w,b" ");
+            put(&mut w,&code);
+            put(&mut w,b"\n");
+        }
+    } else if linear { return None; }
+    let lines = finish(w)?;
+    files::save(&folder,b"checks",&lines)
+}
+
+fn separate(folder: &[u8], source: &[u8], shape: &[u8], fields: &[u8],
+            changes: &[u8], opens: &[u8]) -> Option<()> uses alloc,fs {
+    let req = files::packet(&fields)?;
+    let all = render_one(b"[@0@]",&req)?;
+    files::save(&folder,b"main.mkt",&source)?;
+    files::save(&folder,b"shape",&shape)?;
+    files::save(&folder,b"requests",&all)?;
+    files::save(&folder,b"opens",&opens)?;
+    files::save(&folder,b"changes",&changes)
+}
+
+fn flag(fields: &mut Vec<u8>, name: &[u8], enabled: bool) -> Option<()> uses alloc {
+    if enabled { add(&mut fields,&name,b"true",false)?; }
+    else { add(&mut fields,&name,b"false",false)?; }
+    Some(())
+}
+
+fn generated_case(family: &[u8], fields: &mut Vec<u8>, d: &[u8], at: usize,
+                  src: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let candidate = string(&d,item(&d,at,1))?;
+    add_value(&mut fields,b"lengths",&d,item(&d,at,6))?;
+    if equal(&family,b"Multi") {
+        if count(&d,at)? != 8 { return None; }
+        add_value(&mut fields,b"flags",&d,item(&d,at,7))?;
+    } else {
+        let actual = replace(&src,&d,at,7)?;
+        if !equal(&candidate,&actual) { return None; }
+        if equal(&family,b"Cross") {
+            if count(&d,at)? != 11 { return None; }
+            add_value(&mut fields,b"flags",&d,item(&d,at,9))?;
+            add_value(&mut fields,b"options",&d,item(&d,at,10))?;
+        } else if count(&d,at)? != 9 { return None; }
+    }
+    Some(candidate)
+}
+
+fn variant(folder: &[u8], family: &[u8], common: &[u8], d: &[u8], at: usize,
+           src: &[u8], generated: bool, flow: bool, last: bool) -> Option<()> uses alloc,fs {
+    let mut fields = copy(&common)?;
+    add_value(&mut fields,b"edit",&d,item(&d,at,0))?;
+    flag(&mut fields,b"last",last)?;
+    let id = if generated { 4usize } else if flow { 5usize } else { 3usize };
+    let changed = if generated || flow { 3usize } else { 2usize };
+    let values = if generated { 5usize } else if flow { 6usize } else { 4usize };
+    let failed = item(&d,at,id);
+    add_value(&mut fields,b"failed",&d,failed)?;
+    add_value(&mut fields,b"ints",&d,item(&d,at,values))?;
+    let changes = files::value(&d,item(&d,at,changed))?;
+    let opens = batch::opens(&d,failed)?;
+    if generated {
+        let shape = string(&d,item(&d,at,2))?;
+        let source = generated_case(&family,&mut fields,&d,at,&src)?;
+        return separate(&folder,&source,&shape,&fields,&changes,&opens);
+    }
+    if flow {
+        if count(&d,at)? != 7 { return None; }
+        let next = replace(&src,&d,at,1)?;
+        add_value(&mut fields,b"row",&d,item(&d,at,4))?;
+        return separate(&folder,&next,b"",&fields,&changes,&opens);
+    }
+    if count(&d,at)? != 5 { return None; }
+    let next = edited(&src,&d,item(&d,at,1),0)?;
+    separate(&folder,&next,b"",&fields,&changes,&opens)
+}
+
+fn source(root: &[u8], family: &[u8], name: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let path = std::template::render_two(b"@0@/@1@.mkt",&family,&name)?;
+    let lower = std::bytes::ascii_lowercase(&path)?;
+    let raw = files::load(&root,&lower)?;
+    std::source_text::replace_all(&raw,b"\r\n",b"\n")
+}
+
+fn stage_one(family: &[u8], d: &[u8], at: usize, ownership: &[u8], root: &[u8],
+             parent: &[u8], controls: bool, verify: bool, w: &mut Writer) -> Option<()> uses alloc,fs {
+    let generated = equal(&family,b"Array") || equal(&family,b"Cross") || equal(&family,b"Multi");
+    let flow = !generated && !is_value(&d,field(&d,0,b"projection"),b"true");
+    let label = string(&d,item(&d,at,0))?;
+    let folder = batch::create(&parent,&label)?;
+    let primary = batch::create(&folder,b"0")?;
+    let n = if generated { 2usize } else { 1usize };
+    let goals = unsigned(&d,item(&d,at,n))?;
+    let digest = string(&d,item(&d,at,n+1))?;
+    let edits = array_offsets(&d,item(&d,at,n+2))?;
+    let prefix = if generated { concat(b"Observed",&family)? } else { string(&d,field(&d,0,b"prefix"))? };
+    if !batch::identifier(&prefix) { return None; }
+    let pair = item(&d,at,1);
+    let src = if generated { string(&d,item(&d,pair,0))? } else { source(&root,&family,&label)? };
+    let shape = if generated { string(&d,item(&d,pair,1))? } else { copy(b"")? };
+    let mut common: Vec<u8> = vec_new();
+    add(&mut common,b"family",&family,true)?;
+    add(&mut common,b"case",&label,true)?;
+    let mut fields = copy(&common)?;
+    let limit = if controls { edits.len() } else { 0usize };
+    flag(&mut fields,b"controls",controls)?;
+    flag(&mut fields,b"last",limit == 0)?;
+    let selected = field(&d,field(&d,0,b"selected"),&label);
+    if selected < d.len() { add_value(&mut fields,b"selected",&d,selected)?; }
+    separate(&primary,&src,&shape,&fields,b"[]",b"[]")?;
+    files::save(&folder,b"pin",&digest)?;
+    if controls && verify {
+        if equal(&family,b"Projection") || equal(&family,b"Array") {
+            frontend(&folder,&src,&ownership,&label,false)?;
+        }
+        if equal(&family,b"Linear") {
+            let invalid = files::value(&d,field(&d,0,b"invalid"))?;
+            frontend(&folder,&src,&invalid,&label,true)?;
+        }
+    }
+    for i in 0usize..limit {
+        if i >= edits.len() { return None; }
+        let key = std::decimal::digits((i+1) as u64)?;
+        let candidate = batch::create(&folder,&key)?;
+        variant(&candidate,&family,&common,&d,edits[i],&src,generated,flow,i+1 == limit)?;
+    }
+    put(&mut w,&label);
+    put(&mut w,b" ");
+    put(&mut w,&prefix);
+    put(&mut w,&label);
+    put(&mut w,b" ");
+    number(&mut w,goals);
+    put(&mut w,b" ");
+    number(&mut w,limit as u64);
+    if flow { put(&mut w,b" flow"); } else { put(&mut w,b" aggregate"); }
+    if equal(&family,b"Cross") && find(&src,b"uses alloc",0) < src.len() { put(&mut w,b" alloc"); }
+    else { put(&mut w,b" pure"); }
+    if equal(&family,b"Projection") && equal(&label,b"Fields") { put(&mut w,b" pair\n"); }
+    else { put(&mut w,b" default\n"); }
+    Some(())
+}
+
+pub fn stage(family: &[u8], fixture: &[u8], ownership: &[u8], root: &[u8],
+             folder: &[u8], controls: bool, verify: bool) -> Option<Vec<u8>>
+{
+    if folder.len() == 0 || !batch::identifier(&family) { return None; }
+    let cases = array_offsets(&fixture,field(&fixture,0,b"cases"))?;
+    let mut w = writer();
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        stage_one(&family,&fixture,cases[i],&ownership,&root,&folder,controls,verify,&mut w)?;
+    }
+    let plan = finish(w)?;
+    if plan.len() == 0 { return None; }
+    Some(plan)
+}

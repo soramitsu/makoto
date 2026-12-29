@@ -1,0 +1,130 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same;
+use std::json_value::same_encoded;
+use std::template::render_two;
+use std::template::render_three;
+
+fn matches(d: &[u8], p: usize, key: &[u8], expected: &[u8]) -> bool uses alloc {
+    match string(&d,field(&d,p,&key)) { Some(s) => equal(&s,&expected), None => false, }
+}
+
+fn id(right: bool) -> Option<Vec<u8>> uses alloc {
+    if right { return copy(b"main::fan#s3.precondition.2"); }
+    copy(b"main::fan#s3.precondition.1")
+}
+
+fn index(right: bool) -> usize {
+    if right { 9usize } else { 8usize }
+}
+
+fn prepared(t: &[u8], statement: &[u8], right: bool) -> Option<()> uses alloc {
+    let dags = array_offsets(&t,field(&t,0,b"dags"))?;
+    if dags.len() != 1 { return None; }
+    let dag = dags[0];
+    let before = field(&t,0,b"goal");
+    let after = field(&t,dag,b"goal");
+    let a = if right { b"t3_0" } else { b"t0_0" };
+    let b = if right { b"t4_0" } else { b"t1_0" };
+    let path = if right { copy(b"f_right")? } else { copy(b"f_left")? };
+    let old_claim = render_three(b"(Makoto.Seq.len (Makoto.V2.list_slice x0_p.@0@.f_bytes @1@ @2@)) > (0 : Int)",&path,&a,&b)?;
+    let condition = render_two(b"((0 : Int) \xe2\x89\xa4 @0@) \xe2\x88\xa7 ((@0@ < @1@) \xe2\x88\xa7 (@1@ \xe2\x89\xa4 (6 : Int)))",&a,&b)?;
+    if !std::bytes::ends_with(&statement,&old_claim) || old_claim.len() > statement.len() { return None; }
+    let end = statement.len()-old_claim.len();
+    let changed = std::bytes::concat(&statement[0..end],&condition)?;
+    if !matches(&t,before,b"statement",&statement) || !matches(&t,before,b"claim",&old_claim)
+        || !matches(&t,after,b"statement",&changed) || !matches(&t,after,b"claim",&condition)
+        || !same(&t,field(&t,before,b"binders"),field(&t,after,b"binders"))
+        || !same(&t,field(&t,before,b"hyps"),field(&t,after,b"hyps")) || count(&t,field(&t,after,b"hyps"))? != 16
+        || !is_value(&t,field(&t,dag,b"columns"),b"[1,2,3,4,5]")
+        || !is_value(&t,field(&t,dag,b"included"),b"[false,true,true,true,true,true,false,true,true,false,true,true,true,true,true,false]")
+        || !same(&t,field(&t,dag,b"branches"),field(&t,0,b"branches")) { return None; }
+    Some(())
+}
+
+fn matrices(t: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let start = field(&t,0,b"branches");
+    let branches = array_offsets(&t,start)?;
+    if branches.len() != 2 || count(&t,field(&t,0,b"calls"))? != 2 || count(&t,field(&t,0,b"weights"))? != 2 { return None; }
+    for i in 0usize..branches.len() {
+        if i >= branches.len() { return None; }
+        let rows = array_offsets(&t,branches[i])?;
+        if rows.len() != 21 { return None; }
+        for j in 0usize..rows.len() {
+            if j >= rows.len() { return None; }
+            let cells = array_offsets(&t,rows[j])?;
+            if cells.len() != 6 { return None; }
+            for k in 0usize..cells.len() {
+                if k >= cells.len() { return None; }
+                let n = string(&t,cells[k])?;
+                if !std::decimal::is_canonical_integer(&n) { return None; }
+            }
+        }
+    }
+    let stop = std::json::end(&t,start);
+    if stop <= start || stop > t.len() { return None; }
+    // Only canonical decimal strings remain after the typed walk above.
+    let data = std::source_text::replace_all(&t[start..stop],b"\"",b"")?;
+    std::json_text::spaced(&data)
+}
+
+pub fn observe(t: &[u8], info: &[u8], g: usize, archive: &[u8], data: &[u8], definitions: &[u8], right: bool) -> Option<Vec<u8>> {
+    let row = item(&archive,field(&archive,0,b"obligations"),index(right));
+    let name = id(right)?;
+    let goal = string(&info,field(&info,g,b"digest"))?;
+    let base = string(&archive,field(&archive,0,b"base"))?;
+    let statement = string(&info,field(&info,g,b"statement"))?;
+    let address = std::makoto_digest::v1(b"evidence",&data)?;
+    if !matches(&archive,row,b"id",&name) || !matches(&archive,row,b"goal",&goal)
+        || !matches(&archive,row,b"evidence",&address) { return None; }
+    let cert = std::json_object::checked(&data)?;
+    if count(&cert,0)? != 7 || !matches(&cert,0,b"profile",b"makoto-linear/4-field-slice/1")
+        || !is_value(&cert,field(&cert,0,b"prepared"),b"true") || !matches(&cert,0,b"translation",b"direct")
+        || !matches(&cert,0,b"id",&name) || !matches(&cert,0,b"base",&base) || !matches(&cert,0,b"goal",&goal)
+        || !same_encoded(&cert,field(&cert,0,b"weights"),&t,field(&t,0,b"weights")) { return None; }
+    // The observer's expected.profile is a historical constant. Check the
+    // actual prepared profile in the certificate and the root in the Ofuda.
+    let expected = field(&t,0,b"expected");
+    if !matches(&t,expected,b"id",&name) || !matches(&t,expected,b"base",&base) || !matches(&t,expected,b"goal",&goal)
+        || !matches(&t,0,b"selector",b"direct") || !matches(&t,0,b"id",&name) || !matches(&t,0,b"digest",&goal)
+        || !matches(&t,0,b"definitions",&definitions) || !matches(&t,0,b"statement",&statement) { return None; }
+    prepared(&t,&statement,right)?;
+    let out = matrices(&t)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn module(t: &[u8], info: &[u8], archive: &[u8], directory: &[u8], ids: &[u8],
+    template: &[u8], definitions: &[u8], right: bool) -> Option<Vec<u8>>
+{
+    field_source::original(&info)?;
+    let g = item(&info,field(&info,0,b"goals"),index(right));
+    let row = item(&archive,field(&archive,0,b"obligations"),index(right));
+    let data = signed::read(&archive,row,&directory)?;
+    let rows = observe(&t,&info,g,&archive,&data.data,&definitions,right)?;
+    let premises = field_source::projected(&info,field(&info,g,b"hyps"))?;
+    let first = field(&t,0,b"weights");
+    let last = std::json::end(&t,first);
+    if first >= last || last > t.len() { return None; }
+    let weights = std::json_text::spaced(&t[first..last])?;
+    let base = string(&archive,field(&archive,0,b"base"))?;
+    let digest = string(&info,field(&info,g,b"digest"))?;
+    let name = id(right)?;
+    let statement = string(&info,field(&info,g,b"statement"))?;
+    let flag = if right { copy(b"true")? } else { copy(b"false")? };
+    let other = if right { copy(b"false")? } else { copy(b"true")? };
+    let keys = [copy(b"DEFS")?,copy(b"PROGRAM")?,copy(b"HYPOTHESES")?,copy(b"BRANCHES")?,copy(b"SIDE")?,
+        copy(b"BASE")?,copy(b"ID")?,copy(b"GOAL")?,copy(b"BYTES")?,copy(b"WEIGHTS")?,copy(b"OPPOSITE")?,copy(b"OTHER")?,copy(b"STATEMENT")?];
+    let values = [copy(&definitions)?,scalar_proofs::program(&ids)?,premises,rows,flag,
+        signed::digest(&base)?,std::json_string::encode_ascii(&name)?,signed::digest(&digest)?,signed::array(&data.data)?,
+        weights,id(!right)?,other,statement];
+    let body = std::template::render_named(&template,&keys,&values)?;
+    if body.len() == 0 { return None; }
+    Some(body)
+}

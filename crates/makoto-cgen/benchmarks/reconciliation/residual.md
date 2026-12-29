@@ -65,6 +65,9 @@ instruction sections, 1,960 selector batches and 2,406 boundary
 snapshots per build. It rejects repeated timing blocks and recomputes
 the summaries. Reading a valid archive succeeds even if timing missed.
 
+Repeat replay uses the [Makoto clock checks](../../../../formal/native/reconciliation/payment_links/src/timing.mkt).
+Use a `kamotsu` built from this checkout on `PATH` or set `KAMOTSU` to its path.
+
 ```sh
 b=crates/makoto-cgen/benchmarks/reconciliation
 e=target/services-02

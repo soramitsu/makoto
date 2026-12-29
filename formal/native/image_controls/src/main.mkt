@@ -1,0 +1,465 @@
+mod callers;
+mod probes;
+use callers::selection;
+use callers::schedule;
+use probes::routine;
+use probes::control;
+// Create independent closed-caller controls from the retained entry table.
+// Every edit produces a fresh byte vector for the symbolic executor.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::decimal::argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_edit::replace_value;
+use std::json_text::compact;
+use std::json_string::encode_ascii;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::sha256::hex;
+
+fn names(d: &[u8]) -> Option<Pool> uses alloc {
+    if d.len() == 0 { return None; }
+    let fns = array_offsets(&d, field(&d, 0, b"fns"))?;
+    let mut table = pool();
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let mut name = writer();
+        let m = string(&d, field(&d, fns[i], b"module"))?;
+        let n = string(&d, field(&d, fns[i], b"name"))?;
+        put(&mut name, &m);
+        put(&mut name, b"::");
+        put(&mut name, &n);
+        let key = finish(name)?;
+        let slot = intern(&mut table, &key)?;
+        if slot != i { return None; }
+    }
+    Some(table)
+}
+
+fn subject(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"payload::get_span"); }
+    if i == 1 { return copy(b"collections::next_entry"); }
+    if i == 2 { return copy(b"simdutf8::valid_utf8"); }
+    if i == 3 { return copy(b"literal::prefix_crc"); }
+    if i == 4 { return copy(b"literal::format"); }
+    None
+}
+
+fn fixture(d: &[u8], image: &[u8], t: &Pool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"{\"first\":[");
+    for i in 0usize..5 {
+        let key = subject(i)?;
+        let id = locate(&t, &key)?;
+        let r = routine(&d, id, image.len())?;
+        if r.start > r.limit || r.limit > image.len() { return None; }
+        let digest = hex(&image[r.start..r.limit]);
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"{\"name\":\"");
+        put(&mut out, &key);
+        put(&mut out, b"\",\"id\":");
+        number(&mut out, id as u64);
+        put(&mut out, b",\"address\":");
+        number(&mut out, r.pc);
+        put(&mut out, b",\"bytes\":");
+        number(&mut out, (r.limit - r.start) as u64);
+        put(&mut out, b",\"machine_sha256\":\"");
+        put(&mut out, &digest);
+        put(&mut out, b"\",\"requires_entries\":[");
+        if i == 1 { put(&mut out, b"\"payload::get_span\""); }
+        put(&mut out, b"]}");
+    }
+    put(&mut out, b"],\"corroboration\":[{\"name\":\"payload::get_span\"}]}");
+    finish(out)
+}
+
+fn bad_value(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"\"collections::next_entry\""); }
+    if i == 1 { return copy(b"-1"); }
+    if i == 2 { return copy(b"0"); }
+    if i == 3 { return copy(b"1"); }
+    if i == 4 { return copy(b"\"0000000000000000000000000000000000000000000000000000000000000000\""); }
+    if i == 5 { return copy(b"[\"payload::put_span\"]"); }
+    if i == 6 { return copy(b"[\"simdutf8::valid_utf8\"]"); }
+    None
+}
+
+fn attribute(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"name"); }
+    if i == 1 { return copy(b"id"); }
+    if i == 2 { return copy(b"address"); }
+    if i == 3 { return copy(b"bytes"); }
+    if i == 4 { return copy(b"machine_sha256"); }
+    copy(b"requires_entries")
+}
+
+fn identities(good: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &good);
+    let rows = field(&good, 0, b"first");
+    for i in 0usize..7 {
+        let key = attribute(i)?;
+        let value = bad_value(i)?;
+        let row = item(&good, rows, if i == 6 { 2usize } else { 0usize });
+        let pos = field(&good, row, &key);
+        if is_value(&good, pos, &value) { return None; }
+        let changed = replace_value(&good, pos, &value)?;
+        put(&mut out, b",[\"");
+        put(&mut out, &key);
+        put(&mut out, b"\",");
+        put(&mut out, &changed);
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+// Preserve the call graph expected by this specific qualification.
+// Later builds that inline the span reader require a different fixture.
+fn calls(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let next = field(&d, 0, b"collections::next_entry");
+    let fmt = field(&d, 0, b"literal::format");
+    if !is_value(&d, next, b"[\"payload::get_span\"]") ||
+        !is_value(&d, fmt, b"[\"literal::prefix_crc\",\"simdutf8::valid_utf8\"]") {
+        return None;
+    }
+    copy(b"ok")
+}
+
+struct Edit {
+    id: usize,
+    label: Vec<u8>,
+    offset: usize,
+    word: u32,
+    text: bool,
+}
+
+fn edit(t: &Pool, i: usize) -> Option<Edit> uses alloc {
+    if i == 0 {
+        return Some(Edit {
+            id: locate(&t, b"collections::empty_and_multi_element_sequences")?,
+            label: copy(b"slice descriptor outside stack")?,
+            offset: 0x30, word: 0x910803e0, text: false,
+        });
+    }
+    if i == 1 {
+        return Some(Edit {
+            id: locate(&t, b"collections::map_entry_boundaries")?,
+            label: copy(b"overlapping iterator return and descriptor")?,
+            offset: 0x58, word: 0x9100e3e8, text: false,
+        });
+    }
+    if i == 2 {
+        return Some(Edit {
+            id: locate(&t, b"literal::literal_roundtrip_and_capacity")?,
+            label: copy(b"aliased two writable caches")?,
+            offset: 0x98, word: 0xaa0303e4, text: false,
+        });
+    }
+    if i == 3 {
+        return Some(Edit {
+            id: locate(&t, b"literal::literal_spelling_and_invalid_text")?,
+            label: copy(b"return overlaps input descriptor")?,
+            offset: 0x90, word: 0xd10203a8, text: false,
+        });
+    }
+    let text = locate(&t, b"text::owns_validated_bytes_and_preserves_failures")?;
+    if i == 4 {
+        return Some(Edit {
+            id: text, label: copy(b"wrong zero-loop increment")?,
+            offset: 0x70, word: 0xb101414a, text: true,
+        });
+    }
+    if i == 5 {
+        return Some(Edit {
+            id: text, label: copy(b"overrun zero-loop tail")?,
+            offset: 0x90, word: 0xb90ffd1f, text: true,
+        });
+    }
+    None
+}
+
+fn plan(t: &Pool, literals: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"{\"available\":[");
+    for i in 0usize..size(&t) {
+        let key = entry(&t, i)?;
+        let name = encode_ascii(&key)?;
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, &name);
+    }
+    put(&mut out, b"],\"edits\":[");
+    let first = if literals { 2usize } else { 0usize };
+    let limit = if literals { 4usize } else { 6usize };
+    for i in first..limit {
+        let c = edit(&t, i)?;
+        if i > first { put(&mut out, b","); }
+        put(&mut out, b"{\"index\":");
+        number(&mut out, i as u64);
+        put(&mut out, b",\"id\":");
+        number(&mut out, c.id as u64);
+        put(&mut out, b",\"label\":\"");
+        put(&mut out, &c.label);
+        put(&mut out, b"\",\"text\":");
+        if c.text { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+        put(&mut out, b"}");
+    }
+    put(&mut out, b"]}");
+    finish(out)
+}
+
+fn changed(d: &[u8], image: &[u8], c: &Edit) -> Option<Vec<u8>> uses alloc, io {
+    let r = routine(&d, c.id, image.len())?;
+    if r.start > r.limit || r.limit > image.len() || c.offset > r.limit - r.start ||
+        r.limit - r.start - c.offset < 4 { return None; }
+    let pos = r.start + c.offset;
+    if load32(&image, pos) == c.word {
+        eprint_bytes(b"ineffective mutation: ");
+        eprint_bytes(&c.label);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    let mut next = copy(&image)?;
+    let saved = store32(&mut next, pos, c.word);
+    if !saved { return None; }
+    Some(next)
+}
+
+fn address(d: &[u8], t: &Pool, length: usize, key: &[u8]) -> Option<u64> uses alloc {
+    let r = routine(&d, locate(&t, &key)?, length)?;
+    Some(r.pc)
+}
+
+fn target(out: &mut Writer, d: &[u8], t: &Pool, length: usize,
+          key: &[u8], check: &[u8]) -> Option<()> uses alloc {
+    if equal(&check,b"caller") {
+        put(&mut out,b"{\"put\":");
+        number(&mut out,address(&d,&t,length,b"payload::put_span")?);
+        put(&mut out,b",\"get\":");
+        number(&mut out,address(&d,&t,length,b"payload::get_span")?);
+        put(&mut out,b",\"utf\":");
+        number(&mut out,address(&d,&t,length,b"simdutf8::valid_utf8")?);
+        put(&mut out,b"}");
+        return Some(());
+    }
+    if equal(&check,b"patch") || equal(&check,b"put_span") {
+        number(&mut out,address(&d,&t,length,b"payload::put_prefix")?);
+    } else if equal(&key,b"encoder::finish_field") {
+        number(&mut out,address(&d,&t,length,b"payload::finish_field")?);
+    } else if equal(&key,b"encoder::seal") {
+        number(&mut out,address(&d,&t,length,b"frame::seal_frame")?);
+    } else if equal(&key,b"encoder::write_array") {
+        number(&mut out,address(&d,&t,length,b"payload::write_array")?);
+    } else if equal(&key,b"encoder::write_signed") {
+        number(&mut out,address(&d,&t,length,b"payload::write_signed")?);
+    } else if equal(&key,b"encoder::write_text") {
+        number(&mut out,address(&d,&t,length,b"text::write")?);
+    } else if equal(&check,b"tagged") || starts_with(&key,b"collections::next_") {
+        number(&mut out,address(&d,&t,length,b"payload::get_span")?);
+    } else if equal(&check,b"collection") {
+        number(&mut out,address(&d,&t,length,b"payload::get_prefix")?);
+    } else {
+        put(&mut out,b"null");
+    }
+    Some(())
+}
+
+fn change(d: &[u8], image: &[u8], i: usize) -> Option<Vec<u8>> uses alloc {
+    let c = selection(i)?;
+    let t = names(&d)?;
+    let id = locate(&t,&c.key)?;
+    let r = routine(&d,id,image.len())?;
+    if c.mask == 0 || c.offset % 4 != 0 || c.offset > r.limit - r.start ||
+        r.limit - r.start - c.offset < 4 { return None; }
+    let pos = r.start + c.offset;
+    let mut next = copy(&image)?;
+    let saved = store32(&mut next,pos,load32(&image,pos) ^ c.mask);
+    if !saved { return None; }
+
+    let mut out = writer();
+    put(&mut out,b"{\"id\":");
+    number(&mut out,id as u64);
+    put(&mut out,b",\"key\":\"");
+    put(&mut out,&c.key);
+    put(&mut out,b"\",\"label\":\"");
+    put(&mut out,&c.label);
+    put(&mut out,b"\",\"check\":\"");
+    put(&mut out,&c.check);
+    put(&mut out,b"\",\"target\":");
+    target(&mut out,&d,&t,image.len(),&c.key,&c.check)?;
+    put(&mut out,b",\"args\":");
+    let args = schedule(&c.check,&c.key)?;
+    put(&mut out,&args);
+    put(&mut out,b",\"last\":");
+    if i == 49 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b"}\n");
+    put(&mut out,&next);
+    finish(out)
+}
+
+// Preserve the original interleaving of linked edits and the strict
+// Core boundary. The latter uses the unmodified linked image.
+struct Probe {
+    key: Vec<u8>,
+    word: u32,
+    mask: u32,
+    label: Vec<u8>,
+}
+
+fn probe(key: &[u8], word: u32, mask: u32, label: &[u8]) -> Option<Probe> uses alloc {
+    Some(Probe { key: copy(&key)?, word: word, mask: mask, label: copy(&label)? })
+}
+
+fn core_probe(i: usize) -> Option<Probe> uses alloc {
+    if i == 0 { return probe(b"payload::fits",0x0,0,b"constant return"); }
+    if i == 1 { return probe(b"payload::fits",0x0,0,b"altered carry condition"); }
+    if i == 2 { return probe(b"payload::fits",0x0,0,b"reachable unsupported instruction"); }
+    if i == 3 { return probe(b"payload::fits",0x0,0,b"return through a different register"); }
+    if i == 4 { return probe(b"payload::fits",0x0,0,b"strict Core fit boundary"); }
+    if i == 5 { return probe(b"payload::write_bool",0x38216909,32,b"wrong byte-store base"); }
+    if i == 6 { return probe(b"payload::write_bool",0x38216909,22,b"always store false"); }
+    if i == 7 { return probe(b"payload::read_bool",0xa900a909,3,b"return the cursor as the boolean value"); }
+    if i == 8 { return probe(b"payload::read_char",0x52800083,32,b"pass an incorrect width to read_word"); }
+    if i == 9 { return probe(b"payload::read_char",0x97fffdb7,1,b"call a different linked target"); }
+    if i == 10 { return probe(b"payload::read_char",0xa9434ff4,1,b"restore a different callee-saved register"); }
+    if i == 11 { return probe(b"payload::read_signed",0xb3401d0c,1024,b"wrong sign-extension bitfield"); }
+    if i == 12 { return probe(b"payload::write_signed",0xeb23807f,8192,b"widen signed byte input range"); }
+    if i == 13 { return probe(b"payload::read_word",0xd378dd4a,65536,b"change little-endian word assembly"); }
+    if i == 14 { return probe(b"encoder::start",0x39006109,22,b"clear the writer failure flag"); }
+    if i == 15 { return probe(b"payload::write_wide",0xf8216902,1,b"store the high half in both halves"); }
+    if i == 16 { return probe(b"payload::read_wide",0xa900a50d,4,b"return the high half in both fields"); }
+    if i == 17 { return probe(b"payload::read_tag",0x4f7f5421,65536,b"use a different SIMD mask shift"); }
+    if i == 18 { return probe(b"payload::write_tag",0x9400048a,1,b"call a different mutable prefix target"); }
+    if i == 19 { return probe(b"frame::write_word",0x39000122,29,b"drop first byte of frame word"); }
+    if i == 20 { return probe(b"frame::read_word",0xb940012a,1024,b"read a different four-byte window"); }
+    None
+}
+
+fn core_image(d: &[u8], t: &Pool, image: &[u8], i: usize) -> Option<Vec<u8>> uses alloc, io {
+    let c = core_probe(i)?;
+    let id = locate(&t,&c.key)?;
+    let r = routine(&d,id,image.len())?;
+    if r.limit > image.len() || r.start > r.limit || r.limit-r.start < 4 { return None; }
+    let mut next = copy(&image)?;
+    if i != 4 {
+        let mut pos = r.start;
+        let mut word = 0x52800000u32;
+        if i == 1 {
+            if r.limit-r.start < 8 { return None; }
+            pos += 4;
+            word = load32(&image,pos) ^ 0x1000;
+        } else if i == 2 { word = 0xd4200000; }
+        else if i == 3 { pos = r.limit-4; word = 0xd65f0000; }
+        else if i >= 5 {
+            // Only match complete instructions within this retained routine.
+            // A stale pin is an unavailable control, never a rejection.
+            pos = r.limit;
+            for j in 0usize..((r.limit-r.start)/4) {
+                if j > (r.limit-r.start)/4 { return None; }
+                let at = r.start+4*j;
+                if load32(&image,at) == c.word { pos = at; break; }
+            }
+            if pos == r.limit {
+                eprint_bytes(b"subsection not found in ");
+                eprint_bytes(&c.key);
+                eprint_bytes(b" for ");
+                eprint_bytes(&c.label);
+                eprint_bytes(b"\n");
+                return None;
+            }
+            word = c.word ^ c.mask;
+        }
+        if word == load32(&image,pos) { return None; }
+        let saved = store32(&mut next,pos,word);
+        if !saved { return None; }
+    }
+    let mut out = writer();
+    put(&mut out,b"{\"name\":\"");
+    put(&mut out,&c.key);
+    put(&mut out,b"\",\"label\":\"");
+    put(&mut out,&c.label);
+    put(&mut out,b"\",\"strict\":");
+    if i == 4 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",\"last\":");
+    if i == 20 { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b"}\n");
+    put(&mut out,&next);
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, io, alloc {
+    let raw = read_argument(2, 67108864)?;
+    let doc = compact(&raw)?;
+    if equal(&mode, b"callers") {
+        let image = read_argument(3, 67108864)?;
+        let i = argument(4, 49)?;
+        return change(&doc, &image, i as usize);
+    }
+    if equal(&mode, b"calls") { return calls(&doc); }
+    let t = names(&doc)?;
+    if equal(&mode, b"literals") { return plan(&t, true); }
+    if equal(&mode, b"plan") { return plan(&t, false); }
+    let image = read_argument(3, 67108864)?;
+    if equal(&mode, b"core") {
+        let i = argument(4, 20)?;
+        return core_image(&doc,&t,&image,i as usize);
+    }
+    if equal(&mode, b"linkage") {
+        let i = argument(4, 7)?;
+        let target = locate(&t, b"text::copy")?;
+        let other = locate(&t, b"text::write")?;
+        return control(&doc, &image, i as usize, false, target, other);
+    }
+    if equal(&mode, b"closed") {
+        let i = argument(4, 4)?;
+        return control(&doc, &image, i as usize, true, 0, 0);
+    }
+    if equal(&mode, b"identities") {
+        let good = fixture(&doc, &image, &t)?;
+        return identities(&good);
+    }
+    if equal(&mode, b"edit") {
+        let i = argument(4, 5)?;
+        let control = edit(&t, i as usize)?;
+        return changed(&doc, &image, &control);
+    }
+    None
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode = [0u8; 32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => {
+            if equal(&mode[0..n as usize], b"calls") {
+                eprint_bytes(b"lost direct call or helper-transitive call\n");
+            } else if equal(&mode[0..n as usize], b"callers") {
+                eprint_bytes(b"invalid caller control or incompatible routine range\n");
+            } else {
+                eprint_bytes(b"invalid closed-caller control\n");
+            }
+            1
+        },
+    }
+}

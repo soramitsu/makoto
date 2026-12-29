@@ -1,0 +1,592 @@
+// ConditionHolds in the authenticated Arm base and C snapshot. Feed
+// the existing two grammars a normalized signature only after checking
+// the original spelling, and retain the selected body byte for byte.
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_pool::Pool;
+use std::byte_fields::identifier;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_pool::locate;
+use std::file_args::read_argument;
+use std::integer_literal::unsigned;
+use std::decimal::parse_u64;
+use std::signed_decimal::format_integer;
+use std::source_text::replace_first;
+use std::json::end;
+use std::json::item;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_object::unique_names;
+use std::json_string::encode_ascii;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+fn data(n: usize) -> Option<Vec<u8>> uses fs,env,alloc {
+    let raw = read_argument(n,8388608)?;
+    let doc = compact(&raw)?;
+    if !unique_names(&doc) { return None; }
+    Some(doc)
+}
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let encoded = encode_ascii(&text)?;
+    put(&mut out,&encoded);
+    Some(())
+}
+
+fn head(c: bool) -> Option<Vec<u8>> uses alloc {
+    if c { return copy(b"bool zConditionHolds(uint64_t zcond)\n{"); }
+    copy(b"function ConditionHolds cond = {")
+}
+
+fn select(raw: &[u8], c: bool) -> Option<Vec<u8>> uses alloc {
+    let prefix = head(c)?;
+    let anchored = concat(b"\n",&prefix)?;
+    let mut pos = 0usize;
+    if !starts_with(&raw,&prefix) {
+        let start = find(&raw,&anchored,0);
+        if start >= raw.len() { return None; }
+        pos = start+1;
+    }
+    if pos >= raw.len() || find(&raw,&anchored,pos) < raw.len() { return None; }
+    let end = find(&raw,b"\n}",pos);
+    if end <= pos || end > raw.len() || raw.len()-end < 2 { return None; }
+    for i in pos..end {
+        if i >= raw.len() || raw[i] >= 128 { return None; }
+    }
+    if pos >= end || end > raw.len() || raw.len()-end < 2 { return None; }
+    copy(&raw[pos..end+2])
+}
+
+fn inputs() -> Option<Vec<u8>> uses env,fs,alloc {
+    let base = read_argument(2,2097152)?;
+    let model = read_argument(3,268435456)?;
+    let sail = select(&base,false)?;
+    let c = select(&model,true)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    quote(&mut out,&sail)?;
+    put(&mut out,b",");
+    quote(&mut out,&c)?;
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn signature(raw: &[u8], c: bool) -> Option<Vec<u8>> uses alloc {
+    let prefix = head(c)?;
+    if !starts_with(&raw,&prefix) { return None; }
+    if c { return replace_first(&raw,&prefix,b"unit zConditionHolds(uint64_t zcond)\n{"); }
+    replace_first(&raw,&prefix,b"function ConditionHolds (cond) = {")
+}
+
+fn definition(out: &mut Writer, raw: &[u8], c: bool) -> Option<()> uses alloc {
+    let body = signature(&raw,c)?;
+    if c { put(&mut out,b"[true,"); }
+    else { put(&mut out,b"[false,"); }
+    quote(&mut out,&body)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn side(doc: &[u8], pos: usize) -> Option<bool> {
+    if is_value(&doc,pos,b"true") { return Some(true); }
+    if is_value(&doc,pos,b"false") { return Some(false); }
+    None
+}
+
+fn syntax(doc: &[u8], edits: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pair = array_offsets(&doc,0)?;
+    if pair.len() != 2 { return None; }
+    let source = string(&doc,pair[0])?;
+    let generated = string(&doc,pair[1])?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    definition(&mut out,&source,false)?;
+    put(&mut out,b",");
+    definition(&mut out,&generated,true)?;
+    let cases = array_offsets(&edits,0)?;
+    if cases.len() != 6 { return None; }
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let row = array_offsets(&edits,cases[i])?;
+        if row.len() != 5 { return None; }
+        let c = side(&edits,row[0])?;
+        let before = string(&edits,row[1])?;
+        let after = string(&edits,row[2])?;
+        if equal(&before,&after) { return None; }
+        let changed = if c { replace_first(&generated,&before,&after)? }
+                      else { replace_first(&source,&before,&after)? };
+        put(&mut out,b",");
+        definition(&mut out,&changed,c)?;
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+// Expand the eight source match arms into the explicit forward edges
+// used by ConditionCode. The C grammar has already exposed its jumps.
+fn bits3(text: &[u8]) -> bool {
+    if text.len() != 5 || !starts_with(&text,b"0b") { return false; }
+    for i in 2usize..5usize {
+        if i >= text.len() || (text[i] != 48 && text[i] != 49) { return false; }
+    }
+    true
+}
+
+fn expand(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,pos)?;
+    if rows.len() != 4 || !is_value(&doc,rows[0],b"[\"assign\",\"result\",[\"var\",\"undefined\"],false]") {
+        return None;
+    }
+    let select = array_offsets(&doc,rows[1])?;
+    let branch = array_offsets(&doc,rows[2])?;
+    let last = array_offsets(&doc,rows[3])?;
+    if select.len() != 3 || !is_value(&doc,select[0],b"\"match\"") { return None; }
+    if branch.len() != 4 || !is_value(&doc,branch[0],b"\"if\"") || !is_value(&doc,branch[3],b"[]") { return None; }
+    if last.len() != 2 || !is_value(&doc,last[0],b"\"eval\"") { return None; }
+    let call = array_offsets(&doc,last[1])?;
+    if call.len() != 3 || !is_value(&doc,call[0],b"\"call\"") || !is_value(&doc,call[1],b"\"return\"") {
+        return None;
+    }
+    let returns = array_offsets(&doc,call[2])?;
+    let inverse = array_offsets(&doc,branch[2])?;
+    let arms = array_offsets(&doc,select[2])?;
+    if arms.len() != 8 || returns.len() != 1 || inverse.len() != 1 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..8usize {
+        if i >= arms.len() || select.len() != 3 { return None; }
+        let arm = array_offsets(&doc,arms[i])?;
+        if arm.len() != 2 { return None; }
+        let literal = string(&doc,arm[0])?;
+        let body = array_offsets(&doc,arm[1])?;
+        if !bits3(&literal) || body.len() != 1 { return None; }
+        put(&mut out,b"[\"test\",[\"==\",");
+        put_json(&mut out,&doc,select[1])?;
+        put(&mut out,b",[\"lit\",");
+        quote(&mut out,&literal)?;
+        put(&mut out,b"]],");
+        number(&mut out,3*(i as u64)+3);
+        put(&mut out,b"],");
+        put_json(&mut out,&doc,body[0])?;
+        put(&mut out,b",[\"jump\",25],");
+    }
+    if branch.len() != 4 || returns.len() != 1 || inverse.len() != 1 { return None; }
+    put(&mut out,b"[\"reject\"],[\"test\",");
+    put_json(&mut out,&doc,branch[1])?;
+    put(&mut out,b",27],");
+    put_json(&mut out,&doc,inverse[0])?;
+    put(&mut out,b",[\"stop\",");
+    put_json(&mut out,&doc,returns[0])?;
+    put(&mut out,b"]]\n");
+    finish(out)
+}
+
+fn natural(doc: &[u8], pos: usize) -> Option<u64> {
+    let stop = end(&doc,pos);
+    if stop <= pos || stop > doc.len() { return None; }
+    parse_u64(&doc[pos..stop])
+}
+
+fn num(out: &mut Writer, raw: &[u8]) -> Option<()> uses alloc {
+    let value = unsigned(&raw)?;
+    let decimal = format_integer(value)?;
+    let n = parse_u64(&decimal)?;
+    put(&mut out,b"(.num ");
+    number(&mut out,n);
+    put(&mut out,b")");
+    Some(())
+}
+
+fn variable(name: &[u8], c: bool, locals: &Pool, out: &mut Writer) -> Option<()> uses alloc {
+    if (c && equal(&name,b"zcond")) || (!c && equal(&name,b"cond")) {
+        put(&mut out,b".cond");
+    } else if equal(&name,b"true") {
+        put(&mut out,b"(.num 1)");
+    } else if equal(&name,b"false") || (c && equal(&name,b"UNIT")) {
+        put(&mut out,b"(.num 0)");
+    } else if c && equal(&name,b"UINT64_MAX") {
+        put(&mut out,b"(.num 18446744073709551615)");
+    } else {
+        let flags = b"VCZN";
+        let prefix = if c { copy(b"zPSTATE.z")? } else { copy(b"PSTATE.")? };
+        if starts_with(&name,&prefix) && name.len() > prefix.len() && name.len()-prefix.len() == 1 {
+            let bit = find(&flags,&name[prefix.len()..name.len()],0);
+            if bit >= flags.len() { return None; }
+            put(&mut out,b"(.flag ");
+            number(&mut out,bit as u64);
+        } else {
+            let i = locate(&locals,&name)?;
+            put(&mut out,b"(.localAt ");
+            number(&mut out,i as u64);
+        }
+        put(&mut out,b")");
+    }
+    Some(())
+}
+
+fn literal(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let pair = array_offsets(&doc,pos)?;
+    if pair.len() != 2 || !is_value(&doc,pair[0],b"\"lit\"") { return None; }
+    string(&doc,pair[1])
+}
+
+fn operation(name: &[u8], c: bool, out: &mut Writer) -> Option<()> uses alloc {
+    if equal(&name,b"==") { put(&mut out,b"eq"); }
+    else if equal(&name,b"!=") { put(&mut out,b"ne"); }
+    else if equal(&name,b"&") && c { put(&mut out,b"mask"); }
+    else if equal(&name,b"&") { put(&mut out,b"both"); }
+    else if equal(&name,b"not") || equal(&name,b"not_bool") { put(&mut out,b"neg"); }
+    else if equal(&name,b">>") || equal(&name,b"safe_rshift") { put(&mut out,b"shr"); }
+    else if equal(&name,b"update_fbits") { put(&mut out,b"update"); }
+    else if equal(&name,b"-") { put(&mut out,b"sub"); }
+    else { return None; }
+    Some(())
+}
+
+fn expression(doc: &[u8], pos: usize, c: bool, locals: &Pool, out: &mut Writer, fuel: usize)
+    -> Option<()> uses alloc decreases fuel
+{
+    if fuel == 0 { return None; }
+    let node = array_offsets(&doc,pos)?;
+    if node.len() < 2 { return None; }
+    let op = string(&doc,node[0])?;
+    if equal(&op,b"lit") {
+        let raw = literal(&doc,pos)?;
+        return num(&mut out,&raw);
+    }
+    if equal(&op,b"var") {
+        if node.len() != 2 { return None; }
+        let name = string(&doc,node[1])?;
+        return variable(&name,c,&locals,&mut out);
+    }
+    if equal(&op,b"slice") {
+        if node.len() != 4 { return None; }
+        let hi = literal(&doc,node[2])?;
+        let lo = literal(&doc,node[3])?;
+        put(&mut out,b"(.select ");
+        expression(&doc,node[1],c,&locals,&mut out,fuel-1)?;
+        put(&mut out,b" ");
+        number(&mut out,parse_u64(&hi)?);
+        put(&mut out,b" ");
+        number(&mut out,parse_u64(&lo)?);
+        put(&mut out,b")");
+        return Some(());
+    }
+    let call = equal(&op,b"call");
+    let mut start = 1usize;
+    let mut name = op;
+    let mut args = node;
+    if call {
+        if args.len() != 3 { return None; }
+        name = string(&doc,args[1])?;
+        args = array_offsets(&doc,args[2])?;
+        start = 0;
+        if equal(&name,b"UINT64_C") || equal(&name,b"INT64_C") {
+            if !c || args.len() != 1 { return None; }
+            let raw = literal(&doc,args[0])?;
+            return num(&mut out,&raw);
+        }
+    }
+    put(&mut out,b"(.");
+    operation(&name,c,&mut out)?;
+    for i in start..args.len() {
+        if i >= args.len() { return None; }
+        put(&mut out,b" ");
+        expression(&doc,args[i],c,&locals,&mut out,fuel-1)?;
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+// The nominal C storage types are checked before erasing declarations.
+// Even one-bit values can silently change the rest of the condition tree.
+struct Storage {
+    names: Pool,
+    kinds: Vec<Vec<u8>>,
+}
+
+fn storage(config: &[u8]) -> Option<Storage> uses alloc {
+    let rows = array_offsets(&config,0)?;
+    if rows.len() != 39 { return None; }
+    let mut names = pool();
+    let mut kinds: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&config,rows[i])?;
+        if row.len() != 2 { return None; }
+        let key = string(&config,row[0])?;
+        let id = intern(&mut names,&key)?;
+        if id != i { return None; }
+        let kind = string(&config,row[1])?;
+        let room = vec_try_reserve(&mut kinds,1);
+        if !room { return None; }
+        vec_push(&mut kinds,kind);
+    }
+    Some(Storage { names: names, kinds: kinds })
+}
+
+fn correct(table: &Storage, name: &[u8], ty: &[u8]) -> bool {
+    let i = match locate(&table.names,&name) { Some(x) => x, None => { return false; }, };
+    i < table.kinds.len() && equal(&table.kinds[i],&ty)
+}
+
+fn declare(table: &Storage, name: &[u8], ty: &[u8], locals: &mut Pool, controls: bool)
+    -> Option<()> uses alloc,io
+{
+    let n = size(&locals);
+    let i = intern(&mut locals,&name)?;
+    if i != n || !correct(&table,&name,&ty) {
+        eprint_bytes(b"unexpected condition declaration ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    if controls {
+        // Replay the same type comparison with exactly one substituted
+        // declaration at the point where the unchanged prefix reaches it.
+        let other = if equal(&ty,b"bool") { copy(b"uint64_t")? } else { copy(b"bool")? };
+        if correct(&table,&name,&other) { return None; }
+    }
+    Some(())
+}
+
+fn step(doc: &[u8], pos: usize, index: usize, count: usize, c: bool, table: &Storage,
+        locals: &mut Pool, out: &mut Writer, controls: bool) -> Option<()> uses alloc,io
+{
+    let row = array_offsets(&doc,pos)?;
+    if row.len() == 0 || index >= count { return None; }
+    let op = string(&doc,row[0])?;
+    if equal(&op,b"declare") {
+        if !c || row.len() != 3 { return None; }
+        let name = string(&doc,row[1])?;
+        let kind = string(&doc,row[2])?;
+        declare(&table,&name,&kind,&mut locals,controls)?;
+        put(&mut out,b".jump ");
+        number(&mut out,(index+1) as u64);
+    } else if equal(&op,b"assign") {
+        if row.len() != 4 { return None; }
+        let name = string(&doc,row[1])?;
+        let target = locate(&locals,&name)?;
+        put(&mut out,b".put ");
+        number(&mut out,target as u64);
+        put(&mut out,b" ");
+        expression(&doc,row[2],c,&locals,&mut out,128)?;
+    } else if equal(&op,b"test") || equal(&op,b"jump") {
+        if equal(&op,b"test") {
+            if row.len() != 3 { return None; }
+            put(&mut out,b".test ");
+            expression(&doc,row[1],c,&locals,&mut out,128)?;
+            put(&mut out,b" ");
+        } else {
+            if row.len() != 2 { return None; }
+            put(&mut out,b".jump ");
+        }
+        if row.len() == 0 { return None; }
+        let address = natural(&doc,row[row.len()-1])?;
+        if address <= index as u64 || address >= count as u64 { return None; }
+        number(&mut out,address);
+    } else if equal(&op,b"return") || equal(&op,b"stop") {
+        if row.len() != 2 { return None; }
+        put(&mut out,b".stop ");
+        expression(&doc,row[1],c,&locals,&mut out,128)?;
+    } else if equal(&op,b"reject") {
+        if row.len() != 1 { return None; }
+        put(&mut out,b".reject");
+    } else if equal(&op,b"eval") {
+        if row.len() != 2 || !is_value(&doc,item(&doc,row[1],0),b"\"call\"") ||
+            !is_value(&doc,item(&doc,row[1],1),b"\"sail_match_failure\"") { return None; }
+        put(&mut out,b".reject");
+    } else { return None; }
+    Some(())
+}
+
+fn code(doc: &[u8], pos: usize, c: bool, table: &Storage, out: &mut Writer, controls: bool)
+    -> Option<()> uses alloc,io
+{
+    let rows = array_offsets(&doc,pos)?;
+    let mut locals = pool();
+    if !c { let id = intern(&mut locals,b"result")?; }
+    put(&mut out,b"[\n  ");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b",\n  "); }
+        step(&doc,rows[i],i,rows.len(),c,&table,&mut locals,&mut out,controls)?;
+    }
+    if c && size(&locals) != table.kinds.len() { return None; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn program(doc: &[u8], pos: usize, c: bool, table: &Storage, out: &mut Writer)
+    -> Option<()> uses alloc,io
+{
+    if c { return code(&doc,pos,true,&table,&mut out,false); }
+    let steps = expand(&doc,pos)?;
+    code(&steps,0,false,&table,&mut out,false)
+}
+
+// Keep the two observed definitions separate from the edited programs.
+// Lean evaluates every exported change against the same flag model.
+fn emit_test(doc: &[u8], row: &[usize], index: usize, out: &mut Writer) -> Option<()> uses alloc {
+    if row.len() != 5 { return None; }
+    let flags = natural(&doc,row[3])?;
+    let selector = natural(&doc,row[4])?;
+    if flags >= 16 || selector >= 16 { return None; }
+    if index > 0 { put(&mut out,b" \xe2\x88\xa7\n    "); }
+    put(&mut out,b"execute edit");
+    number(&mut out,index as u64);
+    put(&mut out,b" ");
+    number(&mut out,flags);
+    put(&mut out,b" ");
+    number(&mut out,selector);
+    put(&mut out,b" \xe2\x89\xa0 some (model ");
+    number(&mut out,flags);
+    put(&mut out,b" ");
+    number(&mut out,selector);
+    put(&mut out,b")");
+    Some(())
+}
+
+fn observed(doc: &[u8], table: &Storage, edits: &[u8], controls: bool) -> Option<Vec<u8>> uses alloc,io {
+    let trees = array_offsets(&doc,0)?;
+    let cases = array_offsets(&edits,0)?;
+    if trees.len() != 8 || cases.len() != 6 { return None; }
+    let mut out = writer();
+    put(&mut out,b"import ConditionCode\nnamespace NiuePay.Condition\nset_option maxRecDepth 16384\n");
+    put(&mut out,b"def sail : List Step := ");
+    program(&doc,trees[0],false,&table,&mut out)?;
+    put(&mut out,b"\ndef generated : List Step := ");
+    program(&doc,trees[1],true,&table,&mut out)?;
+    put(&mut out,b"\n");
+    if controls {
+        let mut tests = writer();
+        put(&mut out,b"\n");
+        for i in 0usize..6usize {
+            if i >= cases.len() || i+2 >= trees.len() { return None; }
+            let row = array_offsets(&edits,cases[i])?;
+            if row.len() != 5 { return None; }
+            let c = side(&edits,row[0])?;
+            put(&mut out,b"private def edit");
+            number(&mut out,i as u64);
+            put(&mut out,b" : List Step := ");
+            program(&doc,trees[i+2],c,&table,&mut out)?;
+            put(&mut out,b"\n");
+            emit_test(&edits,&row,i,&mut tests)?;
+        }
+        let statements = finish(tests)?;
+        put(&mut out,b"set_option maxHeartbeats 10000000\ntheorem mutations :\n    ");
+        put(&mut out,&statements);
+        put(&mut out,b" := by decide +kernel\n#print axioms mutations\n");
+    }
+    put(&mut out,b"end NiuePay.Condition\n");
+    finish(out)
+}
+
+// A later generator emits the same condition code with fresh local
+// names. Assign old names in declaration order within each storage type.
+// The caller separately checks token correspondence for the two sources.
+fn rename(raw: &[u8], table: &Storage, doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut names = pool();
+    let mut targets = pool();
+    let k = intern(&mut names,b"case_5646")?;
+    let v = intern(&mut targets,b"case_5340")?;
+    let second = intern(&mut names,b"case_5645")?;
+    let destination = intern(&mut targets,b"case_5341")?;
+    let rows = array_offsets(&doc,0)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() == 0 { return None; }
+        if !is_value(&doc,row[0],b"\"declare\"") { continue; }
+        if row.len() != 3 { return None; }
+        let actual = string(&doc,row[1])?;
+        let ty = string(&doc,row[2])?;
+        let n = size(&names);
+        let id = intern(&mut names,&actual)?;
+        if n != id { return None; }
+        for j in 0usize..table.kinds.len() {
+            if j >= table.kinds.len() { return None; }
+            if !equal(&table.kinds[j],&ty) { continue; }
+            let name = entry(&table.names,j)?;
+            let k = intern(&mut targets,&name)?;
+            if k == n { break; }
+        }
+        if size(&names) != size(&targets) { return None; }
+    }
+    if size(&names) != 41 { return None; }
+    let mut pos = 0usize;
+    let mut out = writer();
+    while pos < raw.len() decreases raw.len()-pos {
+        let span = match identifier(&raw,pos) { Some(s) => s, None => { break; }, };
+        put(&mut out,&raw[pos..span.start]);
+        match locate(&names,&raw[span.start..span.end]) {
+            Some(id) => {
+                let new = entry(&targets,id)?;
+                put(&mut out,&new);
+            },
+            None => { put(&mut out,&raw[span.start..span.end]); },
+        }
+        pos = span.next;
+    }
+    if pos > raw.len() { return None; }
+    put(&mut out,&raw[pos..raw.len()]);
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses fs,env,alloc,io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return None; }
+    let key = copy(&mode[0..n as usize])?;
+    if equal(&key,b"inputs") { return inputs(); }
+    if equal(&key,b"c-source") {
+        let raw = read_argument(2,1048576)?;
+        return signature(&raw,true);
+    }
+    if equal(&key,b"sail-source") {
+        let base = read_argument(2,2097152)?;
+        return select(&base,false);
+    }
+    let doc = data(2)?;
+    if equal(&key,b"syntax") {
+        let edits = data(3)?;
+        return syntax(&doc,&edits);
+    }
+    if equal(&key,b"sail-steps") { return expand(&doc,0); }
+    let types = data(3)?;
+    let table = storage(&types)?;
+    if equal(&key,b"rename") {
+        let raw = read_argument(4,1048576)?;
+        return rename(&raw,&table,&doc);
+    }
+    if equal(&key,b"observed") || equal(&key,b"render") {
+        let edits = data(4)?;
+        return observed(&doc,&table,&edits,equal(&key,b"observed"));
+    }
+    if equal(&key,b"c-code") || equal(&key,b"declarations") {
+        let mut out = writer();
+        code(&doc,0,true,&table,&mut out,equal(&key,b"declarations"))?;
+        return finish(out);
+    }
+    None
+}
+
+fn main() -> u8 uses fs,env,alloc,io {
+    match run() {
+        Some(output) => { print_bytes(&output); 0 },
+        None => { eprint_bytes(b"invalid condition body, edge or declaration\n"); 1 },
+    }
+}

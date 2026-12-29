@@ -1,0 +1,50 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_value::string;
+use std::json::field;
+
+pub fn family(target: &[u8]) -> usize {
+    if equal(&target,b"zexecute_aarch64_instrs_vector_arithmetic_unary_fp16_conv_float_bulk_sisd") { return 0; }
+    if equal(&target,b"zexecute_aarch64_instrs_vector_arithmetic_unary_fp16_conv_float_tieaway_sisd") { return 1; }
+    if equal(&target,b"zexecute_aarch64_instrs_vector_arithmetic_unary_fp16_conv_int_sisd") { return 2; }
+    3
+}
+
+pub fn prototype(doc: &[u8], pos: usize) -> Option<Shape> {
+    let name = string(&doc,field(&doc,pos,b"inner"))?;
+    let handler = string(&doc,field(&doc,pos,b"execute"))?;
+    let index = family(&handler);
+    if index >= 3 { return None; }
+    let half = find(&name,b"_fp16_conv_",0) < name.len();
+    let scalar = ends_with(&name,b"_sisd");
+    let mut args = writer();
+    let mut fields = writer();
+    put(&mut args,b"[\"Rd\",\"Rn\"");
+    put(&mut fields,b"[[0,5],[5,5]");
+    if index == 0 { put(&mut args,b",\"o1\""); put(&mut fields,b",[12,1]"); }
+    if !half { put(&mut args,b",\"sz\""); put(&mut fields,b",[22,1]"); }
+    if index == 0 { put(&mut args,b",\"o2\""); put(&mut fields,b",[23,1]"); }
+    put(&mut args,b",\"U\"");
+    put(&mut fields,b",[29,1]");
+    if !scalar { put(&mut args,b",\"Q\""); put(&mut fields,b",[30,1]"); }
+    put(&mut args,b"]");
+    put(&mut fields,b"]");
+    let names = finish(args)?;
+    let values = finish(fields)?;
+    if !std::json::is_value(&doc,field(&doc,pos,b"fields"),&values) || names.len() <= 2 { return None; }
+    Some(Shape { family:index,half:half,scalar:scalar,args:names })
+}
+
+pub fn label(family: usize) -> Option<Vec<u8>> {
+    if family > 2 { return None; }
+    let name = if family == 0 { copy(b"bulk")? }
+               else if family == 1 { copy(b"away")? }
+               else { copy(b"fromInt")? };
+    if name.len() < 4 { return None; }
+    Some(name)
+}

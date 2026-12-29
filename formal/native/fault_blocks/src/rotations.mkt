@@ -1,0 +1,118 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::decimal_words_le;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::same_encoded;
+use std::json_string::encode;
+use std::decimal::digits;
+
+fn append_arg(out: &mut Vec<Vec<u8>>, v: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    if !ok { return None; }
+    vec_push(&mut out,v);
+    Some(())
+}
+
+// Compare a whole typed surface independently of the numeric site IDs.
+// The middle subtraction and the left shift must use the same temporary.
+fn check(core: &[u8], fnpos: usize, profile: &[u8], plan: usize) -> Option<usize> uses alloc {
+    if !same_encoded(&core,field(&core,fnpos,b"ret"),&profile,field(&profile,plan,b"ret"))
+        || !same_encoded(&core,field(&core,fnpos,b"params"),&profile,field(&profile,plan,b"params")) { return None; }
+    let locals = field(&core,fnpos,b"locals");
+    let types = field(&profile,plan,b"locals");
+    let body = field(&core,fnpos,b"body");
+    let steps = field(&profile,plan,b"body");
+    if count(&core,locals)? != 6 || count(&core,body)? != 5 { return None; }
+    for i in 0usize..6 {
+        let ty = field(&core,item(&core,locals,i),b"ty");
+        if !same_encoded(&core,ty,&profile,item(&profile,types,i)) { return None; }
+    }
+    for i in 0usize..5 {
+        let kind = field(&core,item(&core,body,i),b"kind");
+        if !same_encoded(&core,kind,&profile,item(&profile,steps,i)) { return None; }
+    }
+    Some(body)
+}
+
+fn address(core: &[u8], stmt: usize, name: &[u8], d: &[u8], sites: usize) -> Option<u64> uses alloc {
+    let site = digits(unsigned(&core,field(&core,stmt,b"site"))?)?;
+    let expected = std::template::render_two(b"@0@#s@1@.shift.1",&name,&site)?;
+    for j in 0usize..2 {
+        let row = item(&d,sites,j);
+        let id = string(&d,item(&d,row,0))?;
+        if equal(&id,&expected) { return unsigned(&d,item(&d,row,1)); }
+    }
+    None
+}
+
+pub fn generate(core: &[u8], d: &[u8], raw: &[u8], profile: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    if core.len() == 0 || raw.len() < 20 { return None; }
+    let sorted = std::json_order::sorted_ascii(&core)?;
+    let plans = std::json_order::sorted_ascii(&profile)?;
+    let fns = array_offsets(&sorted,field(&sorted,0,b"fns"))?;
+    let mut seen = 0usize;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let f = fns[i];
+        let ident = field(&sorted,f,b"name");
+        let method = string(&sorted,field(&sorted,ident,b"name"))?;
+        if !equal(&method,b"rotate_right") { continue; }
+        let owner = string(&sorted,field(&sorted,ident,b"module"))?;
+        if !equal(&owner,b"sha2") && !equal(&owner,b"sha512") { continue; }
+        let name = std::bytes::concat(&owner,b"::rotate_right")?;
+        let row = field(&d,field(&d,0,b"functions"),&name);
+        if unsigned(&d,item(&d,row,1))? != i as u64 { return None; }
+        let start = unsigned(&d,item(&d,row,0))?;
+        let file = unsigned(&d,item(&d,row,3))? as usize;
+        let size = unsigned(&d,item(&d,row,4))? as usize;
+        if size < 20 || file > raw.len() || raw.len()-file < 20 { return None; }
+        let sites = item(&d,row,5);
+        if count(&d,sites)? != 2 { return None; }
+        let carrier = string(&sorted,field(&sorted,field(&sorted,f,b"ret"),b"Int"))?;
+        let wide = equal(&carrier,b"U64");
+        let plan = item(&plans,0,if wide { 1 } else { 0 });
+        let body = check(&sorted,f,&plans,plan)?;
+        let a = address(&sorted,item(&sorted,body,0),&name,&d,sites)?;
+        let b = address(&sorted,item(&sorted,body,2),&name,&d,sites)?;
+        if a == b { return None; }
+        let mut code = writer();
+        decimal_words_le(&mut code,&raw[file..file+20],true);
+        let mut args: Vec<Vec<u8>> = vec_new();
+        append_arg(&mut args,digits(i as u64)?)?;
+        append_arg(&mut args,digits(start)?)?;
+        append_arg(&mut args,finish(code)?)?;
+        append_arg(&mut args,digits(if wide { 64 } else { 32 })?)?;
+        append_arg(&mut args,digits(a)?)?;
+        append_arg(&mut args,digits(b)?)?;
+        let source = std::template::render(&template,&args)?;
+        let text = encode(&source)?;
+        let caller = encode(&name)?;
+        if seen >= 2 { return None; }
+        if seen != 0 { put(&mut out,b","); }
+        seen += 1;
+        put(&mut out,b"{\"caller\":");
+        put(&mut out,&caller);
+        put(&mut out,b",\"theorem\":\"fault");
+        number(&mut out,i as u64);
+        put(&mut out,b"\",\"diagnostic_pcs\":[");
+        number(&mut out,a);
+        put(&mut out,b",");
+        number(&mut out,b);
+        put(&mut out,b"],\"lean\":");
+        put(&mut out,&text);
+        put(&mut out,b"}");
+    }
+    if seen != 2 { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}

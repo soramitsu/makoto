@@ -1,0 +1,284 @@
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::ends_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::put_json;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::object;
+use std::sha256::hex;
+
+fn render(folder: &[u8], cases: &[u8], module: &[u8], scope: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let mut out = writer();
+    put(&mut out,b"import ");
+    put(&mut out,&module);
+    put(&mut out,b"\nnamespace Makoto.S1.Loans.Nested.Borrow.");
+    put(&mut out,&scope);
+    put(&mut out,b"\nopen NativeProof.CoreJson Windows\nset_option maxRecDepth 50000\nset_option maxHeartbeats 100000000\n\n");
+    let names = array_offsets(&cases,0)?;
+    if names.len() == 0 { return None; }
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&cases,names[i])?;
+        if !lean_jobs::qualified(&name) { return None; }
+        let path = concat(&name,b"/witness")?;
+        let source = files::load(&folder,&path)?;
+        put(&mut out,&source);
+        put(&mut out,b"\n");
+    }
+    put(&mut out,b"end Makoto.S1.Loans.Nested.Borrow.");
+    put(&mut out,&scope);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+pub fn generate(folder: &[u8], tree: &[u8], config: &[u8], plan: &[u8], chain: bool) -> Option<()> {
+    if folder.len() == 0 || tree.len() == 0 || plan.len() <= 2 { return None; }
+    let cases = files::value(&plan,field(&plan,0,b"cases"))?;
+    if chain {
+        let all = array_offsets(&cases,0)?;
+        let base = files::value(&config,field(&config,0,b"cases"))?;
+        let primary = array_offsets(&base,0)?;
+        let prefix = std::json_array::subarray(&cases,0,0,primary.len())?;
+        if !equal(&prefix,&base) { return None; }
+        let extra = std::json_array::subarray(&cases,0,primary.len(),all.len())?;
+        let first = render(&folder,&base,b"BorrowModel",b"Example")?;
+        let second = render(&folder,&extra,b"BorrowDispatch",b"Example")?;
+        files::save(&tree,b"BorrowObserved.lean",&first)?;
+        files::save(&tree,b"BorrowDispatchObserved.lean",&second)?;
+    } else {
+        let source = render(&folder,&cases,b"BorrowSequenceDemo",b"Sequence.Demo")?;
+        files::save(&tree,b"BorrowSequenceObserved.lean",&source)?;
+    }
+    Some(())
+}
+
+fn digest(fields: &mut Vec<u8>, key: &[u8], data: &[u8]) -> Option<()> uses alloc {
+    let bytes = hex(&data);
+    add(&mut fields,&key,&bytes,true)
+}
+
+fn pretty(fields: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = object(&fields)?;
+    let text = std::json_text::indented(&doc,2)?;
+    concat(&text,b"\n")
+}
+
+pub fn index_row(key: &[u8], raw: &[u8], inventory: &[u8], source: &[u8], coverage: &[u8])
+    -> Option<Vec<u8>> {
+    std::decimal::canonical_u64(&key)?;
+    let goals = array_offsets(&inventory,field(&inventory,0,b"goals"))?;
+    let rows = array_offsets(&coverage,0)?;
+    if goals.len() != 16 || rows.len() != 16 { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"index",&key,true)?;
+    digest(&mut fields,b"source",&source)?;
+    digest(&mut fields,b"core",&raw)?;
+    digest(&mut fields,b"inventory",&inventory)?;
+    add(&mut fields,b"coverage",&coverage,false)?;
+    let doc = object(&fields)?;
+    let line = concat(&doc,b"\n")?;
+    if line.len() == 0 { return None; }
+    Some(line)
+}
+
+pub fn indices(compiler: &[u8], log: &[u8], folder: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let doc = std::json_text::from_lines(&log)?;
+    let order = std::json_array::order_by_decimal(&doc,0,b"index")?;
+    if order.len() != 12 { return None; }
+    let mut rows = writer();
+    put(&mut rows,b"[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        if i != 0 { put(&mut rows,b","); }
+        put_json(&mut rows,&doc,order[i])?;
+    }
+    put(&mut rows,b"]");
+    let results = finish(rows)?;
+    let mut metadata: Vec<u8> = vec_new();
+    add(&mut metadata,b"compiler",&compiler,true)?;
+    let meta = object(&metadata)?;
+    files::save(&folder,b"metadata",&meta)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"kamotsu",&compiler,true)?;
+    add(&mut fields,b"results",&results,false)?;
+    let report = pretty(&fields)?;
+    if report.len() == 0 { return None; }
+    Some(report)
+}
+
+// Check the complete source set, including Audit.lean. The metadata carries
+// the declared order for the independent reader of the archived replay log.
+fn sources(folder: &[u8], tree: &[u8], meta: &mut Vec<u8>) -> Option<Vec<u8>> uses fs,alloc {
+    let names = files::load(&folder,b"replayed")?;
+    let modules = std::json_lines::strings(&names)?;
+    let offsets = array_offsets(&modules,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let name = string(&modules,offsets[i])?;
+        if !lean_jobs::qualified(&name) { return None; }
+        let path = std::source_text::replace_all(&name,b".",b"/")?;
+        let file = concat(&path,b".lean")?;
+        let data = files::load(&tree,&file)?;
+        digest(&mut fields,&file,&data)?;
+    }
+    let paths = std::file_tree::files(&tree,2048,8)?;
+    let mut count = 0usize;
+    for i in 0usize..paths.len() {
+        if i >= paths.len() || count >= 2048 { return None; }
+        if ends_with(&paths[i],b".lean") { count += 1; }
+    }
+    if count != offsets.len() { return None; }
+    let doc = object(&fields)?;
+    let keys = std::json_members::sorted_keys(&doc)?;
+    let files = array_offsets(&keys,0)?;
+    if files.len() != count { return None; }
+    let digits = std::decimal::digits(count as u64)?;
+    add(&mut meta,b"sources",&keys,false)?;
+    add(&mut meta,b"count",&digits,false)?;
+    Some(doc)
+}
+
+fn programs(folder: &[u8], plan: &[u8], pins: &[u8], report: &mut Vec<u8>,
+            meta: &mut Vec<u8>) -> Option<()> uses alloc,fs {
+    let names = array_offsets(&plan,field(&plan,0,b"cases"))?;
+    let mut cores: Vec<u8> = vec_new();
+    let mut inventories: Vec<u8> = vec_new();
+    let mut cases = writer();
+    put(&mut cases,b"[");
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&plan,names[i])?;
+        if !lean_jobs::qualified(&name) { return None; }
+        let pin = field(&pins,0,&name);
+        let core_file = std::template::render_one(b"observations/@0@/core.json",&name)?;
+        let info_file = std::template::render_one(b"observations/@0@/inventory",&name)?;
+        let raw = files::load(&folder,&core_file)?;
+        let info = files::load(&folder,&info_file)?;
+        let core_pin = string(&pins,field(&pins,pin,b"core"))?;
+        let inventory_pin = string(&pins,field(&pins,pin,b"inventory"))?;
+        let core_hash = hex(&raw);
+        let inventory_hash = hex(&info);
+        if !equal(&core_pin,&core_hash) || !equal(&inventory_pin,&inventory_hash) { return None; }
+        add(&mut cores,&name,&core_pin,true)?;
+        add(&mut inventories,&name,&inventory_pin,true)?;
+        if i > 0 { put(&mut cases,b","); }
+        put(&mut cases,b"[");
+        put_json(&mut cases,&plan,names[i])?;
+        put(&mut cases,b",");
+        put_json(&mut cases,&pins,field(&pins,pin,b"count"))?;
+        put(&mut cases,b",");
+        number(&mut cases,raw.len() as u64);
+        put(&mut cases,b",");
+        put_json(&mut cases,&pins,field(&pins,pin,b"missing"))?;
+        put(&mut cases,b"]");
+    }
+    put(&mut cases,b"]");
+    let metadata = finish(cases)?;
+    add(&mut meta,b"cases",&metadata,false)?;
+    let ids = object(&cores)?;
+    let inputs = object(&inventories)?;
+    add(&mut report,b"core",&ids,false)?;
+    add(&mut report,b"inventory",&inputs,false)
+}
+
+pub fn report(folder: &[u8], tree: &[u8], pins: &[u8], compiler: &[u8], definitions: &[u8])
+    -> Option<Vec<u8>> {
+    if folder.len() == 0 || tree.len() == 0 { return None; }
+    let expected = string(&pins,field(&pins,0,b"definitions"))?;
+    let actual = hex(&definitions);
+    if !equal(&expected,&actual) { return None; }
+    let raw = files::load(&folder,b"plan")?;
+    let plan = std::json_object::checked(&raw)?;
+    let mut meta: Vec<u8> = vec_new();
+    let mut fields: Vec<u8> = vec_new();
+    if !equal(&compiler,b"-") {
+        add(&mut fields,b"kamotsu",&compiler,true)?;
+        add(&mut meta,b"compiler",&compiler,true)?;
+    }
+    let paths = sources(&folder,&tree,&mut meta)?;
+    add(&mut fields,b"sources",&paths,false)?;
+    let goals = files::load(&folder,b"claims")?;
+    let names = std::json_lines::strings(&goals)?;
+    add(&mut fields,b"conclusions",&names,false)?;
+    programs(&folder,&plan,&pins,&mut fields,&mut meta)?;
+    let general = array_offsets(&plan,field(&plan,0,b"general"))?;
+    let examples = array_offsets(&plan,field(&plan,0,b"examples"))?;
+    let n = std::decimal::digits(general.len() as u64)?;
+    let m = std::decimal::digits(examples.len() as u64)?;
+    add(&mut meta,b"general",&n,false)?;
+    add(&mut meta,b"examples",&m,false)?;
+    let metadata = object(&meta)?;
+    files::save(&folder,b"metadata",&metadata)?;
+    let body = pretty(&fields)?;
+    if body.len() == 0 { return None; }
+    Some(body)
+}
+
+pub fn summary(meta: &[u8], mode: &[u8], offline: bool) -> Option<Vec<u8>> {
+    if !std::byte_fields::contains_word(b"chain sequence gate",&mode) { return None; }
+    let mut out = writer();
+    if offline {
+        let general = std::json_value::unsigned(&meta,field(&meta,0,b"general"))?;
+        let examples = std::json_value::unsigned(&meta,field(&meta,0,b"examples"))?;
+        let cases = array_offsets(&meta,field(&meta,0,b"cases"))?;
+        if general > 1000000 || examples > 1000000 { return None; }
+        put(&mut out,&mode);
+        put(&mut out,b" matched ");
+        put_json(&mut out,&meta,field(&meta,0,b"count"))?;
+        put(&mut out,b" Lean source hashes, ");
+        number(&mut out,general+examples);
+        put(&mut out,b" conclusions and ");
+        number(&mut out,cases.len() as u64);
+        put(&mut out,b" observations.\n");
+    } else {
+        put(&mut out,b"Checked ");
+        put_json(&mut out,&meta,field(&meta,0,b"count"))?;
+        put(&mut out,b" modules, ");
+        put_json(&mut out,&meta,field(&meta,0,b"general"))?;
+        put(&mut out,b" general and ");
+        put_json(&mut out,&meta,field(&meta,0,b"examples"))?;
+        put(&mut out,b" example conclusions.\n");
+    }
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}
+
+// The certificate reader traverses imports itself. Provide paths to the
+// checked gate sources without replacing its independent dependency walk.
+pub fn closure(tree: &[u8], library: &[u8], roots: &[u8]) -> Option<Vec<u8>> {
+    if tree.len() == 0 || library.len() == 0 { return None; }
+    let names = array_offsets(&roots,0)?;
+    if names.len() == 0 { return None; }
+    let paths = std::file_tree::files(&tree,2048,8)?;
+    let mut entries: Vec<u8> = vec_new();
+    for i in 0usize..paths.len() {
+        if i >= paths.len() { return None; }
+        let file = std::bytes::copy(&paths[i])?;
+        if !ends_with(&file,b".lean") || file.len() <= 5 { continue; }
+        let module = std::source_text::replace_all(&file[0..file.len()-5],b"/",b".")?;
+        if !lean_jobs::qualified(&module) { return None; }
+        let source = match std::path::join(&tree,&file) {
+            Ok(path) => path,
+            Err(_) => { return None; },
+        };
+        add(&mut entries,&module,&source,true)?;
+    }
+    let files = object(&entries)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"root",&library,true)?;
+    add(&mut fields,b"roots",&roots,false)?;
+    add(&mut fields,b"files",&files,false)?;
+    add(&mut fields,b"generated",b"{}",false)?;
+    let packet = object(&fields)?;
+    if packet.len() <= 2 { return None; }
+    Some(packet)
+}

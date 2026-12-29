@@ -1,0 +1,196 @@
+mod names;
+mod terms;
+mod declarations;
+
+use declarations::Declaration;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::template::render_two;
+use std::lean_tokens::identifier;
+use std::source_text::replace_unique;
+
+fn key(d: &Declaration) -> Option<Vec<u8>> uses alloc {
+    render_two(b"@0@_@1@",&d.namespace,&d.function)
+}
+
+fn qualified(out: &mut Writer, d: &Declaration) uses alloc {
+    put(&mut out,b"\xe2\x9f\xa8\"");
+    put(&mut out,&d.namespace);
+    put(&mut out,b"\", \"");
+    put(&mut out,&d.function);
+    put(&mut out,b"\"\xe2\x9f\xa9");
+}
+
+fn parameters(out: &mut Writer, d: &Declaration, separator: &[u8]) uses alloc {
+    put(&mut out,&separator);
+    put(&mut out,b"(");
+    put(&mut out,&d.measure);
+    put(&mut out,b")");
+    put(&mut out,&separator);
+    put(&mut out,b"[");
+    for i in 0usize..d.params.len() {
+        if i != 0 { put(&mut out,b", "); }
+        number(&mut out,(i+1) as u64);
+    }
+    put(&mut out,b"]");
+}
+
+fn admission(out: &mut Writer, d: &Declaration) -> Option<()> uses alloc {
+    let body = terms::project(&d.body,&d.params)?;
+    let id = key(&d)?;
+    put(&mut out,b"def body_");
+    put(&mut out,&id);
+    put(&mut out,b" : Term :=\n  ");
+    put(&mut out,&body);
+    put(&mut out,b"\n\ntheorem admitted_");
+    put(&mut out,&id);
+    put(&mut out,b" : Admitted ");
+    qualified(&mut out,&d);
+    parameters(&mut out,&d,b" ");
+    put(&mut out,b" body_");
+    put(&mut out,&id);
+    put(&mut out,b" :=\n  admit (by decide) (by decide +kernel) (by decide +kernel)\n\n");
+    Some(())
+}
+
+// Change one source expression and reparse it from scratch. The resulting
+// theorem requires Lean to reject admission of that exact term tree.
+fn reject(out: &mut Writer, decls: &[Declaration], namespace: &[u8], function: &[u8],
+          before: &[u8], after: &[u8]) -> Option<()> uses alloc {
+    let mut found = false;
+    for i in 0usize..decls.len() {
+        if i >= decls.len() { return None; }
+        if !equal(&namespace,&decls[i].namespace) || !equal(&function,&decls[i].function) { continue; }
+        if found { return None; }
+        found = true;
+        let id = key(&decls[i])?;
+        let changed = replace_unique(&decls[i].body,&before,&after)?;
+        let body = terms::project(&changed,&decls[i].params)?;
+        put(&mut out,b"/-- \x60");
+        put(&mut out,&before);
+        put(&mut out,b"\x60 changed to \x60");
+        put(&mut out,&after);
+        put(&mut out,b"\x60. -/\ntheorem rejected_");
+        put(&mut out,&id);
+        put(&mut out,b" : \xc2\xacAdmitted ");
+        qualified(&mut out,&decls[i]);
+        parameters(&mut out,&decls[i],b" ");
+        put(&mut out,b"\n    ");
+        put(&mut out,&body);
+        put(&mut out,b" :=\n  reject (by decide +kernel)\n\n");
+    }
+    if !found { return None; }
+    Some(())
+}
+
+fn controls(out: &mut Writer, decls: &[Declaration]) -> Option<()> uses alloc {
+    reject(&mut out,&decls,b"payload",b"groups",b"(x0_value / (128 : Int))",b"(x0_value / (1 : Int))")?;
+    reject(&mut out,&decls,b"frame",b"word",b"let b3_last : Int := x0_count - (1 : Int)",
+        b"let b3_last : Int := x0_count + (1 : Int)")?;
+    reject(&mut out,&decls,b"sha2",b"zeroed",
+        b"((0 : Int) \xe2\x89\xa4 x0_start) \xe2\x88\xa7 ((x0_start \xe2\x89\xa4 x0_end) \xe2\x88\xa7 (x0_end \xe2\x89\xa4 (64 : Int)))",
+        b"((0 : Int) \xe2\x89\xa4 x0_start) \xe2\x88\xa7 (x0_end \xe2\x89\xa4 (64 : Int))")?;
+    reject(&mut out,&decls,b"literal",b"crc",b"(Makoto.Seq.subrange x0_data (0 : Int) b0_last)",
+        b"(Makoto.Seq.subrange x0_data (1 : Int) b0_last)")?;
+    reject(&mut out,&decls,b"literal",b"bits",b"((0 : Int) \xe2\x89\xa4 x0_count)",b"(x0_count \xe2\x89\xa4 (100 : Int))")?;
+    reject(&mut out,&decls,b"simdutf8",b"walk",
+        b"MakotoPkg.m_simdutf8.sf_walk x0_data (x0_at + (1 : Int)) x0_end",
+        b"MakotoPkg.m_simdutf8.sf_walk x0_data (x0_at + (0 : Int)) x0_end")
+}
+
+fn corpus(out: &mut Writer, decls: &[Declaration]) -> Option<()> uses alloc {
+    put(&mut out,b"/-- The ");
+    number(&mut out,decls.len() as u64);
+    put(&mut out,b" recursive declarations of the release. -/\ndef decls : List Entry := [\n");
+    for i in 0usize..decls.len() {
+        if i >= decls.len() { return None; }
+        if i != 0 { put(&mut out,b",\n"); }
+        put(&mut out,b"  \xe2\x9f\xa8");
+        qualified(&mut out,&decls[i]);
+        parameters(&mut out,&decls[i],b", ");
+        let id = key(&decls[i])?;
+        put(&mut out,b", body_");
+        put(&mut out,&id);
+        put(&mut out,b"\xe2\x9f\xa9");
+    }
+    put(&mut out,b"]\n\ntheorem decls_length : decls.length = ");
+    number(&mut out,decls.len() as u64);
+    put(&mut out,b" := rfl\n\n/-- Every recursive declaration of the release is admitted. -/\n");
+    put(&mut out,b"theorem all_admitted : \xe2\x88\x80 d \xe2\x88\x88 decls, d.Admitted :=\n  ");
+    for i in 0usize..decls.len() {
+        if i >= decls.len() { return None; }
+        let id = key(&decls[i])?;
+        put(&mut out,b"List.forall_mem_cons.2 \xe2\x9f\xa8admitted_");
+        put(&mut out,&id);
+        put(&mut out,b",\n    ");
+    }
+    put(&mut out,b"fun _ h => nomatch h");
+    for i in 0usize..decls.len() { put(&mut out,b"\xe2\x9f\xa9"); }
+    Some(())
+}
+
+fn definitions(kind: &[u8], raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&kind,b"lean") { return std::byte_fields::normalize_newlines(&raw); }
+    if !equal(&kind,b"json") { return None; }
+    let doc = std::json_text::compact(&raw)?;
+    if !std::json_object::unique_names(&doc) { return None; }
+    let pos = std::json::field(&doc,0,b"definitions");
+    std::json_value::string(&doc,pos)
+}
+
+fn generate() -> Option<usize> uses env,fs,alloc {
+    let mut extra = [0u8;1];
+    let more = os_arg(7,&mut extra);
+    if more != -2 { return None; }
+    let raw = read_argument(1,67108864)?;
+    let kind = path_argument(2)?;
+    let label = path_argument(3)?;
+    let module = path_argument(4)?;
+    let mode = path_argument(5)?;
+    let output = path_argument(6)?;
+    if !identifier(&module,false) || find(&label,b"/-",0) < label.len() || find(&label,b"-/",0) < label.len()
+        || !std::utf8::valid(&label) { return None; }
+    let text = definitions(&kind,&raw)?;
+    if !std::utf8::valid(&text) { return None; }
+    let decls = declarations::read(&text)?;
+    let digest = std::sha256::hex(&text);
+    let mut out = writer();
+    put(&mut out,b"/- Generated from the released definitions (");
+    put(&mut out,&label);
+    put(&mut out,b", sha256 ");
+    put(&mut out,&digest);
+    // Preserve the original signed modules, including the generator credit.
+    put(&mut out,b") by\nrecursive_schema_corpus.py. -/\nimport audit.NativeProof.RecursiveSchemaCheck\n\n");
+    put(&mut out,b"namespace NativeProof.RecursiveSchemas.");
+    put(&mut out,&module);
+    put(&mut out,b"\nopen NativeProof.RecursiveSchemas\n\n");
+    for i in 0usize..decls.len() {
+        if i >= decls.len() { return None; }
+        admission(&mut out,&decls[i])?;
+    }
+    if equal(&mode,b"controls") { controls(&mut out,&decls)?; }
+    else if !equal(&mode,b"plain") { return None; }
+    corpus(&mut out,&decls)?;
+    put(&mut out,b"\n\nend NativeProof.RecursiveSchemas.");
+    put(&mut out,&module);
+    put(&mut out,b"\n");
+    let bytes = finish(out)?;
+    match std::fs::write_new(&output,&bytes) {
+        Ok(_) => Some(decls.len()),
+        Err(_) => None,
+    }
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match generate() {
+        Some(count) => { print_uint(count as u64); print_bytes(b" recursive declarations read\n"); 0 },
+        None => { eprint_bytes(b"Invalid recursive declarations, missing change site or unavailable output\n"); 1 },
+    }
+}

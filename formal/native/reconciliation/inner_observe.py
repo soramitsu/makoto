@@ -4,9 +4,9 @@ import json
 from pathlib import Path
 import re
 
-import feature_bank as features
+import terminal_boot as features
 import inner_paths
-from inner_paths import pred,rows,stream,exits,abi,dims,check,proof,ep
+from inner_paths import pred,stream,exits,abi,dims,check,proof,ep
 from open_operands import read
 
 REPORT = "0f107b676d518bfae5b357ccf6142c78948021ca053141c9118b1354ba71c7ef"
@@ -39,7 +39,7 @@ def source(expr):
 
 
 def mops(base,code):
-    definition = features.flag.first("CheckMOPSEnabled",base)
+    definition = features.sail_function("CheckMOPSEnabled",base)
     raw = definition.split("\n",1)[1].removesuffix("\n}")
     tests = re.findall(r"^    if (.+) then \{$",raw,re.M)
     check(len(tests)==3 and raw=="".join(
@@ -116,7 +116,8 @@ def tables(args):
     files = {k:read(tree/k,12<<20,h).decode() for k,h in abi.source.pin.arm(tree,"new")[0]["inputs"]}
     text = "\n".join(files.values())
     model = read(args.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
-    names,_,wrappers,_,_ = features.check_bodies(text,model)
+    inventory,_ = features.feature_bodies(text.encode(),model)
+    names,_,wrappers = json.loads(inventory)
     keys = [k for k in r["oracles"] if k.startswith("state.zHave")]
     check(len(keys)==71 and wrappers["HaveSME"]==233,"feature inventory")
     aliases = {k:wrappers[k[7:]] for k in keys}
@@ -142,7 +143,7 @@ def tables(args):
             raise ValueError("accepted "+what)
     unresolved = set(r["oracles"])-aliases.keys()-constants.keys()-{k for k,_,_ in getters}-{
         "feature","condition"}
-    unresolved.update(set(rows.contracts(tuple(program)))-constants.keys()-{k for k,_,_ in getters})
+    unresolved.update(set(proof.contracts([list(program)])[0])-constants.keys()-{k for k,_,_ in getters})
     residual = Counter(a[1] for a in hooks if a[1]!="CheckMOPSEnabled")
     report = dict(paths=inner_paths.REPORT,wrappers=len(aliases),indices=len(set(aliases.values())),
                   open_reads=sorted(unresolved),other_helpers=residual,mutations=errors)
@@ -155,16 +156,17 @@ def tables(args):
 
 
 def module(aliases,constants,getters,mops):
-    builder = rows.Proof()
-    builder.lines = ["import InnerObserve","namespace NiuePay.InnerObserve",
+    refs,defs = proof.expressions("terms",[term for term,_ in mops])
+    lines = ["import InnerObserve","namespace NiuePay.InnerObserve",
                      "open ExecutionWrites InnerPaths FeatureBank","set_option autoImplicit false",
                      "set_option maxRecDepth 8192"]
+    lines.extend(defs.splitlines())
     bindings = ",\n  ".join(f'("{k}",⟨{v},by decide⟩)' for k,v in aliases.items())
     nums = ", ".join(f'("{k}",{v})' for k,v in constants.items())
     fields = ", ".join(f'("{k}","{v}",{w})' for k,v,w in getters)
-    tests = ",\n  ".join(f'⟨{builder.bind(term)},.raise (.error "Undefined" "" "{span}")⟩'
+    tests = ",\n  ".join(f'⟨{refs[term]},.raise (.error "Undefined" "" "{span}")⟩'
                          for term,span in mops)
-    builder.lines.extend([f"""def table : Table := ⟨[
+    lines.extend([f"""def table : Table := ⟨[
   {bindings}],
   [{nums}],
   [{fields}], ⟨233,by decide⟩⟩
@@ -204,7 +206,7 @@ theorem every {σ : Type} (m : Machine σ) (b : Boot)
 #print axioms every
 end NiuePay.InnerObserve
 """])
-    return "\n".join(builder.lines)
+    return "\n".join(lines)
 
 
 IMPORTS = "import ObservationRows\nopen NiuePay.InnerObserve"

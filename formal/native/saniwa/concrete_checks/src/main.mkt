@@ -1,0 +1,226 @@
+// A verifier creates the ordered goal inventory and authenticates the
+// private base. Only the bounded A2 object is supplied by its producer.
+mod models;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::argument;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::ordered_object;
+use std::json_object::checked;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_array::sorted_strings;
+
+fn last(i: usize) -> bool uses env {
+    let mut extra = [0u8;1];
+    let n = os_arg(i,&mut extra);
+    n == -2
+}
+
+fn read_doc(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let data = read_argument(i,16777216)?;
+    checked(&data)
+}
+
+fn save(file: &[u8], data: &[u8]) -> Option<()> uses fs {
+    let rc = std::fs::write_new(&file,&data);
+    match rc { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn snapshot(source: &[u8], target: &[u8]) -> Option<()> uses fs,alloc,io {
+    let bytes = match std::file_snapshot::read(&source,134217728) {
+        Ok(data) => data,
+        Err(e) => {
+            if e == -27 { eprint_bytes(b"A2 object exceeds byte limit\n"); }
+            return None;
+        },
+    };
+    save(&target,&bytes)
+}
+
+// Never use source text or supplied evidence as shell syntax. The process
+// adapter reads exactly three NUL-terminated arguments for the Rust reader.
+fn arguments(base: &[u8], doc: &[u8], goal: usize) -> Option<Vec<u8>> uses alloc {
+    let id = string(&doc,field(&doc,goal,b"id"))?;
+    let digest = string(&doc,field(&doc,goal,b"digest"))?;
+    if find(&base,b"\0",0) < base.len() || find(&id,b"\0",0) < id.len() ||
+       find(&digest,b"\0",0) < digest.len() { return None; }
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,&base);
+    std::byte_writer::put(&mut out,b"\0");
+    std::byte_writer::put(&mut out,&id);
+    std::byte_writer::put(&mut out,b"\0");
+    std::byte_writer::put(&mut out,&digest);
+    std::byte_writer::put(&mut out,b"\0");
+    std::byte_writer::finish(out)
+}
+
+fn ordered_goals(doc: &[u8], pos: usize, rows: &[usize]) -> Option<()> uses alloc {
+    let ids = std::json_array::index_by_string(&doc,pos,b"id")?;
+    let names = std::json_array::index_by_string(&doc,pos,b"name")?;
+    if ids.keys.len() != rows.len() || names.keys.len() != rows.len() { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let n = unsigned(&doc,field(&doc,rows[i],b"ordinal"))?;
+        if n != (i as u64)+1 { return None; }
+    }
+    Some(())
+}
+
+fn plan(doc: &[u8], ordinal: u64, label: &[u8], target: &[u8]) -> Option<Vec<u8>> uses fs,alloc,io {
+    let base = string(&doc,field(&doc,0,b"base"))?;
+    let goals = field(&doc,0,b"goals");
+    let rows = array_offsets(&doc,goals)?;
+    let excluded = field(&doc,0,b"forbidden");
+    let forbidden = sorted_strings(&doc,excluded,false)?;
+    if forbidden.len() == 2 || ordinal == 0 || ordinal > rows.len() as u64 {
+        eprint_bytes(b"missing endpoint exclusions or invalid ordinal\n");
+        return None;
+    }
+    let checked_goals = ordered_goals(&doc,goals,&rows);
+    match checked_goals {
+        Some(_) => {},
+        None => { eprint_bytes(b"invalid ordered goal plan\n"); return None; },
+    }
+    let slot = (ordinal-1) as usize;
+    if slot >= rows.len() { return None; }
+    let goal = rows[slot];
+    let name = string(&doc,field(&doc,goal,b"name"))?;
+    if !equal(&name,&label) {
+        eprint_bytes(b"concrete label and ordinal differ\n");
+        return None;
+    }
+    let mod_pos = field(&doc,0,b"modules");
+    let modules = match sorted_strings(&doc,mod_pos,true) {
+        Some(text) => text,
+        None => { eprint_bytes(b"duplicate module in concrete verifier plan\n"); return None; },
+    };
+    let args = arguments(&base,&doc,goal)?;
+    let mut members: Vec<u8> = vec_new();
+    add(&mut members,b"base",&base,true)?;
+    add_value(&mut members,b"goals",&doc,goals)?;
+    add(&mut members,b"modules",&modules,false)?;
+    add(&mut members,b"forbidden",&forbidden,false)?;
+    let compact = ordered_object(&members)?;
+    let formatted = std::json_text::spaced(&compact)?;
+    save(&target,&formatted)?;
+    Some(args)
+}
+
+fn diagnostic(stdout: &[u8], stderr: &[u8]) -> Option<()> uses alloc,io {
+    let a = std::byte_fields::normalize_newlines(&stdout)?;
+    let b = std::byte_fields::normalize_newlines(&stderr)?;
+    let both = concat(&a,&b)?;
+    let i = std::utf8::suffix_start(&both,3500)?;
+    if i > both.len() { return None; }
+    eprint_bytes(&both[i..both.len()]);
+    eprint_bytes(b"\n");
+    Some(())
+}
+
+fn verdict(status: u64, stdout: &[u8], stderr: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = match checked(&stdout) {
+        Some(text) => text,
+        None => {
+            eprint_bytes(b"Saniwa concrete replay failed: ");
+            diagnostic(&stdout,&stderr)?;
+            return None;
+        },
+    };
+    let decision = string(&doc,field(&doc,0,b"verdict"))?;
+    let expected = if equal(&decision,b"accepted") { 0u64 } else { 1u64 };
+    if status != expected {
+        eprint_bytes(b"inconsistent Saniwa replay exit status\n");
+        return None;
+    }
+    Some(doc)
+}
+
+
+fn tools(doc: &[u8], metadata: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let dir = string(&metadata,field(&metadata,0,b"target_directory"))?;
+    let decoder = concat(&dir,b"/release/examples/norito_span_evidence")?;
+    let rows = std::json_value::member_offsets(&doc,0)?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let key = string(&doc,rows[i].key)?;
+        let text = string(&doc,rows[i].value)?;
+        add(&mut members,&key,&text,true)?;
+    }
+    add(&mut members,b"decoder",&decoder,true)?;
+    ordered_object(&members)
+}
+
+fn run() -> Option<u8> uses env,fs,alloc,io {
+    let cmd = path_argument(1)?;
+    if equal(&cmd,b"models") && last(5) {
+        let kind = path_argument(2)?;
+        let source = read_argument(3,16777216)?;
+        let folder = path_argument(4)?;
+        models::project(&kind,&source,&folder)?;
+        return Some(0);
+    }
+    if equal(&cmd,b"tools") && last(4) {
+        let doc = read_doc(2)?;
+        let metadata = read_doc(3)?;
+        let result_text = tools(&doc,&metadata)?;
+        print_bytes(&result_text);
+        return Some(0);
+    }
+    if equal(&cmd,b"paths") && last(3) {
+        let doc = read_doc(2)?;
+        let pairs = std::json_members::nul_pairs(&doc)?;
+        print_bytes(&pairs);
+        return Some(0);
+    }
+    if equal(&cmd,b"module") && last(3) {
+        let name = path_argument(2)?;
+        let file = std::lean_tokens::module_path(&name)?;
+        print_bytes(&file);
+        return Some(0);
+    }
+    if equal(&cmd,b"snapshot") && last(4) {
+        let src = path_argument(2)?;
+        let dest = path_argument(3)?;
+        snapshot(&src,&dest)?;
+        return Some(0);
+    }
+    if equal(&cmd,b"plan") && last(6) {
+        let doc = read_doc(2)?;
+        let ordinal = argument(3,u64::MAX)?;
+        let label = path_argument(4)?;
+        let dest = path_argument(5)?;
+        let args = plan(&doc,ordinal,&label,&dest)?;
+        print_bytes(&args);
+        return Some(0);
+    }
+    if equal(&cmd,b"verdict") && last(5) {
+        let status = argument(2,255)?;
+        let stdout = read_argument(3,16777216)?;
+        let stderr = read_argument(4,16777216)?;
+        let response = verdict(status,&stdout,&stderr)?;
+        print_bytes(&response);
+        return Some(0);
+    }
+    if equal(&cmd,b"diagnostic") && last(4) {
+        let stdout = read_argument(2,16777216)?;
+        let stderr = read_argument(3,16777216)?;
+        diagnostic(&stdout,&stderr)?;
+        return Some(0);
+    }
+    None
+}
+
+fn main() -> u8 uses fs,env,alloc,io {
+    match run() {
+        Some(code) => code,
+        None => { eprint_bytes(b"invalid concrete replay input\n"); 2 },
+    }
+}

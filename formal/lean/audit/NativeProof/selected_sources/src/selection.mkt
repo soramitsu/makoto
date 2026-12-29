@@ -1,0 +1,124 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_string::encode;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::makoto_digest::v1;
+use std::makoto_digest::load_v1;
+
+fn matches(sites: &[u8], pin: &pins::Pin) -> Option<bool> uses alloc {
+    if count(&sites,0)? != pin.size { return Some(false); }
+    let hash = v1(b"bounds-list",&sites)?;
+    Some(equal(&hash,&pin.digest))
+}
+
+fn inventory_controls(sites: &[u8], pin: &pins::Pin) -> Option<()> uses alloc {
+    let n = count(&sites,0)?;
+    if n < 2 { return None; }
+    let omitted = std::json_edit::remove_item(&sites,0,n-1)?;
+    let swapped = std::json_edit::swap_values(&sites,item(&sites,0,0),item(&sites,0,1))?;
+    if matches(&omitted,&pin)? || matches(&swapped,&pin)? { return None; }
+    Some(())
+}
+
+fn retain(rows: &mut Vec<usize>, p: usize) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut rows,1);
+    if !ok { return None; }
+    vec_push(&mut rows,p);
+    Some(())
+}
+
+fn prepared(name: &[u8], split: bool) -> Option<bool> uses alloc {
+    if !split { return Some(false); }
+    let a = pins::contiguous(0)?;
+    let b = pins::contiguous(1)?;
+    Some(equal(&name,&a) || equal(&name,&b))
+}
+
+fn pair(name: &[u8], goal: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let id = encode(&name)?;
+    let digest = encode(&goal)?;
+    std::template::render_two(b"[@0@,@1@]",&id,&digest)
+}
+
+pub fn collect(archive: &[u8], syntax: &[u8], directory: &[u8], service: bool, controls: bool)
+    -> Option<Selection>
+{
+    if archive.len() == 0 || syntax.len() == 0 { return None; }
+    let tool = field(&archive,0,b"toolchain");
+    let profile = string(&archive,field(&archive,tool,b"saniwa_profile"))?;
+    if count(&archive,field(&archive,0,b"assumptions"))? != 0 { return None; }
+    if service {
+        if !equal(&profile,b"makoto-linear/4") { return None; }
+    } else if !equal(&profile,b"makoto-linear/3") { return None; }
+    let tree = string(&archive,field(&archive,field(&archive,0,b"sources"),b"tree"))?;
+    let pin = pins::identify(&tree,service)?;
+    let split = equal(&pin.label,b"split");
+    let base = string(&archive,field(&archive,0,b"base"))?;
+    let obligations = array_offsets(&archive,field(&archive,0,b"obligations"))?;
+    let goals = array_offsets(&syntax,field(&syntax,0,b"goals"))?;
+    if obligations.len() != goals.len() { return None; }
+    let mut bounds: Vec<usize> = vec_new();
+    let mut contiguous: Vec<usize> = vec_new();
+    let mut first: Vec<u8> = vec_new();
+    let mut quotient = syntax.len();
+    let mut mutations = 0usize;
+    let mut ordinary_checked = false;
+    let mut prepared_checked = false;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..goals.len() {
+        if i >= goals.len() || i >= obligations.len() { return None; }
+        let ob = obligations[i];
+        let goal = goals[i];
+        if count(&archive,field(&archive,ob,b"axioms"))? != 0 || count(&syntax,goal)? != 6 { return None; }
+        let name = string(&archive,field(&archive,ob,b"id"))?;
+        let observed = string(&syntax,item(&syntax,goal,0))?;
+        if !equal(&name,&observed) { return None; }
+        let address = string(&archive,field(&archive,ob,b"evidence"))?;
+        let bytes = load_v1(b"evidence",&directory,&address,1073741824)?;
+        let cert = std::json_text::compact(&bytes)?;
+        let kind = string(&cert,field(&cert,0,b"translation"))?;
+        let rule = string(&cert,field(&cert,0,b"profile"))?;
+        if service && equal(&rule,b"makoto-linear/4-contiguous/1") {
+            let site = pins::contiguous(contiguous.len())?;
+            if !split || !equal(&site,&name) { return None; }
+            retain(&mut contiguous,goal)?;
+        }
+        if equal(&kind,b"bounds") {
+            let digest = string(&archive,field(&archive,ob,b"goal"))?;
+            let prep = prepared(&name,split)?;
+            if !witness::matches(&base,&name,&digest,&address,&bytes,service,prep)? { return None; }
+            if !prep { retain(&mut bounds,goal)?; }
+            let site = pair(&name,&digest)?;
+            if first.len() == 0 { first = copy(&site)?; } else { put(&mut out,b","); }
+            put(&mut out,&site);
+            let target = equal(&name,b"payload::groups#d.spec_wf.2");
+            if target { quotient = goal; }
+            let check = if service { if prep { !prepared_checked } else { !ordinary_checked } } else { target };
+            if controls && check {
+                let n = witness::controls(&base,&name,&digest,&bytes,service,prep,&first)?;
+                if mutations > usize::MAX-n { return None; }
+                mutations += n;
+                if prep { prepared_checked = true; } else { ordinary_checked = true; }
+            }
+        }
+    }
+    put(&mut out,b"]");
+    let sites = finish(out)?;
+    if pin.size == 0 || !matches(&sites,&pin)? || (split && contiguous.len() != 3) { return None; }
+    if controls && !service {
+        inventory_controls(&sites,&pin)?;
+        if quotient >= syntax.len() || mutations != 5 { return None; }
+        mutations = 7;
+    }
+    if controls && service && (!ordinary_checked || (split && !prepared_checked)) { return None; }
+    Some(Selection { revision:copy(&pin.label)?, size:pin.size, bounds:bounds, contiguous:contiguous,
+        mutations:mutations, quotient:quotient })
+}

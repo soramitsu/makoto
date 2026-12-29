@@ -1,0 +1,141 @@
+use files::capture;
+use files::tally;
+use statements::classify;
+use statements::View;
+use std::byte_fields::digit_run;
+use std::byte_fields::identifier;
+use std::byte_fields::text_line;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::starts_with;
+use std::decimal::digits;
+use std::decimal::canonical_u64;
+use std::directory::names;
+use std::frequency::Entry;
+use std::frequency::record;
+use std::json::field;
+use std::json::is_value;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_string::encode;
+use std::json_order::sorted_utf8;
+use std::json_value::array_offsets;
+use std::utf8::valid;
+
+fn kind(text: &[u8], classes: &mut Vec<Entry>) -> Option<()> uses alloc {
+    if text.len() < 8 || text[0] != 35 { return None; }
+    let site = identifier(&text,1)?;
+    if site.start != 1 || site.end >= text.len() || text[site.end] != 46 { return None; }
+    let label = identifier(&text,site.end+1)?;
+    if label.start != site.end+1 || label.end >= text.len() || text[label.end] != 46 { return None; }
+    let number = digit_run(&text,label.end+1,10)?;
+    if !starts_with(&text[number.end..text.len()],b" [") { return None; }
+    record(&mut classes,&text[label.start..label.end])?;
+    Some(())
+}
+
+fn batch(core: &[u8], source: &[u8], forms: &mut Vec<Entry>, classes: &mut Vec<Entry>)
+    -> Option<Vec<u8>> uses alloc {
+    if !valid(&source) { return None; }
+    let functions = array_offsets(&core,field(&core,0,b"fns"))?;
+    let mut next = 0usize;
+    let mut seen = 0u64;
+    let mut goals = 0u64;
+    for fid in 0usize..functions.len() {
+        if fid >= functions.len() { return None; }
+        let body = field(&core,functions[fid],b"body");
+        if !is_value(&core,body,b"null") {
+            let header = text_line(&source,next)?;
+            if !starts_with(&source[header.start..header.end],b"function ") ||
+                header.end-header.start <= 9 { return None; }
+            let id = canonical_u64(&source[header.start+9..header.end])?;
+            if id != fid as u64 || seen == u64::MAX { return None; }
+            seen += 1;
+            classify(&core,body,View::Goals,&mut forms)?;
+            next = header.next;
+            while next < source.len() decreases source.len()-next {
+                let row = text_line(&source,next)?;
+                if starts_with(&source[row.start..row.end],b"function ") { break; }
+                kind(&source[row.start..row.end],&mut classes)?;
+                if goals == u64::MAX { return None; }
+                goals += 1;
+                next = row.next;
+            }
+        }
+    }
+    if next != source.len() { return None; }
+    let count = digits(seen)?;
+    let total = digits(goals)?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"functions",&count,false)?;
+    add(&mut data,b"obligations",&total,false)?;
+    object(&data)
+}
+
+fn outside_list(p: &Pool) -> Option<Vec<u8>> uses alloc {
+    let order = ordered(&p)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let name = entry(&p,order[i])?;
+        let encoded = encode(&name)?;
+        put(&mut out,&encoded);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn inventory(folder: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let entries = match names(&folder,32768) { Ok(v) => v, Err(_) => { return None; }, };
+    let mut manifest: Vec<u8> = vec_new();
+    let mut classes: Vec<Entry> = vec_new();
+    let mut forms: Vec<Entry> = vec_new();
+    let mut other = pool();
+    let mut batches: Vec<u8> = vec_new();
+    let mut total = 0usize;
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        if ends_with(&entries[i],b".json") {
+            let n = entries[i].len();
+            if n <= 5 || total > 32767 { return None; }
+            let core = capture(&folder,&entries[i],&mut manifest)?;
+            let canonical = sorted_utf8(&core)?;
+            if !equal(&core,&canonical) { return None; }
+            if starts_with(&entries[i],b"outside_") || equal(&entries[i],b"outside.json") {
+                intern(&mut other,&entries[i][0..n-5])?;
+                total += 1;
+            } else {
+                let file = concat(&entries[i][0..n-5],b".goals")?;
+                let text = capture(&folder,&file,&mut manifest)?;
+                let data = batch(&core,&text,&mut forms,&mut classes)?;
+                add(&mut batches,&entries[i][0..n-5],&data,false)?;
+                total += 2;
+            }
+        }
+    }
+    if total != entries.len() || total == 0 { return None; }
+    let summary = object(&batches)?;
+    let statements = tally(&forms)?;
+    let counts = tally(&classes)?;
+    let outside = outside_list(&other)?;
+    let files = object(&manifest)?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"files",&files,false)?;
+    add(&mut data,b"batches",&summary,false)?;
+    add(&mut data,b"classes",&counts,false)?;
+    add(&mut data,b"statements",&statements,false)?;
+    add(&mut data,b"outside",&outside,false)?;
+    object(&data)
+}

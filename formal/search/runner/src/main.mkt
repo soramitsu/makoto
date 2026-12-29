@@ -1,0 +1,768 @@
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::bytes::concat;
+use std::byte_fields::line;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::ordered;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::finish;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::decimal::argument;
+use std::decimal::digits;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_value::array_offsets;
+use std::json_string::encode;
+use std::json_members::add;
+use std::json_members::object;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn prefix(data: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc {
+    let end = std::utf8::prefix_end(&data,limit)?;
+    if end > data.len() { return None; }
+    copy(&data[0..end])
+}
+
+fn tail(data: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc {
+    let a = std::utf8::suffix_start(&data,limit)?;
+    if a > data.len() { return None; }
+    copy(&data[a..data.len()])
+}
+
+fn letters(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn word(text: &[u8]) -> bool {
+    if text.len() == 0 { return false; }
+    for i in 0usize..text.len() {
+        if !letters(text[i]) { return false; }
+    }
+    true
+}
+
+fn joined(p: &Pool, sep: &[u8], quoted: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let order = ordered(&p)?;
+    if quoted { put(&mut out,b"["); }
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let part = entry(&p,order[i])?;
+        if i > 0 { put(&mut out,&sep); }
+        if quoted { put(&mut out,b"'"); }
+        put(&mut out,&part);
+        if quoted { put(&mut out,b"'"); }
+    }
+    if quoted { put(&mut out,b"]"); }
+    finish(out)
+}
+
+// Status 3 carries a completed result to the host. Status 4 is a proof
+// refusal for which collections can try another round of replacements.
+// All other nonzero exits are errors in the protocol or the input.
+fn outcome(kind: &[u8], message: &[u8]) -> Option<u8> uses alloc,io {
+    let k = encode(&kind)?;
+    let m = encode(&message)?;
+    let row = render_two(b"{\"kind\":@0@,\"message\":@1@}",&k,&m)?;
+    print_bytes(&row);
+    println();
+    if equal(&kind,b"ran") { return Some(0); }
+    if starts_with(&kind,b"refused K02") { return Some(4); }
+    Some(3)
+}
+
+fn refusal(codes: &Pool, message: &[u8], started: bool, status: &[u8]) -> Option<u8> uses alloc,io {
+    let mut names = joined(&codes,b",",false)?;
+    if names.len() == 0 && status.len() > 0 {
+        names = concat(b"exit ",&status)?;
+    }
+    let kind = if started { concat(b"fault ",&names)? }
+        else if find(&names,b"E0890",0) < names.len() { concat(b"internal ",&names)? }
+        else { concat(b"refused ",&names)? };
+    outcome(&kind,&message)
+}
+
+fn interpreter(status: &[u8], err: &[u8]) -> Option<u8> uses alloc,io {
+    let started = find(&err,b"Interpreter  running",0) < err.len();
+    if started && equal(&status,b"0") { return outcome(b"ran",b""); }
+    let mut codes = pool();
+    let mut at = 0usize;
+    let mut first = tail(&err,300)?;
+    while at < err.len()
+        invariant at <= err.len()
+        decreases err.len()-at
+    {
+        let span = line(&err,at)?;
+        let end = span.end;
+        if at > end || end > err.len() || span.next <= at || span.next > err.len() { return None; }
+        if end-at >= 10 && starts_with(&err[at..end],b"error[") {
+            let a = at+6;
+            let b = find(&err,b"]: ",a);
+            if b < end && end-b >= 3 && b > a && word(&err[a..b]) {
+                if std::byte_pool::size(&codes) == 0 {
+                    first = copy(&err[b+3..end])?;
+                }
+                let index = intern(&mut codes,&err[a..b])?;
+            }
+        }
+        at = span.next;
+    }
+    refusal(&codes,&first,started,&status)
+}
+
+fn mismatch(actual: &[u8], expected: &[u8], err: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut a = find(&err,b"runtime error",0);
+    let mut at = 0usize;
+    while at < a
+        invariant a <= err.len() && at <= err.len()
+        decreases err.len()-at
+    {
+        let i = find(&err,b"ERROR: ",at);
+        if i >= a || i < at || i >= err.len() || err.len()-i <= 7 { break; }
+        let name = i+7;
+        let stop = find(&err,b"Sanitizer",name);
+        if stop > name && stop < err.len() && word(&err[name..stop]) {
+            a = i;
+            break;
+        }
+        at = name;
+    }
+    if a < err.len() {
+        let span = line(&err,a)?;
+        if a > span.end || span.end > err.len() { return None; }
+        return copy(&err[a..span.end]);
+    }
+    let mut left = 0usize;
+    let mut right = 0usize;
+    let mut seen = 0usize;
+    let mut text = writer();
+    while left < actual.len() && right < expected.len() && seen < 3
+        invariant left <= actual.len() && right <= expected.len()
+        decreases actual.len()-left
+    {
+        let x = line(&actual,left)?;
+        let y = line(&expected,right)?;
+        if x.end < left || x.end > actual.len() || x.next <= left || x.next > actual.len() { return None; }
+        if y.end < right || y.end > expected.len() || y.next > expected.len() { return None; }
+        if !equal(&actual[left..x.end],&expected[right..y.end]) {
+            if seen > 0 { put(&mut text,b"; "); }
+            put(&mut text,&actual[left..x.end]);
+            put(&mut text,b" instead of ");
+            put(&mut text,&expected[right..y.end]);
+            seen += 1;
+        }
+        left = x.next;
+        right = y.next;
+    }
+    if seen == 0 { return tail(&err,200); }
+    finish(text)
+}
+
+fn native_run(mode: &[u8], status: &[u8], out: &[u8], err: &[u8], expected: &[u8]) -> Option<u8> uses io,alloc {
+    if equal(&status,b"0") && equal(&out,&expected) { return outcome(b"ran",b""); }
+    let kind = concat(b"fault ",&mode)?;
+    let reason = mismatch(&out,&expected,&err)?;
+    let message = render_two(b"exit @0@: @1@",&status,&reason)?;
+    outcome(&kind,&message)
+}
+
+// Coverage errors contain the diagnostic spelling, including JSON
+// escapes. Preserve that spelling when recording the first two messages.
+fn diagnostic(out: &[u8], err: &[u8]) -> Option<u8> uses alloc,io {
+    let raw = concat(&out,&err)?;
+    let mut codes = pool();
+    let mut at = 0usize;
+    while at < raw.len()
+        invariant at <= raw.len()
+        decreases raw.len()-at
+    {
+        let key = find(&raw,b"\"code\":\"",at);
+        if key < at || key >= raw.len() || raw.len()-key <= 8 { break; }
+        let a = key+8;
+        let b = find(&raw,b"\"",a);
+        if b > a && b < raw.len() && word(&raw[a..b]) {
+            let index = intern(&mut codes,&raw[a..b])?;
+        }
+        at = a;
+    }
+    let mut messages = writer();
+    let mut n = 0usize;
+    at = 0;
+    while at < raw.len() && n < 2
+        invariant at <= raw.len()
+        decreases raw.len()-at
+    {
+        let key = find(&raw,b"\"message\":\"",at);
+        if key < at || key >= raw.len() || raw.len()-key <= 11 { break; }
+        let a = key+11;
+        let b = find(&raw,b"\",\"notes\"",a);
+        if b >= a && b < raw.len() && find(&raw,b"\n",a) >= b {
+            if n > 0 { put(&mut messages,b"; "); }
+            put(&mut messages,&raw[a..b]);
+            n += 1;
+        }
+        at = a;
+    }
+    let reason = finish(messages)?;
+    refusal(&codes,&reason,false,b"")
+}
+
+fn coverage(out: &[u8], err: &[u8]) -> Option<u8> uses alloc,io {
+    let mut at = 0usize;
+    while at < out.len()
+        invariant at <= out.len()
+        decreases out.len()-at
+    {
+        let row = line(&out,at)?;
+        if row.next <= at || row.next > out.len() || row.end < at || row.end > out.len() { return None; }
+        let doc = std::json_text::compact(&out[at..row.end])?;
+        let tag = field(&doc,0,b"kind");
+        if std::json::is_value(&doc,tag,b"\"proof-coverage\"") {
+            let a = field(&doc,0,b"obligations");
+            if a >= doc.len() || doc[a] != 91 { return None; }
+            let b = std::json::end(&doc,a);
+            if b <= a || b > doc.len() { return None; }
+            print_bytes(&doc[a..b]);
+            return Some(0);
+        }
+        at = row.next;
+    }
+    diagnostic(&out,&err)
+}
+
+// All obligations of an auxiliary run_fN, all_fN or fN_helper
+// belong to fN. A refusal outside those units belongs to the driver.
+fn owner(id: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let sep = find(&id,b"::",0);
+    if sep >= id.len() || id.len()-sep < 3 { return None; }
+    let mut a = sep+2;
+    let b = find(&id,b"#",a);
+    if b <= a || b > id.len() { return None; }
+    if starts_with(&id[a..b],b"all_") {
+        if b-a < 4 { return None; }
+        a += 4;
+    }
+    if a > b { return None; }
+    if starts_with(&id[a..b],b"run_") {
+        if b-a < 4 { return None; }
+        a += 4;
+    }
+    if a > b { return None; }
+    let end = find(&id,b"_",a);
+    if end < a { return None; }
+    let stop = if end < b { end } else { b };
+    copy(&id[a..stop])
+}
+
+fn selection(family: &[u8], raw: &[u8]) -> Option<u8> uses alloc,io {
+    let compiled = equal(&family,b"compiled");
+    let count = if compiled { 8usize } else { 16usize };
+    let doc = std::json_text::compact(&raw)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut refused = pool();
+    let mut claims = 0usize;
+    let mut mask = if compiled { 255u64 } else { 65535u64 };
+    let mut kept = count;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pos = rows[i];
+        let ok = std::json_value::boolean(&doc,field(&doc,pos,b"replayed"))?;
+        if ok {
+            if !compiled {
+                let class = string(&doc,field(&doc,pos,b"class"))?;
+                if equal(&class,b"assert") {
+                    if claims >= rows.len() { return None; }
+                    claims += 1;
+                }
+            }
+        } else {
+            let id = string(&doc,field(&doc,pos,b"id"))?;
+            let name = owner(&id)?;
+            let mut matched = false;
+            for k in 0usize..count {
+                if k >= 16 { return None; }
+                let n = digits(k as u64)?;
+                let unit = concat(b"f",&n)?;
+                if equal(&name,&unit) {
+                    let bit = 1u64 <<% (k as u32);
+                    if (mask & bit) != 0 {
+                        if kept == 0 { return None; }
+                        kept -= 1;
+                        mask = mask ^ bit;
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched { let index = intern(&mut refused,&name)?; }
+        }
+    }
+    if std::byte_pool::size(&refused) > 0 {
+        let reason = joined(&refused,b", ",true)?;
+        return outcome(b"refused driver",&reason);
+    }
+    print_uint(mask);
+    print_str(" ");
+    if compiled { print_uint(kept as u64); } else { print_uint(claims as u64); }
+    println();
+    Some(0)
+}
+
+// Replacements are cumulative. A repeated token or several obligations
+// at a single site must not cause another retry after a K02 refusal.
+fn drops(previous: &[u8], new: &[u8]) -> Option<u8> uses alloc,io {
+    let mut all = pool();
+    let mut fresh = pool();
+    if !equal(&previous,b"-") {
+        let parts = std::byte_fields::split_ranges(&previous,b",")?;
+        for i in 0usize..parts.len() {
+            if i >= parts.len() { return None; }
+            let a = parts[i].start;
+            let b = parts[i].end;
+            if a >= b || b > previous.len() { return None; }
+            let index = intern(&mut all,&previous[a..b])?;
+        }
+    }
+    let mut at = 0usize;
+    while at < new.len()
+        invariant at <= new.len()
+        decreases new.len()-at
+    {
+        let span = line(&new,at)?;
+        let end = span.end;
+        if end <= at || end > new.len() || span.next <= at || span.next > new.len() { return None; }
+        let before = std::byte_pool::size(&all);
+        let index = intern(&mut all,&new[at..end])?;
+        if index == before {
+            let id = intern(&mut fresh,&new[at..end])?;
+        }
+        at = span.next;
+    }
+    let tokens = joined(&all,b",",false)?;
+    let added = joined(&fresh,b", ",true)?;
+    if tokens.len() == 0 { print_str("-"); } else { print_bytes(&tokens); }
+    println();
+    print_bytes(&added);
+    println();
+    Some(0)
+}
+
+fn mark(text: &[u8], mode: &[u8], needle: &[u8], label: &[u8]) uses io {
+    if find(&text,&needle,0) < text.len() {
+        print_bytes(&label);
+        print_str(", ");
+        print_bytes(&mode);
+        println();
+    }
+}
+
+// Count one occurrence per compilation, ignoring the generated entry point.
+fn rewrites(text: &[u8], mode: &[u8]) uses io {
+    let end = find(&text,b"int main(",0);
+    mark(&text[0..end],&mode,b"partial_sum",b"grouped sum");
+    mark(&text[0..end],&mode,b"matches +=",b"grouped count");
+    mark(&text[0..end],&mode,b"memcmp(a, b,",b"whole-slice order");
+    mark(&text[0..end],&mode,b"uint64_t different = 0;",b"grouped comparison");
+    mark(&text[0..end],&mode,b"0x0101010101010101",b"grouped search");
+    mark(&text[0..end],&mode,b"mk_table",b"shared table");
+    mark(&text[0..end],&mode,b"__builtin_clz",b"leading zeros");
+    mark(&text[0..end],&mode,b"powers[]",b"powers table");
+    mark(&text[0..end],&mode,b"sum ^ v",b"checked sum");
+}
+
+fn stamp(path: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let value = std::file_snapshot::digest(&path,4294967296);
+    match value {
+        Ok(d) => copy(&d.hash),
+        Err(_) => None,
+    }
+}
+
+// The host runs this once before starting any compiler jobs. The source
+// paths are relative to the search directory, in the report's namespace.
+fn identity(compiler: &[u8], driver: &[u8], files: &[u8]) -> Option<u8> uses fs,alloc,io {
+    let compiler_id = stamp(&compiler)?;
+    let driver_id = if equal(&driver,b"-") { copy(b"null")? } else {
+        let digest = stamp(&driver)?;
+        encode(&digest)?
+    };
+    let mut members: Vec<u8> = vec_new();
+    let mut at = 0usize;
+    while at < files.len()
+        invariant at <= files.len()
+        decreases files.len()-at
+    {
+        let row = line(&files,at)?;
+        if row.next <= at || row.next > files.len() || row.end <= at || row.end > files.len() { return None; }
+        let hash = stamp(&files[at..row.end])?;
+        let ok = add(&mut members,&files[at..row.end],&hash,true)?;
+        at = row.next;
+    }
+    let sources = object(&members)?;
+    let result_doc = render_three(b"{\"compiler\":\"@0@\",\"driver\":@1@,\"sources\":@2@}",&compiler_id,&driver_id,&sources)?;
+    print_bytes(&result_doc);
+    Some(0)
+}
+
+fn record(seed: &[u8], claims: u64, tried: &[u8], verdict: &[u8], marks: &[u8]) -> Option<u8> uses alloc,io {
+    let s = std::decimal::parse_i64(&seed)?;
+    let doc = std::json_object::checked(&verdict)?;
+    let kind = string(&doc,field(&doc,0,b"kind"))?;
+    let msg = string(&doc,field(&doc,0,b"message"))?;
+    let mut text = writer();
+    put(&mut text,b"{\"seed\":");
+    integer(&mut text,s);
+    put(&mut text,b",\"claims\":");
+    number(&mut text,claims);
+    put(&mut text,b",\"tried\":");
+    if equal(&tried,b"-") { put(&mut text,b"null"); }
+    else {
+        let n = std::decimal::parse_u64(&tried)?;
+        number(&mut text,n);
+    }
+    put(&mut text,b",\"verdict\":");
+    put(&mut text,&doc);
+    put(&mut text,b",\"rewrites\":");
+    let list = std::json_lines::strings(&marks)?;
+    put(&mut text,&list);
+    put(&mut text,b"}");
+    let row = finish(text)?;
+    print_bytes(&row);
+    println();
+    Some(0)
+}
+
+struct Results {
+    counts: Vec<std::frequency::Entry>,
+    marks: Vec<std::frequency::Entry>,
+    notes: Vec<Vec<u8>>,
+    findings: Writer,
+    summary: Writer,
+    bad: bool,
+    fault: bool,
+    attempted: bool,
+    tried: u64,
+    claims: u64,
+}
+
+fn frequencies(entries: &[std::frequency::Entry]) -> Option<Vec<u8>> uses alloc {
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let value = digits(entries[i].count)?;
+        let ok = add(&mut members,&entries[i].key,&value,false)?;
+    }
+    object(&members)
+}
+
+fn note(totals: &mut Results, kind: &[u8], seed: i64, msg: &[u8]) -> Option<()> uses alloc {
+    let count = std::frequency::record(&mut totals.counts,&kind)?;
+    if count == 1 {
+        let mut first = writer();
+        put(&mut first,&kind);
+        put(&mut first,b", first seed ");
+        integer(&mut first,seed);
+        put(&mut first,b": ");
+        let clipped = prefix(&msg,240)?;
+        put(&mut first,&clipped);
+        put(&mut first,b"\n");
+        let line = finish(first)?;
+        let room = vec_try_reserve(&mut totals.notes,1);
+        if !room { return None; }
+        vec_push(&mut totals.notes,line);
+    }
+    if starts_with(&kind,b"fault") || starts_with(&kind,b"internal") {
+        if totals.bad { put(&mut totals.findings,b","); }
+        totals.bad = true;
+        if starts_with(&kind,b"fault") { totals.fault = true; }
+        let k = encode(&kind)?;
+        let m = encode(&msg)?;
+        put(&mut totals.findings,b"{\"kind\":");
+        put(&mut totals.findings,&k);
+        put(&mut totals.findings,b",\"message\":");
+        put(&mut totals.findings,&m);
+        put(&mut totals.findings,b",\"seed\":");
+        integer(&mut totals.findings,seed);
+        put(&mut totals.findings,b"}");
+        let clipped = prefix(&msg,300)?;
+        put(&mut totals.summary,&kind);
+        put(&mut totals.summary,b": seed ");
+        integer(&mut totals.summary,seed);
+        put(&mut totals.summary,b": ");
+        put(&mut totals.summary,&clipped);
+        put(&mut totals.summary,b"\n");
+    }
+    Some(())
+}
+
+fn observe(totals: &mut Results, doc: &[u8], pos: usize, expected: i64) -> Option<()> uses alloc {
+    let seed = signed(&doc,field(&doc,pos,b"seed"))?;
+    if seed != expected { return None; }
+    let verdict = field(&doc,pos,b"verdict");
+    let kind = string(&doc,field(&doc,verdict,b"kind"))?;
+    let msg = string(&doc,field(&doc,verdict,b"message"))?;
+    let done = note(&mut totals,&kind,seed,&msg)?;
+    if equal(&kind,b"ran") {
+        let claims = unsigned(&doc,field(&doc,pos,b"claims"))?;
+        if claims > u64::MAX-totals.claims { return None; }
+        totals.claims += claims;
+        let tried = field(&doc,pos,b"tried");
+        if !std::json::is_value(&doc,tried,b"null") {
+            let attempts = unsigned(&doc,tried)?;
+            if attempts > u64::MAX-totals.tried { return None; }
+            totals.tried += attempts;
+            totals.attempted = true;
+        }
+    }
+    let marks = array_offsets(&doc,field(&doc,pos,b"rewrites"))?;
+    for i in 0usize..marks.len() {
+        if i >= marks.len() { return None; }
+        let mark = string(&doc,marks[i])?;
+        let count = std::frequency::record(&mut totals.marks,&mark)?;
+    }
+    Some(())
+}
+
+fn summarize(totals: &mut Results, family: &[u8], total: usize, expect: bool) -> Option<()> uses alloc {
+    let ran = std::frequency::frequency(&totals.counts,b"ran");
+    put(&mut totals.summary,&family);
+    put(&mut totals.summary,b": ");
+    number(&mut totals.summary,ran);
+    put(&mut totals.summary,b" of ");
+    number(&mut totals.summary,total as u64);
+    put(&mut totals.summary,b" programs were proved and ran");
+    let claims = totals.claims;
+    if claims > 0 {
+        put(&mut totals.summary,b", with ");
+        number(&mut totals.summary,claims);
+        if equal(&family,b"compiled") { put(&mut totals.summary,b" compared functions"); }
+        else { put(&mut totals.summary,b" proved claims"); }
+    }
+    put(&mut totals.summary,b"\n");
+    // Sort by decreasing frequency, keeping first occurrence on ties.
+    let mut weights: Vec<u64> = vec_new();
+    for i in 0usize..totals.counts.len() {
+        if i >= totals.counts.len() { return None; }
+        let room = vec_try_reserve(&mut weights,1);
+        if !room { return None; }
+        let value = u64::MAX-totals.counts[i].count;
+        vec_push(&mut weights,value);
+    }
+    let order = std::permutation::order_u64(&weights)?;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let index = order[i];
+        if index >= totals.notes.len() || index >= totals.counts.len() { return None; }
+        if !equal(&totals.counts[index].key,b"ran") {
+            let count = totals.counts[index].count;
+            put(&mut totals.summary,b"  ");
+            number(&mut totals.summary,count);
+            put(&mut totals.summary,b" ");
+            let text = copy(&totals.notes[index])?;
+            put(&mut totals.summary,&text);
+        }
+    }
+    if expect {
+        if totals.fault { put(&mut totals.summary,b"control: a fault was found\n"); }
+        else { put(&mut totals.summary,b"control: NO fault was found\n"); }
+    }
+    Some(())
+}
+
+fn report(family: &[u8], first: i64, end: i64, limit: u64, metadata: &[u8], raw: &[u8], target: &[u8], expect: bool)
+    -> Option<u8> uses alloc,io,fs
+{
+    let data = std::json_text::from_lines(&raw)?;
+    let positions = array_offsets(&data,0)?;
+    let mut totals = Results {
+        counts:vec_new(), marks:vec_new(), notes:vec_new(), findings:writer(),
+        summary:writer(), bad:false, fault:false, attempted:false, tried:0, claims:0,
+    };
+    put(&mut totals.findings,b"[");
+    let mut next = first;
+    for i in 0usize..positions.len() {
+        if next >= end || i >= positions.len() { return None; }
+        let ok = observe(&mut totals,&data,positions[i],next)?;
+        next += 1;
+    }
+    if next < end { return None; }
+    put(&mut totals.findings,b"]");
+    let done = summarize(&mut totals,&family,positions.len(),expect)?;
+    let findings = std::byte_writer::take(&mut totals.findings)?;
+    let summary = std::byte_writer::take(&mut totals.summary)?;
+    let counts = frequencies(&totals.counts)?;
+    let marks = frequencies(&totals.marks)?;
+    let identity = std::json_object::checked(&metadata)?;
+    let mut text = writer();
+    put(&mut text,b"{\"schema\":\"makoto.search.v0\",\"family\":");
+    let name = encode(&family)?;
+    put(&mut text,&name);
+    put(&mut text,b",\"seeds\":[");
+    integer(&mut text,first);
+    put(&mut text,b",");
+    integer(&mut text,end);
+    put(&mut text,b"],\"limit\":");
+    number(&mut text,limit);
+    put(&mut text,b",\"compiler\":");
+    let compiler = std::byte_writer::put_json(&mut text,&identity,field(&identity,0,b"compiler"))?;
+    put(&mut text,b",\"driver\":");
+    let driver = std::byte_writer::put_json(&mut text,&identity,field(&identity,0,b"driver"))?;
+    put(&mut text,b",\"sources\":");
+    let sources = std::byte_writer::put_json(&mut text,&identity,field(&identity,0,b"sources"))?;
+    put(&mut text,b",\"rewrites\":");
+    put(&mut text,&marks);
+    put(&mut text,b",\"claims_attempted\":");
+    if totals.attempted { number(&mut text,totals.tried); }
+    else { put(&mut text,b"null"); }
+    put(&mut text,b",\"counts\":");
+    put(&mut text,&counts);
+    if equal(&family,b"compiled") { put(&mut text,b",\"compared_functions\":"); }
+    else { put(&mut text,b",\"proved_claims_run\":"); }
+    number(&mut text,totals.claims);
+    put(&mut text,b",\"findings\":");
+    put(&mut text,&findings);
+    put(&mut text,b"}");
+    let compact = finish(text)?;
+    let ordered = std::json_order::sorted_ascii(&compact)?;
+    let indented = std::json_text::indented(&ordered,1)?;
+    let bytes = concat(&indented,b"\n")?;
+    let saved = std::fs::write_new(&target,&bytes);
+    match saved { Ok(_) => {}, Err(_) => { return None; }, }
+    print_bytes(&summary);
+    let failed = if expect { !totals.fault } else { totals.bad };
+    if failed { return Some(1); }
+    Some(0)
+}
+
+fn last(index: usize) -> bool uses env {
+    let mut extra = [0u8;1];
+    let n = os_arg(index,&mut extra);
+    n == -2
+}
+
+fn read(index: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(index,268435456)?;
+    std::byte_fields::normalize_newlines(&raw)
+}
+
+fn bound(index: usize) -> Option<i64> uses alloc,env {
+    let text = path_argument(index)?;
+    let canonical = std::decimal_field::canonical(&text,4300)?;
+    std::decimal::parse_i64(&canonical)
+}
+
+fn run() -> Option<u8> uses env,fs,alloc,io {
+    let what = path_argument(1)?;
+    if equal(&what,b"status") && last(4) {
+        let status = path_argument(2)?;
+        let err = read(3)?;
+        return interpreter(&status,&err);
+    }
+    if equal(&what,b"emit") && last(3) {
+        let err = read(2)?;
+        let reason = tail(&err,300)?;
+        return outcome(b"refused emit-c",&reason);
+    }
+    if equal(&what,b"cc") && last(4) {
+        let mode = path_argument(2)?;
+        let err = read(3)?;
+        let kind = concat(b"fault cc ",&mode)?;
+        let reason = prefix(&err,300)?;
+        return outcome(&kind,&reason);
+    }
+    if equal(&what,b"native") && last(7) {
+        let mode = path_argument(2)?;
+        let status = path_argument(3)?;
+        let out = read(4)?;
+        let err = read(5)?;
+        let expected = read(6)?;
+        return native_run(&mode,&status,&out,&err,&expected);
+    }
+    if equal(&what,b"coverage") && last(4) {
+        let out = read(2)?;
+        let err = read(3)?;
+        return coverage(&out,&err);
+    }
+    if equal(&what,b"selection") && last(4) {
+        let family = path_argument(2)?;
+        let rows = read(3)?;
+        return selection(&family,&rows);
+    }
+    if equal(&what,b"drops") && last(4) {
+        let previous = path_argument(2)?;
+        let new = read(3)?;
+        return drops(&previous,&new);
+    }
+    if equal(&what,b"rounds") && last(3) {
+        let reason = path_argument(2)?;
+        return outcome(b"refused rounds",&reason);
+    }
+    if equal(&what,b"rewrites") && last(4) {
+        let mode = path_argument(2)?;
+        let text = read(3)?;
+        rewrites(&text,&mode);
+        return Some(0);
+    }
+    if equal(&what,b"identity") && last(5) {
+        let compiler = path_argument(2)?;
+        let driver = path_argument(3)?;
+        let files = read(4)?;
+        return identity(&compiler,&driver,&files);
+    }
+    if equal(&what,b"record") && last(7) {
+        let seed = path_argument(2)?;
+        let claims = argument(3,u64::MAX)?;
+        let tried = path_argument(4)?;
+        let verdict = read(5)?;
+        let marks = read(6)?;
+        return record(&seed,claims,&tried,&verdict,&marks);
+    }
+    if equal(&what,b"report") && last(10) {
+        let family = path_argument(2)?;
+        let first = bound(3)?;
+        let end = bound(4)?;
+        let limit = argument(5,u64::MAX)?;
+        let metadata = read(6)?;
+        let raw = read(7)?;
+        let target = path_argument(8)?;
+        let expect = argument(9,1)?;
+        return report(&family,first,end,limit,&metadata,&raw,&target,expect == 1);
+    }
+    if equal(&what,b"seeds") && last(4) {
+        let mut i = bound(2)?;
+        let end = bound(3)?;
+        if i >= end { return Some(0); }
+        while i < end
+            invariant i <= end
+            decreases (end as i128)-(i as i128)
+        {
+            print_int(i);
+            println();
+            i += 1;
+        }
+        return Some(0);
+    }
+    if equal(&what,b"timeout") && last(2) { return outcome(b"timeout",b""); }
+    None
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    match run() {
+        Some(code) => code,
+        None => { eprint_bytes(b"Invalid search arguments, observation or input file\n"); 2 },
+    }
+}

@@ -1,0 +1,182 @@
+// Independent re-encoding for one Darwin ARM64 layout. The adapter starts
+// with x0 = &mut Totals, x1 = &Columns, x2 = lo and x3 = hi.
+use std::bit_fields::displacement;
+use std::bit_fields::relative;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::little_endian::load32;
+
+fn load_column(dst: u32, i: u32, field: u32) -> u32 {
+    // x8 points at eight 24-byte Vec slots. Field 1 is data, 2 is length.
+    0xf9400100 | (((3 *% i) +% field) <<% 10) | dst
+}
+
+fn pointer(i: usize) -> u32 {
+    let registers = [10u32,11,13,14,15,16,8,12];
+    if i >= 8 { return 0; }
+    registers[i]
+}
+
+fn address(i: u32, dst: u32) -> u32 {
+    // Descriptor i starts at SP+16*(i+1). The last four addresses
+    // are formed by subtracting from FP = SP+144.
+    if i < 4 { return 0x910003e0 | ((i+1) <<% 14) | dst; }
+    if i >= 8 { return 0; }
+    0xd10003a0 | ((8-i) <<% 14) | dst
+}
+
+fn expected(pc: usize, link: u32) -> u32 {
+    // Reject reversed or too-long ranges, hi > kind.len, or a length
+    // mismatch. Range failures at 9 and 12 use the exit at word 75.
+    if pc < 13 {
+        let head = [0xeb020069u32,0x54000082,0x528000e1,0xd2800000,0xd65f03c0,
+            0xaa0103e8,0xd2800004,0x528000e1,0xd350fd2a,0xb500084a,
+            load_column(10,0,2),0xeb0a007f,0x540007e8];
+        return head[pc];
+    }
+    if pc < 34 {
+        if pc%3 == 1 { return load_column(11,((pc-10)/3) as u32,2); }
+        if pc%3 == 2 { return 0xeb0a017f; }
+        // B.NE to the frameless error return at word 2.
+        return 0x54000001 | ((0x80002-(pc as u32)) <<% 5);
+    }
+    if pc == 34 { return 0xd10283ff; } // SUB SP, SP, #160
+    if pc == 35 { return 0xa9097bfd; } // save FP and LR
+    if pc == 36 { return 0x910243fd; }
+    if pc == 37 { return load_column(10,0,1); }
+    if pc == 38 { return 0x8b02014a; } // kind + lo
+    if pc == 39 { return load_column(11,1,1); }
+    if pc == 40 { return 0xd37df04c; } // lo * 8
+    if pc == 41 { return 0x8b0c016b; }
+    if pc < 50 {
+        let i = (pc-38)/2;
+        let reg = pointer(i);
+        if pc%2 == 0 { return load_column(reg,i as u32,1); }
+        return 0x8b0c0000 | (reg <<% 5) | reg;
+    }
+    // Load flags through x17 before assessedFee overwrites x8.
+    if pc == 50 { return load_column(17,7,1); }
+    if pc == 51 { return load_column(8,6,1); }
+    if pc == 52 { return 0x8b0c0108; }
+    if pc == 53 { return 0x8b02022c; }
+    if pc < 62 {
+        let i = (pc-54) as u32;
+        let reg = pointer(pc-54);
+        // Paired stores to SP or FP, scaled signed offset in multiples of 8.
+        if i < 4 { return 0xa90027e0 | ((i+1) <<% 16) | reg; }
+        return 0xa90027a0 | ((56+i) <<% 16) | reg;
+    }
+    if pc == 62 { return address(7,8); }
+    if pc == 63 { return 0xf90003e8; } // ninth argument at SP
+    if pc < 71 { return address((pc-64) as u32,(pc-63) as u32); }
+    if pc == 71 { return link; }
+    // Preserve the accepted count through x4 while restoring FP, LR and SP.
+    let exit = [0xaa0003e4u32,0xa9497bfd,0x910283ff,0xaa0403e0,0xd65f03c0];
+    if pc < 77 { return exit[pc-72]; }
+    0
+}
+
+const END: usize = 77;
+const EXTENT: usize = 78;
+const RANGE: usize = 79;
+
+fn mismatch(raw: &[u8], start: u64, target: u64) -> usize {
+    if raw.len() != 308 { return EXTENT; }
+    for pc in 0usize..77usize {
+        if pc >= 77 { return EXTENT; }
+        let mut link = 0u32;
+        if pc == 71 {
+            if start > u64::MAX-284 { return RANGE; }
+            let field = match displacement(start+284,target,26,2) {
+                Some(bits) => bits,
+                None => { return RANGE; },
+            };
+            if field > 0x3ffffff { return RANGE; }
+            link = 0x94000000 | (field as u32);
+        }
+        if load32(&raw,4*pc) != expected(pc,link) { return pc; }
+    }
+    END
+}
+
+fn mnemonic(pc: usize) uses io {
+    if pc == 0 { eprint_bytes(b"SUBS x9, x3, x2"); }
+    else if pc == 2 || pc == 7 { eprint_bytes(b"MOV w1, #7"); }
+    else if pc == 3 { eprint_bytes(b"MOV x0, #0"); }
+    else if pc == 4 || pc == 76 { eprint_bytes(b"RET"); }
+    else if pc == 5 || pc == 72 || pc == 75 { eprint_bytes(b"MOV X"); }
+    else if pc == 6 { eprint_bytes(b"MOV x4, #0"); }
+    else if pc == 8 { eprint_bytes(b"LSR x10, x9, #16"); }
+    else if pc == 9 { eprint_bytes(b"CBNZ x10"); }
+    else if pc == 1 || (pc < 34 && pc%3 == 0) { eprint_bytes(b"B.cond"); }
+    else if pc < 34 && pc%3 == 2 { eprint_bytes(b"CMP X"); }
+    else if pc == 35 || (pc >= 54 && pc < 62) || pc == 73 { eprint_bytes(b"STP/LDP X"); }
+    else if pc == 34 || pc == 36 || pc == 62 || (pc >= 64 && pc < 71) || pc == 74 {
+        eprint_bytes(b"ADD/SUB immediate");
+    }
+    else if pc == 40 { eprint_bytes(b"LSL x12, x2, #3"); }
+    else if pc == 38 || (pc >= 41 && pc < 50 && pc%2 == 1) || pc == 52 || pc == 53 {
+        eprint_bytes(b"ADD data, index");
+    }
+    else if pc == 63 { eprint_bytes(b"STR x8, [sp]"); }
+    else if pc == 71 { eprint_bytes(b"BL record_batch"); }
+    else { eprint_bytes(b"LDR X"); }
+}
+
+pub fn check(raw: &[u8], start: u64, target: u64) -> Option<()> {
+    if raw.len() != 308 { eprint_bytes(b"unsupported adapter extent\n"); return None; }
+    let pc = mismatch(&raw,start,target);
+    if pc == END { return Some(()); }
+    if pc == RANGE { eprint_bytes(b"BL target out of range\n"); return None; }
+    let id = digits(pc as u64)?;
+    eprint_bytes(b"adapter instruction ");
+    eprint_bytes(&id);
+    eprint_bytes(b" expected ");
+    mnemonic(pc);
+    eprint_bytes(b"\n");
+    None
+}
+
+pub fn controls(raw: &[u8], start: u64, target: u64) -> Option<()> {
+    if raw.len() != 308 || mismatch(&raw,start,target) != END { return None; }
+    let mut changed = copy(&raw)?;
+    for i in 0usize..308usize {
+        if i >= raw.len() || i >= changed.len() { return None; }
+        for j in 0u32..8u32 {
+            if i >= changed.len() || i >= raw.len() { return None; }
+            changed[i] = raw[i] ^ (1u8 <<% j);
+            if mismatch(&changed,start,target) != i/4 { return None; }
+        }
+        if i >= changed.len() || i >= raw.len() { return None; }
+        changed[i] = raw[i];
+    }
+    let longer = std::bytes::concat(&raw,&raw[304..308])?;
+    if target > u64::MAX-4 || mismatch(&raw,start,target+4) == END ||
+        mismatch(&raw[0..304],start,target) != EXTENT || mismatch(&longer,start,target) != EXTENT { return None; }
+    Some(())
+}
+
+fn matches(raw: &[u8], start: u64, target: u64) -> bool {
+    if raw.len() != 308 || start%4 != 0 || target%4 != 0 || start > u64::MAX-284 { return false; }
+    let word = load32(&raw,284);
+    if word >> 26 != 37 { return false; }
+    relative(start+284,(word & 0x3ffffff) as u64,26,2) == Some(target)
+}
+
+pub fn call(raw: &[u8], start: u64, target: u64) -> Option<u32> {
+    if raw.len() != 308 || start%4 != 0 || target%4 != 0 || !matches(&raw,start,target) { return None; }
+    let mut changed = copy(&raw)?;
+    for i in 284usize..288usize {
+        if i >= changed.len() || i >= raw.len() { return None; }
+        for j in 0u32..8u32 {
+            if i >= changed.len() || i >= raw.len() { return None; }
+            changed[i] = raw[i] ^ (1u8 <<% j);
+            if matches(&changed,start,target) { return None; }
+        }
+        if i >= changed.len() || i >= raw.len() { return None; }
+        changed[i] = raw[i];
+    }
+    if start > u64::MAX-4 || target > u64::MAX-4 || matches(&raw,start+4,target) ||
+        matches(&raw,start,target+4) || matches(&raw[0..304],start,target) { return None; }
+    Some(load32(&raw,284))
+}

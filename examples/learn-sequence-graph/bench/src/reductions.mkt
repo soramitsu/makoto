@@ -1,0 +1,174 @@
+use std::mt19937::seed;
+use std::mt19937::next_word;
+use stream::word;
+use stream::bytes;
+
+// randbytes(n) serializes complete words little endian. A final partial
+// word contributes only its high bits, still written least byte first.
+fn fill(data: &mut [u8], state: &mut [u32; 624], cursor: &mut [usize; 1])
+    requires cursor[0] < 624
+    ensures cursor[0] < 624
+{
+    let mut i = 0usize;
+    while i < data.len()
+        invariant cursor[0] < 624
+        decreases data.len() - i
+    {
+        let pos = cursor[0];
+        let mut bits = next_word(&mut state, pos);
+        cursor[0] = (pos + 1) % 624;
+        let remaining = data.len() - i;
+        if remaining == 1 { bits = bits >> 24; }
+        if remaining == 2 { bits = bits >> 16; }
+        if remaining == 3 { bits = bits >> 8; }
+        data[i] = bits as% u8;
+        i += 1;
+        if i < data.len() { data[i] = (bits >> 8) as% u8; i += 1; }
+        if i < data.len() { data[i] = (bits >> 16) as% u8; i += 1; }
+        if i < data.len() { data[i] = (bits >> 24) as% u8; i += 1; }
+    }
+}
+
+// Accumulate over the Cartesian product in wide words. Only the final
+// low byte matters. No producer array or fused loop is used here.
+fn answer(kind: u8, x: &[u8], y: &[u8]) -> [u8; 2] {
+    let mut a = 0u64;
+    let mut b = 0u64;
+    let offsets = if kind == 8 { 1usize } else { y.len() };
+    for i in 0usize..offsets {
+        let v = if i < y.len() { y[i] as u64 } else { 0u64 };
+        for j in 0usize..x.len() {
+            let u = x[j] as u64;
+            if kind == 6 {
+                a = a +% (u ^ v);
+                b = b ^ (u + v);
+            } else {
+                a = a +% (((u + v) & 255) ^ 173);
+            }
+        }
+    }
+    let left = a as% u8;
+    if kind == 6 { return [left, b as% u8]; }
+    return [left, 255 - left];
+}
+
+fn sample(kind: u8, x: &[u8], y: &[u8], failed: bool)
+    uses io
+{
+    bytes(&x);
+    bytes(&y);
+    if !failed {
+        let expected = answer(kind, &x, &y);
+        print_bytes(&expected);
+    }
+}
+
+fn check_pairs(kind: u8, failed: bool)
+    uses io
+{
+    for a in 0usize..256 {
+        word(256);
+        word(if failed { 1usize } else { 0usize });
+        let x = [a as u8];
+        for b in 0usize..256 {
+            let y = [b as u8];
+            sample(kind, &x, &y, failed);
+        }
+        word(0);
+    }
+}
+
+fn workload(kind: u8, n: usize, m: usize, failed: bool)
+    uses io
+    requires n <= 4096 && m <= 4096
+{
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    let stride = if kind == 6 { 17usize } else { 593usize };
+    seed(&mut state, (stride * n + m) as u32);
+    word(8);
+    word(if failed { 1usize } else { 0usize });
+    let mut x = [0u8; 4096];
+    let mut y = [0u8; 4096];
+    for i in 0usize..8
+        invariant cursor[0] < 624
+    {
+        fill(&mut x[0..n], &mut state, &mut cursor);
+        fill(&mut y[0..m], &mut state, &mut cursor);
+        sample(kind, &x[0..n], &y[0..m], failed);
+    }
+    let product = (n as u128) * (m as u128);
+    if product > 16777216 { return; }
+    let visits = if kind == 8 { n } else { product as usize };
+    let cost = if kind == 6 { visits + n } else { visits };
+    let minimum = if kind == 6 { 8usize } else { 32usize };
+    let budget = if kind == 6 { 32768usize } else { 65536usize };
+    let divisor = if cost < minimum { minimum } else { cost };
+    let repeats = budget / divisor;
+    word(if repeats == 0 { 1usize } else { repeats });
+    print_str("{\"name\":\"");
+    print_uint(n as u64);
+    if kind == 6 { print_str(" by "); } else { print_str(" bytes, "); }
+    print_uint(m as u64);
+    if kind != 6 { print_str(" offsets,"); }
+    if failed { print_str(" failed allocation"); }
+    else if kind == 6 { print_str(" successful allocation"); }
+    else { print_str(" success"); }
+    print_str("\",\"left_length\":");
+    print_uint(n as u64);
+    print_str(",\"right_length\":");
+    print_uint(m as u64);
+    print_str(",\"failed_allocation\":");
+    print_bool(failed);
+    print_str("}");
+    println();
+}
+
+fn schedule(kind: u8, failed: bool)
+    uses io
+{
+    check_pairs(kind, failed);
+    let nx = [0usize, 17, 1, 3, 1, 4096, 31, 64, 257];
+    let ny = [7usize, 0, 1, 7, 4096, 1, 255, 1024, 257];
+    let dx = [0usize, 17, 1, 7, 31, 511, 4096, 4096];
+    let dy = [3usize, 0, 1, 3, 17, 32, 1, 64];
+    let fx = [0usize, 1, 1, 5, 31, 128, 511, 4096];
+    let fy = [3usize, 0, 1, 1, 7, 1, 1, 1];
+    let count = if kind == 6 { 9usize } else { 8usize };
+    for i in 0usize..count {
+        let n = if i >= 8 { 257usize } else if kind == 6 { nx[i] } else if kind == 7 { dx[i] } else { fx[i] };
+        let m = if i >= 8 { 257usize } else if kind == 6 { ny[i] } else if kind == 7 { dy[i] } else { fy[i] };
+        if n <= 4096 && m <= 4096 { workload(kind, n, m, failed); }
+    }
+}
+
+fn retries()
+    uses io
+{
+    let mut alphabet = [0u8; 256];
+    for i in 0usize..256 { alphabet[i] = i as u8; }
+    let zeros = [0u8; 256];
+    for failures in 0usize..3 {
+        word(256);
+        word(failures);
+        print_bytes(&alphabet);
+        if failures == 2 { print_bytes(&zeros); } else { print_bytes(&alphabet); }
+        word(256);
+        print_str("{\"name\":\"");
+        if failures == 0 { print_str("first success"); }
+        else if failures == 1 { print_str("retry success"); }
+        else { print_str("both fail"); }
+        print_str("\",\"failed_prefix\":");
+        print_uint(failures as u64);
+        print_str("}");
+        println();
+    }
+}
+
+pub fn generate(kind: u8, failures: bool) -> bool {
+    if kind < 6 || kind > 9 { return false; }
+    if kind == 9 { retries(); return true; }
+    schedule(kind, false);
+    if failures { schedule(kind, true); }
+    true
+}

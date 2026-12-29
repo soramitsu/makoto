@@ -1,0 +1,133 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::put_json;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::bytes::equal;
+
+// Each pointer spill is eight fragments of one saved stack pointer.
+// A null byte stands for an arbitrary term (e.g. a formatter result).
+// Uninitialised cells and partial pointer spills cannot be read as bytes.
+fn slice(out: &mut Writer, doc: &[u8], cells: &[usize], desc: u64) -> Option<u64> uses alloc {
+    if desc > cells.len() as u64 { return None; }
+    let p = desc as usize;
+    if p >= cells.len() || cells.len()-p < 16 { return None; }
+    let base = unsigned(&doc,item(&doc,cells[p],0))?;
+    let mut bytes = [0u8;8];
+    for i in 0usize..8 {
+        if i >= 8 || p > usize::MAX-16 || p+8+i >= cells.len() || p+i >= cells.len() { return None; }
+        let ptr = cells[p+i];
+        if unsigned(&doc,item(&doc,ptr,0))? != base || unsigned(&doc,item(&doc,ptr,1))? != i as u64 {
+            return None;
+        }
+        let octet = unsigned(&doc,cells[p+8+i])?;
+        if octet > 255 { return None; }
+        bytes[i] = octet as u8;
+    }
+    let size = std::little_endian::load64(&bytes,0);
+    if base > cells.len() as u64 || size > (cells.len() as u64)-base { return None; }
+    put(&mut out,b"{\"data\":");
+    number(&mut out,base);
+    put(&mut out,b",\"descriptor\":");
+    number(&mut out,desc);
+    put(&mut out,b",\"length\":");
+    number(&mut out,size);
+    put(&mut out,b",\"octets\":[");
+    let start = base as usize;
+    for i in 0usize..size as usize {
+        if start > usize::MAX-i || start+i >= cells.len() { return None; }
+        let cell = cells[start+i];
+        if !is_value(&doc,cell,b"null") && unsigned(&doc,cell)? > 255 { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put_json(&mut out,&doc,cell)?;
+    }
+    put(&mut out,b"]}");
+    Some(size)
+}
+
+fn call(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let cells = array_offsets(&doc,field(&doc,pos,b"cells"))?;
+    let regs = field(&doc,pos,b"pointers");
+    let callee = field(&doc,pos,b"callee");
+    let name = string(&doc,callee)?;
+    let cache = boolean(&doc,field(&doc,pos,b"cache"))?;
+    let crc = equal(&name,b"literal::prefix_crc");
+    let parse = equal(&name,b"literal::parse");
+    if cache != std::bytes::starts_with(&name,b"_") || !(crc || parse || cache) { return None; }
+    let count = if crc { 1usize } else if parse { 2usize } else { 3usize };
+    let mut out = writer();
+    put(&mut out,b"{\"pc\":");
+    number(&mut out,unsigned(&doc,field(&doc,pos,b"pc"))?);
+    put(&mut out,b",\"target\":");
+    number(&mut out,unsigned(&doc,field(&doc,pos,b"target"))?);
+    put(&mut out,b",\"callee\":");
+    put_json(&mut out,&doc,callee)?;
+    put(&mut out,b",\"frame\":");
+    number(&mut out,cells.len() as u64);
+    put(&mut out,b",\"slices\":[");
+    let mut first_size = 0u64;
+    for i in 0usize..count {
+        if i > 0 { put(&mut out,b","); }
+        let desc = unsigned(&doc,item(&doc,regs,i))?;
+        let size = slice(&mut out,&doc,&cells,desc)?;
+        if i == 0 { first_size = size; }
+    }
+    put(&mut out,b"]");
+    if crc {
+        let len = unsigned(&doc,field(&doc,pos,b"x1"))?;
+        if len > first_size { return None; }
+        put(&mut out,b",\"count\":");
+        number(&mut out,len);
+    } else if parse {
+        put(&mut out,b",\"indirect_result\":");
+        number(&mut out,unsigned(&doc,item(&doc,regs,8))?);
+    } else {
+        put(&mut out,b",\"cache_records\":[");
+        number(&mut out,unsigned(&doc,item(&doc,regs,3))?);
+        put(&mut out,b",");
+        number(&mut out,unsigned(&doc,item(&doc,regs,4))?);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+pub fn calls(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
+    let rows = array_offsets(&doc,pos)?;
+    if rows.len() == 0 || pos >= doc.len() { return None; }
+    let mut seen: Vec<Vec<u8>> = vec_new();
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = call(&doc,rows[i])?;
+        let pc = unsigned(&row,field(&row,0,b"pc"))?;
+        let mut duplicate = false;
+        for j in 0usize..seen.len() {
+            if j >= seen.len() { return None; }
+            if unsigned(&seen[j],field(&seen[j],0,b"pc"))? == pc {
+                if !equal(&seen[j],&row) { return None; }
+                duplicate = true;
+            }
+        }
+        if !duplicate {
+            if seen.len() > 0 { put(&mut out,b","); }
+            put(&mut out,&row);
+            let ok = vec_try_reserve(&mut seen,1);
+            if !ok { return None; }
+            vec_push(&mut seen,row);
+        }
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}

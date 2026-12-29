@@ -1,0 +1,249 @@
+use std::byte_writer::Writer;
+use std::byte_writer::integer;
+use std::byte_writer::number;
+use std::bytes::copy;
+use std::bytes::find;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::append;
+use std::net::TcpStream;
+use std::net::connect;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+
+fn deadline() -> Option<u64> uses time {
+    let now = os_steady_ms();
+    if now < 0 { return None; }
+    Some((now as u64)+15000)
+}
+
+fn receive(peer: &TcpStream, until: u64) -> Option<Vec<u8>> uses alloc,net {
+    let mut out: Vec<u8> = vec_new();
+    let mut block = [0u8;3];
+    // No peer can legitimately return more than the five input bytes.
+    for i in 0usize..6usize {
+        let got = peer.recv(&mut block,until);
+        let n = match got { Ok(count) => count, Err(_) => { return None; }, };
+        if n == 0 { return Some(out); }
+        if n > block.len() { return None; }
+        let ok = append(&mut out,&block[0..n]);
+        if !ok || out.len() > 5 { return None; }
+    }
+    None
+}
+
+fn finish_peer(peer: &TcpStream, input: &[u8], until: u64) -> Option<Vec<u8>> uses alloc,net {
+    if peer.shutdown_write() != 0 { return None; }
+    let data = receive(&peer,until)?;
+    let mut out = writer();
+    put(&mut out,b"P ");
+    hex_bytes(&mut out,&input,false);
+    put(&mut out,b" ");
+    hex_bytes(&mut out,&data,false);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn peers(one: &TcpStream, two: &TcpStream) -> Option<Vec<u8>> uses alloc,net,time {
+    let until = deadline()?;
+    match one.send(b"a",until) { Ok(1) => (), _ => { return None; }, }
+    let input = b"\n\x00\xff\n!";
+    if two.send_all(&input,until) != 0 { return None; }
+    let second = finish_peer(&two,&input,until)?;
+    if one.send_all(b"\nb\nz",until) != 0 { return None; }
+    let first = finish_peer(&one,b"a\nb\nz",until)?;
+    std::bytes::concat(&first,&second)
+}
+
+// Only retry initial startup. After accept, an I/O failure must fail the run.
+fn contact(port: u16, mode: &[u8]) -> Option<Vec<u8>> uses alloc,net,time {
+    for i in 0usize..200usize {
+        match connect(b"127.0.0.1",port,10000) {
+            Ok(one) => {
+                let outcome = if equal(&mode,b"text") {
+                    single(&one,b"a\nb\nz")
+                } else if equal(&mode,b"binary") {
+                    single(&one,b"\n\x00\xff\n!")
+                } else { match connect(b"127.0.0.1",port,10000) {
+                    Ok(two) => {
+                        let data = peers(&one,&two);
+                        let closed = two.close();
+                        if closed == 0 { data } else { None }
+                    },
+                    Err(_) => None,
+                } };
+                if one.close() != 0 { return None; }
+                return outcome;
+            },
+            Err(_) => {
+                if os_sleep_ms(50) != 0 { return None; }
+            },
+        }
+    }
+    None
+}
+
+fn single(peer: &TcpStream, input: &[u8]) -> Option<Vec<u8>> uses alloc,net,time {
+    let until = deadline()?;
+    if peer.send_all(&input,until) != 0 { return None; }
+    finish_peer(&peer,&input,until)
+}
+
+fn reserve() -> Option<Vec<u8>> uses alloc,net {
+    let h = os_listen(b"127.0.0.1",9,0,1);
+    if h < 0 { return None; }
+    let port = os_local_port(h);
+    if os_net_close(h) != 0 || port < 1 || port > 65535 { return None; }
+    std::decimal::digits(port as u64)
+}
+
+fn record(out: &mut Writer, kind: &[u8], h: i64, start: usize, request: usize,
+    returned: i64, bytes: &[u8]) uses alloc {
+    put(&mut out,&kind);
+    put(&mut out,b" ");
+    integer(&mut out,h);
+    put(&mut out,b" ");
+    number(&mut out,start as u64);
+    put(&mut out,b" ");
+    number(&mut out,request as u64);
+    put(&mut out,b" ");
+    integer(&mut out,returned);
+    put(&mut out,b" ");
+    hex_bytes(&mut out,&bytes,false);
+    put(&mut out,b"\n");
+}
+
+// Exercise the host ABI with a nonzero offset and two sentinel bytes.
+// Capture send input before the call and receive output after it.
+fn transfer(out: &mut Writer, h: i64, input: &[u8], sending: bool) -> Option<Vec<u8>> uses alloc,net,time {
+    let n = input.len();
+    if n == 0 || n > 5 { return None; }
+    let prefix = concat(b"!",&input)?;
+    let before = concat(&prefix,b"#")?;
+    let mut bytes = copy(&before)?;
+    let until = deadline()?;
+    let mut rc = 0i64;
+    if sending { rc = os_send(h,&bytes,1,n,until); }
+    else { rc = os_recv(h,&mut bytes,1,n,until); }
+    if rc < 0 || (rc as usize) > n || (rc as usize) > 5 { return None; }
+    let stop = (rc as usize)+1;
+    if bytes.len() != before.len() || stop >= bytes.len() || stop >= before.len() { return None; }
+    if sending {
+        if rc == 0 || !equal(&before,&bytes) { return None; }
+        record(&mut out,b"S",h,1,n,rc,&before);
+    } else {
+        if bytes[0] != 33 || !equal(&bytes[stop..bytes.len()],&before[stop..before.len()]) { return None; }
+        record(&mut out,b"R",h,1,n,rc,&bytes);
+    }
+    copy(&bytes[1..stop])
+}
+
+fn flush(out: &mut Writer, h: i64, input: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,net,time {
+    if limit == 0 || input.len() > 5 { return None; }
+    let mut pending = copy(&input)?;
+    for i in 0usize..5usize {
+        let line = find(&pending,b"\n",0);
+        if line == pending.len() { return Some(pending); }
+        if line >= 5 { return None; }
+        let n = if limit > line+1 { line+1 } else { limit };
+        if n > pending.len() { return None; }
+        let chunk = transfer(&mut out,h,&pending[0..n],true)?;
+        if chunk.len() > pending.len() { return None; }
+        pending = copy(&pending[chunk.len()..pending.len()])?;
+    }
+    if find(&pending,b"\n",0) != pending.len() { return None; }
+    Some(pending)
+}
+
+fn fragment(out: &mut Writer, peer: &TcpStream, h: i64, previous: &[u8], piece: &[u8],
+    window: &[u8], limit: usize) -> Option<Vec<u8>> uses alloc,net,time {
+    let until = deadline()?;
+    if peer.send_all(&piece,until) != 0 { return None; }
+    let mut left = piece.len();
+    let mut pending = copy(&previous)?;
+    for i in 0usize..piece.len() {
+        if left == 0 { break; }
+        let chunk = transfer(&mut out,h,&window,false)?;
+        if chunk.len() == 0 || chunk.len() > left { return None; }
+        left -= chunk.len();
+        let input = concat(&pending,&chunk)?;
+        pending = flush(&mut out,h,&input,limit)?;
+    }
+    if left > 0 { return None; }
+    Some(pending)
+}
+
+fn trace(listener: i64, h: i64, peer: &TcpStream, split: bool) -> Option<Vec<u8>> uses alloc,net,time {
+    let mut out = writer();
+    record(&mut out,b"A",listener,0,0,h,b"");
+    record(&mut out,b"C",listener,0,0,0,b"");
+    let window = if split { copy(b"????")? } else { copy(b"?????")? };
+    if split {
+        let pending = fragment(&mut out,&peer,h,b"",b"a",&window,1)?;
+        fragment(&mut out,&peer,h,&pending,b"\nb\nz",&window,1)?;
+    } else {
+        fragment(&mut out,&peer,h,b"",b"a\nb\nz",&window,3)?;
+    }
+    if peer.shutdown_write() != 0 { return None; }
+    let eof = transfer(&mut out,h,&window,false)?;
+    if eof.len() != 0 { return None; }
+    finish(out)
+}
+
+fn serve(listener: i64, peer: &TcpStream, split: bool, until: u64) -> Option<Vec<u8>> uses alloc,net,time {
+    let h = os_accept(listener,until);
+    let closed = os_net_close(listener);
+    if h < 0 { return None; }
+    let capture = trace(listener,h,&peer,split);
+    let rc = os_net_close(h);
+    if rc != 0 || closed != 0 { return None; }
+    let data = capture?;
+    let output = receive(&peer,until)?;
+    let mut out = writer();
+    put(&mut out,&data);
+    record(&mut out,b"C",h,0,0,rc,b"");
+    put(&mut out,b"P ");
+    hex_bytes(&mut out,b"a\nb\nz",false);
+    put(&mut out,b" ");
+    hex_bytes(&mut out,&output,false);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn host(split: bool) -> Option<Vec<u8>> uses alloc,net,time {
+    let until = deadline()?;
+    let listener = os_listen(b"127.0.0.1",9,0,1);
+    if listener < 0 { return None; }
+    let port = os_local_port(listener);
+    if port <= 0 { os_net_close(listener); return None; }
+    match connect(b"127.0.0.1",port as u16,10000) {
+        Ok(peer) => {
+            let capture = serve(listener,&peer,split,until);
+            if peer.close() != 0 { return None; }
+            capture
+        },
+        Err(_) => { os_net_close(listener); None },
+    }
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,net,time {
+    let action = std::file_args::path_argument(1)?;
+    if equal(&action,b"split") { return host(true); }
+    if equal(&action,b"whole") { return host(false); }
+    if equal(&action,b"port") { return reserve(); }
+    if equal(&action,b"peers") || equal(&action,b"text") || equal(&action,b"binary") {
+        let port = std::decimal::argument(2,65535)?;
+        if port == 0 { return None; }
+        return contact(port as u16,&action);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,net,time,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"Loopback transfer failed\n"); 1 },
+    }
+}

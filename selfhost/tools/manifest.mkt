@@ -109,16 +109,16 @@ fn manifest_ident(s: &[u8], p: usize, module: bool) -> bool {
     return true;
 }
 
-// An explicit parent path (..) and leading ../ prefixes are permitted.
-// All remaining components must be ordinary directory names.
+// A route can end at a parent, including a chain of parent components.
+// Parent components must precede every ordinary directory name.
 fn manifest_directory(s: &[u8], p: usize, stop: usize) -> bool {
     if p >= stop || stop > s.len() || stop - p > 255 { return false; }
     let mut i: usize = p;
-    if stop - p == 2 && s[p] == 46 && s[p + 1] == 46 { return true; }
     while i < stop && s[i] == 46
         invariant i <= stop
         decreases stop - i
     {
+        if stop - i == 2 && s[i + 1] == 46 { return true; }
         if stop - i <= 3 || s[i + 1] != 46 || s[i + 2] != 47 { return false; }
         i += 3;
     }
@@ -171,6 +171,7 @@ fn manifest_table(s: &[u8], p: usize) -> usize {
     if manifest_is(&s, p, b"verification") { return 8; }
     if manifest_is(&s, p, b"library") { return 16; }
     if manifest_is(&s, p, b"dependencies") { return 32; }
+    if manifest_is(&s, p, b"generator") { return 64; }
     return 0;
 }
 
@@ -179,6 +180,7 @@ fn manifest_key(s: &[u8], p: usize, table: usize) -> usize {
         if manifest_is(&s, p, b"name") { return 1; }
         if manifest_is(&s, p, b"version") { return 2; }
         if manifest_is(&s, p, b"edition") { return 4; }
+        if manifest_is(&s, p, b"strict_dependencies") { return 67108864; }
     } else if table == 2 {
         if manifest_is(&s, p, b"makoto") { return 8; }
         if manifest_is(&s, p, b"proof_profile") { return 16; }
@@ -201,6 +203,12 @@ fn manifest_key(s: &[u8], p: usize, table: usize) -> usize {
         if manifest_is(&s, p, b"allow_unproven_assumptions") { return 32768; }
     } else if table == 16 && manifest_is(&s, p, b"modules") {
         return 65536;
+    } else if table == 64 {
+        if manifest_is(&s, p, b"tool") { return 2097152; }
+        if manifest_is(&s, p, b"tool_sha256") { return 4194304; }
+        if manifest_is(&s, p, b"inputs") { return 8388608; }
+        if manifest_is(&s, p, b"inputs_sha256") { return 16777216; }
+        if manifest_is(&s, p, b"outputs") { return 33554432; }
     }
     return 0;
 }
@@ -215,10 +223,65 @@ fn manifest_profile(s: &[u8], tool: usize, profile: usize) -> bool {
         || manifest_is(&s, profile, b"makoto-linear/2") || manifest_is(&s, profile, b"makoto-linear/3");
 }
 
+// Only checked-in library modules and their companions may participate
+// in a recipe. The only additional file read is the pinned tool.
+fn manifest_recipe_path(s: &[u8], start: usize, stop: usize, tool: bool) -> bool {
+    if start >= stop || stop > s.len() { return false; }
+    let mut stem: usize = start;
+    if tool {
+        if stop - start > 6 && manifest_is(&s[start..start + 6], 0, b"tools/") {
+            stem = start + 6;
+        }
+    } else {
+        if stop - start <= 4 || !manifest_is(&s[start..start + 4], 0, b"src/") { return false; }
+        stem = start + 4;
+    }
+    let mut dot: usize = stem;
+    while dot < stop && s[dot] != 46
+        decreases stop - dot
+    {
+        dot += 1;
+    }
+    if stem >= dot || dot >= stop || !manifest_ident(&s[stem..dot], 0, !tool) { return false; }
+    if tool { return manifest_is(&s, dot, b".wasm"); }
+    return manifest_is(&s, dot, b".mkt") || manifest_is(&s, dot, b".spec.mkt")
+        || manifest_is(&s, dot, b".proof.mkt");
+}
+
+fn manifest_sha256(s: &[u8], start: usize, stop: usize) -> bool {
+    if start >= stop || stop > s.len() || stop - start != 64 { return false; }
+    let mut i: usize = start;
+    while i < stop
+        decreases stop - i
+    {
+        let c: u8 = s[i];
+        if !manifest_digit(c) && (c < 97 || c > 102) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Generator input identities use byte-sorted paths.
+fn manifest_ordered(s: &[u8], a: usize, b: usize) -> bool {
+    let mut i: usize = a;
+    let mut j: usize = b;
+    while i < s.len() && j < s.len()
+        decreases s.len() - i
+    {
+        if s[i] == 34 || s[i] == 39 { return s[j] != 34 && s[j] != 39; }
+        if s[j] == 34 || s[j] == 39 { return false; }
+        if s[i] != s[j] { return s[i] < s[j]; }
+        i += 1;
+        j += 1;
+    }
+    return false;
+}
+
 // For index 128 return the position after the list, or zero on error.
 // Ordinary queries run only once the entire manifest has been validated.
-fn manifest_list(s: &[u8], p: usize, index: usize) -> usize {
+fn manifest_list(s: &[u8], p: usize, index: usize, source_paths: bool) -> usize {
     if p >= s.len() || s[p] != 91 { return 0; }
+    let mut prior: usize = s.len();
     let mut names: [u64; 128] = [0; 128];
     let mut count: usize = 0;
     let mut i: usize = manifest_skip(&s, p + 1, true);
@@ -227,7 +290,12 @@ fn manifest_list(s: &[u8], p: usize, index: usize) -> usize {
     {
         let before: usize = i;
         let stop: usize = manifest_quote(&s, i);
-        if stop <= i || stop >= s.len() || count >= 128 || !manifest_ident(&s, i + 1, true) { return 0; }
+        if stop <= i || stop >= s.len() || count >= 128 { return 0; }
+        if source_paths {
+            if !manifest_recipe_path(&s, i + 1, stop, false) { return 0; }
+            if prior < s.len() && !manifest_ordered(&s, prior, i + 1) { return 0; }
+            prior = i + 1;
+        } else if !manifest_ident(&s, i + 1, true) { return 0; }
         if manifest_seen(&s, &names, count, i + 1) { return 0; }
         names[count] = (i + 1) as u64;
         count = count + 1;
@@ -255,6 +323,21 @@ fn manifest_local(s: &[u8], p: usize) -> usize {
     return value + 1;
 }
 
+// Validate the whole second field, including its closing quote. A
+// prefix such as "public " must never authorize an exposure.
+fn manifest_visibility(s: &[u8], comma: usize) -> usize {
+    if comma >= s.len() || s[comma] != 44 { return s.len(); }
+    let field = manifest_skip(&s, comma + 1, false);
+    if !manifest_is(&s, field, b"visibility") { return s.len(); }
+    let eq = manifest_skip(&s, manifest_end(&s, field), false);
+    if eq >= s.len() || s[eq] != 61 { return s.len(); }
+    let quote = manifest_skip(&s, eq + 1, false);
+    let stop = manifest_quote(&s, quote);
+    if stop <= quote || stop >= s.len() || !manifest_is(&s, quote + 1, b"public") { return s.len(); }
+    if manifest_end(&s, quote + 1) != stop { return s.len(); }
+    return manifest_skip(&s, stop + 1, false);
+}
+
 // One parser for validation and lookups. Each query sees the same grammar,
 // including trailing bytes and duplicate declarations after the requested key.
 fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
@@ -275,8 +358,11 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
     let mut tool: usize = s.len();
     let mut profile: usize = s.len();
     let mut modules: usize = s.len();
+    let mut recipe: usize = s.len();
     let mut grant: usize = s.len();
     let mut extended: bool = false;
+    let mut strict: bool = false;
+    let mut all_public = true;
     let mut deps: [u64; 128] = [0; 128];
     let mut paths: [u64; 128] = [0; 128];
     let mut count: usize = 0;
@@ -309,7 +395,10 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
                 count = count + 1;
                 let path_end: usize = manifest_end(&s, path);
                 if path_end >= s.len() { return s.len(); }
-                let brace: usize = manifest_skip(&s, path_end + 1, false);
+                let mut brace: usize = manifest_skip(&s, path_end + 1, false);
+                if brace < s.len() && s[brace] == 44 {
+                    brace = manifest_visibility(&s, brace);
+                } else { all_public = false; }
                 if brace >= s.len() || s[brace] != 125 { return s.len(); }
                 p = brace + 1;
             } else {
@@ -318,12 +407,28 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
                 keys = keys | key;
                 if table == 16 {
                     modules = value;
-                    p = manifest_list(&s, value, 128);
+                    p = manifest_list(&s, value, 128, false);
                     if p == 0 { return s.len(); }
+                } else if table == 64 {
+                    if key == 8388608 || key == 33554432 {
+                        if key == index { recipe = value; }
+                        p = manifest_list(&s, value, 128, true);
+                        if p == 0 { return s.len(); }
+                    } else {
+                        let last: usize = manifest_quote(&s, value);
+                        if last <= value || last >= s.len() { return s.len(); }
+                        if key == 2097152 {
+                            if !manifest_recipe_path(&s, value + 1, last, true) { return s.len(); }
+                        } else if !manifest_sha256(&s, value + 1, last) { return s.len(); }
+                        if key == index { recipe = value + 1; }
+                        p = last + 1;
+                    }
                 } else if table == 4 || key >= 8192 {
                     let enabled: bool = manifest_is(&s, value, b"true");
                     if !enabled && !manifest_is(&s, value, b"false") { return s.len(); }
-                    if table == 4 {
+                    if key == 67108864 {
+                        strict = enabled;
+                    } else if table == 4 {
                         // Even an explicit false entry uses the 0.2
                         // capability grammar unless the key is io.
                         if key != 32 { extended = true; }
@@ -356,7 +461,12 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
         if p <= before || p > s.len() { return s.len(); }
     }
     if (keys & 15) != 15 || !manifest_profile(&s, tool, profile) { return s.len(); }
+    // Require explicit library sources and all five recipe fields.
+    if (tables & 64) != 0 && (modules == s.len() || (keys & 65011712) != 65011712) { return s.len(); }
     if (tables & 16) != 0 && modules == s.len() { return s.len(); }
+    // The resolver also checks the direct declarations against the
+    // complete graph. One private edge rules out the public library path.
+    if strict && ((tables & 16) != 0 && !all_public || (tables & 64) != 0) { return s.len(); }
     if manifest_is(&s, tool, b"0.1.0") && extended { return s.len(); }
     if manifest_seen(&s, &deps, count, name) { return s.len(); }
     if query == 0 { return name; }
@@ -364,6 +474,15 @@ fn manifest_read(s: &[u8], query: usize, index: usize) -> usize {
     if query == 4 { return grant; }
     if query == 5 { return count; }
     if query == 6 { return tool; }
+    if query == 7 { return recipe; }
+    if query == 8 {
+        if strict { return name; }
+        return s.len();
+    }
+    if query == 9 {
+        if count != 0 && all_public { return name; }
+        return s.len();
+    }
     if index >= count || index >= 128 { return s.len(); }
     if query == 2 { return deps[index] as usize; }
     return paths[index] as usize;
@@ -375,6 +494,16 @@ pub fn manifest_name(s: &[u8]) -> usize {
     return offset;
 }
 
+pub fn manifest_strict(s: &[u8]) -> bool {
+    return manifest_read(&s, 8, 0) < s.len();
+}
+
+pub fn manifest_public_edges(s: &[u8]) -> bool {
+    // Even the visibility field alone needs 19 bytes with no spaces.
+    if s.len() < 19 { return false; }
+    return manifest_read(&s, 9, 0) < s.len();
+}
+
 pub fn manifest_valid(s: &[u8]) -> bool {
     return manifest_name(&s) < s.len();
 }
@@ -383,7 +512,7 @@ pub fn manifest_module(s: &[u8], index: usize) -> usize {
     if index >= 128 { return s.len(); }
     let list: usize = manifest_read(&s, 1, 0);
     if list >= s.len() { return s.len(); }
-    let offset: usize = manifest_list(&s, list, index);
+    let offset: usize = manifest_list(&s, list, index, false);
     if offset > s.len() { return s.len(); }
     return offset;
 }
@@ -418,4 +547,20 @@ pub fn manifest_cap(s: &[u8], name: &[u8]) -> bool {
     if name.len() == 0 || manifest_end(&name, 0) != name.len() { return false; }
     let key: usize = manifest_key(&name, 0, 4);
     return key != 0 && manifest_read(&s, 4, key) < s.len();
+}
+
+// Return the original field value, or a source path in a checked list.
+pub fn manifest_recipe(s: &[u8], field: &[u8], index: usize) -> usize {
+    if field.len() == 0 || index >= 128 || manifest_end(&field, 0) != field.len() { return s.len(); }
+    let key: usize = manifest_key(&field, 0, 64);
+    if key == 0 { return s.len(); }
+    let pos: usize = manifest_read(&s, 7, key);
+    if pos >= s.len() { return s.len(); }
+    if key != 8388608 && key != 33554432 {
+        if index != 0 { return s.len(); }
+        return pos;
+    }
+    let first: usize = manifest_list(&s, pos, index, true);
+    if first == 0 || first >= s.len() { return s.len(); }
+    return first;
 }

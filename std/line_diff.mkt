@@ -1,0 +1,316 @@
+use std::byte_fields::line;
+use std::byte_pool::pool;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::size;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+
+struct Lines {
+    ids: Vec<usize>,
+    ends: Vec<usize>,
+}
+
+fn lines(p: &mut Pool, data: &[u8]) -> Option<Lines> uses alloc {
+    let mut ids: Vec<usize> = vec_new();
+    let mut ends: Vec<usize> = vec_new();
+    let mut i = 0usize;
+    while i < data.len()
+        decreases data.len()-i
+    {
+        let span = line(&data,i)?;
+        let id = intern(&mut p,&data[i..span.next])?;
+        let a = vec_try_reserve(&mut ids,1);
+        let b = vec_try_reserve(&mut ends,1);
+        if !a || !b { return None; }
+        vec_push(&mut ids,id);
+        vec_push(&mut ends,span.next);
+        i = span.next;
+    }
+    Some(Lines { ids: ids, ends: ends })
+}
+
+struct Occurrence {
+    count: usize,
+    head: usize,
+}
+
+struct Link {
+    next: usize,
+    row: usize,
+    length: usize,
+}
+
+struct Matches {
+    first: Vec<Occurrence>,
+    links: Vec<Link>,
+}
+
+// Occurrence lists use one-based links, largest position first. A common
+// line may extend a match but cannot anchor it in a long second input.
+fn positions(ids: &[usize], kinds: usize) -> Option<Matches> uses alloc {
+    let mut first: Vec<Occurrence> = vec_new();
+    let mut links: Vec<Link> = vec_new();
+    for k in 0usize..kinds {
+        let room = vec_try_reserve(&mut first,1);
+        if !room { return None; }
+        vec_push(&mut first,Occurrence { count: 0, head: 0 });
+    }
+    for j in 0usize..ids.len() {
+        let k = ids[j];
+        if k >= first.len() || first[k].count == usize::MAX { return None; }
+        let room = vec_try_reserve(&mut links,1);
+        if !room { return None; }
+        vec_push(&mut links,Link { next: first[k].head, row: 0, length: 0 });
+        let count = first[k].count+1;
+        let head = if ids.len() >= 200 && count > ids.len()/100+1 { 0usize } else { j+1 };
+        first[k] = Occurrence { count: count, head: head };
+    }
+    Some(Matches { first: first, links: links })
+}
+
+struct Region {
+    a: usize,
+    b: usize,
+    x: usize,
+    y: usize,
+}
+
+struct Block {
+    left: usize,
+    right: usize,
+    length: usize,
+}
+
+// For a matching line pair (i,j), the common suffix extends (i-1,j-1).
+// Scan j backwards to keep only one row. The row stamp distinguishes a
+// missing predecessor from a stale suffix left by a previous subproblem.
+fn longest(m: &mut Matches, a: &[usize], b: &[usize], r: &Region)
+    -> Option<Block> uses alloc
+{
+    if r.x > a.len() || r.y > b.len() || r.a > r.x || r.b > r.y { return None; }
+    let mut left = r.a;
+    let mut right = r.b;
+    let mut length = 0usize;
+    for i in r.a..r.x {
+        if i >= a.len() || a[i] >= m.first.len() { return None; }
+        let mut link = m.first[a[i]].head;
+        while link > r.b
+            decreases link
+        {
+            if link == 0 || link > m.links.len() { return None; }
+            let j = link-1;
+            let next = m.links[j].next;
+            if next >= link { return None; }
+            if j < r.y {
+                let mut n = 1usize;
+                if i > r.a && j > r.b && j > 0 && m.links[j-1].row == i {
+                    let prev = m.links[j-1].length;
+                    if prev == usize::MAX { return None; }
+                    n = prev+1;
+                }
+                m.links[j] = Link { next: next, row: i+1, length: n };
+                if n > i+1 || n > link { return None; }
+                // Resolve ties by the earliest left, then right, start.
+                if n > length || (n == length && i+1-n == left && link-n < right) {
+                    left = i+1-n;
+                    right = link-n;
+                    length = n;
+                }
+            }
+            link = next;
+        }
+    }
+    while left > r.a && right > r.b
+        decreases left
+    {
+        if left == 0 || right == 0 || left > a.len() || right > b.len() { return None; }
+        if a[left-1] != b[right-1] { break; }
+        if length == usize::MAX { return None; }
+        length += 1;
+        left -= 1;
+        right -= 1;
+    }
+    if left > r.x || right > r.y { return None; }
+    while length < r.x-left && length < r.y-right
+        decreases r.x-left-length
+    {
+        if left+length >= a.len() || right+length >= b.len() { return None; }
+        if a[left+length] != b[right+length] { break; }
+        length += 1;
+    }
+    Some(Block { left: left, right: right, length: length })
+}
+
+fn add(out: &mut Vec<Region>, a: usize, b: usize, x: usize, y: usize) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut out,1);
+    if !ok { return None; }
+    vec_push(&mut out,Region { a: a, b: b, x: x, y: y });
+    Some(())
+}
+
+// Partition around each longest block. Every nonempty region consumes
+// at least one left line before creating disjoint children. Recording
+// by left start avoids recursive descent and a separate comparison sort.
+fn changes(a: &[usize], b: &[usize], kinds: usize) -> Option<Vec<Region>> uses alloc {
+    let mut table = positions(&b,kinds)?;
+    let mut pending: Vec<Region> = vec_new();
+    let mut hits: Vec<[usize;2]> = vec_new();
+    for i in 0usize..a.len() {
+        let ok = vec_try_reserve(&mut hits,1);
+        if !ok { return None; }
+        vec_push(&mut hits,[0usize,0usize]);
+    }
+    if a.len() > 0 && b.len() > 0 { add(&mut pending,0,0,a.len(),b.len())?; }
+    for i in 0usize..a.len() {
+        if i >= pending.len() { break; }
+        let r = Region { a: pending[i].a, b: pending[i].b, x: pending[i].x, y: pending[i].y };
+        let block = longest(&mut table,&a,&b,&r)?;
+        let x = block.left;
+        let y = block.right;
+        let n = block.length;
+        if n > 0 {
+            if x >= hits.len() || x < r.a || y < r.b || x >= r.x || y >= r.y
+                || n > r.x-x || n > r.y-y { return None; }
+            hits[x] = [y,n];
+            if x > r.a && y > r.b { add(&mut pending,r.a,r.b,x,y)?; }
+            if x+n < r.x && y+n < r.y { add(&mut pending,x+n,y+n,r.x,r.y)?; }
+        }
+    }
+    if pending.len() > a.len() { return None; }
+    let mut edits: Vec<Region> = vec_new();
+    let mut left = 0usize;
+    let mut right = 0usize;
+    for x in 0usize..hits.len() {
+        if x >= hits.len() { return None; }
+        let y = hits[x][0];
+        let n = hits[x][1];
+        if n > 0 {
+            if x < left || y < right || x >= a.len() || y >= b.len() || n > a.len()-x || n > b.len()-y { return None; }
+            if x != left || y != right { add(&mut edits,left,right,x,y)?; }
+            left = x+n;
+            right = y+n;
+        }
+    }
+    if left != a.len() || right != b.len() { add(&mut edits,left,right,a.len(),b.len())?; }
+    Some(edits)
+}
+fn coordinates(out: &mut Writer, start: usize, end: usize) -> Option<()> uses alloc {
+    if start > end { return None; }
+    if start == end {
+        number(&mut out,start as u64);
+        put(&mut out,b",0");
+    } else {
+        number(&mut out,(start+1) as u64);
+        if end-start != 1 {
+            put(&mut out,b",");
+            number(&mut out,(end-start) as u64);
+        }
+    }
+    Some(())
+}
+
+fn shifted(out: &mut Writer, start: usize, end: usize, offset: usize) -> Option<()> uses alloc {
+    if start > end || end > usize::MAX-offset { return None; }
+    coordinates(&mut out,start+offset,end+offset)
+}
+
+fn rows(out: &mut Writer, data: &[u8], ends: &[usize], a: usize, b: usize, prefix: &[u8])
+    -> Option<()> uses alloc
+{
+    if a > b || b > ends.len() { return None; }
+    let mut start = 0usize;
+    if a > 0 { start = ends[a-1]; }
+    for i in a..b {
+        if i >= ends.len() || start > ends[i] || ends[i] > data.len() { return None; }
+        put(&mut out,&prefix);
+        put(&mut out,&data[start..ends[i]]);
+        start = ends[i];
+    }
+    Some(())
+}
+
+fn earlier(pos: usize, n: usize) -> usize {
+    if n < pos { pos-n } else { 0 }
+}
+
+fn later(pos: usize, limit: usize, n: usize) -> usize {
+    if pos < limit && n < limit-pos { pos+n } else { limit }
+}
+
+fn hunks(out: &mut Writer, before: &[u8], after: &[u8], a: &[usize], b: &[usize],
+         edits: &[Region], context: usize, old_offset: usize, new_offset: usize) -> Option<()> uses alloc
+{
+    let mut first = 0usize;
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        // Touching context ranges form a single hunk.
+        if i+1 < edits.len() && earlier(edits[i+1].a,context) <= later(edits[i].x,a.len(),context) {
+            continue;
+        }
+        if first > i || first >= edits.len() { return None; }
+        let left = earlier(edits[first].a,context);
+        let right = earlier(edits[first].b,context);
+        let end = later(edits[i].x,a.len(),context);
+        let stop = later(edits[i].y,b.len(),context);
+        put(&mut out,b"@@ -");
+        shifted(&mut out,left,end,old_offset)?;
+        put(&mut out,b" +");
+        shifted(&mut out,right,stop,new_offset)?;
+        put(&mut out,b" @@\n");
+        let mut cursor = left;
+        for k in first..i+1 {
+            if k >= edits.len() { return None; }
+            rows(&mut out,&before,&a,cursor,edits[k].a,b" ")?;
+            rows(&mut out,&before,&a,edits[k].a,edits[k].x,b"-")?;
+            rows(&mut out,&after,&b,edits[k].b,edits[k].y,b"+")?;
+            cursor = edits[k].x;
+        }
+        rows(&mut out,&before,&a,cursor,end,b" ")?;
+        first = i+1;
+    }
+    Some(())
+}
+
+fn valid_name(name: &[u8]) -> bool {
+    find(&name,b"\r",0) == name.len() && find(&name,b"\n",0) == name.len()
+}
+
+pub fn unified(before: &[u8], after: &[u8], old_name: &[u8], new_name: &[u8], context: usize)
+    -> Option<Vec<u8>>
+{
+    if !valid_name(&old_name) || !valid_name(&new_name) { return None; }
+    let changes = unified_hunks(&before,&after,context,0,0)?;
+    if changes.len() == 0 { return Some(changes); }
+    let mut out = writer();
+    put(&mut out,b"--- ");
+    put(&mut out,&old_name);
+    put(&mut out,b"\n+++ ");
+    put(&mut out,&new_name);
+    put(&mut out,b"\n");
+    put(&mut out,&changes);
+    let patch = finish(out)?;
+    if patch.len() < 10 { return None; }
+    Some(patch)
+}
+
+pub fn unified_hunks(before: &[u8], after: &[u8], context: usize,
+                     old_offset: usize, new_offset: usize) -> Option<Vec<u8>>
+{
+    if equal(&before,&after) { return Some(vec_new()); }
+    let mut p = pool();
+    let a = lines(&mut p,&before)?;
+    let b = lines(&mut p,&after)?;
+    let edits = changes(&a.ids,&b.ids,size(&p))?;
+    if edits.len() == 0 { return None; }
+    let mut out = writer();
+    hunks(&mut out,&before,&after,&a.ends,&b.ends,&edits,context,old_offset,new_offset)?;
+    let body = finish(out)?;
+    if body.len() < 10 { return None; }
+    Some(body)
+}

@@ -1,0 +1,205 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::member_offsets;
+use std::json_members::add;
+
+pub fn sample(data: &[u8], at: usize) -> Option<Sample> {
+    let mode = unsigned(&data,field(&data,at,b"mode"))?;
+    let tag = unsigned(&data,field(&data,at,b"tag"))?;
+    let word = unsigned(&data,field(&data,at,b"word"))?;
+    if mode > 3 || tag == 0 || tag > 3939 || word > 4294967295 || (mode == 2 && word > 65535) { return None; }
+    Some(Sample { mode:mode, tag:tag, word:word })
+}
+
+fn pair(doc: &[u8], at: usize, width: u64) -> Option<[u64;2]> uses alloc {
+    let t = array_offsets(&doc,at)?;
+    if t.len() != 3 || width > 32 { return None; }
+    let lo = unsigned(&doc,t[0])?;
+    let n = unsigned(&doc,t[1])?;
+    let want = unsigned(&doc,t[2])?;
+    let size = if n == 0 { width } else { n };
+    if lo >= width || size > width-lo { return None; }
+    std::bit_fields::match_field(lo as u32,size as u32,want)
+}
+
+fn masked(doc: &[u8], at: usize, mode: u64) -> Option<u64> uses alloc {
+    let tests = array_offsets(&doc,at)?;
+    let mut value = 0u64;
+    let width = if mode == 2 { 16u64 } else { 32u64 };
+    for i in 0usize..tests.len() {
+        if i >= tests.len() { return None; }
+        let p = pair(&doc,tests[i],width)?;
+        value = value | p[1];
+    }
+    Some(value)
+}
+
+fn example_row(mode: u64, tag: u64, forced: bool, word: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"mode\":");
+    number(&mut out,mode);
+    put(&mut out,b",\"tag\":");
+    number(&mut out,tag);
+    put(&mut out,b",\"forced\":");
+    if forced { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+    put(&mut out,b",\"word\":");
+    number(&mut out,word);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn encoding(name: &[u8]) -> Option<u64> {
+    let first = std::byte_fields::column(&name,0,95)?;
+    if equal(&name[first.start..first.end],b"A64") { return Some(0); }
+    if equal(&name[first.start..first.end],b"A32") { return Some(1); }
+    if equal(&name[first.start..first.end],b"T16") { return Some(2); }
+    if equal(&name[first.start..first.end],b"T32") { return Some(3); }
+    None
+}
+
+pub fn examples(tables: &[u8], short: &[u8], forced: &[u8]) -> Option<Vec<u8>> {
+    let groups = member_offsets(&tables,item(&tables,0,0))?;
+    let targets = index(&short,0)?;
+    let skipped = array_offsets(&forced,0)?;
+    let mut rows: Vec<u8> = vec_new();
+    let mut seen = std::byte_pool::pool();
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let key = string(&tables,groups[i].key)?;
+        let mode = encoding(&key)?;
+        let list = array_offsets(&tables,groups[i].value)?;
+        for j in 0usize..list.len() {
+            if j >= list.len() { return None; }
+            let at = list[j];
+            let name = string(&tables,field(&tables,at,b"target"))?;
+            match get(&targets,&name) {
+                None => { continue; },
+                Some(_) => {},
+            }
+            let before = std::byte_pool::size(&seen);
+            let id = std::byte_pool::intern(&mut seen,&name)?;
+            if id != before { return None; }
+            let tag = unsigned(&tables,field(&tables,at,b"tag"))?;
+            let word = masked(&tables,field(&tables,at,b"need"),mode)?;
+            let mut force = false;
+            for k in 0usize..skipped.len() {
+                if k >= skipped.len() { return None; }
+                if unsigned(&forced,skipped[k])? == tag { force = true; }
+            }
+            let body = example_row(mode,tag,force,word)?;
+            add(&mut rows,&name,&body,false)?;
+        }
+    }
+    if std::byte_pool::size(&seen) != targets.keys.len() { return None; }
+    let doc = std::json_members::ordered_object(&rows)?;
+    if doc.len() < 2 { return None; }
+    Some(doc)
+}
+
+fn test(doc: &[u8], at: usize, word: u64, all: bool) -> Option<bool> uses alloc {
+    let tests = array_offsets(&doc,at)?;
+    for i in 0usize..tests.len() {
+        if i >= tests.len() { return None; }
+        let p = pair(&doc,tests[i],32)?;
+        if ((word & p[0]) == p[1]) != all { return Some(!all); }
+    }
+    Some(all)
+}
+
+fn group(doc: &[u8], s: &Sample) -> Option<Vec<u8>> uses alloc {
+    let modes = b"A64A32T16T32";
+    if s.mode > 3 { return None; }
+    let start = 3*(s.mode as usize);
+    if start > modes.len() || modes.len()-start < 3 { return None; }
+    let roots = item(&doc,0,2);
+    let map = index(&doc,roots)?;
+    let at = match get(&map,&modes[start..start+3]) {
+        Some(pos) => pos,
+        None => { return std::bytes::copy(&modes[start..start+3]); },
+    };
+    let routes = array_offsets(&doc,at)?;
+    for i in 0usize..routes.len() {
+        if i >= routes.len() { return None; }
+        let row = array_offsets(&doc,routes[i])?;
+        if row.len() != 2 { return None; }
+        if test(&doc,row[0],s.word,true)? { return string(&doc,row[1]); }
+    }
+    None
+}
+
+fn arguments(doc: &[u8], at: usize, word: u64) -> Option<Vec<u64>> uses alloc {
+    let list = array_offsets(&doc,at)?;
+    let mut args: Vec<u64> = vec_new();
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let parts = array_offsets(&doc,list[i])?;
+        if parts.len() != 2 { return None; }
+        let lo = unsigned(&doc,parts[0])?;
+        let n = unsigned(&doc,parts[1])?;
+        if lo >= 32 || n == 0 || n > 32-lo { return None; }
+        let value = (word >> (lo as u32)) & (u64::MAX >> (64u32-(n as u32)));
+        let ok = vec_try_reserve(&mut args,1);
+        if !ok { return None; }
+        vec_push(&mut args,value);
+    }
+    Some(args)
+}
+
+fn invalid(doc: &[u8], at: usize, word: u64) -> Option<bool> uses alloc {
+    let list = array_offsets(&doc,at)?;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let parts = array_offsets(&doc,list[i])?;
+        if parts.len() != 2 { return None; }
+        let bit = unsigned(&doc,parts[0])?;
+        let want = unsigned(&doc,parts[1])?;
+        if bit >= 32 || want > 1 { return None; }
+        if ((word >> (bit as u32)) & 1) != want { return Some(true); }
+    }
+    Some(false)
+}
+
+fn destination(tag: u64) -> u64 {
+    if tag == 3896 || tag == 3898 { return 2901; }
+    if tag == 3897 || tag == 3899 { return 2902; }
+    if tag == 3893 || tag == 3895 || tag == 3939 { return 3771; }
+    tag
+}
+
+pub fn path(tables: &[u8], sample: &Sample) -> Option<Vec<Issue>> {
+    let key = group(&tables,&sample)?;
+    let rows = array_offsets(&tables,field(&tables,item(&tables,0,0),&key))?;
+    let mut path: Vec<Issue> = vec_new();
+    let word = sample.word;
+    let last = destination(sample.tag);
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let at = rows[i];
+        if !test(&tables,field(&tables,at,b"need"),word,true)? ||
+           test(&tables,field(&tables,at,b"avoid"),word,false)? { continue; }
+        if boolean(&tables,field(&tables,at,b"nested"))? && (word & 24) == 24 { continue; }
+        let args = arguments(&tables,field(&tables,at,b"fields"),word)?;
+        let bad = invalid(&tables,field(&tables,at,b"invalid"),word)?;
+        let tag = unsigned(&tables,field(&tables,at,b"tag"))?;
+        let pending = sample.tag == 3892 || sample.tag == 3894;
+        if bad != (tag == last && pending) { return None; }
+        let target = string(&tables,field(&tables,at,b"target"))?;
+        let location = string(&tables,field(&tables,at,b"location"))?;
+        let ok = vec_try_reserve(&mut path,1);
+        if !ok { return None; }
+        vec_push(&mut path,Issue { tag:tag, target:target, location:location, args:args, bad:bad });
+        if tag == last && path.len() > 0 { return Some(path); }
+    }
+    None
+}

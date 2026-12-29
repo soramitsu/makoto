@@ -1,0 +1,181 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::decimal::digits;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::length;
+use std::byte_writer::finish;
+use std::u64_set::normalize;
+use std::u64_set::is_subset;
+use std::u64_set::intersection_count;
+
+struct Scope {
+    all: Vec<u64>,
+    abi: Vec<u64>,
+    utf: Vec<u64>,
+}
+
+fn push(values: &mut Vec<u64>, v: u64) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut values,1);
+    if !room { return None; }
+    vec_push(&mut values,v);
+    Some(())
+}
+
+fn numbers(doc: &[u8], row: usize, scope: &mut Scope, local: bool) -> Option<()> uses alloc {
+    let pcs = array_offsets(&doc,field(&doc,row,b"diagnostic_pcs"))?;
+    let caller = string(&doc,field(&doc,row,b"caller"))?;
+    let at_loop = equal(&caller,b"simdutf8::utf8_words") && !is_value(&doc,field(&doc,row,b"from_abi"),b"true");
+    for i in 0usize..pcs.len() {
+        if i >= pcs.len() { return None; }
+        let pc = unsigned(&doc,pcs[i])?;
+        push(&mut scope.all,pc)?;
+        if !local {
+            if at_loop { push(&mut scope.utf,pc)?; }
+            else { push(&mut scope.abi,pc)?; }
+        }
+    }
+    Some(())
+}
+
+fn theorem(names: &mut Writer, d: &[u8], row: usize) -> Option<()> uses alloc {
+    let label = string(&d,field(&d,row,b"theorem"))?;
+    if label.len() == 0 { return None; }
+    if length(&names)? != 0 { put(&mut names,b","); }
+    put(&mut names,b"``");
+    put(&mut names,&label);
+    Some(())
+}
+
+fn group(d: &[u8], pos: usize, scope: &mut Scope, lean: &mut Writer, names: &mut Writer, local: bool)
+    -> Option<Vec<u8>> uses alloc {
+    let list = array_offsets(&d,pos)?;
+    if list.len() == 0 { return None; }
+    let mut rows = writer();
+    put(&mut rows,b"[");
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        let row = list[i];
+        numbers(&d,row,&mut scope,local)?;
+        let text = string(&d,field(&d,row,b"lean"))?;
+        put(&mut lean,&text);
+        if local {
+            let guards = array_offsets(&d,field(&d,row,b"guards"))?;
+            if guards.len() == 0 { return None; }
+            for j in 0usize..guards.len() {
+                if j >= guards.len() { return None; }
+                theorem(&mut names,&d,guards[j])?;
+            }
+        } else { theorem(&mut names,&d,row)?; }
+        let obj = encoded(&d,row)?;
+        let stripped = std::json_edit::remove_member(&obj,0,b"lean")?;
+        if i > 0 { put(&mut rows,b","); }
+        put(&mut rows,&stripped);
+    }
+    put(&mut rows,b"]");
+    finish(rows)
+}
+
+fn cardinal(out: &mut Vec<u8>, key: &[u8], n: usize) -> Option<()> uses alloc {
+    let text = digits(n as u64)?;
+    add(&mut out,&key,&text,false)
+}
+
+fn complete(out: &mut Vec<u8>, data: &[u8], scope: &mut Scope) -> Option<()> uses alloc {
+    let records = field(&data,0,b"blocks");
+    let blocks = array_offsets(&data,records)?;
+    let mut points: Vec<u64> = vec_new();
+    let mut sites = std::byte_pool::pool();
+    for i in 0usize..blocks.len() {
+        if i >= blocks.len() { return None; }
+        let site = string(&data,field(&data,blocks[i],b"site"))?;
+        std::byte_pool::intern(&mut sites,&site)?;
+        push(&mut points,unsigned(&data,field(&data,blocks[i],b"address"))?)?;
+    }
+    let n = normalize(&mut points);
+    let all = normalize(&mut scope.all);
+    let abi = normalize(&mut scope.abi);
+    let utf = normalize(&mut scope.utf);
+    if n == 0 || n != blocks.len() || all != n || n > points.len() || all > scope.all.len()
+        || abi > scope.abi.len() || utf > scope.utf.len() || abi > all { return None; }
+    if !is_subset(&points[0..n],&scope.all[0..all]) { return None; }
+    let both = intersection_count(&scope.utf[0..utf],&scope.abi[0..abi]);
+    if both > utf || utf-both > all-abi { return None; }
+    let mut counts: Vec<u8> = vec_new();
+    cardinal(&mut counts,b"from_entry_or_entry_prefix",abi)?;
+    cardinal(&mut counts,b"at_UTF_loop_head",utf-both)?;
+    cardinal(&mut counts,b"at_other_typed_operand_states_only",all-abi-(utf-both))?;
+    let detail = std::json_members::object(&counts)?;
+    add(&mut out,b"guard_correspondence_scope",&detail,false)?;
+    add_value(&mut out,b"blocks",&data,records)?;
+    cardinal(&mut out,b"write_exit_pairs",n)?;
+    cardinal(&mut out,b"distinct_faults",std::byte_pool::size(&sites))?;
+    cardinal(&mut out,b"diagnostics_with_guard_correspondence",all)?;
+    cardinal(&mut out,b"source_sites_with_guard_correspondence",std::byte_pool::size(&sites))?;
+    add(&mut out,b"diagnostics_without_guard_correspondence",b"[]",false)?;
+    add(&mut out,b"finite_traces",b"every normal return issues zero diagnostic writes; every finite trace issues at most one",true)
+}
+
+fn local_group(out: &mut Vec<u8>, name: &[u8], rows: &[u8], p: usize, scope: &mut Scope, lean: &mut Writer, names: &mut Writer)
+    -> Option<()> uses alloc {
+    let data = group(&rows,p,&mut scope,&mut lean,&mut names,true)?;
+    add(&mut out,&name,&data,false)
+}
+
+pub fn assemble(data: &[u8], rows: &[u8], head: &[u8], tail: &[u8], path: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 0 || rows.len() == 0 || path.len() == 0 || count(&rows,0)? != 6 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut scope = Scope { all:vec_new(),abi:vec_new(),utf:vec_new() };
+    let mut lean = writer();
+    let mut names = writer();
+    let mut last = writer();
+    put(&mut lean,&head);
+    let rotated = group(&rows,item(&rows,0,0),&mut scope,&mut lean,&mut last,false)?;
+    if count(&rotated,0)? != 2 { return None; }
+    let mut callers = writer();
+    put(&mut callers,b"[");
+    for i in 0usize..2 {
+        if i > 0 { put(&mut callers,b","); }
+        std::byte_writer::put_json(&mut callers,&rotated,field(&rotated,item(&rotated,0,i),b"caller"))?;
+    }
+    put(&mut callers,b"]");
+    let labels = finish(callers)?;
+    let sorted = std::json_array::sorted_strings(&labels,0,true)?;
+    if count(&sorted,0)? != 2 { return None; }
+    add(&mut out,b"fault_selection_all_u32_counts",&sorted,false)?;
+    let mut selections = copy(b"[]")?;
+    for i in 1usize..4 {
+        let extra = group(&rows,item(&rows,0,i),&mut scope,&mut lean,&mut names,false)?;
+        selections = std::json_array::concat(&selections,&extra)?;
+    }
+    add(&mut out,b"source_guard_families",&selections,false)?;
+    let local = item(&rows,0,4);
+    if count(&rows,local)? != 3 { return None; }
+    local_group(&mut out,b"source_local_arithmetic",&rows,item(&rows,local,0),&mut scope,&mut lean,&mut names)?;
+    local_group(&mut out,b"source_local_bounds",&rows,item(&rows,local,1),&mut scope,&mut lean,&mut names)?;
+    local_group(&mut out,b"source_local_immediates",&rows,item(&rows,local,2),&mut scope,&mut lean,&mut names)?;
+    local_group(&mut out,b"source_local_control",&rows,item(&rows,0,5),&mut scope,&mut lean,&mut names)?;
+    complete(&mut out,&data,&mut scope)?;
+    let rotations = finish(last)?;
+    put(&mut names,b",");
+    put(&mut names,&rotations);
+    let targets = finish(names)?;
+    let check = std::template::render_one(&tail,&targets)?;
+    put(&mut lean,&check);
+    let source = finish(lean)?;
+    let hash = std::sha256::hex(&source);
+    add(&mut out,b"generated_proof_sha256",&hash,true)?;
+    match std::fs::write_new(&path,&source) { Ok(_) => {}, Err(_) => { return None; }, }
+    std::json_members::object(&out)
+}

@@ -1,0 +1,1053 @@
+// Read the separate Sail and C parse trees without evaluating any source
+// as host code. A value retains both its observed integer and an expression
+// over positional operands. Bindings index this append-only arena.
+use arithmetic::evaluate;
+use arithmetic::arity;
+use std::big_bits::bit_length;
+use std::bigint::abs;
+use std::bigint::parse;
+use std::bigint::to_decimal;
+use std::byte_fields::contains_word;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::integer_literal::unsigned;
+use std::json::end;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_string::encode_ascii;
+use std::source_text::replace_all;
+
+// The first five slots are reserved. Undefined rounding is distinct from
+// ordinary undefined inputs, and neither can masquerade as a number.
+const ABSENT: usize = 0;
+const UNSET: usize = 1;
+const UNDEFINED: usize = 2;
+const ROUNDING: usize = 3;
+const TEXT: usize = 4;
+const START: usize = 5;
+
+struct Value {
+    n: BigUint,
+    width: usize,
+    term: Vec<u8>,
+    pair: [usize;2],
+}
+
+struct Cell {
+    value: usize,
+    bits: usize,
+}
+
+struct Reader {
+    generated: bool,
+    nofold: bool,
+    names: Pool,
+    env: Vec<Cell>,
+    values: Vec<Value>,
+    bytes: usize,
+    guards: Writer,
+    first: bool,
+    trace: Writer,
+    traced: bool,
+    target: Vec<u8>,
+    outputs: Vec<usize>,
+    diagnostic: Vec<u8>,
+}
+
+fn index(doc: &[u8], pos: usize) -> Option<usize> {
+    let stop = end(&doc,pos);
+    if stop <= pos || stop > doc.len() { return None; }
+    Some(canonical_u64(&doc[pos..stop])? as usize)
+}
+
+fn decimal(out: &mut Writer, n: BigUint) -> Option<()> uses alloc {
+    match to_decimal(n) {
+        Ok(bytes) => { put(&mut out,&bytes); Some(()) },
+        Err(_) => None,
+    }
+}
+
+fn save(p: &mut Reader, n: BigUint, width: usize, term: Vec<u8>, pair: [usize;2])
+    -> Option<usize> uses alloc
+{
+    // Bound expansion of nested expressions in a single definition.
+    if width > 256 || p.bytes > 16777216 || term.len() > 16777216-p.bytes { return None; }
+    p.bytes = p.bytes + term.len();
+    let id = p.values.len();
+    let ready = vec_try_reserve(&mut p.values,1);
+    if !ready { return None; }
+    vec_push(&mut p.values,Value { n: n, width: width, term: term, pair: pair });
+    Some(id)
+}
+
+fn value(p: &Reader, id: usize) -> Option<BigUint> {
+    if id < START || id >= p.values.len() || p.values[id].term.len() == 0 { return None; }
+    Some(p.values[id].n)
+}
+
+fn width(p: &Reader, id: usize) -> Option<usize> {
+    if id < START || id >= p.values.len() || p.values[id].term.len() == 0 { return None; }
+    Some(p.values[id].width)
+}
+
+fn small(p: &Reader, id: usize) -> Option<usize> {
+    let n = value(&p,id)?;
+    if n > 256 { return None; }
+    Some(n as usize)
+}
+
+fn resize(p: &mut Reader, id: usize, bits: usize) -> Option<usize> uses alloc {
+    let n = value(&p,id)?;
+    if id >= p.values.len() { return None; }
+    let term = copy(&p.values[id].term)?;
+    save(&mut p,n,bits,term,[0usize;2])
+}
+
+fn literal(p: &mut Reader, n: BigUint, width: usize) -> Option<usize> uses alloc {
+    if bit_length(n) > 256 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[\"lit\",");
+    decimal(&mut out,n)?;
+    put(&mut out,b"]");
+    save(&mut p,n,width,finish(out)?,[0usize;2])
+}
+
+fn fixed(p: &mut Reader, n: BigUint) -> Option<usize> uses alloc {
+    literal(&mut p,n,0)
+}
+
+fn calc(p: &mut Reader, op: &[u8], args: &[usize], bits: usize) -> Option<usize> uses alloc {
+    if args.len() != arity(&op) || args.len() > 3 { return None; }
+    let mut ns = [0 as BigUint;3];
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&op);
+    put(&mut out,b"\"");
+    for i in 0usize..args.len() {
+        if i >= 3 { return None; }
+        let v = args[i];
+        if v >= p.values.len() { return None; }
+        ns[i] = value(&p,v)?;
+        put(&mut out,b",");
+        put(&mut out,&p.values[v].term);
+    }
+    put(&mut out,b"]");
+    let n = evaluate(&op,ns[0],ns[1],ns[2])?;
+    if bit_length(n) > 256 { return None; }
+    save(&mut p,n,bits,finish(out)?,[0usize;2])
+}
+
+fn op2(p: &mut Reader, op: &[u8], a: usize, b: usize) -> Option<usize> uses alloc {
+    let pair = [a,b]; calc(&mut p,&op,&pair,0)
+}
+
+fn with_constant(p: &mut Reader, op: &[u8], a: usize, n: BigUint) -> Option<usize> uses alloc {
+    let b = fixed(&mut p,n)?;
+    op2(&mut p,&op,a,b)
+}
+
+fn condition(p: &mut Reader, id: usize) -> Option<bool> uses alloc {
+    let n = value(&p,id)?;
+    if n > 1 || id >= p.values.len() { return None; }
+    if !p.first { put(&mut p.guards,b","); }
+    p.first = false;
+    put(&mut p.guards,b"[");
+    put(&mut p.guards,&p.values[id].term);
+    if n == 1 { put(&mut p.guards,b",1]"); }
+    else { put(&mut p.guards,b",0]"); }
+    Some(n == 1)
+}
+
+fn need(p: &mut Reader, id: usize) -> Option<()> uses alloc {
+    let held = condition(&mut p,id)?;
+    if !held {
+        p.diagnostic = copy(b"unsatisfied decoder precondition")?;
+        return None;
+    }
+    Some(())
+}
+
+fn equals(p: &mut Reader, a: usize, n: BigUint) -> Option<()> uses alloc {
+    let ok = with_constant(&mut p,b"==",a,n)?;
+    need(&mut p,ok)
+}
+
+fn bounded(p: &mut Reader, a: usize, n: BigUint) -> Option<usize> uses alloc {
+    let ok = with_constant(&mut p,b"<",a,n)?;
+    need(&mut p,ok)?;
+    Some(a)
+}
+
+fn unary(p: &mut Reader, op: &[u8], a: usize) -> Option<usize> uses alloc {
+    let args = [a];
+    calc(&mut p,&op,&args,0)
+}
+
+fn sized(p: &mut Reader, op: &[u8], a: usize, b: usize, bits: usize)
+    -> Option<usize> uses alloc
+{
+    let args = [a,b];
+    calc(&mut p,&op,&args,bits)
+}
+
+fn mask(p: &mut Reader, w: usize) -> Option<usize> uses alloc {
+    let one = fixed(&mut p,1)?;
+    let high = op2(&mut p,b"<<",one,w)?;
+    op2(&mut p,b"-",high,one)
+}
+
+fn slice(p: &mut Reader, v: usize, hi: usize, lo: usize) -> Option<usize> uses alloc {
+    let w = width(&p,v)?;
+    let upper = bounded(&mut p,hi,w as BigUint)?;
+    let stop = with_constant(&mut p,b"+",hi,1)?;
+    let ok = op2(&mut p,b"<",lo,stop)?;
+    need(&mut p,ok)?;
+    let diff = op2(&mut p,b"-",hi,lo)?;
+    let count = with_constant(&mut p,b"+",diff,1)?;
+    let n = small(&p,count)?;
+    let right = op2(&mut p,b">>",v,lo)?;
+    let bits = mask(&mut p,count)?;
+    sized(&mut p,b"&",right,bits,n)
+}
+
+fn replicate(p: &mut Reader, v: usize, count: usize) -> Option<usize> uses alloc {
+    let ok = bounded(&mut p,count,17)?;
+    let n = small(&p,count)?;
+    equals(&mut p,count,n as BigUint)?;
+    let w = width(&p,v)?;
+    if w == 0 || n > 16 || w > 256 { return None; }
+    let one: BigUint = 1;
+    let mut scale: BigUint = 0;
+    let mut total = 0usize;
+    for i in 0usize..n {
+        if total > 256 || w > 256-total { return None; }
+        scale = scale | (one << (total as u32));
+        total = total + w;
+    }
+    let k = fixed(&mut p,scale)?;
+    sized(&mut p,b"*",v,k,total)
+}
+
+// Only unreplicated masks for reached UBFM and logical operations.
+fn masks(p: &mut Reader, args: &[usize]) -> Option<usize> uses alloc {
+    if args.len() != 5 { return None; }
+    let n = args[0];
+    let imms = args[1];
+    let immr = args[2];
+    let flag = args[3];
+    let w = args[4];
+    let size = fixed(&mut p,32)?;
+    let power = op2(&mut p,b"<<",size,n)?;
+    let fits = op2(&mut p,b"==",w,power)?;
+    need(&mut p,fits)?;
+    let negate = unary(&mut p,b"not",n)?;
+    let same = op2(&mut p,b"==",flag,negate)?;
+    need(&mut p,same)?;
+    let count = small(&p,w)?;
+    let f = small(&p,flag)?;
+    if count < f { return None; }
+    let r = bounded(&mut p,immr,count as BigUint)?;
+    let s = bounded(&mut p,imms,(count-f) as BigUint)?;
+    let bits = with_constant(&mut p,b"+",s,1)?;
+    let ones = mask(&mut p,bits)?;
+    let right = op2(&mut p,b">>",ones,r)?;
+    let shift = op2(&mut p,b"-",w,r)?;
+    let left = op2(&mut p,b"<<",ones,shift)?;
+    let rot = op2(&mut p,b"|",right,left)?;
+    let base = op2(&mut p,b"+",w,s)?;
+    let gap = op2(&mut p,b"-",base,r)?;
+    let low = with_constant(&mut p,b"-",w,1)?;
+    let delta = op2(&mut p,b"&",gap,low)?;
+    let full = mask(&mut p,w)?;
+    let first = sized(&mut p,b"&",rot,full,count)?;
+    let len = with_constant(&mut p,b"+",delta,1)?;
+    let rest = mask(&mut p,len)?;
+    let second = resize(&mut p,rest,count)?;
+    save(&mut p,0,0,vec_new(),[first,second])
+}
+
+fn primitive(p: &mut Reader, k: &[u8], args: &[usize]) -> Option<usize> uses alloc {
+    if equal(&k,b"DecodeBitMasks") { return masks(&mut p,&args); }
+    if equal(&k,b"AdvSIMDExpandImm") {
+        if args.len() != 3 { return None; }
+        equals(&mut p,args[1],14)?;
+        let op = condition(&mut p,args[0])?;
+        if op {
+            equals(&mut p,args[2],0)?;
+            return literal(&mut p,0,64);
+        }
+        let imm = resize(&mut p,args[2],8)?;
+        let count = fixed(&mut p,8)?;
+        return replicate(&mut p,imm,count);
+    }
+    if args.len() == 1 {
+        let a = args[0];
+        // Private codes for LSL and UXTX, independent of C enum ordinals.
+        if equal(&k,b"DecodeShift") { equals(&mut p,a,0)?; return Some(a); }
+        if equal(&k,b"DecodeRegExtend") { equals(&mut p,a,3)?; return Some(a); }
+        if equal(&k,b"HighestSetBit") {
+            let ok = with_constant(&mut p,b">",a,0)?;
+            need(&mut p,ok)?;
+            return unary(&mut p,b"high",a);
+        }
+        if equal(&k,b"Zeros") {
+            let ok = bounded(&mut p,a,129)?;
+            let n = small(&p,a)?;
+            equals(&mut p,a,n as BigUint)?;
+            return literal(&mut p,0,n);
+        }
+        if equal(&k,b"UInt") || equal(&k,b"constraint") { return Some(a); }
+        if equal(&k,b"not_bool") { return unary(&mut p,b"not",a); }
+    }
+    if args.len() != 2 { return None; }
+    let a = args[0];
+    let b = args[1];
+    if equal(&k,b"SignExtend") {
+        equals(&mut p,b,64)?;
+        let n = width(&p,a)?;
+        if n == 0 || n > 64 { return None; }
+        let sz = fixed(&mut p,n as BigUint)?;
+        return sized(&mut p,b"b64",a,sz,64);
+    }
+    if equal(&k,b"ZeroExtend") {
+        let w = width(&p,a)?;
+        if w == 0 { return None; }
+        let bottom = fixed(&mut p,(w-1) as BigUint)?;
+        let ok = op2(&mut p,b"<",bottom,b)?;
+        need(&mut p,ok)?;
+        let limit = bounded(&mut p,b,129)?;
+        let n = small(&p,b)?;
+        return resize(&mut p,a,n);
+    }
+    if equal(&k,b"Replicate") { return replicate(&mut p,a,b); }
+    if equal(&k,b"LSL") {
+        let shift = bounded(&mut p,b,64)?;
+        let shifted = op2(&mut p,b"<<",a,shift)?;
+        let all = fixed(&mut p,18446744073709551615)?;
+        return sized(&mut p,b"&",shifted,all,64);
+    }
+    if equal(&k,b"DIV") {
+        let ok = with_constant(&mut p,b">",b,0)?;
+        need(&mut p,ok)?;
+        return op2(&mut p,b"div",a,b);
+    }
+    None
+}
+
+// A stale or killed slot remains indexed but unavailable. Declarations
+// also clear the two fields of any tuple previously held under that name.
+fn slot(p: &mut Reader, name: &[u8]) -> Option<usize> uses alloc {
+    let id = intern(&mut p.names,&name)?;
+    if id == p.env.len() {
+        let ready = vec_try_reserve(&mut p.env,1);
+        if !ready { return None; }
+        vec_push(&mut p.env,Cell { value: ABSENT, bits: 0 });
+    }
+    Some(id)
+}
+
+fn get(p: &Reader, name: &[u8]) -> Option<usize> {
+    let id = locate(&p.names,&name)?;
+    if id >= p.env.len() || p.env[id].value == ABSENT { return None; }
+    Some(p.env[id].value)
+}
+
+fn bind(p: &mut Reader, name: &[u8], v: usize) -> Option<()> uses alloc {
+    let id = slot(&mut p,&name)?;
+    if id >= p.env.len() { return None; }
+    p.env[id].value = v;
+    Some(())
+}
+
+fn clear(p: &mut Reader, name: &[u8]) -> Option<()> uses alloc {
+    let first = concat(&name,b".ztup0")?;
+    let second = concat(&name,b".ztup1")?;
+    bind(&mut p,&first,ABSENT)?;
+    bind(&mut p,&second,ABSENT)
+}
+
+fn declare(p: &mut Reader, name: &[u8], ty: &[u8]) -> Option<()> uses alloc {
+    clear(&mut p,&name)?;
+    let id = slot(&mut p,&name)?;
+    let bits = if equal(&ty,b"bool") { 1usize } else if equal(&ty,b"int64_t") { 63usize }
+               else if equal(&ty,b"fbits") || equal(&ty,b"uint64_t") { 64usize } else { 0usize };
+    if id >= p.env.len() { return None; }
+    p.env[id].bits = bits;
+    p.env[id].value = UNSET;
+    Some(())
+}
+
+fn assign(p: &mut Reader, name: &[u8], v: usize) -> Option<()> uses alloc {
+    let id = slot(&mut p,&name)?;
+    if id >= p.env.len() { return None; }
+    let bits = p.env[id].bits;
+    if bits > 0 {
+        let fits = match value(&p,v) { Some(n) => bit_length(n) <= bits, None => false, };
+        if !fits {
+            if bits == 1 { p.diagnostic = concat(b"non-Boolean write to ",&name)?; }
+            else { p.diagnostic = concat(b"narrowing write to ",&name)?; }
+            return None;
+        }
+    }
+    p.env[id].value = v;
+    Some(())
+}
+
+fn enum_code(enums: &Pool, name: &[u8]) -> Option<BigUint> {
+    let i = locate(&enums,&name)?;
+    Some(128 + (i as BigUint))
+}
+
+fn read(p: &mut Reader, enums: &Pool, name: &[u8]) -> Option<usize> uses alloc {
+    match get(&p,&name) {
+        Some(id) => {
+            if id == UNSET {
+                p.diagnostic = concat(b"unset C operand ",&name)?;
+                return None;
+            }
+            return Some(id);
+        },
+        None => (),
+    }
+    if !p.generated && equal(&name,b"undefined") { return Some(UNDEFINED); }
+    if equal(&name,b"true") { return fixed(&mut p,1); }
+    if equal(&name,b"false") { return fixed(&mut p,0); }
+    if p.generated {
+        if equal(&name,b"UNIT") || equal(&name,b"have_exception") { return fixed(&mut p,0); }
+        if equal(&name,b"UINT64_MAX") { return fixed(&mut p,18446744073709551615); }
+    }
+    let start = if p.generated && starts_with(&name,b"z") { 1usize } else { 0usize };
+    if start > name.len() { return None; }
+    let n = match enum_code(&enums,&name[start..name.len()]) {
+        Some(code) => code,
+        None => {
+            p.diagnostic = concat(b"unknown variable ",&name)?;
+            return None;
+        },
+    };
+    fixed(&mut p,n)
+}
+
+fn integer(p: &mut Reader, token: &[u8]) -> Option<usize> uses alloc {
+    if token.len() == 0 || token.len() > 258 { return None; }
+    let binary = starts_with(&token,b"0b");
+    if token.len() > 1 && token[0] == 48 && !binary && !starts_with(&token,b"0x") { return None; }
+    let n = abs(unsigned(&token)?);
+    let bits = if binary && token.len() >= 2 { token.len()-2 } else { 0usize };
+    literal(&mut p,n,bits)
+}
+
+fn field(p: &mut Reader, name: &[u8], v: BigUint, pos: usize, bits: usize)
+    -> Option<()> uses alloc
+{
+    let mut out = writer();
+    put(&mut out,b"[\"arg\",");
+    number(&mut out,pos as u64);
+    put(&mut out,b"]");
+    let id = save(&mut p,v,bits,finish(out)?,[0usize;2])?;
+    bind(&mut p,&name,id)
+}
+
+fn push(xs: &mut Vec<usize>, v: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut xs,1);
+    if !room { return None; }
+    vec_push(&mut xs,v);
+    Some(())
+}
+
+fn execute(p: &mut Reader, enums: &Pool, name: &[u8], args: &[usize]) -> Option<usize> uses alloc {
+    if p.target.len() != 0 { return None; }
+    let mut n = args.len();
+    if equal(&name,b"execute_aarch64_instrs_float_convert_int") {
+        // Drop only the two unused operands of the observed FMOV form.
+        let rounding = if p.generated { ROUNDING } else { UNDEFINED };
+        if args.len() != 8 || args[6] != rounding { return None; }
+        let code = enum_code(&enums,b"FPConvOp_MOV_FtoI")?;
+        equals(&mut p,args[4],code)?;
+        if p.generated { equals(&mut p,args[7],0)?; }
+        else if args[7] != UNDEFINED { return None; }
+        n = 6;
+    }
+    p.target = copy(&name)?;
+    for i in 0usize..n {
+        if i >= args.len() { return None; }
+        let checked = value(&p,args[i])?;
+        push(&mut p.outputs,args[i])?;
+    }
+    fixed(&mut p,0)
+}
+
+fn write_call(p: &mut Reader, k: &[u8], args: &[usize]) -> Option<usize> uses alloc {
+    if p.nofold && equal(&k,b"zZeros") {
+        // Only the authenticated no-fold model may use this exact literal.
+        if args.len() != 1 { return None; }
+        let v = args[0];
+        if v >= p.values.len() || p.values[v].width != 0 ||
+           !equal(&p.values[v].term,b"[\"lit\",12]") { return None; }
+        return literal(&mut p,0,12);
+    }
+    if equal(&k,b"UNDEFINED:lbits") { return Some(UNDEFINED); }
+    if contains_word(b"CONVERT_OF:sail_int:mach_int COPY:sail_int sail_unsigned z__id",&k) {
+        if args.len() != 1 { return None; }
+        return Some(args[0]);
+    }
+    if equal(&k,b"CONVERT_OF:lbits:fbits") {
+        if args.len() != 3 { return None; }
+        need(&mut p,args[2])?;
+        let w = small(&p,args[1])?;
+        if w > 255 { return None; }
+        equals(&mut p,args[1],w as BigUint)?;
+        let one: BigUint = 1;
+        let x = bounded(&mut p,args[0],one << (w as u32))?;
+        return resize(&mut p,x,w);
+    }
+    if equal(&k,b"CONVERT_OF:lbits:sbits") {
+        if args.len() != 2 { return None; }
+        need(&mut p,args[1])?;
+        return Some(args[0]);
+    }
+    if equal(&k,b"vector_subrange_lbits") {
+        if args.len() != 3 { return None; }
+        return slice(&mut p,args[0],args[1],args[2]);
+    }
+    if equal(&k,b"add_int") { return calc(&mut p,b"+",&args,0); }
+    if equal(&k,b"sub_int") { return calc(&mut p,b"-",&args,0); }
+    if equal(&k,b"mult_int") { return calc(&mut p,b"*",&args,0); }
+    if equal(&k,b"shl_int") || equal(&k,b"z_shl_int_general") { return calc(&mut p,b"<<",&args,0); }
+    if equal(&k,b"sign_extend") { return primitive(&mut p,b"SignExtend",&args); }
+    if equal(&k,b"zero_extend") { return primitive(&mut p,b"ZeroExtend",&args); }
+    if equal(&k,b"shiftl") { return primitive(&mut p,b"LSL",&args); }
+    if equal(&k,b"zfdiv_int") || equal(&k,b"ediv_int") { return primitive(&mut p,b"DIV",&args); }
+    if equal(&k,b"zDecodeBitMasks") { return primitive(&mut p,b"DecodeBitMasks",&args); }
+    if equal(&k,b"zHighestSetBit") { return primitive(&mut p,b"HighestSetBit",&args); }
+    if equal(&k,b"replicate_bits") { return primitive(&mut p,b"Replicate",&args); }
+    None
+}
+
+fn allocation(dst: &[u8]) -> bool {
+    if dst.len() < 5 || dst[0] != 122 || dst[1] != 103 || dst[3] != 122 { return false; }
+    if dst[2] != 97 && dst[2] != 104 && dst[2] != 115 { return false; }
+    for i in 4usize..dst.len() {
+        if i >= dst.len() || dst[i] < 48 || dst[i] > 57 { return false; }
+    }
+    true
+}
+
+fn reference(p: &mut Reader, k: &[u8], dst: &[u8], args: &[usize]) -> Option<usize> uses alloc {
+    if starts_with(&k,b"CREATE:") || starts_with(&k,b"RECREATE:") {
+        if args.len() != 0 || !allocation(&dst) { return None; }
+        clear(&mut p,&dst)?;
+        bind(&mut p,&dst,UNSET)?;
+        return fixed(&mut p,0);
+    }
+    let slot = get(&p,&dst)?;
+    if starts_with(&k,b"KILL:") {
+        if args.len() != 0 { return None; }
+        clear(&mut p,&dst)?;
+        bind(&mut p,&dst,ABSENT)?;
+        return fixed(&mut p,0);
+    }
+    let v = write_call(&mut p,&k,&args)?;
+    if v >= p.values.len() { return None; }
+    let a = p.values[v].pair[0];
+    let b = p.values[v].pair[1];
+    if a != ABSENT {
+        let first = concat(&dst,b".ztup0")?;
+        let second = concat(&dst,b".ztup1")?;
+        bind(&mut p,&first,a)?;
+        bind(&mut p,&second,b)?;
+    } else { bind(&mut p,&dst,v)?; }
+    fixed(&mut p,0)
+}
+
+fn unit_arg(doc: &[u8], nodes: &[usize]) -> bool {
+    nodes.len() == 1 && is_value(&doc,nodes[0],b"[\"var\",\"UNIT\"]")
+}
+
+fn invoke(p: &mut Reader, enums: &Pool, doc: &[u8], k: &[u8], nodes: &[usize], args: &[usize])
+    -> Option<usize> uses alloc
+{
+    if !p.generated {
+        if starts_with(&k,b"execute_") { return execute(&mut p,&enums,&k,&args); }
+        if equal(&k,b"assert") {
+            if args.len() != 1 { return None; }
+            need(&mut p,args[0])?;
+            return fixed(&mut p,0);
+        }
+        return primitive(&mut p,&k,&args);
+    }
+    if starts_with(&k,b"zexecute_") && k.len() > 0 {
+        let name = replace_all(&k[1..k.len()],b"zz",b"z")?;
+        return execute(&mut p,&enums,&name,&args);
+    }
+    if equal(&k,b"UINT64_C") || equal(&k,b"INT64_C") {
+        if args.len() != 1 || nodes.len() != 1 || !is_value(&doc,item(&doc,nodes[0],0),b"\"lit\"") {
+            return None;
+        }
+        return Some(args[0]);
+    }
+    if p.nofold && equal(&k,b"zHaveFP16Ext") {
+        if !unit_arg(&doc,&nodes) { return None; }
+        return fixed(&mut p,1);
+    }
+    if starts_with(&k,b"zundefined_") && k.len() > 11 {
+        if !unit_arg(&doc,&nodes) { return None; }
+        if equal(&k,b"zundefined_FPRounding") { return Some(ROUNDING); }
+        if contains_word(b"BranchType CompareOp Constraint FPConvOp ImmediateOp LogicalOp MemOp MoveWideOp VBitOp",&k[11..k.len()]) {
+            return Some(UNDEFINED);
+        }
+        p.diagnostic = concat(b"unsupported C function ",&k)?;
+        return None;
+    }
+    if contains_word(b"zAdvSIMDExpandImm zDecodeShift zDecodeRegExtend",&k) && k.len() > 0 {
+        return primitive(&mut p,&k[1..k.len()],&args);
+    }
+    if equal(&k,b"CONVERT_OF:mach_int:sail_int") {
+        if args.len() != 1 { return None; }
+        return bounded(&mut p,args[0],9223372036854775808);
+    }
+    if equal(&k,b"CONVERT_OF:fbits:lbits") || equal(&k,b"CONVERT_OF:sbits:lbits") {
+        if args.len() != 2 { return None; }
+        need(&mut p,args[1])?;
+        return Some(args[0]);
+    }
+    if equal(&k,b"sail_assert") {
+        if args.len() != 2 { return None; }
+        need(&mut p,args[0])?;
+        return fixed(&mut p,0);
+    }
+    if equal(&k,b"update_fbits") { return calc(&mut p,b"bit",&args,0); }
+    if equal(&k,b"not") { return calc(&mut p,b"not",&args,0); }
+    if equal(&k,b"shl_mach_int") { return calc(&mut p,b"<<",&args,0); }
+    if equal(&k,b"safe_rshift") { return calc(&mut p,b">>",&args,0); }
+    if contains_word(b"eq_int eq_zBranchType eq_zMemOp",&k) { return calc(&mut p,b"==",&args,0); }
+    if contains_word(b"zneq_int zneq_anyzIEMemOpz5zK",&k) { return calc(&mut p,b"!=",&args,0); }
+    None
+}
+
+fn expression(p: &mut Reader, enums: &Pool, doc: &[u8], pos: usize, depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let row = array_offsets(&doc,pos)?;
+    if row.len() < 2 { return None; }
+    let op = string(&doc,row[0])?;
+    if equal(&op,b"lit") && row.len() == 2 {
+        let token = string(&doc,row[1])?;
+        return integer(&mut p,&token);
+    }
+    if equal(&op,b"var") && row.len() == 2 {
+        let name = string(&doc,row[1])?;
+        return read(&mut p,&enums,&name);
+    }
+    if equal(&op,b"string") { return Some(TEXT); }
+    if equal(&op,b"call") {
+        if row.len() != 3 { return None; }
+        let name = string(&doc,row[1])?;
+        let nodes = array_offsets(&doc,row[2])?;
+        let by_ref = p.generated && nodes.len() > 0 && is_value(&doc,item(&doc,nodes[0],0),b"\"ref\"");
+        let first = if by_ref { 1usize } else { 0usize };
+        let mut args: Vec<usize> = vec_new();
+        for i in first..nodes.len() {
+            if i >= nodes.len() { return None; }
+            let v = expression(&mut p,&enums,&doc,nodes[i],depth-1)?;
+            push(&mut args,v)?;
+        }
+        if by_ref {
+            if nodes.len() == 0 { return None; }
+            let dst = string(&doc,item(&doc,nodes[0],1))?;
+            return reference(&mut p,&name,&dst,&args);
+        }
+        return invoke(&mut p,&enums,&doc,&name,&nodes,&args);
+    }
+    let a = expression(&mut p,&enums,&doc,row[1],depth-1)?;
+    if equal(&op,b"not") && row.len() == 2 { return unary(&mut p,&op,a); }
+    if row.len() < 3 { return None; }
+    if equal(&op,b"if") {
+        if row.len() != 4 { return None; }
+        let yes = condition(&mut p,a)?;
+        let chosen = if yes { row[2] } else { row[3] };
+        return expression(&mut p,&enums,&doc,chosen,depth-1);
+    }
+    if equal(&op,b"in") {
+        if !is_value(&doc,item(&doc,row[2],0),b"\"set\"") { return None; }
+        let choices = array_offsets(&doc,item(&doc,row[2],1))?;
+        let mut combined = fixed(&mut p,0)?;
+        for i in 0usize..choices.len() {
+            if i >= choices.len() { return None; }
+            let choice = expression(&mut p,&enums,&doc,choices[i],depth-1)?;
+            let eq = op2(&mut p,b"==",a,choice)?;
+            combined = op2(&mut p,b"|",combined,eq)?;
+        }
+        return Some(combined);
+    }
+    // Sail Boolean operators short-circuit. C bitwise operators do not.
+    if !p.generated && (equal(&op,b"&") || equal(&op,b"|")) {
+        let yes = condition(&mut p,a)?;
+        if yes != equal(&op,b"&") { return Some(a); }
+        return expression(&mut p,&enums,&doc,row[2],depth-1);
+    }
+    let b = expression(&mut p,&enums,&doc,row[2],depth-1)?;
+    if equal(&op,b"slice") {
+        if row.len() != 4 { return None; }
+        let lo = expression(&mut p,&enums,&doc,row[3],depth-1)?;
+        return slice(&mut p,a,b,lo);
+    }
+    if row.len() != 3 { return None; }
+    if equal(&op,b"@") {
+        let x = width(&p,a)?;
+        let y = width(&p,b)?;
+        if x == 0 || y == 0 || x > 256 || y > 256-x { return None; }
+        let left = with_constant(&mut p,b"<<",a,y as BigUint)?;
+        return sized(&mut p,b"|",left,b,x+y);
+    }
+    if p.generated && (equal(&op,b"<<") || equal(&op,b">>")) {
+        let ok = bounded(&mut p,b,64)?;
+    }
+    op2(&mut p,&op,a,b)
+}
+
+fn matches_pattern(p: &mut Reader, enums: &Pool, doc: &[u8], pos: usize, v: usize)
+    -> Option<bool> uses alloc
+{
+    if pos >= doc.len() { return None; }
+    if doc[pos] == 91 {
+        let bits = array_offsets(&doc,pos)?;
+        if bits.len() != width(&p,v)? || bits.len() > 256 { return None; }
+        let mut mask: BigUint = 0;
+        let mut wanted: BigUint = 0;
+        for i in 0usize..bits.len() {
+            if i >= bits.len() { return None; }
+            let bit = string(&doc,bits[i])?;
+            let one = equal(&bit,b"bitone");
+            let known = one || equal(&bit,b"bitzero");
+            if !known && !equal(&bit,b"_") { return None; }
+            mask = mask << 1;
+            wanted = wanted << 1;
+            if known { mask = mask + 1; }
+            if one { wanted = wanted + 1; }
+        }
+        let masked = with_constant(&mut p,b"&",v,mask)?;
+        let ok = with_constant(&mut p,b"==",masked,wanted)?;
+        return condition(&mut p,ok);
+    }
+    let token = string(&doc,pos)?;
+    if token.len() == 0 { return None; }
+    if equal(&token,b"_") { return Some(true); }
+    let mut expected = ABSENT;
+    if token[0] >= 48 && token[0] <= 57 {
+        let n = abs(unsigned(&token)?);
+        expected = fixed(&mut p,n)?;
+    } else { expected = read(&mut p,&enums,&token)?; }
+    let ok = op2(&mut p,b"==",v,expected)?;
+    condition(&mut p,ok)
+}
+
+fn destructure(p: &mut Reader, doc: &[u8], pos: usize, v: usize) -> Option<()> uses alloc {
+    let names = array_offsets(&doc,pos)?;
+    if names.len() != 2 || v >= p.values.len() { return None; }
+    let pair = p.values[v].pair;
+    for j in 0usize..2usize {
+        if j >= names.len() || pair[j] == ABSENT { return None; }
+        let name = string(&doc,names[j])?;
+        if !equal(&name,b"_") { bind(&mut p,&name,pair[j])?; }
+    }
+    Some(())
+}
+
+fn selected(p: &mut Reader, enums: &Pool, doc: &[u8], pos: usize, v: usize)
+    -> Option<usize> uses alloc
+{
+    let cases = array_offsets(&doc,pos)?;
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let arm = array_offsets(&doc,cases[i])?;
+        if arm.len() != 2 { return None; }
+        let matches = matches_pattern(&mut p,&enums,&doc,arm[0],v)?;
+        if matches { return Some(arm[1]); }
+    }
+    None
+}
+
+fn record(p: &mut Reader, i: usize) uses alloc {
+    if p.traced { put(&mut p.trace,b","); }
+    p.traced = true;
+    number(&mut p.trace,i as u64);
+}
+
+// The C grammar lowers tests into forward destinations and retains gotos.
+// A backward edge is refused on the reached decoder path. Keep the exact
+// ordered C statement indices for the independent scratch-lifetime check.
+fn block(p: &mut Reader, enums: &Pool, doc: &[u8], pos: usize, depth: usize)
+    -> Option<bool> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let code = array_offsets(&doc,pos)?;
+    let mut i = 0usize;
+    while i < code.len() decreases code.len()-i {
+        if p.generated { record(&mut p,i); }
+        if i >= code.len() { return None; }
+        let row = array_offsets(&doc,code[i])?;
+        if row.len() < 2 { return None; }
+        let op = string(&doc,row[0])?;
+        i = i+1;
+        if equal(&op,b"declare") && row.len() == 3 {
+            let name = string(&doc,row[1])?;
+            let ty = string(&doc,row[2])?;
+            declare(&mut p,&name,&ty)?;
+        } else if equal(&op,b"assign") && row.len() == 4 {
+            let name = string(&doc,row[1])?;
+            if p.generated {
+                let stop = find(&name,b".",0);
+                if stop > name.len() { return None; }
+                let decl = get(&p,&name[0..stop])?;
+            }
+            let v = expression(&mut p,&enums,&doc,row[2],256)?;
+            assign(&mut p,&name,v)?;
+        } else if equal(&op,b"tuple") && row.len() == 4 {
+            let v = expression(&mut p,&enums,&doc,row[2],256)?;
+            destructure(&mut p,&doc,row[1],v)?;
+            let returned = block(&mut p,&enums,&doc,row[3],depth-1)?;
+        } else if equal(&op,b"match") && row.len() == 3 {
+            let v = expression(&mut p,&enums,&doc,row[1],256)?;
+            let arm = selected(&mut p,&enums,&doc,row[2],v)?;
+            let returned = block(&mut p,&enums,&doc,arm,depth-1)?;
+        } else if equal(&op,b"if") && row.len() == 4 {
+            let v = expression(&mut p,&enums,&doc,row[1],256)?;
+            let truth = condition(&mut p,v)?;
+            let arm = if truth { row[2] } else { row[3] };
+            let returned = block(&mut p,&enums,&doc,arm,depth-1)?;
+        } else if equal(&op,b"test") && row.len() == 3 {
+            let v = expression(&mut p,&enums,&doc,row[1],256)?;
+            let truth = condition(&mut p,v)?;
+            if !truth {
+                let next = index(&doc,row[2])?;
+                if next < i || next > code.len() { return None; }
+                i = next;
+            }
+        } else if equal(&op,b"jump") && row.len() == 2 {
+            let next = index(&doc,row[1])?;
+            if next < i || next > code.len() { return None; }
+            i = next;
+        } else if equal(&op,b"eval") && row.len() == 2 {
+            let v = expression(&mut p,&enums,&doc,row[1],256)?;
+        } else if equal(&op,b"return") && row.len() == 2 {
+            let v = expression(&mut p,&enums,&doc,row[1],256)?;
+            equals(&mut p,v,0)?;
+            return Some(true);
+        } else { return None; }
+    }
+    Some(false)
+}
+
+fn initialize(doc: &[u8], params: usize, fields: usize, args: usize, c: bool, nofold: bool)
+    -> Option<Reader> uses alloc
+{
+    let mut p = Reader {
+        generated: c, nofold: nofold, names: pool(), env: vec_new(), values: vec_new(), bytes: 0,
+        guards: writer(), first: true, trace: writer(), traced: false,
+        target: vec_new(), outputs: vec_new(), diagnostic: vec_new(),
+    };
+    for i in 0usize..START {
+        let id = save(&mut p,0,0,vec_new(),[0usize;2])?;
+    }
+    let names = array_offsets(&doc,params)?;
+    let sizes = array_offsets(&doc,fields)?;
+    let inputs = array_offsets(&doc,args)?;
+    if sizes.len() != names.len() || inputs.len() != names.len() { return None; }
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= sizes.len() || i >= inputs.len() { return None; }
+        let name = string(&doc,names[i])?;
+        let bits = index(&doc,item(&doc,sizes[i],1))?;
+        if bits == 0 || bits > 32 { return None; }
+        let pos = inputs[i];
+        let stop = end(&doc,pos);
+        if stop <= pos || stop > doc.len() || stop-pos > 78 { return None; }
+        let v = parse(&doc[pos..stop])?;
+        if bit_length(v) > 256 { return None; }
+        field(&mut p,&name,v,i,bits)?;
+    }
+    if size(&p.names) != names.len() { return None; }
+    Some(p)
+}
+
+fn reader(doc: &[u8], enums: &Pool, row: &[usize], c: bool, nofold: bool)
+    -> Option<Reader> uses alloc,io
+{
+    if row.len() != 4 { return None; }
+    let pos = if c { row[1] } else { row[0] };
+    let def = array_offsets(&doc,pos)?;
+    if def.len() != 3 { return None; }
+    let mut p = initialize(&doc,def[1],row[2],row[3],c,nofold)?;
+    let outcome = block(&mut p,&enums,&doc,def[2],128);
+    let returned = match outcome {
+        Some(done) => done,
+        None => {
+            if p.diagnostic.len() != 0 {
+                eprint_bytes(&p.diagnostic);
+                eprint_bytes(b"\n");
+            }
+            return None;
+        },
+    };
+    if c != returned || p.target.len() == 0 { return None; }
+    Some(p)
+}
+
+fn emit(p: &mut Reader, trace: bool, out: &mut Writer) -> Option<()> uses alloc {
+    let name = encode_ascii(&p.target)?;
+    put(&mut out,b"[");
+    put(&mut out,&name);
+    put(&mut out,b",[");
+    if !trace {
+        let guards = take(&mut p.guards)?;
+        put(&mut out,&guards);
+        put(&mut out,b"],[");
+        for i in 0usize..p.outputs.len() {
+            if i > 0 { put(&mut out,b","); }
+            let v = p.outputs[i];
+            if v >= p.values.len() { return None; }
+            put(&mut out,&p.values[v].term);
+        }
+        put(&mut out,b"],[");
+    }
+    for i in 0usize..p.outputs.len() {
+        if i > 0 { put(&mut out,b","); }
+        let n = value(&p,p.outputs[i])?;
+        decimal(&mut out,n)?;
+    }
+    if trace {
+        let indices = take(&mut p.trace)?;
+        put(&mut out,b"],[");
+        put(&mut out,&indices);
+    }
+    put(&mut out,b"]]");
+    Some(())
+}
+
+// The scratch checker needs the failing access itself, even when evaluating
+// that statement cannot produce a value. A diagnostic prefix is marked with
+// a null target and may never stand for a successful execution request.
+fn probe(doc: &[u8], enums: &Pool, row: &[usize], nofold: bool, out: &mut Writer)
+    -> Option<()> uses alloc
+{
+    if row.len() != 4 { return None; }
+    let def = array_offsets(&doc,row[1])?;
+    if def.len() != 3 { return None; }
+    let mut p = initialize(&doc,def[1],row[2],row[3],true,nofold)?;
+    let outcome = block(&mut p,&enums,&doc,def[2],128);
+    match outcome {
+        Some(done) => {
+            if done && p.target.len() != 0 { return emit(&mut p,true,&mut out); }
+        },
+        None => (),
+    }
+    let indices = take(&mut p.trace)?;
+    put(&mut out,b"[null,[],[");
+    put(&mut out,&indices);
+    put(&mut out,b"]]");
+    Some(())
+}
+
+fn describe(out: &mut Writer, p: &Reader) -> Option<()> uses alloc {
+    put(&mut out,b"('");
+    put(&mut out,&p.target);
+    put(&mut out,b"', (");
+    for i in 0usize..p.outputs.len() {
+        if i > 0 { put(&mut out,b", "); }
+        let n = value(&p,p.outputs[i])?;
+        decimal(&mut out,n)?;
+    }
+    if p.outputs.len() == 1 { put(&mut out,b","); }
+    put(&mut out,b"))");
+    Some(())
+}
+
+fn mismatch(a: &Reader, b: &Reader) -> Option<()> uses alloc,io {
+    let mut out = writer();
+    put(&mut out,b"unequal execution requests ");
+    describe(&mut out,&a)?;
+    put(&mut out,b" ");
+    describe(&mut out,&b)?;
+    put(&mut out,b"\n");
+    let line = finish(out)?;
+    eprint_bytes(&line);
+    None
+}
+
+fn compare(doc: &[u8], enums: &Pool, pos: usize, nofold: bool, out: &mut Writer)
+    -> Option<()> uses alloc,io
+{
+    let row = array_offsets(&doc,pos)?;
+    if row.len() != 4 { return None; }
+    if is_value(&doc,row[0],b"\"probe\"") {
+        return probe(&doc,&enums,&row,nofold,&mut out);
+    }
+    if is_value(&doc,row[0],b"null") {
+        let mut r = reader(&doc,&enums,&row,true,nofold)?;
+        return emit(&mut r,true,&mut out);
+    }
+    let source = string(&doc,item(&doc,row[0],0))?;
+    let c = string(&doc,item(&doc,row[1],0))?;
+    let escaped = replace_all(&source,b"z",b"zz")?;
+    let symbol = concat(b"z",&escaped)?;
+    if !equal(&symbol,&c) { return None; }
+    let mut a = reader(&doc,&enums,&row,false,nofold)?;
+    let mut b = reader(&doc,&enums,&row,true,nofold)?;
+    if !equal(&a.target,&b.target) || a.outputs.len() != b.outputs.len() { return mismatch(&a,&b); }
+    for i in 0usize..a.outputs.len() {
+        if i >= a.outputs.len() || i >= b.outputs.len() { return None; }
+        let x = value(&a,a.outputs[i])?;
+        let y = value(&b,b.outputs[i])?;
+        if x != y { return mismatch(&a,&b); }
+    }
+    put(&mut out,b"[");
+    emit(&mut a,false,&mut out)?;
+    put(&mut out,b",");
+    emit(&mut b,false,&mut out)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn requests(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let data = array_offsets(&doc,0)?;
+    if data.len() != 3 { return None; }
+    let names = array_offsets(&doc,data[0])?;
+    let mode = index(&doc,data[1])?;
+    let rows = array_offsets(&doc,data[2])?;
+    if names.len() != 29 || mode > 1 { return None; }
+    let mut enums = pool();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&doc,names[i])?;
+        let code = intern(&mut enums,&name)?;
+        if code != i { return None; }
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        compare(&doc,&enums,rows[i],mode == 1,&mut out)?;
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}

@@ -115,23 +115,98 @@ tables and compares the validator with a model of ownership at joins.
 
 ## Reproduce
 
-Use the pinned Rust and Lean versions from the repository, Python 3.11 or
-newer and the native Linux release tools from the `s1-proofs`
-job. Run from the repository root in a frozen source tree with its own
-Cargo target directory.
+Use the pinned Rust and Lean versions from the repository, Bash, jq and
+the native Linux release tools from the `s1-proofs` job. Run from the
+repository root in a frozen source tree with its own Cargo target directory.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.94.1 KAMOTSU_EVIDENCE_CACHE=off LEAN_NUM_THREADS=2
 cargo fetch --locked
 cargo build --release --locked --offline -p kamotsu
-python3 -B formal/lean/tests/check_tokens.py
-python3 -B formal/lean/audit/S1/check.py --release --controls --kamotsu target/release/kamotsu
+export KAMOTSU="$PWD/target/release/kamotsu"
+bash formal/lean/tests/check_tokens.sh
+bash formal/lean/audit/S1/check.sh --release --controls --kamotsu target/release/kamotsu
 ```
 
 `--release` selects the Rust build for the observer. Without `--kamotsu`,
 the command still observes the compiler and runs the Lean checks, but skips
 native releases. Without `--controls`, it observes the 141 original programs
 and skips their source mutations.
+
+The [Makoto production driver](../../../native/s1_production/README.md)
+validates each observation and assembles the Lean modules. It combines
+the [fixed proofs](render/fixtures/Replay.json) with generated case plans,
+checks the eight compiler goldens against their pins and writes the final
+assumption audit. The ordinary plan checks 3,335 conclusions, or 3,881
+with controls. With `--jobs 1` Lean follows the declared order. Larger
+values bound the number of concurrent Lean and leanchecker pairs. Each
+group waits until every local dependency has passed both checks.
+
+The [input generator](inputs/src/main.mkt) builds 100 of these programs
+and their 145 source edits across 19 array, branch and loop families.
+Each [fixture](inputs/fixtures) specifies the program parameters, expected
+Core identity, obligation count, changed rows and concrete counterexamples.
+An edit replaces fields of the original parameters. Makoto renders both the
+source and the expected Lean shape before the Rust observer runs. The
+[case planner](case_plan/src/main.mkt) reads this same batch and expands
+the ordered module and theorem names, including a separate counterexample
+for each open goal in a multi-goal edit. The 19 families account for
+3,095 baseline obligations and 4,875 obligations in the changed programs.
+
+Run `formal/lean/audit/S1/inventory.sh --controls` for the independent
+constructor audit. The [reviewed lists](inventory/rules) bind each Rust
+enum and Lean constructor family to its source file. The 24 controls
+include operator expansion, renamed constructors, mismatched host and heap
+operations and the six excluded arbitrary-precision constructors. The
+[host audit](inventory/hosts/src/main.mkt) checks 52 Rust records against
+51 standard declarations and the built-in wipe rule. It generates
+`HostTable.lean` from the contract clauses and `HostObserved.lean` from
+the Rust signatures. The Windows audit reads the same status and write
+bounds with `--shapes`. A new host operation requires review of both
+the inventory and the Lean model.
+
+The [evidence renderer](render/README.md) covers 75 programs and 136
+source edits across 13 families, including Array, Cross and Multi from the
+batch above. It generates the signed programs and their models from the
+same decimal bounds, checks source edit sites and binds concrete samples
+to observed goals. [Lean templates](render/templates) supply the proof
+scripts. The [production driver](../../../native/s1_production/README.md)
+checks Rust observations, projects the ordered goals and checks releases.
+With controls on or off,
+the 77 files including two support modules matched the original generators
+byte for byte. Run `formal/lean/audit/S1/render/test.sh` to check the ten
+additional family plans, source generation, edits and malformed samples.
+The same package emits the accumulator, flow controls and heap contracts.
+The heap checks bind both five-goal inventories by digest and require all
+six missing-contract diagnostics to name their expected first callers.
+
+The [matrix checks](render/matrix/src/main.mkt) compare binder names,
+carriers and changed digest positions in the original observer order.
+They also produce all 729 call sources and compare 1,104 drop decisions
+with the Rust validator. Run `formal/lean/audit/S1/render/matrix/test.sh`
+to exercise the call matrix and changed-row tests. Pass a compiled
+[drop observer](drop_matrix.rs) as its sole argument to compare the full
+validator output and check missing, reordered and altered rows.
+
+The [decoder controls](inputs/controls/src/main.mkt) apply 50 independent
+edits to the observed Core of twelve programs. Each [rule](inputs/controls/rules)
+names a path through fields and array indices. A replacement must match its
+expected old operand. A copy follows a second path, and a removal selects one
+array entry. The adjacent Lean fragments check decoder refusal and, for the
+wide helpers, execution on concrete frames.
+
+Run `formal/lean/audit/S1/inputs/run.sh` to print the full JSON batch, or
+pass paths such as `formal/lean/audit/S1/inputs/fixtures/Array.json` to
+inspect one family. Pipe the batch to `formal/lean/audit/S1/case_plan.sh`
+for the roots, module names and theorem names. Run
+`formal/lean/audit/S1/inputs/test.sh` to compare each family and the
+combined plan against the original builders' byte digests and exercise
+malformed edits. Run `formal/lean/audit/S1/case_plan/test.sh` to check the
+planner separately and `formal/lean/audit/S1/inputs/controls/test.sh` for
+the decoder edits. Select a current Kamotsu with `--kamotsu`
+on the full audit, or set `KAMOTSU` or PATH for the scripts. The two
+restricted heap and drop runs skip input generation and planning.
+
 Independent modules are checked by two workers. Use `--jobs 1` to reduce
 peak memory, or up to `--jobs 5` for a faster run. Each worker runs Lean
 and leanchecker, and dependent modules wait for both to succeed.
@@ -193,8 +268,8 @@ their results separately.
   primitive transitions, loan boundaries and grants. [Host](Host.lean)
   proves that the guarded write and result facts characterize the permitted
   replies. The caller owes no host precondition. The adapter supplies the
-  H4 argument tuple. The [host table check](host_table.py) compares all 51
-  Rust signatures, return types and effects with the 50 standard declarations
+  H4 argument tuple. The [host table check](inventory/hosts/src/main.mkt) compares all 52
+  Rust signatures, return types and effects with the 51 standard declarations
   and the built-in wipe rule. Lean compares the extracted status and window
   shapes to its table for every record. Stat calls may return fresh data
   within a 64-byte prefix. A successful signal wait returns 2, 3 or 15.
@@ -204,7 +279,7 @@ their results separately.
   integer sequence facts in both directions. The [Windows gate audit](real_goals.md#the-two-gate-bounds)
   applies the random-byte case to a loop and checks two released statements.
   The [host signature and dispatch audit](real_goals.md#windows-host-call-sites)
-  checks all 51 host declarations against Rust and visits the 57 call sites
+  checks all 52 host signatures against Rust and visits the 57 call sites
   in the five Windows rules v2 programs. The same archive command checks
   [typed host calls](real_goals.md#host-calls-on-typed-stores), buffer
   updates and immediate reuse after success or error. The
@@ -246,7 +321,7 @@ in-bounds parameter slots. A recursive family has a depth budget of 128.
 The reader rejects unknown fields, duplicate keys and noncanonical defaults.
 The syntax has no `BigInt` or `BigUint` types, constants, bitwise operations
 or output records. A package that uses one does not decode, so no theorem
-here applies to it. The [inventory](inventory.py) lists these exclusions.
+here applies to it. The [inventory](inventory/src/main.mkt) lists these exclusions.
 The validator still supplies typing, ownership and full scope checks.
 The [corpus check](SchemaCorpus.lean) exercises the same decoder in the
 Lean VM on eight digest-pinned Core files, including the Norito golden.
@@ -259,7 +334,7 @@ separately.
 With the prerequisites above, select the heap proof and its controls alone.
 
 ```sh
-python3 -B formal/lean/audit/S1/check.py --release --jobs 3 --heap-only \
+bash formal/lean/audit/S1/check.sh --release --jobs 3 --heap-only \
   --kamotsu target/release/kamotsu
 ```
 
@@ -286,7 +361,7 @@ equivalences to the control rule for every continuation, proves execution
 for every oracle and accounts for the writes to distinct whole roots.
 
 The [fixture](heap/main.mkt) has eleven private wrappers instantiated at
-`u8`. The [observer](heap_cases.py) checks the 37,892 canonical Core bytes
+`u8`. The [observer](render/src/main.mkt) checks the 37,892 canonical Core bytes
 with digest `sha256:2baf3f6663af905dd50446c3972f99995bc3f354924e72e747d9c91a822b1258`.
 The kernel decodes the full table and checks each direct call target,
 forwarded argument order and modes, result slot and copy or move at
@@ -322,12 +397,16 @@ This is a separate replay from the main audit and `--heap-only`. Use
 the same toolchain and observer prerequisites as for the direct calls.
 
 ```sh
-python3 -B formal/lean/audit/S1/reserve_storage.py --release --jobs 1 \
+bash formal/lean/audit/S1/check.sh --reserve-storage --release --jobs 1 \
   --kamotsu target/release/kamotsu
 ```
 
-With the controls below, the driver replays 28 modules and checks the
-assumptions of 74 conclusions.
+The [Makoto planner](render/src/reserve.mkt) combines the heap proof
+inventory with the [storage modules and conclusions](render/fixtures/Reservation.json).
+It selects the qualified assumption checker and places the reserve site
+theorem after the guarded and unguarded wrapper proofs. With the controls
+below, the driver replays 28 modules and checks the assumptions of 74
+conclusions.
 
 [HeapReserve](HeapReserve.lean) relates the S1 transition to the
 [64-bit growth plan](../NativeProof/WideReserve.lean). It checks the
@@ -487,7 +566,7 @@ matching inventory is equivalent to the forward conditions. For the
 observed bytes, Lean proves termination and a unique result of zero for
 every seed from 0 through 100.
 
-The [controls](flow_controls.py) include a second valid program. It
+The [controls](render/fixtures/Flow.json) include a second valid program. It
 subtracts two, requires an input greater than one and changes the result
 contract accordingly. The negative cases change the call argument, reset value,
 exit test, subtraction or input bounds. Lean exhibits a counterexample for
@@ -527,7 +606,7 @@ and the result, with mathematical arithmetic and conjunction. Calls cannot
 overwrite the parameters used for the entry snapshot.
 
 The [accumulator](accumulate/main.mkt) has a two-argument callee and two
-modified loop variables. Its [audit](accumulator.py) derives the table
+modified loop variables. Its [audit](render/fixtures/Accumulator.json) derives the table
 directly from the observed Core bytes. It checks all nine goals and proves
 that every unsigned 32-bit input terminates with that same value. Changing
 the increment in the call from one to zero violates preservation at seed
@@ -567,7 +646,7 @@ under both generators.
   with the caller's entry snapshot. The same tuple order governs loop
   edges and recursive calls.
 
-The [production checks](extended.py) prove termination and result zero for
+The [production checks](render/fixtures/Extended.json) prove termination and result zero for
 every unsigned 32-bit input of each procedure in the first column. Each
 edit changes the expected rows, admits a checked counterexample to one
 goal and prevents reuse of the original inventory.
@@ -604,7 +683,7 @@ loop whose only exit is a break. [FlowLoop](FlowLoop.lean) keeps the
 saved tuple stable across later allocations. [FlowRecursion](FlowRecursion.lean)
 reads the original entry parameters for every recursive comparison.
 
-The [tuple audit](tuple_cases.py) proves termination and result zero on
+The [tuple audit](render/fixtures/Tuple.json) proves termination and result zero on
 the full input domains. Each edit leaves one false termination claim.
 
 | Procedure | Goals | Checked edits |
@@ -662,7 +741,7 @@ the loop whose guard it is computing.
   A break carries the state after writeback to the exit join of its
   target loop. The execution proof keeps untouched slots stable.
 
-The [mutable audit](mutable_cases.py) and [control cases](control_cases.py)
+The [mutable audit](render/fixtures/Mutable.json) and [control cases](render/fixtures/Control.json)
 derive the result and final parameters for every admitted input of each
 caller.
 
@@ -679,7 +758,7 @@ caller.
 | [reset](control/jump.mkt) | 7 | A unit call updates the word before a labeled continue or break, leaving and returning zero | Stalled continue, wrong break value |
 | [nested reset](control/deep.mkt) | 10 | Updates in the inner loop reach the outer loop's back edge or exit | Stalled outer continue, wrong outer break value |
 
-With `--controls`, the [loan matrix](loan_matrix.py) enumerates all
+With `--controls`, the [loan matrix](render/matrix/src/main.mkt) enumerates all
 729 ordered triples of value, shared and exclusive arguments over
 three mutable word slots. Lean checks the expected verdict of every
 triple. With `--kamotsu` each triple is also checked in a fresh source
@@ -697,7 +776,7 @@ contract values. [ProjectionGoals](ProjectionGoals.lean) constructs the
 ordered conditions. [ProjectionTerms](ProjectionTerms.lean) interprets
 the typed expressions and [ProjectionPrint](ProjectionPrint.lean) checks
 the binder scopes and printed statements. The [observer](production.rs)
-exports the raw terms before proof search. The [comparison](projection_cases.py)
+exports the raw terms before proof search. The [comparison](render/fixtures/Projection.json)
 also checks the definitions, statement digests and changed rows.
 
 * For [fields](projection/fields.mkt), the helper receives the two
@@ -751,7 +830,7 @@ path through a checked plan can pause at a cut or return with no live
 owned slots. The ownership result allows arbitrary callee result
 payloads. It does not prove a heap implementation of a destructor.
 
-The [release cases](linear_cases.py) cover an [early return](linear/split.mkt)
+The [release cases](render/fixtures/Linear.json) cover an [early return](linear/split.mkt)
 with forwarding and discard, a [loop](linear/cycle.mkt) swapping two
 boxes, and a [recursive call](linear/recursion.mkt) with reversed
 arguments and cleanup before reassignment. Seven goals pass. Six edits
@@ -764,10 +843,11 @@ at joins.
 ### Field drops at joins
 
 Run the focused proof and validator comparison from the repository root.
+The Makoto matrix checker uses `KAMOTSU` or the `kamotsu` on PATH.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.94.1 LEAN_NUM_THREADS=2 CARGO_INCREMENTAL=0
-python3 -B formal/lean/audit/S1/check.py --release --drops-only
+bash formal/lean/audit/S1/check.sh --release --drops-only
 cargo test --locked --offline -p makoto-validate
 ```
 
@@ -846,7 +926,7 @@ source release or new Ukehi obligations.
 
 ## Dynamic array loans
 
-The [six fixtures](dynamic_cases.py) pair each control form with an
+The [six fixtures](render/fixtures/Dynamic.json) pair each control form with an
 element loan and a slice loan. The slice starts at the computed index
 and ends at a literal upper bound. The helper writes a literal byte
 at the borrowed element or at the first position of the slice.
@@ -909,7 +989,7 @@ that each referenced index slot holds the value of its current symbolic
 binder. [ArrayPairs](ArrayPairs.lean) and [ArrayBind](ArrayBind.lean)
 establish that alignment for the decoded array family.
 
-For [these packages](array_inputs.py), `fill` makes one call to `put` on
+For [these packages](inputs/fixtures/Array.json), `fill` makes one call to `put` on
 a mutable byte array. The argument list may interleave elements and slices
 in either reference mode with copied bytes and optionally one moved
 `Box<u8>`. The caller uses inline size inequalities. Both endpoints can
@@ -941,7 +1021,7 @@ The frontend also rejects a duplicated move and two uses after consumption.
 
 ## Mixed slice calls across control flow
 
-Each [program](cross_inputs.py) borrows two ranges of the same array,
+Each [program](inputs/fixtures/Cross.json) borrows two ranges of the same array,
 `p[k..k + first]` exclusively and `p[k + gap..hi]` for reading. A branch
 uses the guarded input as `k`. A loop or direct self-call decrements the
 counter before the helper runs. The helper writes a copied byte, reads
@@ -1017,7 +1097,7 @@ the exact pair of outputs for every admitted input and sufficient fuel.
 Each output byte comes from one of the original arrays or the byte
 argument. A position outside the reached writes keeps its original
 value. [MultiRelease](MultiRelease.lean) ties the result to the same
-Core bytes and statements. The [six programs](multi_inputs.py) cover
+Core bytes and statements. The [six programs](inputs/fixtures/Multi.json) cover
 52 obligations. Eleven edits each falsify one identified row, including
 an access in the innermost guard and an access after both joins.
 
@@ -1056,7 +1136,7 @@ argument. Unwritten cells retain their values. Starting with only the
 arguments, each option and box slot is empty on return and the remaining
 temporaries hold only scalars or are empty.
 
-The [three fixtures](chain_inputs.py) cover 24 branch, 28 loop and
+The [three fixtures](inputs/fixtures/Chain.json) cover 24 branch, 28 loop and
 27 recursion obligations. Six edits each falsify one row. They exercise
 an oversized slice, an empty shared slice after two grants, a cut above
 the entry limit, subtraction underflow, stalled recursion and an incorrect
@@ -1094,7 +1174,7 @@ and counts every attempted allocation. The [byte trace](ForestRunOrigin.lean)
 follows copies across roots and offsets back to an input byte or a
 specific successful allocation. Option and box slots are empty on return.
 
-The [four compiled fixtures](forest_inputs.py) cover 193 obligations.
+The [four compiled fixtures](inputs/fixtures/Forest.json) cover 193 obligations.
 Nine edits exercise an empty shared slice, a late out-of-bounds write,
 an oversized slice, reversed endpoints, addition overflow, the last
 recursive root, a shared root above the entry limit at a loop cut,
@@ -1136,7 +1216,7 @@ option and box slots. [Execution examples](GridRunExamples.lean) show
 how a write changes a later decision and how refusing an allocation
 can change the next byte read.
 
-The [three compiled fixtures](grid_inputs.py) cover 44, 45 and 44
+The [three compiled fixtures](inputs/fixtures/Grid.json) cover 44, 45 and 44
 obligations. Nine source edits reopen ten goals. The maximum guard
 offset admits separate counterexamples to arithmetic overflow and
 array bounds. Raising the zero threshold to 129 exposes a previously
@@ -1176,7 +1256,7 @@ product of the selected input counts, including refusals. The proof
 tracks the origin of each resulting byte and clears both arms' option
 and box slots.
 
-The [six compiled cases](nest_inputs.py) cover 304 obligations. They
+The [six compiled cases](inputs/fixtures/Nest.json) cover 304 obligations. They
 include a single counter equal to the sum, four levels with shared
 guard roots, an empty inner loop after a near-limit sum and both
 short-circuit operators. Thirteen source edits produce fourteen false
@@ -1223,7 +1303,7 @@ can leave this sufficient check inconclusive.
 schedule. It tracks changed bytes between visits, their origins and
 the cleared owning slots. [Execution controls](WeightedRunExamples.lean)
 exercise a change in a later branch after an earlier write. The
-[six compiled cases](weighted_inputs.py) cover 330 obligations. Ten
+[six compiled cases](inputs/fixtures/Weighted.json) cover 330 obligations. Ten
 edits each reopen one row, including multiplication, bias and final
 addition overflow before an empty inner loop. Two cases hide an invalid
 read and call behind an impossible test. Changing one operand makes
@@ -1245,7 +1325,7 @@ meeting the exit contract at every admitted cut. This includes separate
 checks for the product and sum even when a bias would cancel an overflow.
 [SignedScaleRun](SignedScaleRun.lean) proves the returned value is the
 initial bias plus the runtime factor times the triangular number of the
-initial counter. The [three cases](signed_scale.py) cover a factor
+initial counter. The [three cases](render/fixtures/SignedScale.json) cover a factor
 interval crossing zero and both signed extrema. Seven edits leave nine
 false obligations for arithmetic, preservation and exit.
 
@@ -1275,7 +1355,7 @@ requires entry and leaves the body unreachable.
 
 [InterleaveRun](InterleaveRun.lean) follows the actual allocation cursor
 across loop boundaries, tracks byte origins and proves that owning slots
-are vacant on return. The [five cases](interleave_inputs.py) cover
+are vacant on return. The [five cases](inputs/fixtures/Interleave.json) cover
 252 obligations with nested and sibling loops, five roots, a zero scale,
 a zero-trip loop and accumulated indices. Seven edits each reopen one
 row for an endpoint, invariant entry, returned length or overflow of
@@ -1299,7 +1379,7 @@ to that root. Roots outside the loop's write set keep their values.
 [DispatchRun](DispatchRun.lean) evaluates the test on the actual array
 after preceding calls. The [execution examples](DispatchRunExamples.lean)
 show how a successful write changes a later branch and takes the number
-of allocation attempts from three to four. The [five cases](dispatch_inputs.py)
+of allocation attempts from three to four. The [five cases](inputs/fixtures/Dispatch.json)
 cover 284 obligations. Six edits each reopen one guard, endpoint,
 invariant or postcondition row.
 
@@ -1312,7 +1392,7 @@ call. [SignedSliceValid](SignedSliceValid.lean) uses all four endpoint
 products to bound the signed multiplication. The 14 rows check each
 intermediate operation, both casts, the nonempty range and the contracts.
 [SignedSliceRun](SignedSliceRun.lean) proves the write at `lo`, the
-length and preservation of every other byte. The [three cases](signed_slice.py)
+length and preservation of every other byte. The [three cases](render/fixtures/SignedSlice.json)
 cover 42 obligations. Eight edits leave thirteen false rows.
 
 [DualSliceCorners](DualSliceCorners.lean) checks two independent triples
@@ -1330,8 +1410,8 @@ arrays of equal length. The decoded procedure computes the endpoints
 before allocating the box. A refusal preserves all three arrays. A
 grant copies the shared byte into the first array and the boxed byte
 into the third, each at the lower endpoint. The proof tracks the owning
-slots and the other temporaries through call replay. Two [store cases](dual_slice.py)
-and one [mixed case](dual_mix.py) cover 54 rows. Nine edits reopen
+slots and the other temporaries through call replay. Two [store cases](render/fixtures/DualSlice.json)
+and one [mixed case](inputs/fixtures/DualMix.json) cover 54 rows. Nine edits reopen
 thirteen rows, and five Core mutations test the decoder.
 
 ### Signed expression trees at arbitrary countdown depth
@@ -1369,7 +1449,7 @@ the origins of the copied and boxed bytes, two refused draws and a
 protected byte at every prefix. A failed allocation cannot mask a
 signed overflow or a negative conversion earlier in that iteration.
 
-The [Deep and Products fixtures](signed_tree.py) cover 37 and 46
+The [Deep and Products fixtures](inputs/fixtures/SignedTree.json) cover 37 and 46
 obligations respectively. Deep multiplies the outer counter by a
 signed runtime factor across three levels. Products uses four levels
 and computes all six endpoints, including the sum of two products
@@ -1441,7 +1521,7 @@ countdowns, a common counter sum and one helper site. The
 [signed tree theorem](SignedTreeRelease.lean) covers the separate
 case of independent counter expressions evaluated inside the loops.
 
-The [Nested and Skipped fixtures](split_mix.py) passed all 66 obligations
+The [Nested and Skipped fixtures](inputs/fixtures/SplitMix.json) passed all 66 obligations
 on arrays of lengths 11, 13 and 15. Both native releases passed independent
 verification and byte-identical locked rebuilds. Nested allows up to twelve attempts.
 Skipped sets the outer limit to zero, so an oversized last endpoint
@@ -1472,7 +1552,7 @@ zero arrays to witness any overlap permitted by the helper contract.
 [Execution](FrameLoopRun.lean) preserves the byte after every prefix
 of attempts, including refused allocations, and clears the owning slots.
 
-The [two fixtures](frame_loop.py) cover 66 obligations. Left watches a
+The [two fixtures](inputs/fixtures/FrameLoop.json) cover 66 obligations. Left watches a
 byte before the first write. Right watches the exclusive end of the
 second write. The full audit with `--controls` above also checks two
 overlaps, a tighter exit threshold and five malformed Core variants.
@@ -1518,7 +1598,7 @@ snapshot bounds, the three ranges and both exit thresholds.
 [Execution](MultiFrameRun.lean) accounts for `j*j` allocation attempts
 and proves both watched bytes unchanged after every prefix.
 
-The [First and Second fixtures](multi_frame.py) swap which snapshot
+The [First and Second fixtures](inputs/fixtures/MultiFrame.json) swap which snapshot
 precedes the writes. Together they passed 132 obligations and reproduced
 their locked releases byte for byte. Two overlaps at the largest counter
 sum and two tighter exit tests each reopen one row. Eight Core mutations test the two
@@ -1594,7 +1674,7 @@ The separate [interval equivalence](BlendNested.lean) still uses
 It prevents a probe from assigning a conflicting value to an earlier
 test. Execution from rows does not require these probes.
 
-The [eleven programs](blend_inputs.py) cover 461 obligations. In one,
+The [eleven programs](inputs/fixtures/Blend.json) cover 461 obligations. In one,
 an invalid slice lies in the false arm of a byte comparison with 25.
 The earlier comparison with 20 and an intervening shared read make
 that arm unreachable. Changing 25 to 17 makes byte 17 a counterexample.
@@ -1629,7 +1709,7 @@ obligations, one helper bound, two range checks and one precondition
 per loan. [Validity](WideMixValid.lean) is equivalent to checking
 `limit < end[j] ≤ size[j]` for every root. The converse constructs a
 grant at `i = limit` and satisfies each prefix in order. The
-[four- and seven-root programs](wide_mix.py) passed 44/44 obligations.
+[four- and seven-root programs](inputs/fixtures/WideMix.json) passed 44/44 obligations.
 Three source edits each reopen one row. Five Core mutations change a
 root, alias slot, loan mode, box transfer or final store. The four-root
 execution control checks both allocation outcomes and an empty donor
@@ -1655,7 +1735,7 @@ the copies from the original shared slice and every unchanged cell.
 [Replay](ScatterMixReplay.lean) clears both owning slots. A refused
 allocation leaves the caller unchanged.
 
-The [four- and seven-loan cases](scatter_mix.py) use three and four
+The [four- and seven-loan cases](inputs/fixtures/ScatterMix.json) use three and four
 roots and cover 17 and 32 rows. Three overlap edits each reopen one
 disjointness check. Five malformed Core variants change a root, an
 alias slot, a loan mode, the box transfer or a helper store. Four
@@ -1685,7 +1765,7 @@ attempts for starting counts `i` and `j`. The [schedule](WovenSchedule.lean)
 tracks which positions received a granted write and gives the origin
 of every output byte.
 
-The [Four and Five fixtures](woven.py) passed all 43 and 50 rows
+The [Four and Five fixtures](inputs/fixtures/Woven.json) passed all 43 and 50 rows
 respectively and reproduced their locked releases. In Four,
 lowering the minimum bias to zero allows a negative first index.
 Shortening the fourth slice can make it empty. The edits target the
@@ -1710,9 +1790,9 @@ check the original file example and the three Echo counter functions.
 The corresponding semantic lemmas cover the read window and both
 assignments to ordered counters.
 
-[The combined audit](real_goals.md#direct-coverage-of-the-remaining-windows-questions)
-accounts for each Windows rules v2 question by ID, including direct
-proofs for all 199 that the general generator omitted. The
+[The combined audit](real_goals.md#direct-proofs-of-every-windows-rules-v2-question)
+requires a direct proof for each of the 419 Windows rules v2 questions,
+including the 199 that the ordinary generator omitted. The
 [constructor rule](real_goals.md#ordered-counter-constructors) proves a
 separate validity and execution equivalence for ordered records.
 
@@ -1722,7 +1802,7 @@ uses the existing oracle and reserves at most one fresh owner per step.
 
 ## Remaining boundary
 
-[Inventory](inventory.py) checks the host operations against both the
+[Inventory](inventory/src/main.mkt) checks the host operations against both the
 typed syntax and the effect model. It detects changes to constructor names
 and contract availability. The syntax reader preserves `clear_registers`
 and omits its false default on the wire. The private procedure proofs

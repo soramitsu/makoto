@@ -26,7 +26,7 @@ appended, these examples return an empty vector and discard partial results.
 
 ## Learn and run
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and `jq`.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -62,13 +62,13 @@ can grow on the heap with tree depth.
 ## Benchmark
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree-outputs.json"
 cargo run --locked --release -p makoto-learn --example tree_outputs
 cargo test --locked --release -p kamotsu --test learn owned_outputs
 ```
 
-The [native driver](benchmark.py) compares both functions with an independent
+The [native driver](benchmark.sh) compares both functions with an independent
 calculation on two balanced shapes and three alternating chains per fit.
 Each workload includes a 64 KiB stack check, up to depth 262,144. Timed
 batches include constructing and freeing owned results. The Rust benchmark

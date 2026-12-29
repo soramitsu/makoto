@@ -1,0 +1,306 @@
+use std::bytes::find;
+use std::byte_writer::hex_bytes;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::signed;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::decimal::argument;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::repeat;
+use std::byte_fields::column;
+use std::little_endian::load64;
+use std::little_endian::store64;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::sha256::hex;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+// The command header occupies 1024 bytes and the expected opening
+// header occupies 800. Both carry the same 97-word register bank.
+// The shared private stack and poisoned result precede the caller data.
+fn boot(layout: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    if layout.len() != 128 || load64(&layout,0) != 3 || load64(&layout,8) != 8 {
+        return fail(b"wrong boot image");
+    }
+    let mut out = repeat(0,6016)?;
+    let header = [0x100177628u64,0x340000000,20069979,13,0];
+    for i in 0usize..5usize {
+        let stored = store64(&mut out,i*8,header[i]);
+        if !stored { return None; }
+    }
+    let stored = store64(&mut out,1024,0x5341494c);
+    if !stored { return None; }
+    let stored = store64(&mut out,1040,header[0]);
+    if !stored { return None; }
+    let indexes = [0usize,8,18,30,31];
+    let values = [0x320000000u64,0x330000fa0,0x12345678,0x340000000,0x30ffff5b0];
+    for i in 0usize..5usize {
+        let index = indexes[i];
+        if index > 31 { return None; }
+        let stored = store64(&mut out,40+8*index,values[i]);
+        if !stored { return None; }
+        let stored = store64(&mut out,1048+8*index,values[i]);
+        if !stored { return None; }
+    }
+    let fixed = [0x30ffff000u64,4096,0x330000fa0,96];
+    for i in 0usize..4usize {
+        let stored = store64(&mut out,816+8*i,fixed[i]);
+        if !stored { return None; }
+    }
+    for i in 0usize..6usize {
+        let stored = store64(&mut out,848+8*i,load64(&layout,16+8*i));
+        if !stored { return None; }
+    }
+    let bases = [0x201f0bdc0u64,0x20285ee00,0x20385ee00,0x20485ee00,
+                 0x20585ee00,0x20685ee00,0x20785ee00,0x208f0bdc0];
+    for i in 0usize..8usize {
+        let stored = store64(&mut out,896+16*i,bases[i]);
+        if !stored { return None; }
+        let stored = store64(&mut out,904+16*i,load64(&layout,64+8*i));
+        if !stored { return None; }
+    }
+    if out.len() != 6016 { return None; }
+    for i in 1824usize..6016usize {
+        if i >= out.len() { return None; }
+        out[i] = if i < 5920 { 0x5au8 } else { 0xa5u8 };
+    }
+    Some(out)
+}
+
+// Samples, initial values and deviation counters are little-endian u64.
+fn profile(samples: u64) -> Option<Vec<u8>> uses alloc {
+    let values = [1u64,0,0,1,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                  0x501,0x80000000,0,0x33ff,0x300000,255,0x280993519,0x30d00805,
+                  0x2200132310201127,0,0,128,0x40000000,0,32,0];
+    let mut out = repeat(0,712)?;
+    let stored = store64(&mut out,0,samples);
+    if !stored { return None; }
+    for i in 0usize..44usize {
+        let stored = store64(&mut out,8+8*i,values[i]);
+        if !stored { return None; }
+    }
+    Some(out)
+}
+
+fn label(i: usize) -> Option<Vec<u8>> uses alloc {
+    let fields = b"A ALLINT BTYPE D DIT E EL EXLOCK F GE I IL IT J M PAN PM PPEND Q SM SP SS SSBS T TCO UAO ZA nRW SCR_EL3 HCR_EL2 CPTR_EL3 CPTR_EL2 CPACR_EL1 MAIR_EL1 TCR_EL1 SCTLR_EL1 ID_AA64MMFR0_EL1 FPCR FPSR TTBR0_EL1_len TTBR0_EL1_lo TTBR0_EL1_hi Z_count have_exception";
+    let span = column(&fields,i,32)?;
+    if span.start >= span.end || span.end > fields.len() { return None; }
+    copy(&fields[span.start..span.end])
+}
+
+fn difference(data: &[u8], expected: &[u8]) -> usize
+    ensures result <= 89
+{
+    for i in 0usize..89usize {
+        if load64(&data,8*i) != load64(&expected,8*i) { return i; }
+    }
+    89
+}
+
+fn message(i: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"wrong control observation ");
+    if i == 0 { put(&mut out,b"samples"); }
+    else {
+        if i >= 45 { put(&mut out,b"changed "); }
+        let name = label((i-1)%44)?;
+        put(&mut out,&name);
+    }
+    finish(out)
+}
+
+fn controls(data: &[u8], sweep: bool) -> Option<Vec<u8>> uses alloc,io {
+    if data.len() != 712 { return fail(b"wrong control file size"); }
+    let expected = profile(20069980)?;
+    let mismatch = difference(&data,&expected);
+    if mismatch != 89 {
+        let reason = message(mismatch)?;
+        return fail(&reason);
+    }
+    let mut out = writer();
+    if sweep {
+        let mut changed = copy(&data)?;
+        if changed.len() != 712 { return None; }
+        for i in 0usize..89usize {
+            if 8*i >= changed.len() { return None; }
+            changed[8*i] = changed[8*i] ^ 1;
+            if difference(&changed,&expected) != i { return None; }
+            if 8*i >= changed.len() { return None; }
+            changed[8*i] = changed[8*i] ^ 1;
+            let reason = message(i)?;
+            put(&mut out,&reason);
+            put(&mut out,b"\n");
+        }
+    } else {
+        put(&mut out,b"{\"samples\":20069980,\"initial\":{");
+        for i in 0usize..44usize {
+            let name = label(i)?;
+            if i != 0 { put(&mut out,b","); }
+            put(&mut out,b"\"");
+            put(&mut out,&name);
+            put(&mut out,b"\":");
+            number(&mut out,load64(&data,8+8*i));
+        }
+        put(&mut out,b"},\"deviations\":0,\"sha256\":\"");
+        let digest = hex(&data);
+        put(&mut out,&digest);
+        put(&mut out,b"\"}");
+    }
+    finish(out)
+}
+
+fn stops(plan: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if plan.len() != 528 { return None; }
+    let mut elapsed = 0u64;
+    let mut out = writer();
+    for i in 0usize..33usize
+        invariant elapsed <= 20069979
+    {
+        let steps = load64(&plan,16*i);
+        if steps > 20069979-elapsed { return None; }
+        elapsed += steps;
+        number(&mut out,i as u64);
+        put(&mut out,b" ");
+        number(&mut out,elapsed);
+        put(&mut out,b" 0x");
+        hexadecimal(&mut out,load64(&plan,16*i+8),0);
+        put(&mut out,b"\n");
+    }
+    if elapsed != 20069979 { return None; }
+    finish(out)
+}
+
+// Use only malformed packets rejected before the first step of a local
+// adapter. Empty input is a real case, so transport the packet as hex.
+fn transport(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b""); }
+    if i == 1 { return repeat(0,40); }
+    let size = if i == 2 { 816usize } else if i == 3 { 1024usize } else { 1032usize };
+    let mut out = repeat(0,size)?;
+    let header = [0x100177628u64,0x340000000,20069979,13,0];
+    for j in 0usize..5usize {
+        let ok = store64(&mut out,8*j,header[j]);
+        if !ok { return None; }
+    }
+    if i == 2 {
+        let ok = store64(&mut out,296,1);
+        if !ok { return None; }
+    }
+    if i == 4 {
+        for j in 0usize..13usize {
+            let ok = store64(&mut out,816+16*j,0x200000000);
+            if !ok { return None; }
+            let ok = store64(&mut out,824+16*j,8);
+            if !ok { return None; }
+        }
+    }
+    Some(out)
+}
+
+fn requests(kind: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&kind,b"transport") {
+        let mut out = writer();
+        put(&mut out,b"[");
+        for i in 0usize..5usize {
+            let command = transport(i)?;
+            if i != 0 { put(&mut out,b","); }
+            put(&mut out,b"\"");
+            hex_bytes(&mut out,&command,false);
+            put(&mut out,b"\"");
+        }
+        put(&mut out,b"]");
+        return finish(out);
+    }
+    if equal(&kind,b"archive") {
+        return copy(b"[[\"opening.bin\",799],[\"opening.bin\",-1],[\"control.bin\",0],[\"control.bin\",224],[\"control.bin\",704],[\"steps.log\",-2]]");
+    }
+    if equal(&kind,b"basic") {
+        return copy(b"[[null,null,null],[\"snapshot\",\"runtime\",\"archive\"],[null,null,\"archive\"]]");
+    }
+    None
+}
+
+fn refused(i: usize, diagnostic: &[u8]) -> bool {
+    if i == 0 { return find(&diagnostic,b"short command",0) < diagnostic.len(); }
+    if i == 1 { return find(&diagnostic,b"wrong retail request",0) < diagnostic.len(); }
+    if i == 2 { return find(&diagnostic,b"bad flags",0) < diagnostic.len(); }
+    if i == 3 { return find(&diagnostic,b"invalid span",0) < diagnostic.len(); }
+    if i == 4 { return find(&diagnostic,b"overlap",0) < diagnostic.len(); }
+    false
+}
+
+fn check(kind: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&kind,b"transport") {
+        let doc = compact(&data)?;
+        let rows = array_offsets(&doc,0)?;
+        if rows.len() != 5 { return None; }
+        for i in 0usize..5usize {
+            if i >= rows.len() { return None; }
+            let fields = array_offsets(&doc,rows[i])?;
+            if fields.len() != 4 || signed(&doc,fields[0])? != 1 ||
+                boolean(&doc,fields[1])? || boolean(&doc,fields[2])? { return None; }
+            let diagnostic = string(&doc,fields[3])?;
+            if !refused(i,&diagnostic) { return None; }
+        }
+        return Some(doc);
+    }
+    if equal(&kind,b"basic") && equal(&data,b"[\"fresh execution requires --snapshot --runtime --gmp\",\"choose fresh execution or archived responses\",\"snapshot and Sail decoder required for register analysis\",\"initial register or memory mismatch\"]") {
+        return copy(&data);
+    }
+    if equal(&kind,b"archive") {
+        let mut out = writer();
+        put(&mut out,b"[[34,\"e45c62c5aa623a6dc734502082919ff19d0f523e3aa8950922a346ef53d03288\",20069980],");
+        put(&mut out,b"\"initial register or memory mismatch\",\"initial register or memory mismatch\",");
+        put(&mut out,b"\"wrong control observation samples\",\"wrong control observation nRW\",");
+        put(&mut out,b"\"wrong control observation changed have_exception\",\"wrong cumulative checkpoint offsets\"]");
+        let expected = finish(out)?;
+        if equal(&expected,&data) { return Some(expected); }
+    }
+    None
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"requests") || equal(&mode,b"check") {
+        let kind = path_argument(2)?;
+        if equal(&mode,b"requests") { return requests(&kind); }
+        let data = read_argument(3,65536)?;
+        match check(&kind,&data) {
+            Some(answer) => { return Some(answer); },
+            None => { return fail(b"unexpected Sail observation"); },
+        }
+    }
+    if equal(&mode,b"profile") { return profile(argument(2,u64::MAX)?); }
+    let data = read_argument(2,65536)?;
+    if equal(&mode,b"boot") { return boot(&data); }
+    if equal(&mode,b"controls") { return controls(&data,false); }
+    if equal(&mode,b"sweep") { return controls(&data,true); }
+    if equal(&mode,b"stops") {
+        let observed = read_argument(3,65536)?;
+        match stops(&data) {
+            Some(log) => { if equal(&observed,&log) { return Some(log); } },
+            None => {},
+        }
+        return fail(b"wrong cumulative checkpoint offsets");
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(output) => { print_bytes(&output); 0 }, None => 1, }
+}

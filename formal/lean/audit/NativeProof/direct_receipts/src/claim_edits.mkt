@@ -1,0 +1,89 @@
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+pub fn requests(s: &[u8], cases: &[corpus::Case]) -> Option<Requests> {
+    let mut input = writer();
+    let mut positions = writer();
+    put(&mut positions,b"[");
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let goal = cases[i].goal;
+        if i > 0 { put(&mut positions,b","); }
+        number(&mut positions,cases[i].index as u64);
+        put(&mut input,b"[");
+        put_json(&mut input,&s,item(&s,goal,1))?;
+        put(&mut input,b",");
+        put_json(&mut input,&s,item(&s,goal,2))?;
+        if is_value(&s,item(&s,goal,3),b"[\"False\"]") {
+            put(&mut input,b",[\"True\"]]\n");
+        } else { put(&mut input,b",[\"False\"]]\n"); }
+    }
+    put(&mut positions,b"]");
+    let ids = finish(positions)?;
+    if ids.len() < 2 { return None; }
+    Some(Requests { indices:ids, input:finish(input)? })
+}
+
+fn begin(s: &[u8]) -> Option<Writer> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{\"definitions\":");
+    put_json(&mut out,&s,field(&s,0,b"definitions"))?;
+    put(&mut out,b",\"statements\":[");
+    Some(out)
+}
+
+fn statement(out: &mut Writer, s: &[u8], id: usize, d: &[u8], p: usize, comma: bool) -> Option<()> uses alloc {
+    if comma { put(&mut out,b","); }
+    put(&mut out,b"[");
+    put_json(&mut out,&s,id)?;
+    put(&mut out,b",");
+    put_json(&mut out,&d,p)?;
+    put(&mut out,b"]");
+    Some(())
+}
+
+pub fn inventories(s: &[u8], indices: &[u8], printed: &[u8]) -> Option<Changes> {
+    if s.len() == 0 || indices.len() == 0 { return None; }
+    let all = array_offsets(&s,field(&s,0,b"goals"))?;
+    let selected = array_offsets(&indices,0)?;
+    let d = std::json_text::from_lines(&printed)?;
+    let replies = array_offsets(&d,0)?;
+    if replies.len() != selected.len() { return None; }
+    let mut first = begin(&s)?;
+    let mut subset = begin(&s)?;
+    let mut j = 0usize;
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        let goal = all[i];
+        let id = item(&s,goal,0);
+        let text = item(&s,goal,4);
+        if j < selected.len() && unsigned(&indices,selected[j])? as usize == i {
+            if j >= replies.len() { return None; }
+            let reply = replies[j];
+            let edit = item(&d,reply,0);
+            if count(&d,reply)? != 2 || same_encoded(&s,text,&d,edit)
+                || !same_encoded(&s,item(&s,goal,5),&d,item(&d,reply,1)) { return None; }
+            statement(&mut subset,&s,id,&d,edit,j > 0)?;
+            if j == 0 { statement(&mut first,&s,id,&d,edit,i > 0)?; }
+            else { statement(&mut first,&s,id,&s,text,i > 0)?; }
+            j += 1;
+        } else {
+            statement(&mut first,&s,id,&s,text,i > 0)?;
+        }
+    }
+    if j != selected.len() { return None; }
+    put(&mut first,b"]}");
+    put(&mut subset,b"]}");
+    Some(Changes { first:finish(first)?, selected:finish(subset)? })
+}

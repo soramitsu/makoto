@@ -1,0 +1,141 @@
+use files::capture;
+use files::tally;
+use std::byte_fields::word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::directory::names;
+use std::frequency::Entry;
+use std::frequency::frequency;
+use std::frequency::record;
+use std::json::is_value;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_lines::strings;
+use std::json_order::sorted_utf8;
+use std::json_text::compact;
+use std::json_value::same_encoded;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+struct Outcomes {
+    kinds: Vec<Entry>,
+    fixed: u64,
+    ticks: u64,
+}
+
+fn compare(stats: &mut Outcomes, name: &[u8], old_rows: &[u8], new_rows: &[u8], out: &mut Writer)
+    -> Option<()> uses alloc {
+    let prior = compact(&old_rows)?;
+    let current = compact(&new_rows)?;
+    let left = array_offsets(&prior,0)?;
+    let right = array_offsets(&current,0)?;
+    if left.len() != 2 || right.len() != 2 ||
+        !same_encoded(&prior,left[0],&current,right[0]) { return None; }
+    let before = array_offsets(&prior,left[1])?;
+    let after = array_offsets(&current,right[1])?;
+    if before.len() != after.len() || before.len() == 0 { return None; }
+    let mut returns = 0u64;
+    let mut faults = 0u64;
+    let mut invalid = 0u64;
+    for i in 0usize..before.len() {
+        if i >= before.len() || i >= after.len() { return None; }
+        let original = array_offsets(&prior,before[i])?;
+        let actual = array_offsets(&current,after[i])?;
+        if original.len() != 5 || actual.len() != 5 || !is_value(&current,actual[4],b"[]") { return None; }
+        let kind = string(&current,actual[1])?;
+        let steps = unsigned(&current,actual[3])?;
+        let issues = original[4];
+        for k in 0usize..4usize {
+            if k >= original.len() || k >= actual.len() { return None; }
+            if !same_encoded(&prior,original[k],&current,actual[k]) { return None; }
+        }
+        if steps > u64::MAX-stats.ticks { return None; }
+        stats.ticks += steps;
+        record(&mut stats.kinds,&kind)?;
+        if equal(&kind,b"byte") && equal(&name,b"fields") {
+            if !is_value(&prior,issues,b"[\"local #3 still holds heap storage at `Return` (missing `Drop`)\"]")
+                || stats.fixed >= 8 { return None; }
+            stats.fixed += 1;
+        } else if !is_value(&prior,issues,b"[]") { return None; }
+        if returns >= 112 || invalid >= 112 || faults >= 112 { return None; }
+        if equal(&kind,b"byte") { returns += 1; }
+        else if equal(&kind,b"invalid") { invalid += 1; }
+        else if equal(&kind,b"overflow") || equal(&kind,b"bounds") { faults += 1; }
+        else { return None; }
+    }
+    if returns > 27 || faults > 17 || invalid > 68 { return None; }
+    let owners = if equal(&name,b"fields") || equal(&name,b"whole") { returns*3 } else { 0u64 };
+    let extra = if returns > 0 { 4u64 } else { 0u64 };
+    let controls = 2*(returns+faults) + extra + owners/3;
+    let early = if equal(&name,b"unproven") { 5u64 } else if equal(&name,b"missing") { 4u64 } else { 0u64 };
+    put(&mut out,&name);
+    put(&mut out,b" ");
+    number(&mut out,returns);
+    put(&mut out,b" returns ");
+    number(&mut out,faults);
+    put(&mut out,b" faults ");
+    number(&mut out,invalid);
+    put(&mut out,b" invalid inputs ");
+    number(&mut out,early);
+    put(&mut out,b" earlier faults ");
+    number(&mut out,owners);
+    put(&mut out,b" owners ");
+    number(&mut out,controls);
+    put(&mut out,b" controls\n");
+    Some(())
+}
+
+fn complete(dir: &[u8]) -> bool uses alloc,fs {
+    match names(&dir,16) { Ok(files) => files.len() == 16, Err(_) => false, }
+}
+
+pub fn measure(folder: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let left = concat(&folder,b"/previous")?;
+    let right = concat(&folder,b"/actual")?;
+    if !complete(&left) || !complete(&right) { return None; }
+    let mut stats = Outcomes { kinds:vec_new(),fixed:0,ticks:0 };
+    let mut old_files: Vec<u8> = vec_new();
+    let mut new_files: Vec<u8> = vec_new();
+    let mut lines = writer();
+    let cases = b"countdown double fields missing overwrite stale unproven whole";
+    let mut pos = 0usize;
+    while pos < cases.len() decreases cases.len()-pos {
+        let s = word(&cases,pos)?;
+        let program = concat(&cases[s.start..s.end],b".json")?;
+        let file = concat(&cases[s.start..s.end],b".runs")?;
+        let original = capture(&left,&program,&mut old_files)?;
+        let current = capture(&right,&program,&mut new_files)?;
+        let canonical = sorted_utf8(&current)?;
+        if !equal(&original,&current) || !equal(&canonical,&current) { return None; }
+        let first = capture(&left,&file,&mut old_files)?;
+        let second = capture(&right,&file,&mut new_files)?;
+        compare(&mut stats,&cases[s.start..s.end],&first,&second,&mut lines)?;
+        pos = s.next;
+    }
+    if frequency(&stats.kinds,b"byte") != 27 || frequency(&stats.kinds,b"overflow") != 12 ||
+        frequency(&stats.kinds,b"bounds") != 5 || frequency(&stats.kinds,b"invalid") != 68 ||
+        stats.fixed != 8 { return None; }
+    let text = finish(lines)?;
+    let ordered = strings(&text)?;
+    let old_manifest = object(&old_files)?;
+    let new_manifest = object(&new_files)?;
+    let kinds = tally(&stats.kinds)?;
+    let fixed = digits(stats.fixed)?;
+    let ticks = digits(stats.ticks)?;
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data,b"previous",&old_manifest,false)?;
+    add(&mut data,b"actual",&new_manifest,false)?;
+    add(&mut data,b"ordered",&ordered,false)?;
+    add(&mut data,b"kinds",&kinds,false)?;
+    add(&mut data,b"fixed",&fixed,false)?;
+    add(&mut data,b"ticks",&ticks,false)?;
+    object(&data)
+}

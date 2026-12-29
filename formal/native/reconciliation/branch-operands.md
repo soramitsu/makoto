@@ -126,7 +126,7 @@ record operands, call presence, the checked return value or the pointer
 update run separately against Sail, generated C and both together.
 Three C-only edits remove a flag check or allow a call or return to
 continue after a record fault. Each mutation preserves the inactive
-projection for its challenged request. The [reader tests](branch_operands_tests.py)
+projection for its challenged request. The [reader tests](operand_checks/README.md)
 check these rejections and exercise missing paths, stale replies,
 malformed widths and altered source or report bytes.
 
@@ -146,14 +146,16 @@ python3.12 -OBS "$d/branch_operands.py" --bundle "$bundle" \
   --lean-bin "$LEAN_BIN" --jobs 6 --out "$work/replay"
 ```
 
-To regenerate the programs and run all edited-input checks, use the
+Run `sh "$d/operand_checks/test.sh"` with the Kamotsu from this checkout
+for the synthetic reports and mutation checks. To regenerate the
+programs and run all edited-input checks, use the
 [pinned source and solver setup](grouped-arm64.md#sail-execution).
 Set `new` to the newer Arm `arm-v9.4-a/src` directory and `snapshot`
 to `armv9.c.gz`. The observed run used Python 3.12 and Z3 5.5.0.
 
 ```sh
 MAKOTO_TEST_CORRESPONDENCE="$bundle" MAKOTO_TEST_SAIL_SOURCE="$new/instrs64.sail" \
-  MAKOTO_TEST_SAIL_SNAPSHOT="$snapshot" "$py" -OB "$d/branch_operands_tests.py" -v
+  MAKOTO_TEST_SAIL_SNAPSHOT="$snapshot" "$py" -OB "$d/branch_operands.py" --controls
 "$py" -OB "$d/branch_operands.py" --bundle "$bundle" \
   --sail "$new/instrs64.sail" --snapshot "$snapshot" \
   --lean-bin "$LEAN_BIN" --jobs 6 --out "$work/fresh"

@@ -1,0 +1,1793 @@
+// Plan replay from the actual Lean imports. The plan separates modules to
+// rebuild from sources which must agree with every supplied parent tree.
+use std::decimal::parse_u64;
+use std::byte_fields::line;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::fs::read;
+use std::fs::write_new;
+use std::bytes::append_decimal;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::json_string::encode;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+use std::source_text::unique;
+use std::source_text::section;
+
+fn get(path: &[u8]) -> Option<Vec<u8>> uses io, fs, alloc {
+    match read(&path, 134217728) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => { eprint_bytes(&path); eprint_bytes(b": failed to read\n"); None },
+    }
+}
+
+fn add(out: &mut Vec<u8>, data: &[u8]) -> Option<bool> uses alloc {
+    let ok = append(&mut out, &data);
+    if !ok { return None; }
+    Some(true)
+}
+
+fn part(s: &[u8], a: usize, b: usize) -> Option<Vec<u8>> uses alloc {
+    if a > b || b > s.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, &s[a..b])?;
+    Some(out)
+}
+
+fn argument(i: usize) -> Option<Vec<u8>> uses env, alloc {
+    let mut arg = [0u8;4096];
+    let n = os_arg(i, &mut arg);
+    if n <= 0 { return None; }
+    part(&arg, 0, n as usize)
+}
+
+fn input(i: usize) -> Option<Vec<u8>> uses env, io, fs, alloc {
+    let path = argument(i)?;
+    get(&path)
+}
+
+fn string(s: &[u8], start: usize) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&s, start);
+    if start >= stop || stop > s.len() { return None; }
+    decode(&s[start..stop])
+}
+
+fn plan(name: &[u8]) -> Option<Vec<u8>> uses io, fs, alloc {
+    let raw = get(b"service/plans.json")?;
+    let data = compact(&raw)?;
+    let pos = field(&data, 0, &name);
+    if pos >= data.len() { return None; }
+    part(&data, pos, end(&data, pos))
+}
+
+fn valid(name: &[u8]) -> bool {
+    if name.len() == 0 || name.len() > 160 || name[0] == 46 || name[name.len()-1] == 46
+        || find(&name, b"..", 0) < name.len() { return false; }
+    for i in 0usize..name.len() {
+        let c = name[i];
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 ||
+            c >= 97 && c <= 122 || c == 46 || c == 95) { return false; }
+    }
+    true
+}
+
+fn relative(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !valid(&name) { return None; }
+    let mut path = part(&name, 0, name.len())?;
+    for i in 0usize..path.len() {
+        if i >= path.len() { return None; }
+        if path[i] == 46 { path[i] = 47; }
+    }
+    add(&mut path, b".lean")?;
+    Some(path)
+}
+
+fn origin(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rel = relative(&name)?;
+    let mut path: Vec<u8> = vec_new();
+    if equal(&name, b"CoreJson") { add(&mut path, b"../NativeProof/")?; }
+    else if equal(&name, b"CoreBytes") { add(&mut path, b"../../../native/windows/")?; }
+    else if find(&name, b".", 0) < name.len() { add(&mut path, b"../../")?; }
+    add(&mut path, &rel)?;
+    Some(path)
+}
+
+// Names are stored one per line. Require a complete match, including
+// boundaries, so modules with a common prefix cannot satisfy each other.
+fn member(names: &[u8], name: &[u8]) -> bool {
+    let mut start = 0usize;
+    while start < names.len()
+        decreases names.len()-start
+    {
+        let stop = find(&names, b"\n", start);
+        if stop < start || stop >= names.len() { return false; }
+        if equal(&names[start..stop], &name) { return true; }
+        start = stop+1;
+    }
+    false
+}
+
+fn insert(names: &mut Vec<u8>, name: &[u8]) -> Option<bool> uses alloc {
+    if !valid(&name) { return None; }
+    if !member(&names, &name) {
+        add(&mut names, &name)?;
+        add(&mut names, b"\n")?;
+    }
+    Some(true)
+}
+
+fn group(s: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let pos = field(&s, 0, &key);
+    let mut names: Vec<u8> = vec_new();
+    for i in 0usize..128 {
+        let at = item(&s, pos, i);
+        if at == s.len() {
+            if i == 0 { return None; }
+            return Some(names);
+        }
+        let name = string(&s, at)?;
+        if member(&names, &name) { return None; }
+        insert(&mut names, &name)?;
+    }
+    None
+}
+
+fn system_module(name: &[u8]) -> bool {
+    let stop = find(&name, b".", 0);
+    if stop > name.len() { return false; }
+    equal(&name[0..stop], b"Init") || equal(&name[0..stop], b"Std") ||
+        equal(&name[0..stop], b"Lean")
+}
+
+fn add_imports(line: &[u8], names: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let mut p = 7usize;
+    while p < line.len()
+        decreases line.len()-p
+    {
+        if line[p] <= 32 { p += 1; }
+        else {
+            let mut stop = p;
+            while stop < line.len()
+                decreases line.len()-stop
+            {
+                if line[stop] <= 32 { break; }
+                stop += 1;
+            }
+            if stop <= p || stop > line.len() { return None; }
+            if !system_module(&line[p..stop]) { insert(&mut names, &line[p..stop])?; }
+            p = stop;
+        }
+    }
+    Some(true)
+}
+
+fn imports(s: &[u8], names: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let mut p = 0usize;
+    while p < s.len()
+        decreases s.len()-p
+    {
+        let at = find(&s, b"import ", p);
+        if at == s.len() { return Some(true); }
+        if at < p || at > s.len() { return None; }
+        let stop = find(&s, b"\n", at);
+        if stop <= p || stop > s.len() { return None; }
+        if at == 0 || s[at-1] == 10 { add_imports(&s[at..stop], &mut names)?; }
+        p = stop;
+    }
+    Some(true)
+}
+
+fn describe_source(action: &[u8], name: &[u8], path: &[u8], data: &[u8]) -> Option<bool>
+    uses io, alloc
+{
+    let rel = relative(&name)?;
+    let digest = hex(&data);
+    print_bytes(&action); print_str(" "); print_bytes(&name); print_str(" ");
+    print_bytes(&rel); print_str(" "); print_bytes(&path); print_str(" ");
+    print_bytes(&digest); print_str("\n");
+    Some(true)
+}
+
+fn dependencies(s: &[u8], modules: &[u8], emit: bool) -> Option<Vec<u8>> uses io, fs, alloc {
+    let mut names = group(&s, b"roots")?;
+    let mut start = 0usize;
+    for i in 0usize..4096 {
+        if start == names.len() { return Some(names); }
+        let stop = find(&names, b"\n", start);
+        if stop <= start || stop >= names.len() { return None; }
+        let name = part(&names, start, stop)?;
+        let path = origin(&name)?;
+        let data = module_text(&path)?;
+        if emit && !member(&modules, &name) { describe_source(b"prior", &name, &path, &data)?; }
+        imports(&data, &mut names)?;
+        start = stop+1;
+    }
+    None
+}
+
+fn ready(data: &[u8], modules: &[u8], finished: &[u8]) -> Option<bool> uses alloc {
+    let mut deps: Vec<u8> = vec_new();
+    imports(&data, &mut deps)?;
+    let mut p = 0usize;
+    while p < deps.len()
+        decreases deps.len()-p
+    {
+        let stop = find(&deps, b"\n", p);
+        if stop < p || stop >= deps.len() { return None; }
+        if member(&modules, &deps[p..stop]) && !member(&finished, &deps[p..stop]) {
+            return Some(false);
+        }
+        p = stop+1;
+    }
+    Some(true)
+}
+
+fn attached(modules: &[u8], closure: &[u8]) -> Option<bool> {
+    let mut p = 0usize;
+    while p < modules.len()
+        decreases modules.len()-p
+    {
+        let stop = find(&modules, b"\n", p);
+        if stop <= p || stop >= modules.len() || !member(&closure, &modules[p..stop]) { return None; }
+        p = stop+1;
+    }
+    Some(true)
+}
+
+// The Gate entry proof must cover every suspended-parent composition
+// module. Check that graph on its own, even for a wider service replay.
+fn entry() -> Option<bool> uses fs, alloc, io {
+    let gate = plan(b"gate_entry")?;
+    let parent = plan(b"host_parent")?;
+    let gate_modules = group(&gate, b"modules")?;
+    let parent_modules = group(&parent, b"modules")?;
+    let closure = dependencies(&gate, &gate_modules, false)?;
+    attached(&gate_modules, &closure)?;
+    attached(&parent_modules, &closure)
+}
+
+fn schedule(s: &[u8]) -> Option<bool> uses fs, alloc, io {
+    let modules = group(&s, b"modules")?;
+    let closure = dependencies(&s, &modules, true)?;
+    let mut finished: Vec<u8> = vec_new();
+    for round in 0usize..128 {
+        let before = finished.len();
+        let mut p = 0usize;
+        while p < modules.len()
+            decreases modules.len()-p
+        {
+            let stop = find(&modules, b"\n", p);
+            if stop <= p || stop >= modules.len() { return None; }
+            if !member(&closure, &modules[p..stop]) { eprint_bytes(b"detached module\n"); return None; }
+            if !member(&finished, &modules[p..stop]) {
+                let path = origin(&modules[p..stop])?;
+                let data = module_text(&path)?;
+                if ready(&data, &modules, &finished)? {
+                    describe_source(b"build", &modules[p..stop], &path, &data)?;
+                    insert(&mut finished, &modules[p..stop])?;
+                }
+            }
+            p = stop+1;
+        }
+        if finished.len() == modules.len() { return Some(true); }
+        if before == finished.len() { return None; }
+    }
+    None
+}
+
+fn begins(s: &[u8], prefix: &[u8]) -> bool {
+    prefix.len() <= s.len() && equal(&s[0..prefix.len()], &prefix)
+}
+
+fn word_end(s: &[u8], p: usize) -> usize {
+    let mut i = p;
+    while i < s.len()
+        decreases s.len()-i
+    {
+        if s[i] <= 32 { return i; }
+        i += 1;
+    }
+    i
+}
+
+fn separate(out: &mut Vec<u8>, sep: &[u8], name: &[u8]) -> Option<bool> uses alloc {
+    if out.len() > 0 { add(&mut out, &sep)?; }
+    add(&mut out, &name)
+}
+
+fn before(a: &[u8], b: &[u8]) -> bool {
+    for i in 0usize..a.len() {
+        if i >= b.len() { return false; }
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    a.len() < b.len()
+}
+
+fn leaves(modules: &[u8], imported: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut result_names: Vec<u8> = vec_new();
+    let mut used: Vec<u8> = vec_new();
+    for count in 0usize..128 {
+        let mut a = 0usize;
+        let mut b = 0usize;
+        let mut p = 0usize;
+        while p < modules.len()
+            decreases modules.len()-p
+        {
+            let stop = find(&modules, b"\n", p);
+            if stop <= p || stop >= modules.len() || a > b || b > modules.len() { return None; }
+            if !member(&imported, &modules[p..stop]) && !member(&used, &modules[p..stop]) {
+                if b == 0 || before(&modules[p..stop], &modules[a..b]) {
+                    a = p;
+                    b = stop;
+                }
+            }
+            p = stop+1;
+        }
+        if b == 0 { return Some(result_names); }
+        if a >= b || b > modules.len() { return None; }
+        insert(&mut used, &modules[a..b])?;
+        separate(&mut result_names, b"\nimport ", &modules[a..b])?;
+    }
+    None
+}
+
+fn theorem_start(line: &[u8]) -> usize {
+    if begins(&line, b"theorem ") { return 8; }
+    if begins(&line, b"@[") {
+        let stop = word_end(&line, 0);
+        if stop >= 3 && stop < line.len() && line[stop-1] == 93
+            && begins(&line[stop..line.len()], b" theorem ") && line.len()-stop >= 9 {
+            return stop+9;
+        }
+    }
+    line.len()
+}
+
+// Retain source order and qualify each theorem by the namespace stack.
+// The emitted Lean checker checks the names again against the environment.
+fn qualified(data: &[u8], targets: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let mut left = [0usize;64];
+    let mut right = [0usize;64];
+    let mut depth = 0usize;
+    let mut declared = false;
+    let mut p = 0usize;
+    while p < data.len()
+        invariant depth <= 64
+        decreases data.len()-p
+    {
+        let stop = find(&data, b"\n", p);
+        if stop < p || stop > data.len() { return None; }
+        if begins(&data[p..stop], b"namespace ") {
+            if stop-p <= 10 || depth >= 64 { return None; }
+            let q = p+10;
+            left[depth] = q;
+            right[depth] = word_end(&data, q);
+            depth += 1;
+        } else if depth != 0 && begins(&data[p..stop], b"end ") {
+            let a = left[depth-1];
+            let b = right[depth-1];
+            if a >= b || b > data.len() || stop-p < 4 { return None; }
+            if equal(&data[p+4..stop], &data[a..b]) { depth -= 1; }
+        } else {
+            let at = theorem_start(&data[p..stop]);
+            if at < stop-p {
+                if at == 8 { declared = true; }
+                let q = p+at;
+                let last = word_end(&data, q);
+                if last <= q || last > stop { return None; }
+                separate(&mut targets, b",\n               ", b"\x60")?;
+                for i in 0usize..depth {
+                    if i >= 64 { return None; }
+                    let a = left[i];
+                    let b = right[i];
+                    if a >= b || b > data.len() { return None; }
+                    add(&mut targets, &data[a..b])?;
+                    add(&mut targets, b".")?;
+                }
+                add(&mut targets, &data[q..last])?;
+            }
+        }
+        if stop == data.len() { break; }
+        p = stop+1;
+    }
+    if depth != 0 { return None; }
+    Some(declared)
+}
+
+fn substitute(tmpl: &[u8], top: &[u8], names: &[u8], targets: &[u8]) -> Option<bool>
+    uses io, alloc
+{
+    if top.len() == 0 || names.len() == 0 || targets.len() == 0 { return None; }
+    let a = replace_unique(&tmpl, b"TOPLEVEL", &top)?;
+    let b = replace_unique(&a, b"MODULES", &names)?;
+    let audit = replace_unique(&b, b"TARGETS", &targets)?;
+    print_bytes(&audit);
+    Some(true)
+}
+
+fn join_names(cfg: &[u8], key: &[u8], sep: &[u8], quote: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out: Vec<u8> = vec_new();
+    let list = group(&cfg, &key)?;
+    let mut p = 0usize;
+    while p < list.len()
+        decreases list.len()-p
+    {
+        let stop = find(&list, b"\n", p);
+        if stop <= p || stop >= list.len() { return None; }
+        if out.len() > 0 { add(&mut out, &sep)?; }
+        if quote { add(&mut out, b"\x60")?; }
+        add(&mut out, &list[p..stop])?;
+        p = stop+1;
+    }
+    Some(out)
+}
+
+fn theorem_audit(s: &[u8]) -> Option<bool> uses fs, alloc, io {
+    let tmpl = get(b"service/audit.lean.in")?;
+    let fixed = field(&s, 0, b"audit");
+    if fixed != s.len() {
+        let row = part(&s, fixed, end(&s, fixed))?;
+        let top = join_names(&row, b"imports", b"\nimport ", false)?;
+        let names = join_names(&row, b"modules", b", ", true)?;
+        let targets = join_names(&row, b"targets", b",\n               ", true)?;
+        return substitute(&tmpl, &top, &names, &targets);
+    }
+    let mut imported: Vec<u8> = vec_new();
+    let mut names: Vec<u8> = vec_new();
+    let mut targets: Vec<u8> = vec_new();
+    let modules = group(&s, b"modules")?;
+    let mut p = 0usize;
+    while p < modules.len()
+        decreases modules.len()-p
+    {
+        let stop = find(&modules, b"\n", p);
+        if stop <= p || stop >= modules.len() { return None; }
+        let path = origin(&modules[p..stop])?;
+        let data = module_text(&path)?;
+        imports(&data, &mut imported)?;
+        let has = qualified(&data, &mut targets)?;
+        if has {
+            separate(&mut names, b", ", b"\x60")?;
+            add(&mut names, &modules[p..stop])?;
+        }
+        p = stop+1;
+    }
+    let top = leaves(&modules, &imported)?;
+    substitute(&tmpl, &top, &names, &targets)
+}
+
+// JSON compaction retains duplicate keys. Walk every object before any
+// field lookup, comparing decoded keys (including alternate escape forms).
+fn unique_object(s: &[u8], object: usize) -> Option<bool> uses alloc {
+    if object >= s.len() { return None; }
+    let mut p = object+1;
+    let mut keys: Vec<u8> = vec_new();
+    while p < s.len()
+        decreases s.len()-p
+    {
+        if s[p] == 125 { return Some(true); }
+        let key = string(&s, p)?;
+        let canonical = encode(&key)?;
+        if member(&keys, &canonical) { return None; }
+        add(&mut keys, &canonical)?;
+        add(&mut keys, b"\n")?;
+        let sep = end(&s, p);
+        if sep <= p || sep >= s.len() || s[sep] != 58 { return None; }
+        let stop = end(&s, sep+1);
+        if stop <= sep || stop >= s.len() { return None; }
+        if s[stop] == 125 { return Some(true); }
+        if s[stop] != 44 { return None; }
+        p = stop+1;
+    }
+    None
+}
+
+fn document(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = compact(&raw)?;
+    let mut p = 0usize;
+    while p < data.len()
+        decreases data.len()-p
+    {
+        if data[p] == 34 {
+            let stop = end(&data, p);
+            if stop <= p || stop > data.len() { return None; }
+            p = stop;
+        } else {
+            if data[p] == 123 { unique_object(&data, p)?; }
+            p += 1;
+        }
+    }
+    Some(data)
+}
+
+fn same(a: &[u8], ap: usize, b: &[u8], bp: usize, key: &[u8]) -> Option<bool> uses alloc {
+    let x = string(&a, field(&a, ap, &key))?;
+    let y = string(&b, field(&b, bp, &key))?;
+    if !equal(&x, &y) { return None; }
+    Some(true)
+}
+
+fn pairs(a: &[u8], b: &[u8]) -> Option<bool> uses alloc {
+    let left = field(&a, 0, b"obligations");
+    let right = field(&b, 0, b"goals");
+    if left >= a.len() || a[left] != 91 || right >= b.len() || b[right] != 91 { return None; }
+    let mut x = left+1;
+    let mut y = right+1;
+    while x < a.len()
+        decreases a.len()-x
+    {
+        if y >= b.len() { return None; }
+        if a[x] == 93 || b[y] == 93 {
+            if a[x] != b[y] { return None; }
+            return Some(true);
+        }
+        same(&a, x, &b, y, b"id")?;
+        same(&a, x, &b, y, b"class")?;
+        same(&a, x, &b, y, b"goal")?;
+        let nx = end(&a, x);
+        let ny = end(&b, y);
+        if nx <= x || ny <= y || nx >= a.len() || ny >= b.len() || a[nx] != b[ny] { return None; }
+        if a[nx] == 93 { return Some(true); }
+        x = nx+1;
+        y = ny+1;
+    }
+    None
+}
+
+fn tagged_core(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut payload: Vec<u8> = vec_new();
+    add(&mut payload, b"makoto.core.v1\0")?;
+    add(&mut payload, &raw)?;
+    let digest = hex(&payload);
+    let mut tag: Vec<u8> = vec_new();
+    add(&mut tag, b"sha256:")?;
+    add(&mut tag, &digest)?;
+    Some(tag)
+}
+
+fn release(name: &[u8], raw: &[u8], inventory: &[u8], ofuda: &[u8], mixed: bool)
+    -> Option<bool> uses alloc, io
+{
+    let obs = document(&inventory)?;
+    let doc = document(&ofuda)?;
+    let package = field(&doc, 0, b"package");
+    let tool = field(&doc, 0, b"toolchain");
+    let service = string(&doc, field(&doc, package, b"name"))?;
+    let kind = string(&doc, field(&doc, package, b"kind"))?;
+    let target = string(&doc, field(&doc, field(&doc, 0, b"codegen"), b"target"))?;
+    let arm = equal(&target, b"aarch64-pc-windows-msvc");
+    let rules2 = member(b"gate\nfiles\necho\ncrypto\ntls\n", &name);
+    let rules = if rules2 { b"2" } else { b"1" };
+    if !equal(&service, &name) || !equal(&kind, b"bin")
+        || !(arm || equal(&target, b"x86_64-pc-windows-msvc"))
+        || !is_value(&doc, field(&doc, 0, b"assumptions"), b"[]")
+        || !is_value(&doc, field(&doc, tool, b"ukehi_rules"), &rules)
+        || !is_value(&obs, field(&obs, 0, b"rules"), &rules) { return None; }
+    let tag = tagged_core(&raw)?;
+    let core = string(&obs, field(&obs, 0, b"core"))?;
+    if !equal(&core, &tag) { return None; }
+    same(&doc, 0, &obs, 0, b"core")?;
+    same(&doc, 0, &obs, 0, b"definitions")?;
+    same(&doc, tool, &obs, 0, b"prelude")?;
+    pairs(&doc, &obs)?;
+    if mixed {
+        let build = string(&doc, field(&doc, tool, b"build"))?;
+        let json = encode(&build)?;
+        print_bytes(&target); print_str(" "); print_bytes(&json); print_str("\n");
+    }
+    Some(true)
+}
+
+// These are the required inputs to each audit. Do not let an incomplete
+// replay plan silently omit a release check or change parent precedence.
+fn required(audit: &[u8], rows: &[u8]) -> bool {
+    if equal(&audit, b"host_finite") {
+        return equal(&rows, b"conditions\nchecked\nheap\ntransfer HostFiniteProbe\n");
+    }
+    if equal(&audit, b"gate_bundle") { return equal(&rows, b"entry\nchecked\ngate GateBundleProbe\n"); }
+    if equal(&audit, b"stats_constructor") { return equal(&rows, b"checked\n"); }
+    if equal(&audit, b"data_box_nested") { return equal(&rows, b"checked\nbox DataBoxNestedCases\n"); }
+    if equal(&audit, b"host_box") {
+        return equal(&rows, b"checked\nhost\nboxmixed HostBoxCases\nmixedreserve HostReserveCases\nheapchecks HostHeapCases\n");
+    }
+    if equal(&audit, b"task_fork") { return equal(&rows, b"tasks\natomic\nworker HostTaskForkProbe\n"); }
+    if equal(&audit, b"stats_composed") || equal(&audit, b"stats_consumer") {
+        return equal(&rows, b"checked\n");
+    }
+    if equal(&audit, b"echo_lock") {
+        return equal(&rows, b"checked\necho EchoLockProbe\necho EchoLockReplayProbe\n");
+    }
+    if equal(&audit, b"echo_shared") { return equal(&rows, b"lock\nchecked\necho EchoSharedProbe\n"); }
+    if equal(&audit, b"echo_frames") { return equal(&rows, b"shared\nhost\necho EchoSharedValueProbe\n"); }
+    if equal(&audit, b"echo_atomic") { return equal(&rows, b"shared\necho EchoAtomicProbe\n"); }
+    if equal(&audit, b"echo_pending") { return equal(&rows, b"atomic\necho EchoPendingProbe\n"); }
+    if equal(&audit, b"echo_record") { return equal(&rows, b"lock\nconsumer\necho EchoRecordProbe\n"); }
+    if equal(&audit, b"host_parent") { return equal(&rows, b"host\nchecked\n"); }
+    if equal(&audit, b"host_conditions") {
+        return equal(&rows, b"entry\nhost\ngate GateEntryProbe\ncrypto HostPrefixProbe\n");
+    }
+    if equal(&audit, b"host_tasks") { return equal(&rows, b"depth\natomic\ngate HostTaskProbe\n"); }
+    if equal(&audit, b"gate_depth") { return equal(&rows, b"bundle\nfinite\ngate HostDepthProbe\n"); }
+    if equal(&audit, b"gate_entry") { return equal(&rows, b"parent\nhost\nchecked\ngate GateEntryProbe\n"); }
+    false
+}
+
+fn requests(audit: &[u8], s: &[u8]) -> Option<bool> uses alloc, io {
+    let mut rows = group(&s, b"parents")?;
+    let probes = field(&s, 0, b"probes");
+    if probes >= s.len() || s[probes] != 91 { return None; }
+    for i in 0usize..64 {
+        let pos = item(&s, probes, i);
+        if pos == s.len() {
+            if !required(&audit, &rows) { return None; }
+            print_bytes(&rows);
+            return Some(true);
+        }
+        let name = string(&s, field(&s, pos, b"package"))?;
+        let module = string(&s, field(&s, pos, b"module"))?;
+        if !valid(&name) || !valid(&module) { return None; }
+        add(&mut rows, &name)?;
+        add(&mut rows, b" ")?;
+        add(&mut rows, &module)?;
+        add(&mut rows, b"\n")?;
+    }
+    None
+}
+
+fn probe(s: &[u8], name: &[u8], output: &[u8]) -> Option<bool> uses alloc, io {
+    let probes = field(&s, 0, b"probes");
+    for i in 0usize..64 {
+        let pos = item(&s, probes, i);
+        if pos == s.len() { return None; }
+        let module = string(&s, field(&s, pos, b"module"))?;
+        if equal(&module, &name) {
+            let mut expected: Vec<u8> = vec_new();
+            let mut offset = 0usize;
+            let lines = field(&s, pos, b"lines");
+            for k in 0usize..128 {
+                let v = item(&s, lines, k);
+                if v == s.len() {
+                    if k == 0 || offset != output.len() { return None; }
+                    add(&mut expected, b"\n")?;
+                    print_bytes(&expected);
+                    return Some(true);
+                }
+                let text = string(&s, v)?;
+                let span = line(&output, offset)?;
+                if !equal(&output[span.start..span.end], &text) { return None; }
+                offset = span.next;
+                separate(&mut expected, b"\n", &text)?;
+            }
+        }
+    }
+    None
+}
+
+
+// Compile the disposable heap examples with the same
+// capabilities as the production sample packages.
+fn manifest(name: &[u8]) -> Option<bool> uses io {
+    let nested = equal(&name, b"box");
+    if !nested && !equal(&name, b"boxmixed") && !equal(&name, b"mixedreserve")
+        && !equal(&name, b"heapchecks") && !equal(&name, b"callchain")
+        && !equal(&name, b"vchain") && !equal(&name, b"contractbox")
+        && !equal(&name, b"deepchain") && !equal(&name, b"loanbox")
+        && !equal(&name, b"sharecall") && !equal(&name, b"aliascall")
+        && !equal(&name, b"handoff") && !equal(&name, b"delegated")
+        && !equal(&name, b"sharedheap") { return None; }
+    print_str("[package]\nname = \"");
+    if nested { print_str("boxnested"); } else { print_bytes(&name); }
+    print_str("\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n");
+    print_str("[toolchain]\nmakoto = \"0.2.0\"\nproof_profile = \"makoto-linear/4\"\n\n");
+    print_str("[capabilities]\nalloc = true\n");
+    if !nested { print_str("time = true\n"); }
+    Some(true)
+}
+
+fn core_bytes(raw: &[u8]) -> Option<bool> uses io {
+    let mut n = raw.len();
+    if n >= 2 && raw[n-2] == 13 && raw[n-1] == 10 { n -= 2; }
+    if n > 0 && n <= raw.len() && raw[n-1] == 10 { n -= 1; }
+    if n == 0 || n > raw.len() { return None; }
+    print_bytes(&raw[0..n]);
+    Some(true)
+}
+
+fn fixture_source(name: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&name, b"Crossed") {
+        return replace_unique(&source, b"ensures left.len() == old(left).len()",
+            b"ensures left.len() == old(right).len()");
+    }
+    if equal(&name, b"Worker") { return part(&source, 0, source.len()); }
+    if equal(&name, b"Detached") {
+        return replace_unique(&source, b"Ok(t) => task_join(t)", b"Ok(t) => { task_detach(t); 7 }");
+    }
+    if equal(&name, b"Wrong") { return replace_unique(&source, b"== 7 { 7 }", b"== 7 { 8 }"); }
+    if equal(&name, b"Fallback") { return replace_unique(&source, b"Err(_) => 0", b"Err(_) => 4"); }
+    None
+}
+
+// Compare the worker observer's Core tag both with a fresh recomputation and with the reviewed tag.
+fn worker(name: &[u8], raw: &[u8], ledger: &[u8]) -> Option<bool> uses alloc {
+    let inventory = document(&ledger)?;
+    if !is_value(&inventory, field(&inventory, 0, b"rules"), b"2") { return None; }
+    let seen = string(&inventory, field(&inventory, 0, b"core"))?;
+    let tag = tagged_core(&raw)?;
+    if !equal(&seen, &tag) { return None; }
+    if equal(&name, b"Worker") {
+        return Some(equal(&tag, b"sha256:3173a5f3edda42b5c8fd0e5aa31833ed114dcd1cf89ea943fdd7a05d999072bb"));
+    }
+    if equal(&name, b"Detached") {
+        return Some(equal(&tag, b"sha256:de8923ce6b595f17255c2a99eec6c2c30088cf4352c03504605103008b69471b"));
+    }
+    if equal(&name, b"Wrong") {
+        return Some(equal(&tag, b"sha256:9b1c7e594101a26456e61934ecb650f4aca9dc139dab58841506f884907a7c56"));
+    }
+    if equal(&name, b"Fallback") {
+        return Some(equal(&tag, b"sha256:985e83da2daba29b679802be4d1f2483b6667bd3a0469d591ad0ee504b8a3193"));
+    }
+    None
+}
+
+// Preserve the shared Ukehi spelling and balanced Core reader, including
+// the proof that the balanced reader agrees with the direct decoder.
+fn fragment(path: &[u8], first: &[u8], limit: &[u8]) -> Option<Vec<u8>> uses fs, io, alloc {
+    let raw = get(&path)?;
+    if !unique(&raw, &first) || !unique(&raw, &limit) { return None; }
+    section(&raw, &first, &limit)
+}
+
+fn printer() -> Option<Vec<u8>> uses fs, io, alloc {
+    let spell = fragment(b"DataGoalVM.lean", b"private def spelled ", b"private def functions ")?;
+    let reader = fragment(b"RealGoals.lean", b"private def joinBytes ", b"private def decoded ")?;
+    let template = get(b"service/printer.lean.in")?;
+    let a = replace_unique(&template, b"@spelling@", &spell)?;
+    replace_unique(&a, b"@reader@", &reader)
+}
+
+fn module_text(path: &[u8]) -> Option<Vec<u8>> uses fs, io, alloc {
+    if equal(&path, b"StatsConstructorPrinter.lean") { return printer(); }
+    get(&path)
+}
+
+
+// The consumer comparison covers exactly the Windows service run and
+// the separate archive. Preserve the saved package order for Lean.
+fn saved_names(report: &[u8]) -> Option<bool> uses alloc, io {
+    let packages = field(&report, 0, b"packages");
+    if packages >= report.len() || report[packages] != 91
+        || item(&report, packages, 24) != report.len() { return None; }
+    let mut seen: Vec<u8> = vec_new();
+    for i in 0usize..24 {
+        let row = item(&report, packages, i);
+        let label = string(&report, field(&report, row, b"group"))?;
+        let name = string(&report, field(&report, row, b"name"))?;
+        let common = member(b"mask\ndivrem\nsearch\ntransfer\ncodec\nfill\nledger\n", &name);
+        let allowed = if equal(&label, b"input") {
+            common || member(b"octet\npair\nworkspace\ngate\nfiles\necho\ncrypto\ntls\n", &name)
+        } else {
+            equal(&label, b"archive") && (common || member(b"sha2\nnorito\n", &name))
+        };
+        if !allowed { return None; }
+        let mut stem: Vec<u8> = vec_new();
+        add(&mut stem, &label)?;
+        add(&mut stem, b"-")?;
+        add(&mut stem, &name)?;
+        if member(&seen, &stem) { return None; }
+        add(&mut seen, &stem)?;
+        add(&mut seen, b"\n")?;
+    }
+    print_bytes(&seen);
+    Some(true)
+}
+
+fn numeric(s: &[u8], at: usize) -> Option<u64> {
+    let stop = end(&s, at);
+    if at >= stop || stop > s.len() { return None; }
+    parse_u64(&s[at..stop])
+}
+
+fn saved_row(report: &[u8], stem: &[u8], raw: &[u8]) -> Option<usize> uses alloc {
+    let packages = field(&report, 0, b"packages");
+    for i in 0usize..24 {
+        let row = item(&report, packages, i);
+        let mut key = string(&report, field(&report, row, b"group"))?;
+        let name = string(&report, field(&report, row, b"name"))?;
+        add(&mut key, b"-")?;
+        add(&mut key, &name)?;
+        if equal(&key, &stem) {
+            let expected = string(&report, field(&report, row, b"core"))?;
+            let tag = tagged_core(&raw)?;
+            if !equal(&tag, &expected) { return None; }
+            return Some(row);
+        }
+    }
+    None
+}
+
+fn function_name(core: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let path = field(&core, pos, b"name");
+    let mut qname = string(&core, field(&core, path, b"module"))?;
+    let local = string(&core, field(&core, path, b"name"))?;
+    add(&mut qname, b"::")?;
+    add(&mut qname, &local)?;
+    Some(qname)
+}
+
+fn array_first(doc: &[u8], key: &[u8]) -> Option<usize> {
+    let at = field(&doc, 0, &key);
+    if at >= doc.len() || doc[at] != 91 { return None; }
+    Some(at+1)
+}
+
+fn array_next(doc: &[u8], pos: usize) -> Option<usize> {
+    let stop = end(&doc, pos);
+    if stop <= pos || stop >= doc.len() { return None; }
+    if doc[stop] == 93 { return Some(stop); }
+    if doc[stop] == 44 { return Some(stop+1); }
+    None
+}
+
+fn constructor(core: &[u8]) -> Option<usize> uses alloc {
+    let mut pos = array_first(&core, b"fns")?;
+    let mut found = core.len();
+    while pos < core.len()
+        decreases core.len()-pos
+    {
+        if core[pos] == 93 {
+            if found >= core.len() { return None; }
+            return Some(found);
+        }
+        let key = function_name(&core, pos)?;
+        if equal(&key, b"echo::empty_stats") {
+            if found < core.len() { return None; }
+            found = pos;
+        }
+        let next = array_next(&core, pos)?;
+        if next <= pos { return None; }
+        pos = next;
+    }
+    None
+}
+
+fn splice(s: &[u8], a: usize, b: usize, change: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if a >= b || b > s.len() || equal(&s[a..b], &change) { return None; }
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, &s[0..a])?;
+    add(&mut out, &change)?;
+    add(&mut out, &s[b..s.len()])?;
+    Some(out)
+}
+
+fn kind(s: &[u8], node: usize, key: &[u8]) -> usize {
+    field(&s, field(&s, node, b"kind"), &key)
+}
+
+fn control(label: &[u8], s: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let f = constructor(&s)?;
+    let ensures_at = field(&s, f, b"ensures");
+    if equal(&label, b"clause") {
+        let a = item(&s, ensures_at, 0);
+        let b = item(&s, ensures_at, 1);
+        return splice(&s, a, b, b"");
+    }
+    if equal(&label, b"post") {
+        let post = field(&s, item(&s, ensures_at, 1), b"prop");
+        let first = item(&s, kind(&s, post, b"Binary"), 1);
+        let p = kind(&s, item(&s, kind(&s, first, b"Binary"), 2), b"Int");
+        return splice(&s, p, end(&s, p), b"\"1\"");
+    }
+    if equal(&label, b"predicate") {
+        let id = numeric(&s, field(&s, field(&s, f, b"ret"), b"Refined"))?;
+        if id > 4294967295 { return None; }
+        let ty = item(&s, field(&s, 0, b"types"), id as usize);
+        let pred = field(&s, field(&s, ty, b"Refine"), b"pred");
+        let op = kind(&s, pred, b"Binary");
+        let a = item(&s, op, 1);
+        let b = item(&s, op, 2);
+        let stop = end(&s, b);
+        if a >= b || b >= stop || stop > s.len() { return None; }
+        let first = part(&s, a, end(&s, a))?;
+        let mut swapped = part(&s, b, stop)?;
+        add(&mut swapped, b",")?;
+        add(&mut swapped, &first)?;
+        return splice(&s, a, stop, &swapped);
+    }
+    let stmt = item(&s, field(&s, f, b"body"), 0);
+    let rhs = field(&s, kind(&s, stmt, b"Let"), b"rv");
+    let values = field(&s, field(&s, rhs, b"Struct"), b"fields");
+    let order = equal(&label, b"order");
+    let at = item(&s, values, if order { 1usize } else { 0usize });
+    let literal = field(&s, field(&s, at, b"Const"), b"Int");
+    if order {
+        let value = field(&s, literal, b"value");
+        return splice(&s, value, end(&s, value), b"\"1\"");
+    }
+    if !equal(&label, b"width") { return None; }
+    let ty = field(&s, literal, b"ty");
+    splice(&s, ty, end(&s, ty), b"\"U32\"")
+}
+
+fn consumer_prefix(obs: &[u8], row: usize, valid_prefix: bool) -> Option<bool> {
+    // All nine fields must agree. A prefix says nothing about reads or
+    // complete consumer generation, both of which must still be refused.
+    if !is_value(&obs, field(&obs, row, b"id"), b"18")
+        || !is_value(&obs, field(&obs, row, b"name"), b"\"echo::records_keep_sent_below_received\"")
+        || !is_value(&obs, field(&obs, row, b"callee"), b"15")
+        || !is_value(&obs, field(&obs, row, b"call"), b"0")
+        || !is_value(&obs, field(&obs, row, b"bind"), b"1")
+        || !is_value(&obs, field(&obs, row, b"remaining"), b"9")
+        || !is_value(&obs, field(&obs, row, b"read"), b"false")
+        || !is_value(&obs, field(&obs, row, b"generated"), b"false") { return None; }
+    if valid_prefix {
+        if !is_value(&obs, field(&obs, row, b"valid"), b"true") { return None; }
+    } else if !is_value(&obs, field(&obs, row, b"valid"), b"false") { return None; }
+    exact_fields(&obs, row, 9)
+}
+
+fn exact_fields(obs: &[u8], row: usize, size: usize) -> Option<bool> {
+    if row >= obs.len() || obs[row] != 123 { return None; }
+    let mut p = row+1;
+    for i in 0usize..size {
+        let sep = end(&obs, p);
+        if sep <= p || sep >= obs.len() || obs[sep] != 58 { return None; }
+        let stop = end(&obs, sep+1);
+        if stop <= sep || stop >= obs.len() { return None; }
+        if i == size-1 {
+            if obs[stop] != 125 { return None; }
+        } else if obs[stop] != 44 { return None; }
+        p = stop+1;
+    }
+    Some(true)
+}
+
+fn consumer_bodies(core: &[u8], obs: &[u8], stem: &[u8]) -> Option<u64> uses alloc {
+    let accept = equal(&stem, b"input-echo");
+    let needed = accept || equal(&stem, b"control-order") || equal(&stem, b"control-post");
+    let mut found = false;
+    let mut count = 0u64;
+    let mut index = 0u64;
+    let mut at = array_first(&core, b"fns")?;
+    let mut row = array_first(&obs, b"bodies")?;
+    while at < core.len()
+        decreases core.len()-at
+    {
+        if row >= obs.len() { return None; }
+        if core[at] == 93 {
+            if obs[row] != 93 || found != needed { return None; }
+            return Some(count);
+        }
+        let body = field(&core, at, b"body");
+        if body == core.len() { return None; }
+        if !is_value(&core, body, b"null") {
+            let expected = function_name(&core, at)?;
+            let actual = string(&obs, field(&obs, row, b"name"))?;
+            if numeric(&obs, field(&obs, row, b"id"))? != index || !equal(&expected, &actual) {
+                return None;
+            }
+            if field(&obs, row, b"callee") < obs.len() {
+                if found || !needed { return None; }
+                consumer_prefix(&obs, row, accept)?;
+                found = true;
+            }
+            row = array_next(&obs, row)?;
+            if count >= 4294967295 { return None; }
+            count += 1;
+        }
+        let next = array_next(&core, at)?;
+        if next <= at || index >= 4294967295 { return None; }
+        index += 1;
+        at = next;
+    }
+    None
+}
+
+fn compare(stem: &[u8], raw: &[u8], log: &[u8], saved: &[u8]) -> Option<bool> uses alloc, io {
+    let obs = document(&log)?;
+    let core = document(&raw)?;
+    let name = string(&obs, field(&obs, 0, b"name"))?;
+    let package_name = string(&core, field(&core, 0, b"package"))?;
+    if !equal(&name, &package_name) { return None; }
+    let count = consumer_bodies(&core, &obs, &stem)?;
+    if !begins(&stem, b"control-") {
+        let report = document(&saved)?;
+        let row = saved_row(&report, &stem, &raw)?;
+        let expected = string(&report, field(&report, row, b"name"))?;
+        if !equal(&name, &expected) || numeric(&report, field(&report, row, b"bodies"))? != count {
+            return None;
+        }
+    }
+    print_uint(count);
+    Some(true)
+}
+
+// Compare a scalar replay or constructor verdict with the independent
+// inventory saved by the Ukehi observer. The full set of bodies matters,
+// including functions the selected replay does not accept.
+fn remember(names: &mut Vec<u8>, key: &[u8]) -> Option<bool> uses alloc {
+    if member(&names, &key) || find(&key, b"\n", 0) < key.len() { return None; }
+    add(&mut names, &key)?;
+    add(&mut names, b"\n")
+}
+
+fn entry_agrees(core: &[u8], obs: &[u8]) -> Option<bool> {
+    let pos = field(&core, 0, b"entry");
+    let stop = end(&core, pos);
+    if pos >= stop || stop > core.len() { return None; }
+    if !is_value(&obs, field(&obs, 0, b"entry"), &core[pos..stop]) { return None; }
+    Some(true)
+}
+
+fn body_row(s: &[u8], pos: usize, name: &[u8], index: u64) -> Option<bool> uses alloc {
+    let actual = string(&s, field(&s, pos, b"name"))?;
+    if !equal(&actual, &name) || numeric(&s, field(&s, pos, b"id"))? != index { return None; }
+    Some(true)
+}
+
+fn inventory(core: &[u8], expected: &[u8], obs: &[u8], names: &mut Vec<u8>) -> Option<u64> uses alloc {
+    let mut at = array_first(&core, b"fns")?;
+    let mut refpos = array_first(&expected, b"bodies")?;
+    let mut row = array_first(&obs, b"bodies")?;
+    let mut count = 0u64;
+    let mut index = 0u64;
+    while at < core.len()
+        decreases core.len()-at
+    {
+        if row >= obs.len() || refpos >= expected.len() { return None; }
+        if core[at] == 93 {
+            if obs[row] != 93 || expected[refpos] != 93 { return None; }
+            return Some(count);
+        }
+        let body = field(&core, at, b"body");
+        if body == core.len() { return None; }
+        if !is_value(&core, body, b"null") {
+            let name = function_name(&core, at)?;
+            remember(&mut names, &name)?;
+            body_row(&expected, refpos, &name, index)?;
+            exact_fields(&expected, refpos, 2)?;
+            body_row(&obs, row, &name, index)?;
+            refpos = array_next(&expected, refpos)?;
+            row = array_next(&obs, row)?;
+            if count >= 4294967295 { return None; }
+            count += 1;
+        }
+        let next = array_next(&core, at)?;
+        if next <= at || index >= 4294967295 { return None; }
+        index += 1;
+        at = next;
+    }
+    None
+}
+
+// Validate goal references even for bodies that the observer skipped.
+fn references(expected: &[u8], names: &[u8], constructors: bool) -> Option<bool> uses alloc {
+    let mut seen: Vec<u8> = vec_new();
+    let mut at = array_first(&expected, b"goals")?;
+    while at < expected.len()
+        decreases expected.len()-at
+    {
+        if expected[at] == 93 { return Some(true); }
+        let group = string(&expected, field(&expected, at, b"kind"))?;
+        let function = equal(&group, b"function");
+        if function || constructors {
+            let name = string(&expected, field(&expected, at, b"item"))?;
+            if function && !member(&names, &name) { return None; }
+            if constructors {
+                let id = string(&expected, field(&expected, at, b"id"))?;
+                remember(&mut seen, &id)?;
+                if !begins(&id, &name) || name.len() >= id.len() || id[name.len()] != 35 { return None; }
+                if function {
+                    let text = string(&expected, field(&expected, at, b"text"))?;
+                    let mut prefix = part(&id, name.len(), id.len())?;
+                    add(&mut prefix, b" ")?;
+                    if !begins(&text, &prefix) { return None; }
+                }
+            }
+        }
+        let next = array_next(&expected, at)?;
+        if next <= at { return None; }
+        at = next;
+    }
+    None
+}
+
+fn scalar_id(name: &[u8], id: &[u8], text: &[u8]) -> Option<bool> uses alloc {
+    let mut p = 0usize;
+    while p < text.len() && text[p] <= 32
+        decreases text.len()-p
+    { p += 1; }
+    let mut stop = p;
+    while stop < text.len() && text[stop] > 32
+        decreases text.len()-stop
+    { stop += 1; }
+    if p >= stop || stop > text.len() { return None; }
+    let mut key: Vec<u8> = vec_new();
+    add(&mut key, &name)?;
+    add(&mut key, &text[p..stop])?;
+    if !equal(&key, &id) { return None; }
+    Some(true)
+}
+
+fn matching(expected: &[u8], obs: &[u8], name: &[u8], lines: usize, constructors: bool,
+            seen: &mut Vec<u8>, matched: &mut Vec<u8>) -> Option<bool> uses alloc {
+    if lines >= obs.len() || obs[lines] != 91 { return None; }
+    let mut row = lines+1;
+    let mut at = array_first(&expected, b"goals")?;
+    let mut n = 0usize;
+    while at < expected.len()
+        decreases expected.len()-at
+    {
+        if row >= obs.len() { return None; }
+        if expected[at] == 93 {
+            if obs[row] != 93 || constructors && n != 3 { return None; }
+            return Some(true);
+        }
+        let group = string(&expected, field(&expected, at, b"kind"))?;
+        if equal(&group, b"function") {
+            let owner = string(&expected, field(&expected, at, b"item"))?;
+            if equal(&owner, &name) {
+                let id = string(&expected, field(&expected, at, b"id"))?;
+                let text = string(&expected, field(&expected, at, b"text"))?;
+                let measured = string(&obs, row)?;
+                if !equal(&text, &measured) { return None; }
+                if constructors {
+                    let class = string(&expected, field(&expected, at, b"class"))?;
+                    if n < 2 {
+                        if !equal(&class, b"refinement") { return None; }
+                    } else if !equal(&class, b"postcondition") { return None; }
+                } else {
+                    scalar_id(&name, &id, &text)?;
+                    remember(&mut seen, &id)?;
+                }
+                let quoted = encode(&id)?;
+                separate(&mut matched, b",", &quoted)?;
+                row = array_next(&obs, row)?;
+                if n >= 4294967295 { return None; }
+                n += 1;
+            }
+        }
+        let next = array_next(&expected, at)?;
+        if next <= at { return None; }
+        at = next;
+    }
+    None
+}
+
+// A successful scalar body can have zero questions. Only a null result
+// denotes refusal. An accepted constructor always has three questions.
+fn verdicts(expected: &[u8], obs: &[u8], constructors: bool,
+            accepted: &mut Vec<u8>, matched: &mut Vec<u8>) -> Option<bool> uses alloc {
+    let mut seen: Vec<u8> = vec_new();
+    let mut pos = array_first(&obs, b"bodies")?;
+    while pos < obs.len()
+        decreases obs.len()-pos
+    {
+        if obs[pos] == 93 { return Some(true); }
+        let lines = field(&obs, pos, b"goals");
+        let status = field(&obs, pos, b"valid");
+        if is_value(&obs, lines, b"null") {
+            if constructors && !is_value(&obs, status, b"null") { return None; }
+        } else {
+            if constructors && !is_value(&obs, status, b"true") { return None; }
+            let name = string(&obs, field(&obs, pos, b"name"))?;
+            matching(&expected, &obs, &name, lines, constructors, &mut seen, &mut matched)?;
+            let key = encode(&name)?;
+            separate(&mut accepted, b",", &key)?;
+        }
+        let next = array_next(&obs, pos)?;
+        if next <= pos { return None; }
+        pos = next;
+    }
+    None
+}
+
+fn compare_goals(name: &[u8], raw: &[u8], rows: &[u8], log: &[u8], constructors: bool,
+                 reviewed: bool) -> Option<bool> uses alloc, io {
+    let core = document(&raw)?;
+    let expected = document(&rows)?;
+    let obs = document(&log)?;
+    let package_name = string(&core, field(&core, 0, b"package"))?;
+    let wanted = string(&expected, field(&expected, 0, b"name"))?;
+    if !equal(&package_name, &name) || !equal(&wanted, &name) { return None; }
+    same(&expected, 0, &obs, 0, b"name")?;
+    entry_agrees(&core, &expected)?;
+    entry_agrees(&core, &obs)?;
+    let tag = tagged_core(&raw)?;
+    let given = string(&expected, field(&expected, 0, b"core"))?;
+    if !equal(&tag, &given) { return None; }
+    let mut names: Vec<u8> = vec_new();
+    let count = inventory(&core, &expected, &obs, &mut names)?;
+    references(&expected, &names, constructors)?;
+    let mut accepted: Vec<u8> = vec_new();
+    let mut matched: Vec<u8> = vec_new();
+    verdicts(&expected, &obs, constructors, &mut accepted, &mut matched)?;
+    if constructors && reviewed && equal(&name, b"echo") {
+        if !equal(&matched, b"\"echo::empty_stats#s1.refinement.1\",\"echo::empty_stats#s2.refinement.1\",\"echo::empty_stats#s2.postcondition.1\"") {
+            return None;
+        }
+    }
+    if !constructors && equal(&name, b"gate") {
+        if !equal(&accepted, b"\"main::nothing_to_test_without_the_host\",\"selection::accepts\"")
+            || !equal(&matched, b"\"main::nothing_to_test_without_the_host#s0.assert.1\",\"selection::accepts#s1.postcondition.1\"") {
+            return None;
+        }
+    }
+    let key = encode(&name)?;
+    print_str("{\"name\":"); print_bytes(&key);
+    if constructors { print_str(",\"core\":\""); print_bytes(&tag); print_str("\""); }
+    print_str(",\"bodies\":"); print_uint(count);
+    if !constructors { print_str(",\"accepted\":["); print_bytes(&accepted); print_str("]"); }
+    print_str(",\"matched\":["); print_bytes(&matched); print_str("]}\n");
+    Some(true)
+}
+
+fn changed_constructor(label: &[u8], obs: &[u8]) -> Option<bool> uses alloc {
+    let wrong = equal(&label, b"order") || equal(&label, b"post");
+    if !wrong && !member(b"predicate\nclause\nwidth\n", &label) { return None; }
+    let mut found = false;
+    let mut at = array_first(&obs, b"bodies")?;
+    while at < obs.len()
+        decreases obs.len()-at
+    {
+        if obs[at] == 93 { return Some(found); }
+        let name = string(&obs, field(&obs, at, b"name"))?;
+        if equal(&name, b"echo::empty_stats") {
+            if found { return None; }
+            found = true;
+            let status = field(&obs, at, b"valid");
+            let goals = field(&obs, at, b"goals");
+            if wrong {
+                if !is_value(&obs, status, b"false") || goals >= obs.len() || obs[goals] != 91
+                    || item(&obs, goals, 2) == obs.len() || item(&obs, goals, 3) != obs.len() { return None; }
+            } else if !is_value(&obs, status, b"null") || !is_value(&obs, goals, b"null") { return None; }
+        }
+        let next = array_next(&obs, at)?;
+        if next <= at { return None; }
+        at = next;
+    }
+    None
+}
+
+// Verify a saved archive against the digest of each reviewed export.
+// The shell has read the source pin tables and checked release patches.
+fn archive_pins(raw: &[u8], pins: &[u8]) -> Option<bool> uses alloc {
+    let report = document(&raw)?;
+    let wanted = document(&pins)?;
+    let suite = string(&report, field(&report, 0, b"suite"))?;
+    if !equal(&suite, b"archive") { return None; }
+    let libs = field(&report, 0, b"libraries");
+    exact_fields(&report, libs, 3)?;
+    same(&report, libs, &wanted, 0, b"sha2")?;
+    same(&report, libs, &wanted, 0, b"norito")?;
+    same(&report, libs, &wanted, 0, b"simdutf8")
+}
+
+fn suite_names(archive: bool) -> Option<bool> uses io {
+    print_str("mask\ndivrem\nsearch\ntransfer\ncodec\nfill\nledger\n");
+    if archive { print_str("sha2\nnorito\n"); }
+    else { print_str("octet\npair\nworkspace\ngate\nfiles\necho\ncrypto\ntls\n"); }
+    Some(true)
+}
+
+// Read the little-endian byte sequences embedded in the checked Lean
+// sources. The recorded size is significant, even for high zero bytes.
+fn nibble(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 { return Some(c-48); }
+    if c >= 97 && c <= 102 { return Some(c-87); }
+    None
+}
+
+fn unpack(digits: &[u8], length: usize) -> Option<Vec<u8>> uses alloc {
+    if digits.len() == 0 || length > 134217728 { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let mut pos = digits.len();
+    for i in 0usize..length {
+        let mut low = 0u8;
+        let mut high = 0u8;
+        if pos > 0 && pos <= digits.len() {
+            pos -= 1;
+            low = nibble(digits[pos])?;
+        }
+        if pos > 0 && pos <= digits.len() {
+            pos -= 1;
+            high = nibble(digits[pos])?;
+        }
+        if high > 15 || low > 15 { return None; }
+        let byte = [high*16+low;1];
+        add(&mut out, &byte)?;
+    }
+    for i in 0usize..pos {
+        if i >= digits.len() || digits[i] != 48 { return None; }
+    }
+    Some(out)
+}
+
+fn literal(s: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut marker: Vec<u8> = vec_new();
+    add(&mut marker, b"def ")?;
+    add(&mut marker, &name)?;
+    add(&mut marker, b" : List UInt8 :=")?;
+    if !unique(&s, &marker) { return None; }
+    let start = find(&s, &marker, 0);
+    if start >= s.len() || marker.len() > s.len()-start { return None; }
+    if start > 0 && s[start-1] != 10 { return None; }
+    let mut p = start + marker.len();
+    while p < s.len()
+        decreases s.len()-p
+    {
+        let c = s[p];
+        if c != 32 && !(c >= 9 && c <= 13) { break; }
+        p += 1;
+    }
+    if p >= s.len() { return None; }
+    if begins(&s[p..s.len()], b"Cert.") {
+        if s.len()-p < 5 { return None; }
+        p += 5;
+    }
+    if p >= s.len() || s.len()-p < 13 || !begins(&s[p..s.len()], b"Steps.unpack ") { return None; }
+    let size = p+13;
+    let hex_start = find(&s, b" 0x", size);
+    if hex_start <= size || hex_start >= s.len() || s.len()-hex_start < 3 { return None; }
+    let length = parse_u64(&s[size..hex_start])?;
+    if length > 134217728 { return None; }
+    let a = hex_start+3;
+    let b = find(&s, b"\n", a);
+    if b <= a || b > s.len() { return None; }
+    unpack(&s[a..b], length as usize)
+}
+
+fn refusal(why: &[u8]) -> Option<bool> uses io {
+    eprint_bytes(&why);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn key(s: &[u8], pos: usize, label: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&s, field(&s, pos, &label))
+}
+
+fn address(tag: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if tag.len() != 71 || !begins(&tag, b"sha256:") { return None; }
+    for i in 7usize..71 { let digit = nibble(tag[i])?; }
+    part(&tag, 7, 71)
+}
+
+// The zip host only opens validated content addresses. Sizes, digest
+// tags and the bytes themselves are checked again after extraction.
+fn evidence_keys(doc: &[u8], octet: bool) -> Option<bool> uses io, alloc {
+    let mut p = array_first(&doc, b"obligations")?;
+    while p < doc.len()
+        decreases doc.len()-p
+    {
+        if doc[p] == 93 { return Some(true); }
+        let id = key(&doc, p, b"id")?;
+        if !octet || begins(&id, b"main::boundary#") {
+            let tag = key(&doc, p, b"evidence")?;
+            let file = address(&tag)?;
+            print_bytes(&file); print_str("\n");
+        }
+        let next = array_next(&doc, p)?;
+        if next <= p { return None; }
+        p = next;
+    }
+    None
+}
+
+fn child(folder: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut path = part(&folder, 0, folder.len())?;
+    add(&mut path, b"/")?;
+    add(&mut path, &name)?;
+    Some(path)
+}
+
+fn certificate(folder: &[u8], tag: &[u8]) -> Option<Vec<u8>> uses alloc, fs, io {
+    let label = address(&tag)?;
+    let path = child(&folder, &label)?;
+    get(&path)
+}
+
+fn evidence_tag(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut data: Vec<u8> = vec_new();
+    add(&mut data, b"makoto.evidence.v1\0")?;
+    add(&mut data, &raw)?;
+    let digest = hex(&data);
+    let mut out: Vec<u8> = vec_new();
+    add(&mut out, b"sha256:")?;
+    add(&mut out, &digest)?;
+    Some(out)
+}
+
+fn equal_field(a: &[u8], pos: usize, b: &[u8], field_name: &[u8]) -> Option<bool> uses alloc {
+    let first = key(&a, pos, &field_name)?;
+    let other = key(&b, 0, &field_name)?;
+    Some(equal(&first, &other))
+}
+
+fn subject(doc: &[u8], core: &[u8], octet: bool) -> Option<bool> uses alloc {
+    let name = key(&doc, field(&doc, 0, b"package"), b"name")?;
+    let target = key(&doc, field(&doc, 0, b"codegen"), b"target")?;
+    let claimed = key(&doc, 0, b"core")?;
+    if !equal(&claimed, &core) || !is_value(&doc, field(&doc, 0, b"assumptions"), b"[]") {
+        return Some(false);
+    }
+    let x64 = equal(&target, b"x86_64-pc-windows-msvc");
+    if octet { return Some(x64 && equal(&name, b"octet")); }
+    let tool = field(&doc, 0, b"toolchain");
+    Some((x64 || equal(&target, b"aarch64-pc-windows-msvc")) && equal(&name, b"transfer")
+         && is_value(&doc, field(&doc, tool, b"ukehi_rules"), b"1"))
+}
+
+fn proved(doc: &[u8], at: usize) -> bool {
+    is_value(&doc, field(&doc, at, b"status"), b"\"proved\"")
+        && is_value(&doc, field(&doc, at, b"axioms"), b"[]")
+}
+
+fn octet(doc: &[u8], folder: &[u8], source: &[u8], evidence: &[u8]) -> Option<bool> uses alloc, io, fs {
+    let core = literal(&source, b"core")?;
+    let tag = tagged_core(&core)?;
+    if !subject(&doc, &tag, true)? { return refusal(b"wrong subject or assumptions"); }
+    let mut found = 0usize;
+    let mut selected: Vec<u8> = vec_new();
+    let mut pos = array_first(&doc, b"obligations")?;
+    while pos < doc.len()
+        decreases doc.len()-pos
+    {
+        if doc[pos] == 93 {
+            if found != 2 { return refusal(b"boundary obligation count"); }
+            print_str("{\"core\":\""); print_bytes(&tag);
+            print_str("\",\"evidence\":["); print_bytes(&selected); print_str("]}\n");
+            return Some(true);
+        }
+        let id = key(&doc, pos, b"id")?;
+        if begins(&id, b"main::boundary#") {
+            if found >= 2 { return refusal(b"boundary obligation count"); }
+            let name = if found == 0 { b"file0" } else { b"file1" };
+            let raw = literal(&evidence, &name)?;
+            let expected = evidence_tag(&raw)?;
+            let receipt = document(&raw)?;
+            let given = key(&doc, pos, b"evidence")?;
+            if !equal(&given, &expected) || !proved(&doc, pos)
+                || !is_value(&doc, field(&doc, pos, b"class"), b"\"postcondition\"")
+                || !equal_field(&doc, pos, &receipt, b"id")?
+                || !equal_field(&doc, pos, &receipt, b"goal")?
+                || !equal_field(&doc, 0, &receipt, b"base")? {
+                return refusal(b"wrong boundary claim");
+            }
+            let archived = certificate(&folder, &given)?;
+            if !equal(&archived, &raw) { return refusal(b"changed boundary certificate"); }
+            let quoted = encode(&given)?;
+            separate(&mut selected, b",", &quoted)?;
+            found += 1;
+        }
+        let next = array_next(&doc, pos)?;
+        if next <= pos { return None; }
+        pos = next;
+    }
+    None
+}
+
+fn numbers(out: &mut Vec<u8>, value: usize) -> Option<bool> uses alloc {
+    let ok = append_decimal(&mut out, value as u64);
+    if !ok { return None; }
+    Some(true)
+}
+
+fn declarations(s: &[u8], list: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut names: Vec<u8> = vec_new();
+    let mut p = array_first(&s, &list)?;
+    while p < s.len()
+        decreases s.len()-p
+    {
+        if s[p] == 93 { return Some(names); }
+        let name = function_name(&s, p)?;
+        remember(&mut names, &name)?;
+        let next = array_next(&s, p)?;
+        if next <= p { return None; }
+        p = next;
+    }
+    None
+}
+
+fn transfer_examples(names: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut ordered: Vec<u8> = vec_new();
+    let mut p = 0usize;
+    for i in 0usize..4 {
+        let stop = find(&names, b"\n", p);
+        if stop <= p || stop >= names.len() { return None; }
+        for j in 1usize..3 {
+            let mut id = part(&names, p, stop)?;
+            add(&mut id, b"#d.example.")?;
+            numbers(&mut id, j)?;
+            let value = encode(&id)?;
+            separate(&mut ordered, b",", &value)?;
+        }
+        p = stop+1;
+    }
+    if p != names.len() { return None; }
+    Some(ordered)
+}
+
+fn lookup(names: &[u8], owner: &[u8]) -> Option<usize> {
+    let mut p = 0usize;
+    let mut count = 0usize;
+    while p < names.len()
+        decreases names.len()-p
+    {
+        let stop = find(&names, b"\n", p);
+        if stop <= p || stop >= names.len() { return None; }
+        if equal(&names[p..stop], &owner) { return Some(count); }
+        if count >= names.len() { return None; }
+        count += 1;
+        p = stop+1;
+    }
+    if owner.len() == 0 { return Some(count); }
+    None
+}
+
+fn write_part(folder: &[u8], file: &[u8], bytes: &[u8]) -> Option<bool> uses fs, alloc {
+    let path = child(&folder, &file)?;
+    match write_new(&path, &bytes) {
+        Ok(_) => Some(true),
+        Err(_) => None,
+    }
+}
+
+fn receipt(doc: &[u8], at: usize, folder: &[u8], direct: bool) -> Option<Vec<u8>> uses fs, io, alloc {
+    let tag = key(&doc, at, b"evidence")?;
+    let raw = certificate(&folder, &tag)?;
+    let given = evidence_tag(&raw)?;
+    let data = document(&raw)?;
+    if !equal(&given, &tag) || !equal_field(&doc, at, &data, b"id")?
+        || !equal_field(&doc, at, &data, b"goal")? || !equal_field(&doc, 0, &data, b"base")?
+        || !is_value(&data, field(&data, 0, b"profile"), b"\"makoto-linear/3\"") { return None; }
+    if direct && !is_value(&data, field(&data, 0, b"translation"), b"\"direct\"") { return None; }
+    Some(raw)
+}
+
+fn transfer_row(names: &[u8], owner: &[u8], counts: &mut Vec<u8>, out: &[u8], bytes: &[u8]) -> Option<bool> uses alloc, fs {
+    let index = lookup(&names, &owner)?;
+    if index >= counts.len() { return None; }
+    let count = counts[index];
+    if count >= 20 { return None; }
+    let mut file: Vec<u8> = vec_new();
+    numbers(&mut file, index)?;
+    add(&mut file, b".")?;
+    numbers(&mut file, count as usize)?;
+    add(&mut file, b".cert")?;
+    write_part(&out, &file, &bytes)?;
+    counts[index] = count+1;
+    Some(true)
+}
+
+fn report_rows(tag: &[u8], counts: &[u8], examples: &[u8], out: &[u8]) -> Option<bool> uses alloc, io, fs {
+    let mut rows: Vec<u8> = vec_new();
+    let mut json: Vec<u8> = vec_new();
+    for i in 0usize..counts.len() {
+        if i != 0 { add(&mut json, b",")?; }
+        numbers(&mut json, counts[i] as usize)?;
+        numbers(&mut rows, counts[i] as usize)?;
+        add(&mut rows, b"\n")?;
+    }
+    write_part(&out, b"counts", &rows)?;
+    print_str("{\"core\":\""); print_bytes(&tag);
+    print_str("\",\"counts\":["); print_bytes(&json);
+    print_str("],\"examples\":["); print_bytes(&examples); print_str("]}\n");
+    Some(true)
+}
+
+fn transfer(doc: &[u8], folder: &[u8], raw: &[u8], out: &[u8]) -> Option<bool> uses alloc, io, fs {
+    let core = document(&raw)?;
+    let tag = tagged_core(&raw)?;
+    if !subject(&doc, &tag, false)? || !is_value(&core, field(&core, 0, b"package"), b"\"transfer\"") {
+        return refusal(b"wrong transfer Core, target, assumptions or profile");
+    }
+    let names = declarations(&core, b"fns")?;
+    let examples = declarations(&core, b"examples")?;
+    let expected = transfer_examples(&examples)?;
+    let mut counts: Vec<u8> = vec_new();
+    let mut start = 0usize;
+    while start < names.len()
+        decreases names.len()-start
+    {
+        let stop = find(&names, b"\n", start);
+        if stop <= start || stop >= names.len() { return None; }
+        if member(&examples, &names[start..stop]) { return refusal(b"ambiguous function"); }
+        add(&mut counts, b"\0")?;
+        start = stop+1;
+    }
+    let mut ordered: Vec<u8> = vec_new();
+    let mut seen: Vec<u8> = vec_new();
+    let mut n = 0usize;
+    write_part(&out, b"core.json", &raw)?;
+    let mut pos = array_first(&doc, b"obligations")?;
+    while pos < doc.len()
+        decreases doc.len()-pos
+    {
+        if doc[pos] == 93 {
+            if !equal(&ordered, &expected) { return refusal(b"different transfer examples"); }
+            if n != 20 { return refusal(b"different transfer inventory"); }
+            return report_rows(&tag, &counts, &ordered, &out);
+        }
+        let id = key(&doc, pos, b"id")?;
+        let hash = find(&id, b"#", 0);
+        if hash == 0 || hash >= id.len() || hash+1 == id.len() || !proved(&doc, pos) {
+            return refusal(b"unnamed or open claim");
+        }
+        remember(&mut seen, &id)?;
+        let owner = part(&id, 0, hash)?;
+        let is_example = member(&examples, &owner) && is_value(&doc, field(&doc, pos, b"class"), b"\"example\"");
+        let bytes = receipt(&doc, pos, &folder, !is_example)?;
+        if is_example {
+            let q = encode(&id)?;
+            separate(&mut ordered, b",", &q)?;
+        } else {
+            if n >= 20 { return refusal(b"different transfer inventory"); }
+            transfer_row(&names, &owner, &mut counts, &out, &bytes)?;
+            n += 1;
+        }
+        let next = array_next(&doc, pos)?;
+        if next <= pos { return None; }
+        pos = next;
+    }
+    None
+}
+
+fn package_command(command: &[u8], name: &[u8]) -> Option<bool> uses env, fs, io, alloc {
+    if equal(&command, b"literal") {
+        let s = input(3)?;
+        let data = literal(&s, &name)?;
+        print_bytes(&data);
+        return Some(true);
+    }
+    if equal(&command, b"keys") {
+        let raw = input(3)?;
+        let doc = document(&raw)?;
+        return evidence_keys(&doc, equal(&name, b"octet"));
+    }
+    let bytes = input(2)?;
+    if equal(&command, b"reader") {
+        let s = input(3)?;
+        let core = literal(&s, b"core")?;
+        if !equal(&core, &bytes) { return refusal(b"different escape Core"); }
+        let tag = tagged_core(&core)?;
+        print_bytes(&tag); print_str("\n");
+        return Some(true);
+    }
+    let doc = document(&bytes)?;
+    if equal(&command, b"examples") {
+        let raw = input(3)?;
+        let observed = document(&raw)?;
+        let names = declarations(&doc, b"examples")?;
+        let ordered = transfer_examples(&names)?;
+        let mut expected: Vec<u8> = vec_new();
+        add(&mut expected, b"[")?;
+        add(&mut expected, &ordered)?;
+        add(&mut expected, b"]")?;
+        if !equal(&expected, &observed) { return refusal(b"different transfer examples"); }
+        return Some(true);
+    }
+    let folder = argument(3)?;
+    let source = input(4)?;
+    if equal(&command, b"octet") {
+        let evidence = input(5)?;
+        return octet(&doc, &folder, &source, &evidence);
+    }
+    let out = argument(5)?;
+    transfer(&doc, &folder, &source, &out)
+}
+
+fn run() -> Option<bool> uses env, io, fs, alloc {
+    let command = argument(1)?;
+    let name = argument(2)?;
+    if equal(&command, b"literal") || equal(&command, b"reader")
+        || equal(&command, b"keys") || equal(&command, b"octet")
+        || equal(&command, b"examples") || equal(&command, b"transfer") {
+        return package_command(&command, &name);
+    }
+    if equal(&command, b"manifest") { return manifest(&name); }
+    if equal(&command, b"core") { let bytes = input(2)?; return core_bytes(&bytes); }
+    if equal(&command, b"edit") {
+        let source = input(3)?;
+        let edited = fixture_source(&name, &source)?;
+        print_bytes(&edited);
+        return Some(true);
+    }
+    if equal(&command, b"worker") {
+        let raw = input(3)?;
+        let ledger = input(4)?;
+        return worker(&name, &raw, &ledger);
+    }
+    if equal(&command, b"printer") {
+        let generated = printer()?;
+        print_bytes(&generated);
+        return Some(true);
+    }
+    if equal(&command, b"saved") {
+        let raw = input(2)?;
+        let report = document(&raw)?;
+        return saved_names(&report);
+    }
+    if equal(&command, b"control") {
+        let raw = input(3)?;
+        let core = document(&raw)?;
+        let changed = control(&name, &core)?;
+        print_bytes(&changed);
+        return Some(true);
+    }
+    if equal(&command, b"compare") {
+        let raw = input(3)?;
+        let obs = input(4)?;
+        let saved = input(5)?;
+        return compare(&name, &raw, &obs, &saved);
+    }
+    if equal(&command, b"check-core") {
+        let raw = input(3)?;
+        let data = input(4)?;
+        let saved = document(&data)?;
+        let row = saved_row(&saved, &name, &raw)?;
+        return Some(true);
+    }
+    if equal(&command, b"scalar") || equal(&command, b"constructor") || equal(&command, b"reviewed") {
+        let raw = input(3)?;
+        let rows = input(4)?;
+        let log = input(5)?;
+        return compare_goals(&name, &raw, &rows, &log, !equal(&command, b"scalar"), equal(&command, b"reviewed"));
+    }
+    if equal(&command, b"changed") {
+        let raw = input(3)?;
+        let obs = document(&raw)?;
+        return changed_constructor(&name, &obs);
+    }
+    if equal(&command, b"archive") {
+        let raw = input(2)?;
+        let pins = input(3)?;
+        return archive_pins(&raw, &pins);
+    }
+    if equal(&command, b"suite") {
+        if equal(&name, b"archive") { return suite_names(true); }
+        if equal(&name, b"windows-release") { return suite_names(false); }
+        return None;
+    }
+    let cfg = plan(&name)?;
+    if equal(&command, b"plan") {
+        if equal(&name, b"host_conditions") || equal(&name, b"host_tasks") || equal(&name, b"task_fork")
+            || equal(&name, b"gate_depth") || equal(&name, b"gate_entry") || equal(&name, b"gate_bundle")
+            || equal(&name, b"host_finite") { entry()?; }
+        return schedule(&cfg);
+    }
+    if equal(&command, b"host") {
+        let names = group(&cfg, b"host")?;
+        print_bytes(&names);
+        return Some(true);
+    }
+    if equal(&command, b"audit") { return theorem_audit(&cfg); }
+    if equal(&command, b"requests") { return requests(&name, &cfg); }
+    if equal(&command, b"probe") {
+        let module = argument(3)?;
+        let data = input(4)?;
+        return probe(&cfg, &module, &data);
+    }
+    if equal(&command, b"release") {
+        let service = argument(3)?;
+        let core = input(4)?;
+        let obs = input(5)?;
+        let doc = input(6)?;
+        return release(&service, &core, &obs, &doc, equal(&name, b"host_conditions")
+            || equal(&name, b"stats_constructor") || equal(&name, b"gate_bundle")
+            || equal(&name, b"host_finite"));
+    }
+    None
+}
+
+fn main() -> u8 uses env, io, fs, alloc {
+    match run() {
+        Some(true) => 0,
+        _ => { eprint_bytes(b"invalid S1 service inputs, module closure or probe output\n"); 1 },
+    }
+}

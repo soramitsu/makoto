@@ -1,0 +1,117 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::template::render_named;
+use std::template::render_one;
+use std::template::render_two;
+use scalar::term;
+use scalar::Binder;
+
+fn declarations(d: &[u8], src: usize, list: bool) -> Option<Vec<Binder>> uses alloc {
+    if list {
+        let labels = [copy(b"x0_data")?,copy(b"x0_at")?,copy(b"x0_value")?];
+        let kinds = [copy(b"List Int")?,copy(b"Int")?,copy(b"Int")?];
+        return signed::binders(&d,src,&labels,&kinds,5);
+    }
+    let labels = [copy(b"x0_value")?];
+    let kinds = [copy(b"Int")?];
+    signed::binders(&d,src,&labels,&kinds,2)
+}
+
+fn layout(names: &[Binder], list: bool) -> Option<Vec<u8>> uses alloc {
+    if names.len() == 3 && list {
+        let xs = digits(names[0].id)?;
+        let at = digits(names[1].id)?;
+        let value = digits(names[2].id)?;
+        return std::template::render_three(b"[(@0@,.list 0), (@1@,.int), (@2@,.int)]",&xs,&at,&value);
+    }
+    if names.len() != 1 || list { return None; }
+    let value = digits(names[0].id)?;
+    render_one(b"[(@0@,.int)]",&value)
+}
+
+fn typed_cases(n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..n {
+        if i > 0 { put(&mut out,b"\n"); }
+        put(&mut out,b"  | ");
+        number(&mut out,i as u64);
+        put(&mut out,b" => cases atPos; rfl");
+    }
+    finish(out)
+}
+
+fn false_goal(statement: &[u8], count: usize, index: usize, fact: &[u8], actual: &[u8], edited: &[u8])
+    -> Option<Vec<u8>> uses alloc
+{
+    if count > 5 || index >= count { return None; }
+    let n = digits((index+1) as u64)?;
+    let hypothesis = render_two(b"  (h@0@ : @1@) \xe2\x86\x92",&n,&fact)?;
+    let claim = render_one(b"  @0@",&actual)?;
+    let mut p = 0usize;
+    for i in 0usize..count+1 {
+        let line = std::byte_fields::line(&statement,p)?;
+        if p > line.end || line.end > statement.len() { return None; }
+        if i == index+1 && !equal(&statement[p..line.end],&hypothesis) { return None; }
+        p = line.next;
+    }
+    if p >= statement.len() || !equal(&statement[p..statement.len()],&claim) { return None; }
+    render_two(b"@0@  @1@",&statement[0..p],&edited)
+}
+
+fn counterexample(list: bool) -> Option<Vec<u8>> uses alloc {
+    if list {
+        return copy(b"have impossible := allArgs [128] 0 128 (by\n    intro i lo hi\n    change i < 1 at hi\n    have : i = 0 := by omega\n    subst i\n    decide) (by decide) (by decide) (by decide) (by decide)");
+    }
+    copy(b"have impossible := allArgs 128 (by decide) (by decide)")
+}
+
+pub fn module(d: &[u8], receipt: &signed::Receipt, kernel: &[u8], template: &[u8]) -> Option<Vec<u8>> {
+    let src = receipt.source;
+    if src >= d.len() { return None; }
+    let list = equal(&receipt.name,b"\"payload::var_bytes#d.spec_wf.5\"");
+    if !list && !equal(&receipt.name,b"\"payload::groups#d.spec_wf.2\"") { return None; }
+    let names = declarations(&d,src,list)?;
+    if names.len() == 0 { return None; }
+    let index = if list { 1usize } else { 0usize };
+    let count = if list { 5usize } else { 2usize };
+    let premises = field(&d,src,b"rawPremises");
+    if std::json::count(&d,premises)? != count { return None; }
+    let id = digits(names[names.len()-1].id)?;
+    let x = render_one(b"[\"Var\",@0@]",&id)?;
+    let fact = render_one(b"[\"Infix\",\"Ge\",@0@,[\"Int\",\"0\"]]",&x)?;
+    let quotient = render_one(b"[\"Infix\",\"Div\",@0@,[\"Int\",\"128\"]]",&x)?;
+    let claim = render_one(b"[\"Infix\",\"Ge\",@0@,[\"Int\",\"0\"]]",&quotient)?;
+    let p = item(&d,premises,index);
+    let c = field(&d,src,b"claim");
+    if !is_value(&d,p,&fact) || !is_value(&d,c,&claim) { return None; }
+    let premise = term(&d,p,&names)?;
+    let actual = term(&d,c,&names)?;
+    let strengthened = render_one(b"[\"Infix\",\"Ge\",@0@,[\"Int\",\"2\"]]",&quotient)?;
+    let flipped = render_one(b"[\"Infix\",\"Le\",@0@,[\"Int\",\"0\"]]",&x)?;
+    let swapped = render_one(b"[\"Infix\",\"Le\",[\"Int\",\"0\"],@0@]",&x)?;
+    let edited = term(&strengthened,0,&names)?;
+    let other = term(&flipped,0,&names)?;
+    let equivalent = term(&swapped,0,&names)?;
+    let changed = false_goal(&receipt.statement,count,index,&premise.text,&actual.text,&edited.text)?;
+    let typed = if list { copy(b"x0_data x0_at x0_value")? } else { copy(b"x0_value")? };
+    let signature = if list { copy(b"(x0_data : List Int) (x0_at x0_value : Int)")? } else { copy(b"(x0_value : Int)")? };
+    let frame = if list { copy(b"| 0 => .seq 0 x0_data | 1 => .num x0_at | _ => .num x0_value")? } else { copy(b"| _ => .num x0_value")? };
+    let args = if list { copy(b"h1 h2 h3 h4 h5")? } else { copy(b"h1 h2")? };
+    let keys = [copy(b"DS")?,copy(b"PREMISE_LEAN")?,copy(b"ACTUAL_LEAN")?,copy(b"KERNEL")?,copy(b"BASE")?,
+        copy(b"ID")?,copy(b"DIGEST")?,copy(b"BYTES")?,copy(b"COUNT")?,copy(b"INDEX")?,copy(b"SIGNATURE")?,
+        copy(b"FRAME")?,copy(b"TYPED")?,copy(b"CASES")?,copy(b"ARITY")?,copy(b"STATEMENT")?,copy(b"PROVED_ARGS")?,
+        copy(b"HYP")?,copy(b"OTHER_LEAN")?,copy(b"EDITED_LEAN")?,copy(b"EQUIVALENT_LEAN")?,copy(b"FALSE_GOAL")?,copy(b"EXAMPLE")?];
+    let values = [layout(&names,list)?,copy(&premise.lean)?,copy(&actual.lean)?,copy(&kernel)?,copy(&receipt.base)?,
+        copy(&receipt.name)?,copy(&receipt.digest)?,copy(&receipt.bytes)?,digits(count as u64)?,digits(index as u64)?,
+        signature,frame,typed,typed_cases(names.len())?,digits(names.len() as u64)?,copy(&receipt.statement)?,args,
+        digits((index+1) as u64)?,copy(&other.lean)?,copy(&edited.lean)?,copy(&equivalent.lean)?,changed,counterexample(list)?];
+    render_named(&template,&keys,&values)
+}

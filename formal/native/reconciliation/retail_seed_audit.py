@@ -8,8 +8,13 @@ same source result to alternate entries. Binding a machine image to these
 rows and establishing the execution observations remain separate obligations.
 """
 import argparse
+import json
+import os
+import subprocess
+from tempfile import TemporaryDirectory
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import sys
 
 if __package__:
     from . import vector_continuous as continuous
@@ -19,121 +24,59 @@ else:
 split = continuous.split
 check, read, digest = split.check, split.read, split.digest
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from core_binding import encoded, run_checker
+sys.path.pop(0)
+
 DRIVER = {
     "main.rs": "efd58cf6c62a1c7958d48506e005e1a535462fc51cf2ba24a41792c6837ecd45",
     "selfcheck.rs": "f603fdbc75e29f8aee87b1c8f0a1b75d2d1ae51803971ccd1769c54d4ef1b2cd",
 }
 SEED = 0x0123456789abcdef
-MASK = 2**64-1
 ROWS = 1_000_000
-WIDTH = 65535
 CHUNK = 512
 BLOCKS = 16
+MONITOR_PRINTS = {
+    "RetailBoot": ("RetailBoot", ""),
+    "RetailMonitor": ("RetailMonitor", "layout geometry disjoint counter unchanged entries mapping "
+                                      "image tableBytes storeRegion configuration writes trajectory controls"),
+}
 
 
-def candidates(columns):
-    """Untrusted checkpoints. The kernel recomputes all draws and sums."""
-    cursor = SEED
-    kind, *amounts, flag = columns
-    due_bytes, paid_bytes, waived, counts, qualifiers, charged = (
-        memoryview(data).cast("Q") for data in amounts
-    )
-
-    def draw():
-        nonlocal cursor
-        cursor ^= cursor >> 12
-        cursor ^= (cursor << 25) & MASK
-        cursor ^= cursor >> 27
-        return cursor*0x2545f4914f6cdd1d & MASK
-
-    m = s = c = w = p = q = f = 0
-    yield cursor, m, s, c, w, p, q, f
-    for j in range(ROWS):
-        if draw() % 5 == 0:
-            due = (100, 200, 300, 500, 1000)[draw() % 5]
-            paid = draw() % due if draw() % 10 == 0 else due
-            m += 1
-            s += due
-            c += paid
-            w += due-paid
-            expected = (0, due, paid, due-paid, 0, 0, 0, 4)
-        else:
-            count = 1+draw() % 3
-            paid = 0 if draw() % 3 == 0 else 10*count
-            p += 1
-            q += count
-            f += paid
-            expected = (1, paid, paid, 0, count, count, paid, 11)
-        check((kind[j], due_bytes[j], paid_bytes[j], waived[j], counts[j], qualifiers[j],
-               charged[j], flag[j]) == expected, "different seeded column bytes")
-        yield cursor, m, s, c, w, p, q, f
+CHECKER = "reconciliation/seed_checks"
+SEED_CODE = "ec87aeee718e18a5418a861f9e126703b547b477e0d149909566806a213f78a0"
+TRACE_SOURCE = "cb083f09e11d8adb1e0cb72ca048af9e40b976f70be7df372641b2cf28a3a5f6"
 
 
-def literal(row):
-    return "⟨" + ",".join(map(str, row)) + "⟩"
+SCHEDULE = "reconciliation/retail_schedule"
+TRACE_PRINTS = {
+    "RetailTrace": ("RetailTrace", "length covered durations total offsets segment listed pcs image"),
+    "RetailTraceData": ("RetailTraceData", ""),
+    "RetailFetch": ("RetailFetch", "inventory bounds timing words count lossless controls cut pcs image visits restricted"),
+}
 
 
-def theorem(name, steps, start, end):
-    return f"theorem {name} : Span {steps} {literal(start)} {literal(end)} := by"
+def trace_inputs(image, segments):
+    """The native reader compares each offset and binds the trace to the linked pages."""
+    pins = [row["chain"] for row in split.sail.qualify_collected.IMAGES]
+    check(type(image) is bytes and digest(image) in pins, "wrong retail image")
+    calls = run_checker(SCHEDULE, ["branches"], [image])
+    records = [read(segments/str(i)/"pc.bin", 8_000_000, f"bad PC recording {i}") for i in range(33)]
+    raw = run_checker("reconciliation/retail_trace", ["report"], [image, calls, *records])
+    meta, source = raw.split(b"\n", 1)
+    sources = {name: source if name == "RetailTraceData" else (HERE/(name+".lean")).read_bytes()
+               for name in TRACE_PRINTS}
+    return sources, json.loads(meta)
 
 
-def slices(columns):
-    """Use small equalities so kernel reduction keeps bounded working space."""
-    stream = candidates(columns)
-    initial = next(stream)
-    for block, lo in enumerate(range(0, ROWS, WIDTH)):
-        count = min(WIDTH, ROWS-lo)
-        first = initial
-        name = f"RetailChunk{block:02d}"
-        lines = ["import RetailDraw", f"namespace NiuePay.{name}", "open RetailDraw",
-                 "set_option maxRecDepth 100000", "set_option maxHeartbeats 5000000", ""]
-        proofs = []
-        for j, consumed in enumerate(range(0, count, CHUNK)):
-            width = min(count-consumed, CHUNK)
-            for _ in range(width):
-                end = next(stream)
-            part = f"part{j}"
-            lines += ["private "+theorem(part, width, initial, end),
-                      "  apply verify", "  decide +kernel", ""]
-            proofs.append(part)
-            initial = end
-        while len(proofs) > 1:
-            proofs = [f"(combine {proofs[j]} {proofs[j+1]})" if j+1 < len(proofs) else proofs[j]
-                      for j in range(0, len(proofs), 2)]
-        lines += [theorem("batch", count, first, initial), f"  exact {proofs[0]}",
-                  "", "#print axioms batch", f"end NiuePay.{name}"]
-        yield name, first, initial, ("\n".join(lines)+"\n").encode()
-    check(next(stream, None) is None, "unfinished generator")
-
-
-def certificate(names, ends):
-    """Connect the independent batches, including the partial sixteenth call."""
-    lines = ["import RetailSeed", *(f"import {name}" for name in names), "",
-             "namespace NiuePay.RetailCertificate", "open RetailDraw",
-             "open RetailSeed (atPrefix million extent output)",
-             "open RetailResult (aggregate)", "open RetailPrefixes (sumsAt Sums)",
-             "set_option autoImplicit false", "set_option maxRecDepth 8192",
-             "set_option maxHeartbeats 4000000", "",
-             "private theorem total (k n : Nat) (size : extent k = n) {s : State}",
-             "    (checked : Span n initial s) (sum : output s = sumsAt k) :",
-             "    aggregate (million.take (k*65535)) = sumsAt k := by",
-             "  rw [atPrefix,size,checked.runs,sum]", ""]
-    for k, state in enumerate(ends):
-        n = min(k*WIDTH, ROWS)
-        proof = f"combine reached{k-1} {names[k-1]}.batch" if k else "⟨rfl⟩"
-        lines += [f"private theorem reached{k} : Span {n} initial {literal(state)} :=",
-                  f"  {proof}", ""]
-    indices = range(len(ends))
-    cases = " ∨ ".join(f"k = {i}" for i in indices)
-    subst = " | ".join("rfl" for _ in indices)
-    lines += [f"theorem cursor : (walk {ROWS} initial).cursor = {ends[-1][0]} :=",
-              f"  congrArg State.cursor reached{BLOCKS}.runs", "",
-              "theorem sums : Sums million := by", "  intro k hk",
-              f"  have cover : {cases} := by omega", f"  rcases cover with {subst}"]
-    for k in indices:
-        lines.append(f"  · exact total {k} {min(k*WIDTH, ROWS)} (by decide) reached{k} rfl")
-    lines += ["", "#print axioms cursor", "#print axioms sums", "end NiuePay.RetailCertificate"]
-    return ("\n".join(lines)+"\n").encode()
+def seed_inputs(columns):
+    """Read the checked table and use the native reader's verified batch order."""
+    check(len(columns) == 8, "wrong seeded column count")
+    raw = run_checker("reconciliation/seed_chunks", ["render"], columns)
+    table, _, modules = raw.partition(b"\0")
+    names = json.loads(run_checker(CHECKER, ["table"], [table, modules]))
+    *batches, certificate = modules.split(b"\0")
+    return json.loads(table), dict(zip(names, batches, strict=True)), certificate
 
 
 def prepare(evidence, support=None, *, trial=None):
@@ -162,17 +105,12 @@ def prepare(evidence, support=None, *, trial=None):
     ):
         sources[name] = (HERE/(name+".lean")).read_bytes()
         prints[name] = (name, targets)
-    batches = {}
-    ends = [(SEED, 0, 0, 0, 0, 0, 0, 0)]
-    for name, start, end, src in slices(trial.columns):
-        check(start == ends[-1], "broken cursor chain")
-        ends.append(end)
-        batches[name] = src
+    ends, batches, certificate = seed_inputs(trial.columns)
+    for name in batches:
         prints[name] = (name, "batch")
-    check(len(batches) == BLOCKS and [split.schedule.ledger(s[1:]) for s in ends] ==
-          trial.plan["prefixes"], "seeded prefix mismatch")
-    last = {"RetailCertificate": certificate(list(batches), ends),
-            "SeededRetail": (HERE/"SeededRetail.lean").read_bytes()}
+    ledgers = json.loads(run_checker(SCHEDULE, ["prefixes"], [encoded(ends)]))
+    check(ledgers == trial.plan["prefixes"], "seeded prefix mismatch")
+    last = {"RetailCertificate": certificate, "SeededRetail": (HERE/"SeededRetail.lean").read_bytes()}
     prints["RetailCertificate"] = ("RetailCertificate", "cursor sums")
     prints["SeededRetail"] = ("SeededRetail", "certified actual alternate")
     if support is not None:
@@ -187,20 +125,30 @@ def prepare(evidence, support=None, *, trial=None):
     return sources, batches, last, prints, report
 
 
+def monitor_inputs(trial, run):
+    for name, pin in continuous.ADAPTER.items():
+        check(digest((HERE/name).read_bytes()) == pin, "changed observation adapter")
+    raw = read(run/"control.bin", 712, "missing runtime control record")
+    request, _ = continuous.boot_image(trial.live, trial.columns)
+    source = run_checker("reconciliation/boot_monitor", ["module"], [request[:1024], raw])
+    return {"RetailBoot": source, "RetailMonitor": (HERE/"RetailMonitor.lean").read_bytes()}, {
+        "request": digest(request), "controls": digest(raw), "adapter": continuous.ADAPTER,
+        "scope": "counter arithmetic and boot descriptor layout under the monitor correspondence"
+    }
+
+
 def execution_inputs(snapshot, trial, support, archive):
     """Rebuild the decoder masks, PC program, code pages and control record."""
     if __package__:
-        from . import hidden_dispatch, retail_monitor, retail_pc
+        from . import hidden_dispatch
     else:
         import hidden_dispatch
-        import retail_monitor
-        import retail_pc
 
     extra, prints = hidden_dispatch.proof_inputs(snapshot, support)
-    fetch, pc = retail_pc.proof_inputs(trial.live[2][1], archive)
-    monitor, settings = retail_monitor.proof_inputs(trial, archive)
+    fetch, pc = trace_inputs(trial.live[2][1], archive)
+    monitor, settings = monitor_inputs(trial, archive)
     final = "RetailExecution"
-    for files, targets in ((fetch, retail_pc.PRINTS), (monitor, retail_monitor.PRINTS),
+    for files, targets in ((fetch, TRACE_PRINTS), (monitor, MONITOR_PRINTS),
                            ({final: (HERE/(final+".lean")).read_bytes()},
                             {final: (final, "mode visits fetch actual alternate publication")})):
         check(not extra.keys() & files.keys() and list(files) == list(targets), "proof overlap")
@@ -262,7 +210,107 @@ def qualify(evidence, output, lean_bin, jobs, snapshot=None, sail_source=None, a
           f"{report['reductions']} kernel reductions for {ROWS} rows.")
 
 
+def controls():
+    """Observe the production command, seeded columns and optional local proof tools."""
+    from unittest.mock import patch
+
+    observer = sys.modules[__name__]
+    arguments = []
+    refusals = []
+
+    def record(operation, *args):
+        try:
+            operation(*args)
+        except ValueError as error:
+            refusals.append(str(error))
+        else:
+            refusals.append(None)
+
+    def capture(**kwargs):
+        arguments.append({k: str(v) if isinstance(v, Path) else v for k, v in kwargs.items()})
+
+    def endpoints(row):
+        return json.loads(run_checker("reconciliation/seed_chunks", ["prefix"], map(bytes, row)))
+
+    common, files, rows = json.loads(run_checker(CHECKER, ["probes"], []))
+    with patch.object(observer, "qualify", capture):
+        main(common+files)
+    for i in range(0, len(files), 2):
+        record(main, common+files[:i]+files[i+2:])
+    first = endpoints(rows[0])
+    for row in rows[1:]:
+        record(endpoints, row)
+    with TemporaryDirectory(prefix="retail-driver-") as tmp:
+        chain = Path(tmp)/"niuepay-vector/chain"
+        chain.mkdir(parents=True)
+        (chain/"main.rs").write_bytes(b"changed")
+        record(prepare, Path(tmp))
+    raw = run_checker(SCHEDULE, ["seed"], [])
+    check(len(raw) == 50*ROWS, "wrong column length")
+    columns = (raw[:ROWS], *(raw[i*ROWS:(i+8)*ROWS] for i in range(1, 49, 8)), raw[49*ROWS:])
+    ends, batches, certificate = seed_inputs(columns)
+    code = b"\0".join((encoded(ends), *batches.values(), certificate))
+    summary = encoded([arguments, refusals, first, ends[-1], list(batches)])
+    print(run_checker(CHECKER, ["seed", SEED_CODE], [summary, code]).decode(), end="")
+
+    proofs = os.environ.get("MAKOTO_TEST_RETAIL_LEAN")
+    lean = os.environ.get("MAKOTO_TEST_LEAN_BIN")
+    if proofs and lean:
+        tools = Path(lean).resolve()
+        cases = run_checker(CHECKER, ["waivers"], []).split(b"\0")
+        observations = []
+        with TemporaryDirectory(prefix="retail-waivers-") as tmp:
+            env = dict(os.environ, LEAN_PATH=os.pathsep.join((tmp, str(Path(proofs).resolve()))),
+                       PATH=str(tools)+os.pathsep+os.environ["PATH"])
+            for name, source in zip(("Original", "WrongCursor", "WrongCredit"), cases, strict=True):
+                (Path(tmp)/(name+".lean")).write_bytes(source)
+                result = subprocess.run([tools/"lean", "-j1", "-s65536", "-DwarningAsError=true",
+                                         "-o", name+".olean", name+".lean"],
+                                        env=env, cwd=tmp, capture_output=True, text=True)
+                observations.append([result.returncode, (result.stdout+result.stderr).strip()])
+            outcome = run_checker(CHECKER, ["kernel"], [encoded(observations)])
+            subprocess.run([tools/"leanchecker", "Original"], env=env, cwd=tmp, check=True)
+            print(outcome.decode(), end="")
+
+    if os.environ.get("MAKOTO_SAIL_SEGMENTS"):
+        archive = Path(os.environ["MAKOTO_SAIL_SEGMENTS"])
+        root = HERE.parents[2]/"target/services-02"
+        image, rebuild = (read(root/name/"chain/measure", 1 << 20, "missing image")
+                          for name in ("niuepay-vector", "niuepay-vector-rebuild"))
+        sources, report = trace_inputs(image, archive)
+        other, rebuilt = trace_inputs(rebuild, archive)
+        refusals.clear()
+        record(trace_inputs, image[:-1], archive)
+        original_read = read
+
+        def substitute(index, replacement):
+            target = archive/str(index)/"pc.bin"
+
+            def altered(path, *args):
+                return replacement if path == target else original_read(path, *args)
+
+            with patch.object(observer, "read", altered):
+                record(trace_inputs, image, archive)
+
+        start = read(archive/"0/pc.bin", 8_000_000, "missing first PC")
+        substitute(0, start[:-1])
+        substitute(0, bytes([start[0] ^ 4])+start[1:])
+        substitute(1, b"")
+        raw = read(archive/"1/pc.bin", 8_000_000, "missing batch trace")
+        kinds = columns[0][65280:65535]
+        original = run_checker(SCHEDULE, ["batch", "65535"], [kinds])
+        changed = run_checker(SCHEDULE, ["batch", "65535"], [run_checker(CHECKER, ["swap"], [kinds])])
+        substitute(1, changed)
+        summary = encoded([sources == other, report["pages_sha256"], rebuilt["pages_sha256"],
+                           report["ranges"], report["durations"], refusals])
+        inputs = [summary, sources["RetailTraceData"], raw, original, changed]
+        print(run_checker(CHECKER, ["trace", TRACE_SOURCE], inputs).decode(), end="")
+
+
 def main(argv=None):
+    if argv is None and sys.argv[1:] == ["--controls"]:
+        controls()
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

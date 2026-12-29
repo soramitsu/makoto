@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Bind the two AddWithCarry bodies to a checked Lean calculation.
 
-This reader selects contiguous definitions and splits lines at local
-identifiers. Lean interprets the lines, including both helper calls,
+The native body_programs reader selects contiguous definitions and splits
+lines at local identifiers. Lean interprets the lines, including both helper calls,
 the conditional writes, scratch variables, jumps and tuple copies.
 """
 import argparse
@@ -10,7 +10,6 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 
 if __package__:
@@ -24,66 +23,18 @@ else:
 
 HERE = Path(__file__).resolve().parent
 PRELUDE = "933e3d7529bc6a9518b6b2b346174f488a0517a3fd2383da1595ee71353c5ba2"
-TUPLE = "ztuple_z8z5bvzCz0z5bv4z9"
-PROTOTYPES = {
-    "zAddWithCarry": f"void zAddWithCarry(struct {TUPLE} *rop, lbits, lbits, uint64_t);",
-    "zIsZero": "bool zIsZero(lbits);",
-    "zinteger_subrange": "void zinteger_subrange(lbits *rop, sail_int, sail_int, sail_int);",
-}
-
-C_NAMES = re.compile(r"\b(?:z(?:ghz|gaz|gsz|cbz)\d+|zx|zy|zcarry_in|zn|zzz|zc|zv|zi|zhi|zlo|"
-                     r"(?:case|finish_match|end_block_exception|end_function|cleanup|end_cleanup)_\d+)\b|"
-                     r"\bUINT64_C\(0b[01]\)|\bINT64_C\([01]\)")
-S_NAMES = re.compile(r"\b(?:unsigned_sum|signed_sum|result|carry_in|x|y|i|hi|lo|n|z|c|v|UInt|SInt|0b[01])\b")
+PROCEDURES = ("zAddWithCarry", "zIsZero", "zinteger_subrange")
 
 
-def rows(text, names):
-    lines = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line:
-            fields = list(filter(None, re.split("(" + names.pattern + ")", line)))
-            check("".join(fields) == line, "changed lexical projection")
-            lines.append(fields)
-    return lines
+def specification(name):
+    return read_regular(HERE/"body_programs"/name, 1 << 20, "bad instruction body specification")
 
 
-def unique(data, key):
-    first = data.find(key)
-    check(first >= 0 and data.find(key, first + len(key)) == -1, f"ambiguous {key!r}")
-    return first
+def reader(mode, *inputs):
+    return trajectory.run_checker("reconciliation/body_programs", [mode], inputs)
 
 
-def section(data, first, last):
-    """The terminator of each selected function is at column zero."""
-    start = unique(data, first)
-    end = unique(data, last)
-    check(start <= end, "reversed function boundaries")
-    return data[start:data.index(b"\n}", end) + 2].decode("ascii")
-
-
-def procedure(text, name):
-    head = PROTOTYPES[name]
-    start = f"\nvoid startup_{name}(void)\n{{\n"
-    finish = f"\nvoid finish_{name}(void)\n{{\n"
-    check(text.startswith(head + "\n") and text.endswith("\n}"), "bad C boundaries")
-    before, runtime = text[len(head):-2].split(start)
-    inner, after = runtime.split(finish)
-    startup, body = inner.split("\n}", 1)
-    check(body.strip().endswith("\n}"), "truncated C body")
-    labels = re.findall(r"^\s*([a-z_]+_\d+): ;$", body, re.M)
-    declared = re.findall(r"^\s*__label__ (.*);$", body, re.M)
-    labels_in_scope = [x for group in declared for x in group.split(", ")]
-    check(len(set(labels)) == len(labels) and sorted(labels) == sorted(labels_in_scope),
-          "duplicate or unbound label")
-    for branch in re.finditer(r"^\s*goto (\w+);$", body, re.M):
-        check(branch[1] in labels and body.index(branch[1] + ": ;") > branch.start(),
-              "backward or unresolved generated branch")
-    return {key: rows(value, C_NAMES) for key, value in (
-        ("globals", before), ("startup", startup), ("body", body), ("finish", after))}
-
-
-def extract(sail, snapshot):
+def sections(sail, snapshot, stubs_sha=None):
     decoder = read_regular(sail, 3 << 20, "bad Sail decoder")
     check(sha256(decoder).hexdigest() == sail_correspondence.isa_sail.SHA256,
           "different Sail decoder")
@@ -91,41 +42,34 @@ def extract(sail, snapshot):
     prelude = read_regular(sail.with_name("prelude.sail"), 1 << 20, "bad Sail prelude")
     check(sha256(base).hexdigest() == sail_correspondence.BASE and
           sha256(prelude).hexdigest() == PRELUDE, "different Sail sources")
-    source = section(base, b"val AddWithCarry :", b"function AddWithCarry (")
-    helpers = []
-    for name in ("IsZero", "integer_subrange"):
-        start = unique(prelude, f"\nfunction {name}(".encode()) + 1
-        helpers.append(prelude[start:prelude.index(b"\n", start)].decode("ascii"))
-    model = hidden_dispatch.model(snapshot)
-    start = unique(model, f"\nstruct {TUPLE} {{".encode()) + 1
-    end = unique(model, f"\nstatic bool EQUAL({TUPLE})".encode())
-    layout = model[start:end].decode("ascii")
-    bodies = {name: section(model, decl.encode(), f"\nvoid finish_{name}(void)".encode())
-              for name, decl in PROTOTYPES.items()}
-    return {"source": source, "helpers": "\n".join(helpers), "layout": layout, **bodies}
+    kind = "carry" if stubs_sha is None else "register"
+    extra = []
+    if stubs_sha is not None:
+        stubs = read_regular(sail.with_name("stubs.sail"), 1 << 20, "bad Sail stubs")
+        check(sha256(stubs).hexdigest() == stubs_sha, "different Sail stubs")
+        extra.append(stubs)
+    return json.loads(reader(kind+"-parts", specification(kind+"-sections.json"),
+                             base, prelude, hidden_dispatch.model(snapshot), *extra))
+
+
+def extract(sail, snapshot):
+    return sections(sail, snapshot)
 
 
 def project(parts):
-    procedures = {name: procedure(parts[name], name) for name in PROTOTYPES}
-    scratch = [r[1] for p in procedures.values() for r in p["globals"]]
-    check(len(scratch) == len(set(scratch)), "aliased generated scratch cells")
-    return {"source": rows(parts["source"], S_NAMES), "helpers": rows(parts["helpers"], S_NAMES),
-            "layout": rows(parts["layout"], C_NAMES), **procedures}
-
-
-def literal(lines):
-    return "[\n    " + ",\n    ".join(json.dumps(line) for line in lines) + "]"
+    return json.loads(reader("carry-project", trajectory.canonical(parts),
+                             specification("carry-sections.json")))
 
 
 def render(observed):
-    text = ["import CarryBodyC", "namespace NiuePay.CarryBody.Observed"]
-    for key in ("source", "helpers", "layout"):
-        text.append(f"def {key} : Rows := " + literal(observed[key]))
-    for key in PROTOTYPES:
-        text.append(f"def {key} : C.Proc where")
-        for field, lines in observed[key].items():
-            text.append(f"  {field} := " + literal(lines))
-    return "\n".join(text + ["end NiuePay.CarryBody.Observed", ""])
+    return reader("carry-module", trajectory.canonical(observed)).decode()
+
+
+def controls(parts):
+    edits = specification("carry-edits.json")
+    text = reader("carry-controls", trajectory.canonical(parts),
+                  specification("carry-sections.json"), edits)
+    return text.decode(), [row[0] for row in json.loads(edits)]
 
 
 LOCAL = ("CarryBody", "CarryBodyProof", "CarryBodySail", "CarryBodyCells", "CarryBodyC",
@@ -167,15 +111,7 @@ def verify(reports, sites, names):
     if names:
         expected["CarryBodyControls"] = " ".join(names)
     for key, theorems in expected.items():
-        for name in theorems.split():
-            label = "'NiuePay.CarryBody." + name + "' "
-            got = [line for line in reports[key].splitlines() if line.startswith(label)]
-            check(len(got) == 1, f"missing report for {name}")
-            if got[0] == label + "does not depend on any axioms":
-                continue
-            match = re.fullmatch(re.escape(label) + r"depends on axioms: \[([^]]+)\]", got[0])
-            check(match and set(match[1].split(", ")) <= {"propext", "Quot.sound", "Classical.choice"},
-                  f"unexpected axioms for {name}")
+        reader("axioms", trajectory.canonical(["CarryBody", reports[key], theorems.split()]))
 
 
 def main():
@@ -200,11 +136,7 @@ def main():
     ext = extension(observed, sites=sites)
     names = []
     if args.controls:
-        if __package__:
-            from . import carry_body_controls
-        else:
-            import carry_body_controls
-        ext["CarryBodyControls"], names = carry_body_controls.render(parts, observed)
+        ext["CarryBodyControls"], names = controls(parts)
     deps = dependencies(args.sail, args.snapshot, args.bundle)
     check(not ext.keys() & deps.keys(), "overlapping body dependencies")
     files = deps | ext
@@ -213,7 +145,7 @@ def main():
     def progress(name, n, total):
         print(f"{n}/{total} rechecked {name}", flush=True)
 
-    reports = trajectory.kernel.replay(files, out/"lean", lean, args.jobs,
+    reports = trajectory.replay(files, out/"lean", lean, args.jobs,
                                        stack=131072, progress=progress)
     verify(reports, sites, names)
     for name, report in reports.items():
@@ -225,11 +157,11 @@ def main():
         "base_sha256": sail_correspondence.BASE,
         "prelude_sha256": PRELUDE,
         "sections_sha256": {key: sha256(value.encode()).hexdigest() for key, value in parts.items()},
-        "files_sha256": sha256(trajectory.kernel.canonical(files)).hexdigest(),
+        "files_sha256": sha256(trajectory.canonical(files)).hexdigest(),
         "modules": len(files),
         "sail_rows": len(observed["source"]),
         "c_rows": {key: {k: len(lines) for k, lines in observed[key].items()}
-                   for key in PROTOTYPES},
+                   for key in PROCEDURES},
         "controls": names,
         "site_replay": sites,
     }

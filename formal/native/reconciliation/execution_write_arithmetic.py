@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import dispatch_audit
 import execution_replies as replies
 import execution_writes as writes
-import execution_writes_lean as gl
+import operand_proofs as proof
 
 abi,check,read = replies.abi,replies.check,replies.read
 HERE = Path(__file__).resolve().parent
@@ -40,57 +40,51 @@ def alternatives(t):
     return init + [v for _,v in t[3]]
 
 
-class Symbolic(gl.Proof):
-    def bind(self,x):
-        if x[0]=="field":
-            return f"(.num (↑x{self.vars.index(x)}.val))"
-        return "("+self.emit(x)+")"
-
-    def lemma(self,e,key):
-        args,applied = [],[]
-        self.vars = fields(e)
-        for i,(_,lo,w) in enumerate(self.vars):
-            args.append(f"(x{i} : Fin {2**w})")
-            f = f"(slice ⟨{lo},{w},by decide,by decide⟩ s.word)"
-            applied.append(f"⟨{f}.toNat, {f}.isLt⟩")
-        if e[0]=="reply":
-            check(e[1]=="second_shift_tuple" and len(e)==4,"integer helper")
-            needed = " (h : Amounts s)"
-            lines = [f"  simp only [checked,{key},eval,Bool.and_true,List.take_succ_cons,List.take_zero]",
-                     "  exact h _ _"]
-        elif not self.vars:
-            check(e[0]=="num","closed integer form")
-            needed = ""
-            lines = [f"  exact (by decide : checked empty {key} = true)"]
-        else:
-            needed = ""
-            lines = [f"  have all : ∀ {' '.join(args)}, checked empty {self.bind(e)} = true := by decide",
-                     f"  exact all {' '.join(applied)}"]
-        return [f"theorem fits_{key} (s : Frame){needed} : Narrow s {key} := by",
-                "  apply conversion",*lines,f"#print axioms fits_{key}",""]
+def lemma(e,key,inline):
+    args,applied = [],[]
+    variables = fields(e)
+    for i,(_,lo,w) in enumerate(variables):
+        args.append(f"(x{i} : Fin {2**w})")
+        f = f"(slice ⟨{lo},{w},by decide,by decide⟩ s.word)"
+        applied.append(f"⟨{f}.toNat, {f}.isLt⟩")
+    if e[0]=="reply":
+        check(e[1]=="second_shift_tuple" and len(e)==4,"integer helper")
+        needed = " (h : Amounts s)"
+        lines = [f"  simp only [checked,{key},eval,Bool.and_true,List.take_succ_cons,List.take_zero]",
+                 "  exact h _ _"]
+    elif not variables:
+        check(e[0]=="num","closed integer form")
+        needed = ""
+        lines = [f"  exact (by decide : checked empty {key} = true)"]
+    else:
+        needed = ""
+        lines = [f"  have all : ∀ {' '.join(args)}, checked empty {inline} = true := by decide",
+                 f"  exact all {' '.join(applied)}"]
+    return [f"theorem fits_{key} (s : Frame){needed} : Narrow s {key} := by",
+            "  apply conversion",*lines,f"#print axioms fits_{key}",""]
 
 
-def program(traces,bindings):
-    g = gl.Proof()
-    for i,row in enumerate(traces):
-        g.add(i,*row)
-    arithmetic = {e for e in g.refs if e[0] in OPS}
+def program(traces,bindings,refs=None):
+    if refs is None:
+        refs,_ = proof.expressions("writes",[traces,[]])
+    arithmetic = {e for e in refs if e[0] in OPS}
     uses,positions = [],[]
     for k,i,j,x,y,index,needs,marks in bindings:
         trace = traces[index]
         if trace[1][0]=="integer":
-            choices = [g.refs[v] for v in alternatives(trace)]
+            choices = [refs[v] for v in alternatives(trace)]
             check(len(choices)==len(marks),"wrong alternatives")
             uses.append([k,i,j,index,choices])
         if any(e in arithmetic for e in parts(trace)):
             positions.append([k,i,j])
     names = {key for *_,xs in uses for key in xs}
-    values = [(e,key) for e,key in g.refs.items() if key in names or e in arithmetic]
+    values = [(e,key) for e,key in refs.items() if key in names or e in arithmetic]
     output = ["import ExecutionWriteArithmetic","namespace NiuePay.ExecutionWriteArithmetic",
               "open ExecutionOperands ExecutionWrites","set_option autoImplicit false",
               "set_option maxRecDepth 16384","set_option maxHeartbeats 6000000",""]
-    for e,key in values:
-        output.extend(Symbolic().lemma(e,key))
+    terms = json.loads(proof.write_checker("symbolic",[(e,fields(e)) for e,_ in values]))
+    for (e,key),inline in zip(values,terms,strict=True):
+        output.extend(lemma(e,key,inline))
     keys = ", ".join(key for _,key in values)
     uses_proofs = ", ".join(f"fits_{key} s"+(" h" if e[0]=="reply" else "") for e,key in values)
     output.extend([
@@ -138,9 +132,10 @@ def audit(packet,arm,root,guarded,helpers):
     traces = replies.freeze(json.loads(parent["traces.json"]))
     bindings = json.loads(parent["bindings.json"])
     elisions = [replies.freeze(x) for x,n in report["elisions"]]
-    check(gl.Proof().output(traces,elisions).encode()==parent["ExecutionWritesRows.lean"]==
+    refs,table = proof.expressions("writes",[traces,sorted(elisions)])
+    check(table.encode()==parent["ExecutionWritesRows.lean"]==
           extended["ExecutionWritesRows.lean"],"wrong expression identifiers")
-    stats,products,rows = program(traces,bindings)
+    stats,products,rows = program(traces,bindings,refs)
     check(stats["proved"]==93 and stats["positions"]==1378 and stats["alternatives"]==4840
           and sum(stats["arithmetic"].values())==26,"arithmetic domain")
     model = read(arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)

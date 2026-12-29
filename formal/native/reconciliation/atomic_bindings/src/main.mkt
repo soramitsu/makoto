@@ -1,0 +1,383 @@
+use std::byte_fields::identifier;
+use std::byte_fields::Span;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::bytes::starts_with;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::source_text::unique;
+use std::source_text::words;
+use std::source_text::replace_all;
+use std::template::render;
+use std::utf8::valid;
+
+// Operation names are taken separately from both inputs. The primitive
+// indices follow the spelling order used for the generated Lean datatype.
+struct Arm {
+    name: Vec<u8>,
+    primitive: usize,
+}
+
+fn spell(out: &mut Writer, k: usize) uses alloc {
+    if k == 0 { put(&mut out,b"clear"); }
+    if k == 1 { put(&mut out,b"compare"); }
+    if k == 2 { put(&mut out,b"ior"); }
+    if k == 3 { put(&mut out,b"plus"); }
+    if k == 4 { put(&mut out,b"sMax"); }
+    if k == 5 { put(&mut out,b"sMin"); }
+    if k == 6 { put(&mut out,b"swap"); }
+    if k == 7 { put(&mut out,b"uMax"); }
+    if k == 8 { put(&mut out,b"uMin"); }
+    if k == 9 { put(&mut out,b"xor"); }
+}
+
+fn primitive(expression: &[u8]) -> Option<usize> {
+    if equal(&expression,b"oldvalue & not_vec(operand)") { return Some(0); }
+    if equal(&expression,b"operand; cmpfail = cmpoperand != oldvalue") { return Some(1); }
+    if equal(&expression,b"oldvalue | operand") { return Some(2); }
+    if equal(&expression,b"oldvalue + operand") { return Some(3); }
+    if equal(&expression,b"Max(SInt(oldvalue), SInt(operand))['size - 1 .. 0]") { return Some(4); }
+    if equal(&expression,b"Min(SInt(oldvalue), SInt(operand))['size - 1 .. 0]") { return Some(5); }
+    if equal(&expression,b"operand") { return Some(6); }
+    if equal(&expression,b"Max(UInt(oldvalue), UInt(operand))['size - 1 .. 0]") { return Some(7); }
+    if equal(&expression,b"Min(UInt(oldvalue), UInt(operand))['size - 1 .. 0]") { return Some(8); }
+    if equal(&expression,b"EOR(oldvalue, operand)") { return Some(9); }
+    None
+}
+
+fn lookup(arms: &[Arm], key: &[u8]) -> Option<usize> {
+    for i in 0usize..arms.len() {
+        if equal(&arms[i].name,&key) { return Some(arms[i].primitive); }
+    }
+    None
+}
+
+fn add(arms: &mut Vec<Arm>, key: &[u8], k: usize) -> Option<()> uses alloc {
+    if k > 9 || key.len() == 0 || arms.len() >= 11 { return None; }
+    match lookup(&arms,&key) { Some(found) => { return None; }, None => (), }
+    let mut name: Vec<u8> = vec_new();
+    let ok = append(&mut name,&key);
+    if !ok { return None; }
+    let room = vec_try_reserve(&mut arms,1);
+    if !room { return None; }
+    vec_push(&mut arms,Arm { name: name, primitive: k });
+    Some(())
+}
+
+// Compare first-occurrence offsets to reject a moved effect even when
+// an additional match could be found later.
+fn step(text: &[u8], prev: usize, literal: &[u8]) -> Option<usize> {
+    let at = find(&text,&literal,0);
+    if at < prev || at == text.len() { return None; }
+    Some(at+literal.len())
+}
+
+fn after(text: &[u8], offset: usize, literal: &[u8]) -> Option<usize>
+    ensures match result { Some(next) => offset < next && next <= text.len(), None => true, }
+{
+    if offset >= text.len() || literal.len() == 0 || literal.len() > text.len()-offset ||
+       !starts_with(&text[offset..text.len()],&literal) { return None; }
+    Some(offset+literal.len())
+}
+
+fn token(text: &[u8], at: usize) -> Option<Span>
+    ensures match result { Some(s) => at == s.start && s.start < s.end && s.end <= text.len(), None => true, }
+{
+    let s = identifier(&text,at)?;
+    if s.start != at { return None; }
+    Some(s)
+}
+
+fn sail(text: &[u8]) -> Option<Vec<Arm>> uses alloc {
+    if !unique(&text,b"PhysMemRead(") || !unique(&text,b"PhysMemWrite(") ||
+       !unique(&text,b"if not_bool(cmpfail) then {") ||
+       occurrences(&text,b"BigEndianReverse(") != 2 { return None; }
+    let load = step(&text,0,b"PhysMemRead(")?;
+    let select = step(&text,load,b"match accdesc.modop")?;
+    let branch = step(&text,select,b"if not_bool(cmpfail)")?;
+    let store = step(&text,branch,b"PhysMemWrite(")?;
+    step(&text,store,b"return(oldvalue)")?;
+    let mut arms: Vec<Arm> = vec_new();
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let hit = find(&text,b"MemAtomicOp_",pos);
+        if hit == text.len() { break; }
+        let begin = after(&text,hit,b"MemAtomicOp_")?;
+        pos = begin;
+        let name = token(&text,begin)?;
+        if !starts_with(&text[name.end..text.len()],b" => {") { continue; }
+        let brace = after(&text,name.end,b" => {")?;
+        let rhs = identifier(&text,brace)?;
+        let value = after(&text,rhs.start,b"newvalue = ")?;
+        let end = find(&text,b"}",value);
+        if end == text.len() || end < value { return None; }
+        let normalized = words(&text[value..end])?;
+        add(&mut arms,&text[name.start..name.end],primitive(&normalized)?)?;
+    }
+    if arms.len() != 11 { return None; }
+    Some(arms)
+}
+
+fn contains(text: &[u8], literal: &[u8]) -> bool {
+    find(&text,&literal,0) < text.len()
+}
+
+fn join(left: &[u8], name: &[u8], right: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,&left);
+    put(&mut out,&name);
+    put(&mut out,&right);
+    finish(out)
+}
+
+struct Operand {
+    signed: bool,
+    name: Span,
+}
+
+fn operand(text: &[u8], offset: usize) -> Option<Operand>
+    ensures match result { Some(v) => offset < v.name.end && v.name.start < v.name.end && v.name.end <= text.len(), None => true, }
+{
+    let a = find(&text,b"sail_signed(&",offset);
+    let b = find(&text,b"sail_unsigned(&",offset);
+    let start = if a < b { after(&text,a,b"sail_signed(&")? } else {
+        after(&text,b,b"sail_unsigned(&")?
+    };
+    let name = token(&text,start)?;
+    if name.end <= offset { return None; }
+    Some(Operand { signed: a < b, name: name })
+}
+
+fn extrema(text: &[u8]) -> Option<usize> uses alloc {
+    let x = operand(&text,0)?;
+    let y = operand(&text,x.name.end)?;
+    if x.signed != y.signed || x.name.start > x.name.end || x.name.end > text.len() ||
+       y.name.start > y.name.end || y.name.end > text.len() { return None; }
+    if !starts_with(&text[x.name.end..text.len()],b", zghz313796);") ||
+       !starts_with(&text[y.name.end..text.len()],b", zoperand);") { return None; }
+    let suffix = join(b", ",&text[y.name.start..y.name.end],b");")?;
+    let args = join(b", ",&text[x.name.start..x.name.end],&suffix)?;
+    let mut pos = 0usize;
+    let mut found = 0usize;
+    let mut maximum = false;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let a = find(&text,b"max_int(&",pos);
+        let b = find(&text,b"min_int(&",pos);
+        if a == text.len() && b == text.len() { break; }
+        let at = if a < b { after(&text,a,b"max_int(&")? } else { after(&text,b,b"min_int(&")? };
+        if at <= pos { return None; }
+        pos = at;
+        let tmp = token(&text,at)?;
+        if starts_with(&text[tmp.end..text.len()],&args) {
+            if found != 0 { return None; }
+            let cut = join(b"zinteger_subrange(&zghz313791, ",&text[tmp.start..tmp.end],b",")?;
+            if !contains(&text,&cut) { return None; }
+            maximum = a < b;
+            found = 1;
+        }
+    }
+    if found == 0 || !contains(&text,b"length_lbits(") || !contains(&text,b"INT64_C(1)") ||
+       !contains(&text,b"sub_int(") || !contains(&text,b"INT64_C(0)") { return None; }
+    if x.signed { return Some(if maximum { 4usize } else { 5usize }); }
+    Some(if maximum { 7usize } else { 8usize })
+}
+
+// Only arithmetic writing the selected result from the old value
+// identifies an operation. Other generated temporaries may also be used.
+fn generated(text: &[u8]) -> Option<usize> uses alloc {
+    if !unique(&text,b"goto finish_match_14553;") { return None; }
+    let mut found = 10usize;
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let at = find(&text,b"_bits(&zghz313791, zghz313796, ",pos);
+        if at == text.len() { break; }
+        let arg = after(&text,at,b"_bits(&zghz313791, zghz313796, ")?;
+        if arg <= pos { return None; }
+        pos = arg;
+        if at < 2 { continue; }
+        let mut k = 10usize;
+        if at >= 3 && equal(&text[at-3..at],b"add") { k = 3; }
+        if at >= 3 && equal(&text[at-3..at],b"and") { k = 0; }
+        if equal(&text[at-2..at],b"or") { k = 2; }
+        if at >= 3 && equal(&text[at-3..at],b"xor") { k = 9; }
+        if k == 10 { continue; }
+        let rhs = token(&text,arg)?;
+        after(&text,rhs.end,b");")?;
+        if found != 10 { return None; }
+        if k == 0 {
+            let neg = join(b"not_bits(&",&text[rhs.start..rhs.end],b", zoperand);")?;
+            if !contains(&text,&neg) { return None; }
+        } else if !equal(&text[rhs.start..rhs.end],b"zoperand") { return None; }
+        found = k;
+    }
+    if found != 10 { return Some(found); }
+    if contains(&text,b"zinteger_subrange") { return extrema(&text); }
+    if !contains(&text,b"COPY(lbits)(&zghz313791, zoperand);") { return None; }
+    if contains(&text,b"zcmpfail = neq_bits(zcmpoperand, zghz313796);") { return Some(1); }
+    Some(6)
+}
+
+fn effects(text: &[u8]) -> Option<()> {
+    if occurrences(&text,b"zcmpfail =") != 3 || !unique(&text,b"zPhysMemWrite(") ||
+       !unique(&text,b"zPhysMemRead(") || occurrences(&text,b"zreverse_endianness(") != 2 {
+        return None;
+    }
+    let mut at = step(&text,0,b"zPhysMemRead(")?;
+    at = step(&text,at,b"zreverse_endianness(")?;
+    at = step(&text,at,b"COPY(lbits)(&zghz313796, zghz313792);")?;
+    at = step(&text,at,b"zcmpfail = false;")?;
+    at = step(&text,at,b"finish_match_14553: ;")?;
+    at = step(&text,at,b"zgaz315094 = not(zcmpfail);")?;
+    at = step(&text,at,b"if (zgaz315094) {")?;
+    at = step(&text,at,b"zreverse_endianness(&zghz313791, zghz313791);")?;
+    at = step(&text,at,b"zPhysMemWrite(zghz313794, zghz313790, zghz313793, zgaz315098, zghz313791);")?;
+    step(&text,at,b"COPY(lbits)((*(&zcbz32680)), zghz313796);")?;
+    Some(())
+}
+
+fn project(text: &[u8], source: &[Arm]) -> Option<Vec<Arm>> uses alloc {
+    effects(&text)?;
+    let mut arms: Vec<Arm> = vec_new();
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let at = find(&text,b"if ((zMemAtomicOp_",pos);
+        if at == text.len() { break; }
+        let start = after(&text,at,b"if ((zMemAtomicOp_")?;
+        let name = token(&text,start)?;
+        let label = after(&text,name.end,b" != zgaz315063)) goto ")?;
+        let digits = after(&text,label,b"case_")?;
+        let number = token(&text,digits)?;
+        parse_u64(&text[digits..number.end])?;
+        let begin = after(&text,number.end,b";")?;
+        if label > number.end || begin <= pos { return None; }
+        let marker = join(b"",&text[label..number.end],b": ;")?;
+        let stop = find(&text,&marker,begin);
+        if stop < begin || stop >= text.len() { return None; }
+        let k = generated(&text[begin..stop])?;
+        if k != lookup(&source,&text[name.start..name.end])? { return None; }
+        add(&mut arms,&text[name.start..name.end],k)?;
+        pos = begin;
+    }
+    if arms.len() != 11 { return None; }
+    Some(arms)
+}
+
+struct Pair {
+    source: Vec<Arm>,
+    translated: Vec<Arm>,
+}
+
+fn extract(s: &[u8], c: &[u8]) -> Option<Pair> uses alloc {
+    if !valid(&s) || !valid(&c) { return None; }
+    let source = sail(&s)?;
+    let translated = project(&c,&source)?;
+    Some(Pair { source: source, translated: translated })
+}
+
+fn refused(s: &[u8], c: &[u8], before: &[u8], replacement: &[u8]) -> Option<()> uses alloc {
+    let changed = replace_all(&c,&before,&replacement)?;
+    match extract(&s,&changed) { Some(ok) => None, None => Some(()), }
+}
+
+fn controls(s: &[u8], c: &[u8]) -> Option<()> uses alloc {
+    let changed = replace_all(&s,b"oldvalue + operand",b"oldvalue | operand")?;
+    match extract(&changed,&c) { Some(ok) => { return None; }, None => (), }
+    refused(&s,&c,b"not(zcmpfail)",b"zcmpfail")?;
+    refused(&s,&c,b"min_int(",b"max_int(")?;
+    refused(&s,&c,b"neq_bits(",b"eq_bits(")?;
+    Some(())
+}
+
+fn cases(arms: &[Arm], json: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut json,b"{");
+    for i in 0usize..arms.len() {
+        if i >= arms.len() { return None; }
+        if i != 0 { put(&mut json,b","); }
+        put(&mut json,b"\"");
+        put(&mut json,&arms[i].name);
+        put(&mut json,b"\":\"");
+        spell(&mut json,arms[i].primitive);
+        put(&mut json,b"\"");
+        put(&mut out,b"  | .");
+        put(&mut out,&arms[i].name);
+        put(&mut out,b" => .");
+        spell(&mut out,arms[i].primitive);
+        put(&mut out,b"\n");
+    }
+    put(&mut json,b"}");
+    finish(out)
+}
+
+fn argument(args: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut args,1);
+    if !room { return None; }
+    vec_push(&mut args,value);
+    Some(())
+}
+
+fn binding(table: &Pair, template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut tags = writer();
+    let mut seen = [false;10];
+    for i in 0usize..table.source.len() {
+        if i >= table.source.len() { return None; }
+        let k = table.source[i].primitive;
+        if k >= 10 { return None; }
+        seen[k] = true;
+        if i != 0 { put(&mut tags,b" | "); }
+        put(&mut tags,&table.source[i].name);
+    }
+    let mut ops = writer();
+    let mut first = true;
+    for k in 0usize..10 {
+        if seen[k] {
+            if !first { put(&mut ops,b" | "); }
+            spell(&mut ops,k);
+            first = false;
+        }
+    }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    argument(&mut args,finish(tags)?)?;
+    argument(&mut args,finish(ops)?)?;
+    let mut out = writer();
+    put(&mut out,b"{\"sail\":");
+    let left = cases(&table.source,&mut out)?;
+    argument(&mut args,left)?;
+    put(&mut out,b",\"c\":");
+    let right = cases(&table.translated,&mut out)?;
+    argument(&mut args,right)?;
+    put(&mut out,b"}\n");
+    let module = render(&template,&args)?;
+    put(&mut out,&module);
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, env, fs {
+    let s = read_argument(1,2*1024*1024)?;
+    let c = read_argument(2,2*1024*1024)?;
+    let template = read_argument(3,65536)?;
+    let table = extract(&s,&c)?;
+    controls(&s,&c)?;
+    binding(&table,&template)
+}
+
+fn main() -> u8 uses io,env,fs,alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid atomic operation binding\n"); 1 },
+    }
+}

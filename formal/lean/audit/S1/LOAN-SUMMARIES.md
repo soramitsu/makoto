@@ -93,21 +93,27 @@ manufacture that counterexample.
 ## Replay
 
 Use the same ownership `prior` and `artifacts` directories as the
-length audit, now also including `summaries/report.json`.
+length audit, now also including `summaries/report.json`. The
+[Makoto reader](loan_cases/src/summary.mkt) checks the six Core digests
+and 42 selected receipts, finds each unique length premise and emits the
+six execution modules. The [shared auditor](loan_cases/src/stages.mkt)
+generates the assumption and term checks and validates both replay logs.
+Use a Kamotsu built from this checkout to compile the reader, or set
+`S1_LOAN_DRIVER` to the absolute path of a matching `s1_loan_cases` binary.
 
 ```sh
-audit=formal/lean/audit/S1/loan_summaries.py
-python3.12 -OBS "$audit" --bundle "$prior" --artifacts "$artifacts" \
+audit=formal/lean/audit/S1/loan_lengths.sh
+bash "$audit" --summaries --bundle "$prior" --artifacts "$artifacts" \
   --check-report "$artifacts/summaries/report.json"
 ```
 
-This reproduces the sources and pinned report without Lean or the
-compiler. For a clean single-worker replay, put Lean 4.30.0 and
+This reproduces the sources and pinned report without executing Lean.
+For a clean single-worker replay, put Lean 4.30.0 and
 leanchecker on the search path.
 
 ```sh
 work="$(mktemp -d)"
-nice -n 14 python3.12 -OBS "$audit" --bundle "$prior" --artifacts "$artifacts" \
+nice -n 14 bash "$audit" --summaries --bundle "$prior" --artifacts "$artifacts" \
   --report "$work/report.json" --emit "$work/sources"
 cmp "$work/report.json" "$artifacts/summaries/report.json"
 ```

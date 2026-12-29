@@ -1,0 +1,953 @@
+mod cases;
+mod handoff;
+use handoff::capture;
+use handoff::observed;
+use handoff::stack;
+use handoff::controls;
+use std::bit_fields::relative;
+mod frame;
+use frame::frame_source;
+mod header;
+use header::candidate;
+use header::progress;
+use header::inventory;
+use std::json_value::array_offsets;
+// Slice a symbolic trace backwards from each requested observation. Build
+// the name index only once, then replay the retained bindings in SSA order.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_fields::identifier;
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_index::lookup;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::count;
+use std::json::element;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json::end;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::json_string::decode;
+use std::source_text::replace_all;
+use std::source_text::replace_unique;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8;4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn uint(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    parse_u64(&d[p..q])
+}
+
+fn token(out: &mut Writer, d: &[u8], p: usize) -> Option<bool>
+    uses alloc
+{
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    put(&mut out, &d[p..q]);
+    Some(true)
+}
+
+fn same(d: &[u8], a: usize, b: usize) -> bool {
+    let q = end(&d, a);
+    a < q && q <= d.len() && a < d.len() && d[a] == 34 && is_value(&d, b, &d[a..q])
+}
+
+fn text(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    decode(&d[p..q])
+}
+
+struct Term {
+    start: usize,
+    end: usize,
+    width: u64,
+    expression: usize,
+}
+
+struct Program {
+    keys: Vec<Key>,
+    terms: Vec<Term>,
+}
+
+struct Projection {
+    args: Vec<u8>,
+    parameters: Vec<u8>,
+    body: Vec<u8>,
+}
+
+fn symbols(d: &[u8], terms: &mut Vec<Term>, keys: &mut Vec<Key>, inputs: bool) -> Option<bool>
+    uses alloc
+{
+    let list = if inputs { field(&d, 0, b"vars") } else { field(&d, 0, b"lines") };
+    if list >= d.len() || d[list] != 91 { return None; }
+    let n = count(&d, list)?;
+    let mut p = list+1;
+    for i in 0usize..n {
+        let row = element(&d, p)?;
+        let token_start = if inputs { p } else { item(&d, p, 0) };
+        let q = end(&d, token_start);
+        if token_start >= d.len() || d[token_start] != 34 || q <= token_start
+            || q-token_start <= 2 || q > d.len() { return None; }
+        let name = identifier(&d, token_start+1)?;
+        if name.start != token_start+1 || name.end != q-1 { return None; }
+        let width = if inputs { 64u64 } else { uint(&d, item(&d, p, 1))? };
+        let expression = if inputs { 0usize } else { item(&d, p, 2) };
+        if expression >= d.len() { return None; }
+        let ok = vec_try_reserve(&mut terms, 1);
+        let indexed = vec_try_reserve(&mut keys, 1);
+        if !ok || !indexed { return None; }
+        vec_push(&mut keys, Key { start: name.start, end: name.end, value: terms.len() });
+        vec_push(&mut terms, Term { start: name.start, end: name.end, width: width, expression: expression });
+        p = row.next;
+    }
+    Some(true)
+}
+
+fn index(d: &[u8]) -> Option<Program>
+    uses alloc
+{
+    let mut keys: Vec<Key> = vec_new();
+    let mut terms: Vec<Term> = vec_new();
+    symbols(&d, &mut terms, &mut keys, true)?;
+    symbols(&d, &mut terms, &mut keys, false)?;
+    let unique = sort_unique(&d, &mut keys);
+    if !unique { return None; }
+    Some(Program { keys: keys, terms: terms })
+}
+
+fn mark(d: &[u8], keys: &[Key], expression: &[u8], live: &mut [bool], before: usize) -> Option<bool> {
+    let mut p = 0usize;
+    while p < expression.len()
+        decreases expression.len()-p
+    {
+        match identifier(&expression, p) {
+            Some(name) => {
+                if name.start >= name.end || name.end > expression.len() || name.next <= p { return None; }
+                match lookup(&d, &keys, &expression[name.start..name.end]) {
+                    Some(i) => {
+                        if i >= before || i >= live.len() { return None; }
+                        live[i] = true;
+                    },
+                    None => {},
+                }
+                p = name.next;
+            },
+            None => { break; },
+        }
+    }
+    Some(true)
+}
+
+// Fixed signatures for the CRC and public reader projections. A literal
+// formatter declaration quantifies over every recorded input.
+const LITERAL: u8 = 3;
+const WRITER_REGISTERS: u8 = 4;
+const READER_REGISTERS: u8 = 5;
+const READER_RESULT: u8 = 6;
+const READER_CALLS: u8 = 7;
+
+fn allowed(name: &[u8], style: u8) -> bool {
+    if style == LITERAL { return true; }
+    if style == WRITER_REGISTERS {
+        return equal(&name, b"out") || equal(&name, b"align") || equal(&name, b"n") || equal(&name, b"layout");
+    }
+    if style == READER_REGISTERS || style == READER_RESULT || style == READER_CALLS {
+        return (style == READER_RESULT && equal(&name, b"result"))
+            || equal(&name, b"input") || equal(&name, b"schema") || equal(&name, b"capacity")
+            || equal(&name, b"schemaLen") || equal(&name, b"used") || equal(&name, b"align")
+            || equal(&name, b"tag") || equal(&name, b"layout") || equal(&name, b"size")
+            || equal(&name, b"checksum") || equal(&name, b"allPaddingZero") || equal(&name, b"actualCRC");
+    }
+    if style == 0 { return equal(&name, b"a0") || equal(&name, b"a1"); }
+    if style == 1 {
+        return equal(&name, b"cap") || equal(&name, b"off")
+            || equal(&name, b"val") || equal(&name, b"observe");
+    }
+    return equal(&name, b"layout") || equal(&name, b"align") || equal(&name, b"cap")
+        || equal(&name, b"out") || equal(&name, b"schema") || equal(&name, b"src")
+        || equal(&name, b"schemaLen") || equal(&name, b"srcLen") || equal(&name, b"n");
+}
+
+fn dependencies(d: &[u8], program: &Program, roots: usize, style: u8) -> Option<Vec<bool>>
+    uses alloc
+{
+    let mut keep: Vec<bool> = vec_new();
+    let n = program.terms.len();
+    for i in 0usize..n {
+        let ok = vec_try_reserve(&mut keep, 1);
+        if !ok { return None; }
+        vec_push(&mut keep, false);
+    }
+    let arity = count(&d, roots)?;
+    if arity == 0 { return None; }
+    for i in 0usize..arity {
+        let name = text(&d, item(&d, roots, i))?;
+        if style >= LITERAL {
+            if name.len() == 0 { return None; }
+            mark(&d, &program.keys, &name, &mut keep, n)?;
+        } else {
+            match lookup(&d, &program.keys, &name) {
+                Some(k) => {
+                    if k >= keep.len() { return None; }
+                    keep[k] = true;
+                },
+                None => {},
+            }
+        }
+    }
+    let mut i = n;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if i >= keep.len() || i >= program.terms.len() { return None; }
+        let pos = program.terms[i].expression;
+        if !keep[i] || pos == 0 { continue; }
+        let expr = text(&d, pos)?;
+        if style == 1 && find(&expr, b"initialBytes", 0) < expr.len() {
+            if !equal(&expr, b"initialBytes observe") { return None; }
+            mark(&d, &program.keys, b"old", &mut keep, i)?;
+        } else {
+            mark(&d, &program.keys, &expr, &mut keep, i)?;
+        }
+    }
+    Some(keep)
+}
+
+// Header claims bind all inputs, including the non-word schema. A bounded
+// result can drop local bindings only if all three declarations ignore them.
+fn header_source(d: &[u8], bounded: bool, guards: bool, frame_writer: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    let program = index(&d)?;
+    let widths = array_offsets(&d, field(&d, 0, b"widths"))?;
+    if widths.len() == 0 || widths.len() != count(&d, field(&d, 0, b"vars"))? { return None; }
+    let mut live: Vec<bool> = vec_new();
+    if bounded { live = dependencies(&d, &program, field(&d, 0, b"roots"), 2)?; }
+    let mut fields = writer();
+    let mut args = writer();
+    let mut body = writer();
+    for i in 0usize..program.terms.len() {
+        if i >= program.terms.len() { return None; }
+        let a = program.terms[i].start;
+        let b = program.terms[i].end;
+        let pos = program.terms[i].expression;
+        if a >= b || b > d.len() { return None; }
+        if pos == 0 {
+            if i >= widths.len() { return None; }
+            let width = uint(&d, widths[i])?;
+            if width == 0 || width > 128 { return None; }
+            if i > 0 { put(&mut args, b" "); put(&mut fields, b" "); }
+            put(&mut args, &d[a..b]);
+            put(&mut fields, b"(");
+            put(&mut fields, &d[a..b]);
+            put(&mut fields, b" : BitVec ");
+            number(&mut fields, width);
+            put(&mut fields, b")");
+        } else {
+            if bounded {
+                if i >= live.len() { return None; }
+                if !live[i] { continue; }
+            }
+            binding(&mut body, &d[a..b], program.terms[i].width);
+            let expr = text(&d, pos)?;
+            put(&mut body, &expr);
+            put(&mut body, b"\n");
+        }
+    }
+    let parameters = finish(fields)?;
+    let arguments = finish(args)?;
+    let lets = finish(body)?;
+    if frame_writer { return frame_source(&d,&parameters,&arguments,&lets); }
+    let source = candidate(&d, bounded, guards, &parameters, &arguments, &lets)?;
+    if !guards { return Some(source); }
+    let quoted = encode(&source)?;
+    let binders = encode(&parameters)?;
+    let names = encode(&arguments)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &quoted);
+    put(&mut out, b",");
+    put(&mut out, &binders);
+    put(&mut out, b",");
+    put(&mut out, &names);
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn binding(out: &mut Writer, name: &[u8], width: u64) uses alloc {
+    put(&mut out, b"  let ");
+    put(&mut out, &name);
+    if width == 0 { put(&mut out, b" : Bool"); }
+    else {
+        put(&mut out, b" : BitVec ");
+        number(&mut out, width);
+    }
+    put(&mut out, b" := ");
+}
+
+fn project(d: &[u8], program: &Program, which: usize, style: u8) -> Option<Projection>
+    uses alloc
+{
+    let roots = item(&d, field(&d, 0, b"roots"), which);
+    let live = dependencies(&d, &program, roots, style)?;
+    let mut params = writer();
+    let mut args = writer();
+    let mut body = writer();
+    let mut space = false;
+    for i in 0usize..program.terms.len() {
+        if i >= program.terms.len() || i >= live.len() { return None; }
+        if !live[i] { continue; }
+        let a = program.terms[i].start;
+        let b = program.terms[i].end;
+        if a >= b || b > d.len() { return None; }
+        let pos = program.terms[i].expression;
+        if pos == 0 {
+            if !allowed(&d[a..b], style) { return None; }
+            if style >= LITERAL { continue; }
+            if space {
+                put(&mut args, b" ");
+                put(&mut params, b" ");
+            }
+            put(&mut args, &d[a..b]);
+            put(&mut params, b"(");
+            put(&mut params, &d[a..b]);
+            put(&mut params, b" : BitVec 64)");
+            space = true;
+        } else {
+            binding(&mut body, &d[a..b], program.terms[i].width);
+            let expr = text(&d, pos)?;
+            if style == 1 && equal(&expr, b"initialBytes observe") { put(&mut body, b"old"); }
+            else { put(&mut body, &expr); }
+            put(&mut body, b"\n");
+        }
+    }
+    let arity = count(&d, roots)?;
+    put(&mut body, b"  ");
+    let registers = style == WRITER_REGISTERS || style == READER_REGISTERS;
+    if registers { put(&mut body, b"⟨"); }
+    else if arity > 1 { put(&mut body, b"("); }
+    for i in 0usize..arity {
+        if i > 1 && style == READER_RESULT { put(&mut body, b" ++ "); }
+        else if i > 0 && style == WRITER_REGISTERS { put(&mut body, b", "); }
+        else if i > 0 { put(&mut body, b","); }
+        if style == 2 && arity > 1 { put(&mut body, b" "); }
+        let value = text(&d, item(&d, roots, i))?;
+        put(&mut body, &value);
+    }
+    if registers { put(&mut body, b"⟩"); }
+    else if arity > 1 { put(&mut body, b")"); }
+    let arguments = finish(args)?;
+    let declarations = finish(params)?;
+    let bindings = finish(body)?;
+    Some(Projection { args: arguments, parameters: declarations, body: bindings })
+}
+
+fn writer_declaration(out: &mut Writer, name: &[u8], ty: &[u8], p: &Projection)
+    uses alloc
+{
+    put(&mut out, b"def ");
+    put(&mut out, &name);
+    put(&mut out, b" ");
+    put(&mut out, &p.parameters);
+    put(&mut out, b" : ");
+    put(&mut out, &ty);
+    put(&mut out, b" :=\n");
+    put(&mut out, &p.body);
+    put(&mut out, b"\n");
+}
+
+fn choose(seal: bool, a: &[u8], b: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    if seal { put(&mut out, &a); } else { put(&mut out, &b); }
+    finish(out)
+}
+
+fn module(out: &mut Writer, name: &[u8], src: Writer) -> Option<bool>
+    uses alloc
+{
+    let body = finish(src)?;
+    let quoted = encode(&body)?;
+    put(&mut out, b"[\"");
+    put(&mut out, &name);
+    put(&mut out, b"\",");
+    put(&mut out, &quoted);
+    Some(true)
+}
+
+fn refusal(out: &mut Writer, d: &[u8], seal: bool, audit: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let program = index(&d)?;
+    let obs = project(&d, &program, 0, 2)?;
+    let ret = project(&d, &program, 1, 2)?;
+    let dom = project(&d, &program, 2, 2)?;
+    let ns = choose(seal, b"SealWriterRefusal", b"CopyWriterRefusal")?;
+    let valid = choose(seal, b"sealOK", b"writeOK")?;
+    let mut code = writer();
+    put(&mut code, b"import FramePrimitiveProjection\nimport Std.Tactic.BVDecide\nset_option linter.unusedVariables false\nset_option maxRecDepth 65536\nset_option maxHeartbeats 4000000\nnamespace ");
+    put(&mut code, &ns);
+    put(&mut code, b"\nopen Norito.Release.FramePrimitives\n");
+    writer_declaration(&mut code, b"observed", b"Bool × BitVec 8 × Bool", &obs);
+    writer_declaration(&mut code, b"returned", b"BitVec 64", &ret);
+    writer_declaration(&mut code, b"valid", b"Bool", &dom);
+    put(&mut code, b"def ");
+    put(&mut code, &valid);
+    put(&mut code, b" (layout align cap schemaLen srcLen n : BitVec 64) :=\n  let s := offsetValue (layout.setWidth 32) align\n  decide (");
+    if seal { put(&mut code, b"schemaLen = 16 ∧ 40 ≤ s ∧ s ≤ n ∧ n ≤ cap ∧ n-s ≤ 67108864"); }
+    else { put(&mut code, b"n ≤ srcLen ∧ schemaLen = 16 ∧ 40 ≤ s ∧ s ≤ cap ∧ n ≤ cap-s ∧ n ≤ 67108864"); }
+    put(&mut code, b")\ntheorem outcome (layout align cap out schema src schemaLen srcLen n : BitVec 64) (h : valid ");
+    put(&mut code, &dom.args);
+    put(&mut code, b" = true) :\n    ((observed ");
+    put(&mut code, &obs.args);
+    put(&mut code, b").1 && ((observed ");
+    put(&mut code, &obs.args);
+    put(&mut code, b").2.1 == (if ");
+    put(&mut code, &valid);
+    put(&mut code, b" layout align cap schemaLen srcLen n then 1 else 0)) &&\n     ((observed ");
+    put(&mut code, &obs.args);
+    put(&mut code, b").2.2 == ");
+    put(&mut code, &valid);
+    put(&mut code, b" layout align cap schemaLen srcLen n) &&\n     (returned ");
+    put(&mut code, &ret.args);
+    put(&mut code, b" == (if ");
+    put(&mut code, &valid);
+    put(&mut code, b" layout align cap schemaLen srcLen n then ");
+    if seal { put(&mut code, b"n"); } else { put(&mut code, b"(offsetValue (layout.setWidth 32) align + n)"); }
+    put(&mut code, b" else 0))) = true := by\n  unfold valid at h\n  unfold observed returned ");
+    put(&mut code, &valid);
+    put(&mut code, b" offsetValue\n  bv_decide (config := {binaryProofs := false,trimProofs := false,timeout := 300})\nend ");
+    put(&mut code, &ns);
+    put(&mut code, b"\nnamespace ");
+    put(&mut code, &ns);
+    put(&mut code, b".Audit\n");
+    put(&mut code, &audit);
+    put(&mut code, b"\nrun_cmd checkCoreAxioms `");
+    put(&mut code, &ns);
+    put(&mut code, b".outcome true\nend ");
+    put(&mut code, &ns);
+    put(&mut code, b".Audit\n");
+    module(&mut out, &ns, code)?;
+    put(&mut out, b",\"");
+    put(&mut out, &obs.args);
+    put(&mut out, b"\",\"");
+    put(&mut out, &dom.args);
+    put(&mut out, b"\"]");
+    Some(true)
+}
+
+fn actions(out: &mut Writer, d: &[u8], seal: bool, audit: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let program = index(&d)?;
+    let ret = project(&d, &program, 0, 2)?;
+    let coverage = project(&d, &program, 1, 2)?;
+    let ns = choose(seal, b"FrameSealActions", b"FrameCopyActions")?;
+    let child = choose(seal, b"SealWriterRefusal", b"CopyWriterRefusal")?;
+    let valid = choose(seal, b"sealOK", b"writeOK")?;
+    let domain = choose(seal, b"out schema cap schemaLen layout", b"out schema src cap schemaLen srcLen layout")?;
+    let length = choose(seal, b"n-offsetValue (layout.setWidth 32) align", b"n")?;
+    let value = if seal { 2u64 } else { 3u64 };
+    let mut code = writer();
+    put(&mut code, b"import ");
+    put(&mut code, &child);
+    put(&mut code, b"\nimport Std.Tactic.BVDecide\nset_option linter.unusedVariables false\nset_option maxRecDepth 65536\nset_option maxHeartbeats 4000000\nnamespace ");
+    put(&mut code, &ns);
+    put(&mut code, b"\nopen Norito.Release.FramePrimitives\ndef run (out schema src cap schemaLen srcLen n align layout : BitVec 64) : BitVec 2 :=\n");
+    put(&mut code, &ret.body);
+    put(&mut code, b"\ndef covered (out schema src cap schemaLen srcLen n align layout : BitVec 64) : Bool :=\n");
+    put(&mut code, &coverage.body);
+    put(&mut code, b"\ntheorem route (out schema src cap schemaLen srcLen n align layout : BitVec 64) (abi : ");
+    put(&mut code, &child);
+    put(&mut code, b".valid ");
+    put(&mut code, &domain);
+    put(&mut code, b" = true) :\n    (covered out schema src cap schemaLen srcLen n align layout && (run out schema src cap schemaLen srcLen n align layout == (if ");
+    put(&mut code, &child);
+    put(&mut code, b".");
+    put(&mut code, &valid);
+    put(&mut code, b" layout align cap schemaLen srcLen n then\n      (if ");
+    put(&mut code, &length);
+    put(&mut code, b" = 0 then 1 else ");
+    number(&mut code, value);
+    put(&mut code, b") else 0))) = true := by\n  unfold ");
+    put(&mut code, &child);
+    put(&mut code, b".valid at abi\n  unfold run covered ");
+    put(&mut code, &child);
+    put(&mut code, b".");
+    put(&mut code, &valid);
+    put(&mut code, b" offsetValue\n  bv_decide (config := {binaryProofs := false,trimProofs := false,timeout := 300})\nend ");
+    put(&mut code, &ns);
+    put(&mut code, b"\nnamespace ");
+    put(&mut code, &ns);
+    put(&mut code, b".Audit\n");
+    put(&mut code, &audit);
+    put(&mut code, b"\nrun_cmd checkCoreAxioms `");
+    put(&mut code, &ns);
+    put(&mut code, b".route true\nend ");
+    put(&mut code, &ns);
+    put(&mut code, b".Audit\n");
+    module(&mut out, &ns, code)?;
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn admission(out: &mut Writer, seal: bool, audit: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let ns = choose(seal, b"FrameSealAdmission", b"FrameCopyAdmission")?;
+    let child = choose(seal, b"SealWriterRefusal", b"CopyWriterRefusal")?;
+    let valid = choose(seal, b"sealOK", b"writeOK")?;
+    let domain = choose(seal, b"out schema cap sch reg", b"out schema src cap sch sl reg")?;
+    let length = choose(seal, b"n-start", b"n")?;
+    let mut code = writer();
+    put(&mut code, b"import ");
+    put(&mut code, &child);
+    put(&mut code, b"\nimport HeaderSlotPlainCandidate\nimport HeaderSlotPaddedCandidate\nimport Std.Tactic.BVDecide\nset_option linter.unusedVariables false\nset_option maxRecDepth 65536\nset_option maxHeartbeats 4000000\nnamespace ");
+    put(&mut code, &ns);
+    put(&mut code, b"\nopen Norito.Release.FramePrimitives\ntheorem header (od sd out schema src cap sch sl n a reg : BitVec 64) (packed : BitVec 128)\n    (abi : ");
+    put(&mut code, &child);
+    put(&mut code, b".valid ");
+    put(&mut code, &domain);
+    put(&mut code, b" = true) (accepted : ");
+    put(&mut code, &child);
+    put(&mut code, b".");
+    put(&mut code, &valid);
+    put(&mut code, b" reg a cap sch sl n = true) :\n    let start := offsetValue (reg.setWidth 32) a\n    let size := ");
+    put(&mut code, &length);
+    put(&mut code, b"\n    (if start = 40 then HeaderSlotPlain.domain od sd out schema packed cap reg start size else HeaderSlotPadded.domain od sd out schema packed cap reg start size) = true := by\n  unfold ");
+    put(&mut code, &child);
+    put(&mut code, b".valid at abi\n  unfold ");
+    put(&mut code, &child);
+    put(&mut code, b".");
+    put(&mut code, &valid);
+    put(&mut code, b" offsetValue at accepted\n  dsimp only\n  unfold HeaderSlotPlain.domain HeaderSlotPadded.domain offsetValue\n  bv_decide (config := {binaryProofs := false,trimProofs := false,timeout := 180})\nend ");
+    put(&mut code, &ns);
+    put(&mut code, b"\nnamespace ");
+    put(&mut code, &ns);
+    put(&mut code, b".Audit\n");
+    put(&mut code, &audit);
+    put(&mut code, b"\nrun_cmd checkCoreAxioms `");
+    put(&mut code, &ns);
+    put(&mut code, b".header true\nend ");
+    put(&mut code, &ns);
+    put(&mut code, b".Audit\n");
+    module(&mut out, &ns, code)?;
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn pair(out: &mut Writer, d: &[u8], encoder: bool) -> Option<bool>
+    uses alloc
+{
+    let program = index(&d)?;
+    let p = project(&d, &program, 0, 0)?;
+    put(&mut out, b"def ");
+    if encoder {
+        let layout = field(&d, 0, b"layout");
+        if !is_value(&d, layout, b"[[0,4,32],[8,8,64],[16,8,64],[24,1,1],[25,1,1],[32,8,64]]")
+            || !is_value(&d, field(&d, 0, b"size"), b"40") { return None; }
+        let n = uint(&d, field(&d, 0, b"words"))?;
+        let seen = field(&d, 0, b"visited");
+        let k = count(&d, seen)?;
+        if n == 0 || k as u64 != n { return None; }
+        for i in 0usize..k {
+            if uint(&d, item(&d, seen, i))? != i as u64 { return None; }
+        }
+        put(&mut out, b"native (a0 a1 : BitVec 64) : Bool × BitVec 320 :=\n");
+    } else {
+        let name = text(&d, field(&d, 0, b"name"))?;
+        let part = identifier(&name, 0)?;
+        if part.start != 0 || part.end != name.len() { return None; }
+        put(&mut out, &name);
+        put(&mut out, b" (a0 a1 : BitVec 64) : Bool × BitVec 64 :=\n");
+    }
+    put(&mut out, &p.body);
+    Some(true)
+}
+
+fn word_writer(out: &mut Writer, d: &[u8], audit: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let program = index(&d)?;
+    let p = project(&d, &program, 0, 1)?;
+    let any = is_value(&d, field(&d, 0, b"arbitrary"), b"true");
+    let ns = choose(any, b"FrameWordRange", b"HeaderWordStore")?;
+    let params = choose(any, b"cap off val", b"cap val")?;
+    let off = choose(any, b"off", b"23")?;
+    let fit = choose(any, b"(fits : off ≤ cap) (fit : (8 : BitVec 64) ≤ cap-off)", b"(fit : 40 ≤ cap)")?;
+    put(&mut out, b"import Lean\nimport Std.Tactic.BVDecide\nset_option maxRecDepth 65536\nset_option maxHeartbeats 4000000\nnamespace ");
+    put(&mut out, &ns);
+    put(&mut out, b"\ndef run (");
+    put(&mut out, &params);
+    put(&mut out, b" observe : BitVec 64) (old : BitVec 8) : Bool × BitVec 8 :=\n");
+    put(&mut out, &p.body);
+    put(&mut out, b"\ntheorem normal (");
+    put(&mut out, &params);
+    put(&mut out, b" j : BitVec 64) (old : BitVec 8) ");
+    put(&mut out, &fit);
+    put(&mut out, b" :\n    ((run ");
+    put(&mut out, &params);
+    put(&mut out, b" j old).1 && ((run ");
+    put(&mut out, &params);
+    put(&mut out, b" j old).2 == (if j-");
+    put(&mut out, &off);
+    put(&mut out, b" < (8 : BitVec 64) then (val >>> ((j-");
+    put(&mut out, &off);
+    put(&mut out, b")*8)).setWidth 8 else old))) = true := by\n  unfold run\n  bv_decide (config := {binaryProofs := false,trimProofs := false,timeout := 180})\nend ");
+    put(&mut out, &ns);
+    put(&mut out, b"\nnamespace ");
+    put(&mut out, &ns);
+    put(&mut out, b".Audit\n");
+    put(&mut out, &audit);
+    put(&mut out, b"\nrun_cmd checkCoreAxioms `");
+    put(&mut out, &ns);
+    put(&mut out, b".normal true\nend ");
+    put(&mut out, &ns);
+    put(&mut out, b".Audit\n");
+    Some(true)
+}
+
+fn word_source(d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    if !is_value(&d, field(&d, 0, b"ret"), b"\"Unit\"") ||
+        !is_value(&d, field(&d, 0, b"public"), b"false") ||
+        !is_value(&d, field(&d, 0, b"ensures"), b"3") { return None; }
+    let code = text(&d, field(&d, 0, b"body"))?;
+    let base = text(&d, field(&d, 0, b"template"))?;
+    let clauses = text(&d, field(&d, 0, b"clauses"))?;
+    let split = find(&code, b"\n", 0);
+    if split >= code.len() || find(&code, b"def coreByte ", 0) != 0 { return None; }
+    let mut out = writer();
+    put(&mut out, b"def coreByte (off : Nat) (size : BitVec 64) (j : Nat) (old : BitVec 8) :=");
+    put(&mut out, &code[split..code.len()]);
+    let body = finish(out)?;
+    let with_body = replace_unique(&base, b"SIGNED_BODY", &body)?;
+    replace_unique(&with_body, b"SIGNED_CLAUSES", &clauses)
+}
+
+fn parts(d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let src = text(&d, field(&d, 0, b"template"))?;
+    let keys = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 22u64, 39u64];
+    let mut statements = writer();
+    let mut list = writer();
+    for i in 0usize..8 {
+        if i > 0 {
+            put(&mut statements, b"\n  ");
+            put(&mut list, b",");
+        }
+        put(&mut statements, b"have k");
+        number(&mut statements, keys[i]);
+        put(&mut statements, b" := gets ");
+        number(&mut statements, keys[i]);
+        put(&mut statements, b" (by omega) (by omega) (by omega)");
+        put(&mut list, b"k");
+        number(&mut list, keys[i]);
+    }
+    let proofs = finish(statements)?;
+    let names = finish(list)?;
+    let first = replace_unique(&src, b"FIELD_GETS", &proofs)?;
+    replace_unique(&first, b"FIELD_LIST", &names)
+}
+
+// Change STR X2,[X8,X1] to STR X1,[X8,X1] on the fitted-slice edge.
+fn word_edit(out: &mut Writer, d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let n = count(&d, 0)?;
+    let mut where_at = n;
+    for i in 0usize..n {
+        if uint(&d, item(&d, 0, i))? == 4162939138 {
+            if where_at != n { return None; }
+            where_at = i;
+        }
+    }
+    if where_at == n { return None; }
+    put(&mut out, b"{\"index\":");
+    number(&mut out, where_at as u64);
+    put(&mut out, b",\"original\":4162939138,\"altered\":4162939137}");
+    Some(true)
+}
+
+fn word_control(out: &mut Writer, d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let source = text(&d, 0)?;
+    let k = find(&source, b"theorem normal", 0);
+    if k >= source.len() { return None; }
+    let changed = replace_all(&source[0..k], b"FrameWordRange", b"FrameWordRangeControl")?;
+    put(&mut out, &changed);
+    put(&mut out, b"\ntheorem counterexample :\n    (run 64 31 165 31 0).1 = true ∧ (run 64 31 165 31 0).2 = 31 ∧ (run 64 31 165 31 0).2 ≠ 165 := by decide\nend FrameWordRangeControl\n");
+    Some(true)
+}
+
+fn calls(out: &mut Writer, d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let pc = uint(&d, field(&d, 0, b"base"))?;
+    let targets = field(&d, 0, b"targets");
+    let code = field(&d, 0, b"code");
+    let n = count(&d, code)?;
+    if pc > 4294967295 || n > 16777216 || count(&d, targets)? != 3 { return None; }
+    let mut found = [false;3];
+    let mut comma = false;
+    put(&mut out, b"[");
+    for i in 0usize..n {
+        let word = uint(&d, item(&d, code, i))?;
+        if word / 67108864 != 37 { continue; }
+        if i >= 16777216 { return None; }
+        let dest = relative(pc + 4*(i as u64), word % 67108864, 26, 2)?;
+        for k in 0usize..3 {
+            if uint(&d, item(&d, targets, k))? == dest {
+                if found[k] { return None; }
+                found[k] = true;
+                if comma { put(&mut out, b","); }
+                put(&mut out, b"[");
+                number(&mut out, k as u64);
+                put(&mut out, b",");
+                number(&mut out, i as u64);
+                put(&mut out, b",335544321]");
+                comma = true;
+            }
+        }
+    }
+    if !found[0] || !found[1] || !found[2] { return None; }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn matching(d: &[u8], ids: usize, report: usize, signed: bool) -> bool {
+    same(&d, field(&d, ids, b"image_sha256"), field(&d, report, b"image_sha256"))
+        && (!signed || (same(&d, field(&d, ids, b"core"), field(&d, report, b"core"))
+            && same(&d, field(&d, ids, b"ofuda"), field(&d, report, b"ofuda"))))
+}
+
+fn word_inputs(out: &mut Writer, d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let ids = field(&d, 0, b"ids");
+    let receipt = field(&d, 0, b"writer");
+    if !matching(&d, ids, receipt, true) || !same(&d, field(&d, ids, b"source_sha256"),
+        field(&d, receipt, b"definitions_sha256")) { return None; }
+    put(&mut out, b"{\"private_routine\":\"frame::write_word\",\"theorem\":\"Norito.Release.FrameWordSource.verified\",");
+    put(&mut out, b"\"domain\":\"arbitrary offset, offset + 8 ≤ capacity, writable byte-slice ABI\",");
+    put(&mut out, b"\"preservation\":\"all observed bytes outside [offset,offset+8)\",\"source_postconditions\":[");
+    let rows = field(&d, 0, b"obligations");
+    let n = count(&d, rows)?;
+    if rows >= d.len() || d[rows] != 91 { return None; }
+    let mut p = rows+1;
+    let mut comma = false;
+    for i in 0usize..n {
+        let row = element(&d, p)?;
+        p = row.next;
+        if !is_value(&d, field(&d, row.start, b"class"), b"\"postcondition\"") { continue; }
+        let id = field(&d, row.start, b"id");
+        let name = text(&d, id)?;
+        if name.len() > 0 && find(&name, b"frame::write_word#", 0) == 0 {
+            if comma { put(&mut out, b","); }
+            token(&mut out, &d, id)?;
+            comma = true;
+        }
+    }
+    if !comma { return None; }
+    put(&mut out, b"]}");
+    Some(true)
+}
+
+fn success_inputs(out: &mut Writer, d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let ids = field(&d, 0, b"ids");
+    if !matching(&d, ids, field(&d, 0, b"header"), false)
+        || !matching(&d, ids, field(&d, 0, b"primitives"), false)
+        || !matching(&d, ids, field(&d, 0, b"word"), true)
+        || !matching(&d, ids, field(&d, 0, b"writer"), true) { return None; }
+    put(&mut out, b"{\"entries\":{\"frame::seal_frame\":\"Norito.Release.FrameSuccess.sealSuccess\",");
+    put(&mut out, b"\"frame::write_frame\":\"Norito.Release.FrameSuccess.copySuccess\"},");
+    put(&mut out, b"\"result\":\"Signed Some postconditions, actual returned length and tag, and the entire caller-memory view after each ordered native call.\",");
+    put(&mut out, b"\"crc_boundary\":\"For a positive payload the linked CRC helper returns its CRC64-XZ and preserves caller bytes outside the requested copy. The seal call passes a null destination. The empty path executes no CRC helper.\"}");
+    Some(true)
+}
+
+fn crc_source(d: &[u8], reader: bool) -> Option<Vec<u8>> uses alloc {
+    let program = index(&d)?;
+    let groups = array_offsets(&d, field(&d, 0, b"roots"))?;
+    if reader {
+        if groups.len() != 1 || count(&d, groups[0])? != 4 { return None; }
+        let handoff = project(&d, &program, 0, READER_REGISTERS)?;
+        return capture(&d, true, &handoff.body, b"");
+    }
+    if groups.len() != 2 || count(&d, groups[0])? != 3 || count(&d, groups[1])? != 1 { return None; }
+    let registers = project(&d, &program, 0, WRITER_REGISTERS)?;
+    let route = project(&d, &program, 1, 2)?;
+    capture(&d, false, &registers.body, &route.body)
+}
+
+fn open_source(d: &[u8], result_bytes: bool) -> Option<Vec<u8>> uses alloc {
+    let program = index(&d)?;
+    let groups = array_offsets(&d, field(&d, 0, b"roots"))?;
+    let n = if result_bytes { 4usize } else { 1usize };
+    if groups.len() != 1 || count(&d, groups[0])? != n { return None; }
+    let style = if result_bytes { READER_RESULT } else { READER_CALLS };
+    let output = project(&d, &program, 0, style)?;
+    observed(&d, result_bytes, &output.body)
+}
+
+fn crc_inputs(d: &[u8], reader: bool) -> Option<Vec<u8>> uses alloc {
+    let ids = field(&d, 0, b"ids");
+    let prior = field(&d, 0, b"prior");
+    let frame = field(&d, 0, b"frame");
+    if !matching(&d, ids, prior, reader) || !matching(&d, ids, frame, reader) { return None; }
+    let mut out = writer();
+    if reader {
+        let receipts = field(&d, prior, b"receipts");
+        if !same(&d, field(&d, receipts, b"native_frame"), field(&d, ids, b"native_frame")) { return None; }
+        put(&mut out, b"{\"entry\":\"frame::open_frame\",\"theorem\":\"Norito.Release.FrameOpen.physical\",");
+        put(&mut out, b"\"domain\":\"Valid Darwin slices and disjoint indirect result storage, with private stack and a normally returning physical read-only CRC run on the positive path.\",");
+        put(&mut out, b"\"result\":\"All 24 result bytes encode the unique signed Option. The theorem covers malformed headers, padding, size and checksum refusals, zero payload and positive payload, and preserves caller memory outside the return slot.\",");
+        put(&mut out, b"\"signed_headers_sha256\":");
+        token(&mut out, &d, field(&d, receipts, b"headers"))?;
+        put(&mut out, b",\"crc_caller_sha256\":");
+        token(&mut out, &d, field(&d, ids, b"native_frame"))?;
+        put(&mut out, b",\"core\":");
+        token(&mut out, &d, field(&d, ids, b"core"))?;
+        put(&mut out, b",\"ofuda\":");
+        token(&mut out, &d, field(&d, ids, b"ofuda"))?;
+    } else {
+        let signature = field(&d, prior, b"signed");
+        if !same(&d, field(&d, signature, b"checked_core_sha256"), field(&d, ids, b"core"))
+            || !same(&d, field(&d, prior, b"frame_receipt_sha256"), field(&d, ids, b"frame")) { return None; }
+        put(&mut out, b"{\"theorem\":\"Norito.Release.PreparedCrcCall.input\",\"signed\":");
+        token(&mut out, &d, signature)?;
+        put(&mut out, b",\"prepared_receipt_sha256\":");
+        token(&mut out, &d, field(&d, ids, b"prepared"))?;
+        put(&mut out, b",\"frame_receipt_sha256\":");
+        token(&mut out, &d, field(&d, ids, b"frame"))?;
+    }
+    put(&mut out, b",\"image_sha256\":");
+    token(&mut out, &d, field(&d, ids, b"image_sha256"))?;
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn generate(mode: &[u8], d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    if equal(&mode, b"bindings") {
+        let program = index(&d)?;
+        let p = project(&d, &program, 0, LITERAL)?;
+        return copy(&p.body);
+    }
+    if equal(&mode, b"crc-writer") { return crc_source(&d, false); }
+    if equal(&mode, b"crc-reader") { return crc_source(&d, true); }
+    if equal(&mode, b"crc-inputs") { return crc_inputs(&d, false); }
+    if equal(&mode, b"open-inputs") { return crc_inputs(&d, true); }
+    if equal(&mode, b"open-result") { return open_source(&d, true); }
+    if equal(&mode, b"open-calls") { return open_source(&d, false); }
+    if equal(&mode, b"open-stack") { return stack(&d); }
+    if equal(&mode, b"crc-controls") { return controls(&d, false); }
+    if equal(&mode, b"crc-rejections") { return controls(&d, true); }
+    if equal(&mode, b"header-frame") { return header_source(&d,false,false,true); }
+    if equal(&mode, b"header-progress") { return progress(&d); }
+    if equal(&mode, b"header-stores") { return inventory(&d); }
+    if equal(&mode, b"header-slots") || equal(&mode, b"header-result") || equal(&mode, b"header-guards") {
+        return header_source(&d, equal(&mode, b"header-result"), equal(&mode, b"header-guards"), false);
+    }
+    if equal(&mode, b"encoder") || equal(&mode, b"primitive") {
+        pair(&mut out, &d, equal(&mode, b"encoder"))?;
+    } else if equal(&mode, b"parts") {
+        return parts(&d);
+    } else if equal(&mode, b"word-inputs") {
+        word_inputs(&mut out, &d)?;
+    } else if equal(&mode, b"success-inputs") {
+        success_inputs(&mut out, &d)?;
+    } else if equal(&mode, b"word-source") {
+        return word_source(&d);
+    } else if equal(&mode, b"word-edit") {
+        word_edit(&mut out, &d)?;
+    } else if equal(&mode, b"word-control") {
+        word_control(&mut out, &d)?;
+    } else if equal(&mode, b"calls") {
+        calls(&mut out, &d)?;
+    } else {
+        let audit = text(&d, field(&d, 0, b"audit"))?;
+        let seal = is_value(&d, field(&d, 0, b"seal"), b"true");
+        if equal(&mode, b"refusal") { refusal(&mut out, &d, seal, &audit)?; }
+        else if equal(&mode, b"actions") { actions(&mut out, &d, seal, &audit)?; }
+        else if equal(&mode, b"admission") { admission(&mut out, seal, &audit)?; }
+        else if equal(&mode, b"word") { word_writer(&mut out, &d, &audit)?; }
+        else { return None; }
+    }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut mode = [0u8;32];
+    let n = os_arg(1, &mut mode);
+    let mut extra = [0u8;1];
+    if n == 9 && equal(&mode[0..9],b"formatter") {
+        let last = os_arg(7,&mut extra);
+        if last != -2 { return None; }
+        let raw = input(2)?;
+        let data = std::json_order::sorted_utf8(&raw)?;
+        let doc = cases::expressions(&data)?;
+        let program = index(&doc)?;
+        let mut bodies: Vec<Vec<u8>> = vec_new();
+        for i in 0usize..28 {
+            let p = project(&doc,&program,i,LITERAL)?;
+            let room = vec_try_reserve(&mut bodies,1);
+            if !room { return None; }
+            let body = copy(&p.body)?;
+            vec_push(&mut bodies,body);
+        }
+        let template = input(3)?;
+        let capacity = input(4)?;
+        let partition = input(5)?;
+        let audit = input(6)?;
+        return cases::module_source(&doc,&bodies,&template,&capacity,&partition,&audit);
+    }
+    let more = os_arg(3, &mut extra);
+    if n <= 0 || more != -2 { return None; }
+    let raw = input(2)?;
+    let d = compact(&raw)?;
+    generate(&mode[0..n as usize], &d)
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid frame projection\n"); 1 },
+    }
+}

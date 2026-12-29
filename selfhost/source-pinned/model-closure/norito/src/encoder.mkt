@@ -1,0 +1,226 @@
+const NO_FIELD: usize = usize::MAX;
+
+pub fn start(layout: Layout, alignment: usize) -> Writer {
+    let pos = frame::payload_start(layout, alignment);
+    Writer {
+        layout: layout,
+        alignment: alignment,
+        pos: pos,
+        failed: pos == 0,
+        compact_length: false,
+        open: NO_FIELD,
+    }
+}
+
+fn advance(w: &mut Writer, written: Option<usize>, length: bool)
+    ensures w.layout == old(w).layout && w.alignment == old(w).alignment && w.open == old(w).open
+    ensures match written {
+        Some(n) => w.pos == n
+            && w.failed == old(w).failed
+            && w.compact_length
+                == (old(w).compact_length || (w.layout == Layout::Compact && length)),
+        None => w.failed && w.pos == old(w).pos && w.compact_length == old(w).compact_length,
+    }
+{
+    match written {
+        Some(pos) => {
+            w.pos = pos;
+            w.compact_length = w.compact_length || (w.layout == Layout::Compact && length);
+        }
+        None => {
+            w.failed = true;
+        }
+    }
+}
+
+pub fn write_word(w: &mut Writer, out: &mut [u8], width: usize, value: u64) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_word(&mut out, w.pos, width, value);
+    advance(&mut w, written, false);
+}
+
+pub fn write_signed(w: &mut Writer, out: &mut [u8], width: usize, value: i64) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_signed(&mut out, w.pos, width, value);
+    advance(&mut w, written, false);
+}
+
+pub fn write_nonzero(w: &mut Writer, out: &mut [u8], width: usize, value: u64) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_nonzero(&mut out, w.pos, width, value);
+    advance(&mut w, written, false);
+}
+
+pub fn write_wide(w: &mut Writer, out: &mut [u8], low: u64, high: u64) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_wide(&mut out, w.pos, low, high);
+    advance(&mut w, written, false);
+}
+
+pub fn write_bool(w: &mut Writer, out: &mut [u8], value: bool) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_bool(&mut out, w.pos, value);
+    advance(&mut w, written, false);
+}
+
+pub fn write_char(w: &mut Writer, out: &mut [u8], value: u32) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_char(&mut out, w.pos, value);
+    advance(&mut w, written, false);
+}
+
+pub fn write_length(w: &mut Writer, out: &mut [u8], value: u64) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_length(&mut out, w.pos, w.layout, value);
+    advance(&mut w, written, true);
+}
+
+pub fn write_count(w: &mut Writer, out: &mut [u8], value: u64) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_count(&mut out, w.pos, w.layout, value);
+    advance(&mut w, written, false);
+}
+
+pub fn write_tag(w: &mut Writer, out: &mut [u8], value: u32) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_tag(&mut out, w.pos, w.layout, value);
+    advance(&mut w, written, false);
+}
+
+pub fn write_field(w: &mut Writer, out: &mut [u8], bytes: &[u8]) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_field(&mut out, w.pos, w.layout, &bytes);
+    advance(&mut w, written, true);
+}
+
+pub fn write_bytes(w: &mut Writer, out: &mut [u8], bytes: &[u8]) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_bytes(&mut out, w.pos, w.layout, &bytes);
+    advance(&mut w, written, false);
+}
+
+pub fn write_string(w: &mut Writer, out: &mut [u8], bytes: &[u8]) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_string(&mut out, w.pos, w.layout, &bytes);
+    advance(&mut w, written, true);
+}
+
+pub fn write_array(w: &mut Writer, out: &mut [u8], bytes: &[u8]) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_array(&mut out, w.pos, w.layout, &bytes);
+    advance(&mut w, written, bytes.len() != 0);
+}
+
+pub fn write_option(w: &mut Writer, out: &mut [u8], present: bool, bytes: &[u8]) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_option(&mut out, w.pos, w.layout, present, &bytes);
+    advance(&mut w, written, present);
+}
+
+pub fn write_result(w: &mut Writer, out: &mut [u8], error: bool, bytes: &[u8]) {
+    if w.failed {
+        return;
+    }
+    let written = payload::write_result(&mut out, w.pos, w.layout, error, &bytes);
+    advance(&mut w, written, true);
+}
+
+pub fn begin_field(w: &mut Writer, out: &mut [u8]) -> Mark {
+    let mark = Mark { at: w.pos, parent: w.open };
+    if !w.failed {
+        let written = payload::begin_field(&mut out, w.pos, w.layout);
+        advance(&mut w, written, true);
+        w.open = mark.at;
+    }
+    mark
+}
+
+pub fn finish_field(w: &mut Writer, out: &mut [u8], mark: Mark) {
+    if w.failed {
+        return;
+    }
+    if w.open != mark.at {
+        w.failed = true;
+        return;
+    }
+    let written = payload::finish_field(&mut out, mark.at, w.pos, w.layout);
+    advance(&mut w, written, true);
+    w.open = mark.parent;
+}
+
+pub fn seal(w: &Writer, out: &mut [u8], schema: &[u8]) -> Option<usize> {
+    if w.failed || w.open != NO_FIELD {
+        return None;
+    }
+    let actual = if w.layout == Layout::Compact && !w.compact_length {
+        Layout::Fixed
+    } else {
+        w.layout
+    };
+    let size = frame::seal_frame(&mut out, &schema, actual, w.alignment, w.pos);
+    size
+}
+
+#[test]
+fn unfinished_fields_and_failed_writes_cannot_seal() {
+    let mut archive = [0xaau8; 48];
+    let digest = [0u8; 16];
+    let mut w = start(Layout::Compact, 8);
+    let outer = begin_field(&mut w, &mut archive);
+    let before_open = archive;
+    let open = seal(&w, &mut archive, &digest);
+    assert open == None && archive == before_open;
+    let inner = begin_field(&mut w, &mut archive);
+    finish_field(&mut w, &mut archive, outer);
+    finish_field(&mut w, &mut archive, inner);
+    let before_malformed = archive;
+    let malformed = seal(&w, &mut archive, &digest);
+    assert malformed == None && archive == before_malformed;
+    let mut full = start(Layout::Compact, 8);
+    write_word(&mut full, &mut archive, 8, 17);
+    write_bool(&mut full, &mut archive, true);
+    let before_failed = archive;
+    let refused = seal(&full, &mut archive, &digest);
+    assert refused == None && archive == before_failed;
+
+    let mut invalid = start(Layout::Fixed, 3);
+    write_bool(&mut invalid, &mut archive, true);
+    let unset = seal(&invalid, &mut archive, &digest);
+    assert unset == None && archive == before_failed;
+}
+
+pub fn write_text(w: &mut Writer, out: &mut [u8], value: &text::Text) {
+    if w.failed {
+        return;
+    }
+    let written = text::write(&mut out, w.pos, w.layout, &value);
+    advance(&mut w, written, true);
+}

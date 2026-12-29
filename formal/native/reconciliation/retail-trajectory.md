@@ -14,23 +14,33 @@ branch-choice, segment-entry or checkpoint hypotheses.
 
 ## Reproduction
 
-Use Python 3.12 and the Lean 4.30.0 binary directory. Extract the source
-JSON from the accompanying qualification archive. From the repository
-root, set `bundle` to the directory containing the two source files.
+Use Python 3.12, Kamotsu built from this checkout and the Lean 4.30.0
+binary directory. Extract the source JSON from the accompanying
+qualification archive. From the repository root, set `bundle` to the directory containing the two source files.
 
 ```sh
+export KAMOTSU="$PWD/target/release/kamotsu"
 d=formal/native/reconciliation
 python3.12 -B "$d/trajectory.py" --bundle "$bundle/trajectory.json" \
   --lean-bin "$LEAN_BIN" --jobs 3 --handlers
+sh "$d/trajectory_checks/test.sh"
 LEAN_BIN="$LEAN_BIN" MAKOTO_TEST_TRAJECTORY="$bundle/trajectory.json" \
-  python3.12 -OB "$d/trajectory_tests.py"
+  python3.12 -OB "$d/trajectory.py" --controls
 ```
+
+The [Makoto checks](trajectory_checks/README.md) authenticate the
+complete checkpoint stream before extracting any register state.
+They also check the pinned report digests, seven theorem names and
+axiom lists and the ordered results of the archive controls.
 
 The [reader](trajectory.py) accepts the pinned 141,285,442-byte source
 bundle with SHA-256
 `53bc0bbda61489ad920295506c85890337d2f6d35ea421e3bba108f8d166c08b`.
-It checks the digest before parsing JSON or starting Lean. Every object
-file is built in a fresh directory. The driver rechecks each module
+It checks the digest before parsing JSON or starting Lean. The
+[Makoto reader](kernel_bundle/src/main.mkt) prepares the modules in
+a fresh directory and groups them by import dependencies. The
+[runner](kernel_bundle/replay.sh) finishes each group before starting
+its dependents. It rechecks every module
 with `leanchecker` and compares the complete dependency reports. Each
 worker may need several GiB of memory. Use one job on smaller machines.
 The repeated instructions make this an extended qualification.
@@ -50,12 +60,17 @@ The base and extended conclusions depend only on `propext`,
 `Classical.choice` and `Quot.sound`.
 
 To reconstruct the archive from the [guarded capture](grouped-arm64.md#guarded-instruction-replay),
-use its Python environment, the earlier source bundle and a new output
+use its Python environment, a compiler built with this checkout's standard
+library, the earlier source bundle and a new output
 path. The final flag limits this command to regenerating and comparing
 the input bytes. Omit it and supply `--lean-bin` to run the proofs too.
 
 ```sh
 e=target/services-02
+export KAMOTSU="$PWD/target/release/kamotsu"
+sh "$d/trajectory_blocks/test.sh"
+sh "$d/trajectory_pages/test.sh"
+sh "$d/trajectory_sources/test.sh"
 "$py" -OB "$d/trajectory.py" --base "$bundle/retail-kernel.json" \
   --measure "$e/niuepay-vector/chain/measure" \
   --run "$e/niuepay-machine/retail-steps/run" \
@@ -93,8 +108,10 @@ establish equivalence of arbitrary Sail and generated C handler bodies.
 | Scalar payment rows | 3,137 × 37 | 116,069 |
 | **Total** | **1,000,000 rows** | **20,069,979** |
 
-The [specializer](trajectory_blocks.py) proposes straight-line expressions
-for each block. For the six repeated block forms the kernel compares
+The [specializer](trajectory_blocks/src/main.mkt) proposes straight-line
+expressions for eight blocks. The standalone test compares all eight Lean
+modules against two reference outputs and rejects a truncated image and
+unsupported instructions. For the six repeated block forms the kernel compares
 the expressions to the decoded block on arbitrary incoming states and
 readers. [TrajectoryScalar](TrajectoryScalar.lean) factors out the
 arithmetic operation to make this comparison tractable.
@@ -117,17 +134,25 @@ steps with the actual instruction index.
 
 ## How the input reaches both programs
 
-The [extractor](trajectory_data.py) reads the eight little-endian arrays
-from the pinned 50,542,768-byte boot request. It uses the step capture
-to propose intermediate states. It checks all 33 closing snapshot lengths and the digest of the
-complete ordered byte strings. At each boundary it compares the
+The [host](trajectory.py) checks the identities of the 50,542,768-byte
+boot request and the step capture, all 33 closing snapshot lengths and
+the digest of the complete ordered snapshot bytes. The
+[extractor](trajectory_pages/src/main.mkt) reads all eight little-endian
+arrays and buffers the step capture in 32 KiB chunks to propose
+intermediate states. At each boundary it compares the
 reconstructed PC, register slots, stack and result at offsets 16 to
 4,991 of the snapshot. It consumes the full 1,303,714,456-byte capture. The 489 proof pages check
 3,891 groups. Sixteen additional modules check the edges of the calls.
+The standalone fixture compares all 505 modules for a synthetic sparse
+trace. It also checks the last two rows of each column, a split record,
+truncation, trailing bytes, changed flags and invalid store addresses.
 A proposed state is an equality target for the preceding computation.
 [Adjacent sections](TrajectorySegment.lean) must agree on the entire
-boundary state and the row boundary. The [join generator](trajectory_join.py)
-supplies no extra state to the final interpreter.
+boundary state and the row boundary. The [join generator](trajectory_sources/src/main.mkt)
+computes candidate totals with checked 128-bit arithmetic and supplies
+no extra state to the final interpreter. Its standalone test compares
+all 157 generated modules on a synthetic million-row boot image. The
+full source bundle check above still requires the pinned capture.
 
 [TrajectoryMemory](TrajectoryMemory.lean) proves that each successful
 packed read agrees with a byte-at-a-time load from the same global

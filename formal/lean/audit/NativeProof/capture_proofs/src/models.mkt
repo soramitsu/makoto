@@ -1,0 +1,101 @@
+// Source models use relative arena offsets from all 36 prefixes. They
+// must never consume the address-bearing System/Slab evidence files.
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_fields::line;
+use std::bytes::append;
+use std::fs::read;
+use std::fs::write_new;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+pub fn recorded(ledger: &[u8], saved: &[u8]) -> bool {
+    if saved.len() == 0 || ledger.len() != saved.len()-1 { return false; }
+    if saved[ledger.len()] != 10 { return false; }
+    starts_with(&saved,&ledger)
+}
+
+fn load(path: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    match read(&path,2097152) {
+        Ok(data) => { if data.len() == 0 { return None; } Some(data) },
+        Err(_) => None,
+    }
+}
+
+fn replace(text: &[u8], marker: &[u8], value: &[u8], reason: &[u8], err: &mut Vec<u8>)
+    -> Option<Vec<u8>> uses alloc
+{
+    match replace_unique(&text,&marker,&value) {
+        Some(code) => Some(code),
+        None => { let saved = append(&mut err,&reason); if !saved { return None; } None },
+    }
+}
+
+fn generate(name: &[u8], calls: &[u8], cleanup: &[u8], err: &mut Vec<u8>)
+    -> Option<Vec<u8>> uses fs,alloc
+{
+    // The independent provenance generator validates and fills @reads@.
+    if equal(&name,b"ProvenanceReads") { return load(b"reads"); }
+    let base = concat(b"proof_templates/",&name)?;
+    let path = concat(&base,b".lean.inc")?;
+    let t = load(&path)?;
+    if equal(&name,b"ArenaRecord") {
+        let msg = b"review arena markers";
+        let first = replace(&t,b"@calls@",&calls,&msg,&mut err)?;
+        return replace(&first,b"@cleanup@",&cleanup,&msg,&mut err);
+    }
+    if equal(&name,b"LocalScope") {
+        let rows = load(b"scopes")?;
+        return replace(&t,b"@scopes@",&rows,b"review local scope marker",&mut err);
+    }
+    if equal(&name,b"LocalAssign") {
+        let rows = load(b"paths")?;
+        return replace(&t,b"@paths@",&rows,b"review local assignment marker",&mut err);
+    }
+    if equal(&name,b"LocalBypass") {
+        let rows = load(b"edits")?;
+        return replace(&t,b"@edits@",&rows,b"review local assignment marker",&mut err);
+    }
+    if equal(&name,b"LocalBranch") {
+        let tree = load(b"tree")?;
+        return replace(&t,b"@tree@",&tree,b"review control tree marker",&mut err);
+    }
+    if equal(&name,b"LocalBranchControls") {
+        let a = load(b"inverted")?;
+        let b = load(b"wrong")?;
+        let msg = b"review branch controls";
+        let first = replace(&t,b"@inverted@",&a,&msg,&mut err)?;
+        return replace(&first,b"@wrong@",&b,&msg,&mut err);
+    }
+    if equal(&name,b"LocalPredicate") {
+        let caller = load(b"caller")?;
+        return replace(&t,b"@caller@",&caller,b"review caller predicate marker",&mut err);
+    }
+    Some(t)
+}
+
+pub fn models(calls: &[u8], cleanup: &[u8], err: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if calls.len() == 0 || cleanup.len() == 0 { return None; }
+    let arena = load(b"proof_templates/capture_proofs/models.txt")?;
+    let direct = load(b"proof_templates/capture_proofs/direct.txt")?;
+    let list = concat(&arena,&direct)?;
+    // Pin the two ordered inventories together before using any names as
+    // paths. The direct C rebuild also reads the second inventory alone.
+    if list.len() != 6766 || arena.len() != 2099 { return None; }
+    let digest = hex(&list);
+    if !equal(&digest,b"a9ca67ce632390ace431a3fbeb49146be73bc36fb9fb2a7f2827d2d043476359") { return None; }
+    let mut pos = 0usize;
+    for i in 0usize..399
+        invariant calls.len() > 0 && cleanup.len() > 0 && list.len() == 6766
+    {
+        let s = line(&list,pos)?;
+        if s.start >= s.end || s.end > list.len() { return None; }
+        let code = generate(&list[s.start..s.end],&calls,&cleanup,&mut err)?;
+        let path = concat(&list[s.start..s.end],b".evidence")?;
+        match write_new(&path,&code) { Ok(_) => {}, Err(_) => { return None; } };
+        pos = s.next;
+    }
+    if pos != list.len() { return None; }
+    Some(list)
+}

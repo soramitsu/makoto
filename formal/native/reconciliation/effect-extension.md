@@ -1,6 +1,6 @@
 # SVE extension size guards
 
-This [supplement](effect_extension.py) discharges the size premise
+This [supplement](operand_audit/src/main.mkt) discharges the size premise
 from the [single-loop qualification](effect-remaining.md) for all 20
 extension calls. These are the same 140 argument positions at the
 same execution sites, with five vector lengths in each of SXTH, SXTW,
@@ -36,7 +36,7 @@ output path.
 ```sh
 ulimit -S -s 65520
 d=formal/native/reconciliation
-python3.12 -OBS "$d/effect_extension.py" --remaining "$remainingdir" \
+python3.12 -OBS "$d/operand_proofs.py" --run-extension --remaining "$remainingdir" \
   --lean-bin "$leanbin" --jobs 2 --out "$extensiondir"
 ```
 

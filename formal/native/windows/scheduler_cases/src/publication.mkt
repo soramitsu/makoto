@@ -1,0 +1,131 @@
+// Reproduce the ten parent observations with new files at every cut.
+// A second process reopens the bytes. The host supplies same-file results.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::bytes::concat;
+use std::json::is_value;
+use std::json::field;
+use std::json::item;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_array::octets;
+
+fn save(path: &[u8], bytes: &[u8]) -> Option<()> uses fs {
+    match std::fs::write_new(&path,&bytes) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn name(i: usize, part: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"cut-");
+    number(&mut w,i as u64);
+    put(&mut w,&part);
+    finish(w)
+}
+
+fn store(doc: &[u8], at: usize, path: &[u8]) -> Option<()> uses fs,alloc {
+    if is_value(&doc,at,b"null") { return Some(()); }
+    let bytes = octets(&doc,at)?;
+    save(&path,&bytes)
+}
+
+// Test the undamaged run independently of the generated fixture.
+fn normal(step: usize, tmp: &[u8], live: &[u8]) -> Option<bool> uses fs {
+    if step == 6 || step == 7 {
+        save(&live,b"makoto")?;
+    } else if step == 0 {
+        save(&tmp,b"ma")?;
+    } else {
+        save(&tmp,b"makoto")?;
+    }
+    Some(step == 4 || step == 5 || step == 9)
+}
+
+fn cut(doc: &[u8], row: usize, i: usize, step: usize) -> Option<()> uses alloc,fs {
+    let dir = name(i,b"")?;
+    match std::fs::create_dir_all(&dir) { Ok(_) => {}, Err(_) => { return None; }, }
+    let tmp = name(i,b"/tmp")?;
+    let live = name(i,b"/live")?;
+    let mut status = writer();
+    let mut link = false;
+    if i < 10 {
+        number(&mut status,20000+(i as u64));
+        link = normal(step,&tmp,&live)?;
+    } else {
+        let values = array_offsets(&doc,row)?;
+        if values.len() != 4 { return None; }
+        number(&mut status,unsigned(&doc,item(&doc,row,0))?);
+        store(&doc,item(&doc,row,1),&tmp)?;
+        link = boolean(&doc,item(&doc,row,3))?;
+        if !link { store(&doc,item(&doc,row,2),&live)?; }
+    }
+    if link {
+        match std::fs::hard_link(&tmp,&live) { Ok(_) => {}, Err(_) => { return None; }, }
+    }
+    let rc = finish(status)?;
+    let path = name(i,b".status")?;
+    save(&path,&rc)
+}
+
+pub fn stage(doc: &[u8]) -> Option<()> {
+    if doc.len() < 2 { return None; }
+    let defects = array_offsets(&doc,field(&doc,0,b"defects"))?;
+    if defects.len() != 4 { return None; }
+    for i in 0usize..10 { cut(&doc,doc.len(),i,i)?; }
+    for j in 0usize..4 {
+        if j >= defects.len() { return None; }
+        let steps = array_offsets(&doc,defects[j])?;
+        if steps.len() != 10 { return None; }
+        for k in 0usize..10 {
+            if k >= steps.len() { return None; }
+            cut(&doc,steps[k],10*(j+1)+k,k)?;
+        }
+    }
+    Some(())
+}
+
+fn observe(out: &mut Writer, i: usize, key: &[u8], comma: bool) -> Option<bool> uses alloc,fs {
+    let part = concat(b"/",&key)?;
+    let path = name(i,&part)?;
+    match std::fs::read(&path,1024) {
+        Ok(bytes) => {
+            if comma { put(&mut out,b","); }
+            put(&mut out,b"\"");
+            put(&mut out,&key);
+            put(&mut out,b"\":");
+            decimal_bytes(&mut out,&bytes,false);
+            Some(true)
+        },
+        Err(code) => { if code == -2 { Some(false) } else { None } },
+    }
+}
+
+pub fn collect(links: &[u8]) -> Option<()> {
+    if links.len() != 50 { return None; }
+    for i in 0usize..50 {
+        if i >= links.len() { return None; }
+        let mut out = writer();
+        put(&mut out,b"{\"files\":{");
+        let live = observe(&mut out,i,b"live",false)?;
+        let tmp = observe(&mut out,i,b"tmp",live)?;
+        put(&mut out,b"},\"linked\":");
+        if links[i] == 49 && live && tmp { put(&mut out,b"true"); }
+        else if links[i] == 48 { put(&mut out,b"false"); }
+        else { return None; }
+        let status = name(i,b".status")?;
+        let bytes = match std::fs::read(&status,32) { Ok(data) => data, Err(_) => { return None; }, };
+        put(&mut out,b",\"mode\":\"publication\",\"status\":");
+        number(&mut out,std::decimal::parse_u64(&bytes)?);
+        put(&mut out,b",\"step\":");
+        number(&mut out,(i%10) as u64);
+        put(&mut out,b"}");
+        let raw = finish(out)?;
+        let path = name(i,b".json")?;
+        save(&path,&raw)?;
+    }
+    Some(())
+}

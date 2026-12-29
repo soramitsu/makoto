@@ -1,0 +1,245 @@
+use std::mt19937::below;
+use std::mt19937::seed;
+
+fn endpoints(
+    state: &mut [u32; 624],
+    cursor: &mut [usize; 1],
+    start: usize,
+    n: usize,
+    out: &mut [u32],
+) -> bool {
+    if start > n || n > 4096 {
+        return false;
+    }
+    for j in 0usize..out.len() {
+        let v = below(&mut state, &mut cursor, n - start);
+        if v >= n - start {
+            return false;
+        }
+        out[j] = (start + v) as u32;
+    }
+    true
+}
+
+// Concentrate repeated edges on zero-valued sources. The final graph
+// redirects one of those edges to make its sum saturate.
+fn table_graph(
+    row: usize,
+    state: &mut [u32; 624],
+    cursor: &mut [usize; 1],
+    x: &mut [u8],
+    src: &mut [u32],
+    dst: &mut [u32],
+) -> bool {
+    if row >= 16 || x.len() == 0 {
+        return false;
+    }
+    let values = [0u8, 1, 6, 7, 8, 17, 18, 19, 72, 126, 127, 137, 191, 244, 245, 255];
+    let v = values[row];
+    for k in 0usize..x.len() {
+        x[k] = 0;
+    }
+    if src.len() >= 2 {
+        if x.len() < 2 {
+            return false;
+        }
+        x[0] = v / 2;
+        x[1] = v - v / 2;
+        src[0] = 0;
+        src[1] = 1;
+        let m = src.len();
+        let ok = endpoints(&mut state, &mut cursor, 2, x.len(), &mut src[2..m]);
+        if !ok {
+            return false;
+        }
+        if row == 15 {
+            src[m - 1] = 1;
+        }
+    } else {
+        x[0] = v;
+        if src.len() == 1 {
+            src[0] = 0;
+        }
+    }
+    endpoints(&mut state, &mut cursor, 0, x.len(), &mut dst)
+}
+
+fn custom_graph(
+    row: usize,
+    state: &mut [u32; 624],
+    cursor: &mut [usize; 1],
+    x: &mut [u8],
+    src: &mut [u32],
+    dst: &mut [u32],
+) -> bool {
+    // Consume all source and destination draws before forcing repeated edges.
+    // Skipping the overwritten draws would shift every subsequent graph.
+    let sources = endpoints(&mut state, &mut cursor, 0, x.len(), &mut src);
+    let destinations = endpoints(&mut state, &mut cursor, 0, x.len(), &mut dst);
+    if !sources || !destinations {
+        return false;
+    }
+    if src.len() >= 4 {
+        if dst.len() < 4 || x.len() < 2 {
+            return false;
+        }
+        src[0] = 0;
+        src[1] = 0;
+        src[2] = 1;
+        src[3] = 1;
+        dst[0] = 1;
+        dst[1] = 1;
+        dst[2] = 0;
+        dst[3] = 1;
+    }
+    let ranges = [1usize, 256, 2, 12];
+    let upper = ranges[row % 4];
+    for k in 0usize..x.len() {
+        let v = below(&mut state, &mut cursor, upper);
+        if v >= upper || v > 255 {
+            return false;
+        }
+        x[k] = v as u8;
+    }
+    if src.len() > 0 && row % 4 == 1 {
+        let first = src[0] as usize;
+        if first >= x.len() {
+            return false;
+        }
+        x[first] = 255;
+    }
+    true
+}
+
+// Use vertex zero exactly once in a nonempty graph. Its odd values and
+// the even values on the other vertices produce unseen pooled contexts.
+fn periodic_graph(
+    row: usize,
+    state: &mut [u32; 624],
+    cursor: &mut [usize; 1],
+    x: &mut [u8],
+    src: &mut [u32],
+    dst: &mut [u32],
+) -> bool {
+    if x.len() == 0 || src.len() != dst.len() {
+        return false;
+    }
+    let m = src.len();
+    if m > 0 {
+        src[0] = 0;
+        let sources = endpoints(&mut state, &mut cursor, 1, x.len(), &mut src[1..m]);
+        if !sources {
+            return false;
+        }
+    }
+    let destinations = endpoints(&mut state, &mut cursor, 0, x.len(), &mut dst);
+    if !destinations {
+        return false;
+    }
+    if m >= 4 {
+        if x.len() < 3 {
+            return false;
+        }
+        src[1] = 1;
+        src[2] = 1;
+        src[3] = 2;
+        dst[1] = 1;
+        dst[2] = 1;
+        dst[3] = 0;
+    }
+    // Draw the full even row before overwriting its first element.
+    for k in 0usize..x.len() {
+        if row % 4 == 2 {
+            let v = below(&mut state, &mut cursor, 20);
+            if v >= 20 {
+                return false;
+            }
+            x[k] = (2 * v) as u8;
+        } else {
+            x[k] = 0;
+        }
+    }
+    if row % 4 == 0 {
+        x[0] = 17;
+    } else if row % 4 == 1 {
+        x[0] = 254;
+    } else {
+        let v = below(&mut state, &mut cursor, 128);
+        if v >= 128 {
+            return false;
+        }
+        x[0] = (2 * v + 1) as u8;
+    }
+    true
+}
+
+fn graph(
+    table: bool,
+    periodic: bool,
+    row: usize,
+    state: &mut [u32; 624],
+    cursor: &mut [usize; 1],
+    x: &mut [u8],
+    src: &mut [u32],
+    dst: &mut [u32],
+) -> bool {
+    if table {
+        return table_graph(row, &mut state, &mut cursor, &mut x, &mut src, &mut dst);
+    }
+    if periodic {
+        return periodic_graph(row, &mut state, &mut cursor, &mut x, &mut src, &mut dst);
+    }
+    custom_graph(row, &mut state, &mut cursor, &mut x, &mut src, &mut dst)
+}
+
+pub fn generate(
+    table: bool,
+    periodic: bool,
+    n: usize,
+    m: usize,
+    nodes: &mut Vec<u8>,
+    src: &mut Vec<u32>,
+    dst: &mut Vec<u32>,
+) -> bool {
+    if nodes.len() != 0 || src.len() != 0 || dst.len() != 0 || n == 0 || n > 4096 || m > 4096 {
+        return false;
+    }
+    if table && periodic {
+        return false;
+    }
+    let room = vec_try_reserve(&mut nodes, 16 * n);
+    let starts = vec_try_reserve(&mut src, 16 * m);
+    let ends = vec_try_reserve(&mut dst, 16 * m);
+    if !room || !starts || !ends {
+        return false;
+    }
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, (n * 173 + m) as u32);
+    let mut x = [0u8; 4096];
+    let mut a = [0u32; 4096];
+    let mut b = [0u32; 4096];
+    for row in 0usize..16
+        invariant capacity(nodes) >= 16 * n
+        invariant capacity(src) >= 16 * m
+        invariant capacity(dst) >= 16 * m
+    {
+        let ok = graph(
+            table,
+            periodic,
+            row,
+            &mut state,
+            &mut cursor,
+            &mut x[0..n],
+            &mut a[0..m],
+            &mut b[0..m],
+        );
+        if !ok || nodes.len() > 15 * n || src.len() > 15 * m || dst.len() > 15 * m {
+            return false;
+        }
+        vec_extend_from_slice(&mut nodes, &x[0..n]);
+        vec_extend_from_slice(&mut src, &a[0..m]);
+        vec_extend_from_slice(&mut dst, &b[0..m]);
+    }
+    nodes.len() == 16 * n && src.len() == 16 * m && dst.len() == 16 * m
+}

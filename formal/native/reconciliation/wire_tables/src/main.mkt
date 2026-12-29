@@ -1,0 +1,359 @@
+use std::bigint::to_decimal;
+use std::source_text::unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::item;
+use std::json::field;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::source_text::replace_unique;
+use std::fs::read;
+
+fn input(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut path = [0u8;4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 64 * 1024 * 1024) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn json_input(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let data = input(i)?;
+    compact(&data)
+}
+
+fn ident(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if !(c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) {
+            return false;
+        }
+    }
+    true
+}
+
+// Independent bottom-up reconstruction for the comparison with the
+// archived terms. The producer below folds digits from high to low.
+fn weighted(data: &[u8], offsets: &[usize]) -> Option<BigUint> {
+    let mut weight: BigUint = 1;
+    let mut sum: BigUint = 0;
+    for i in 0usize..offsets.len() {
+        let n = unsigned(&data, offsets[i])?;
+        if n == 1 || n > 34 { return None; }
+        sum = sum + (n as BigUint) * weight;
+        weight = weight * 64;
+    }
+    Some(sum + weight)
+}
+
+fn write_op(out: &mut Writer, k: &[u8]) -> bool uses alloc {
+    if !ident(&k) { return false; }
+    if equal(&k, b"inv") || equal(&k, b"bor") || equal(&k, b"band") || equal(&k, b"xor") {
+        put(&mut out, b"logic .");
+        put(&mut out, &k);
+    } else if equal(&k, b"shift") { put(&mut out, b"shift false"); }
+    else if equal(&k, b"shiftC") { put(&mut out, b"shift true"); }
+    else if equal(&k, b"adc") { put(&mut out, b"adc false"); }
+    else if equal(&k, b"nzcv") { put(&mut out, b"adc true"); }
+    else { put(&mut out, &k); }
+    true
+}
+
+fn expression(out: &mut Writer, data: &[u8], pos: usize, fuel: usize) -> Option<bool>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 || pos >= data.len() { return None; }
+    if data[pos] != 91 {
+        let n = unsigned(&data, pos)?;
+        put(&mut out, b"(.lit ");
+        number(&mut out, n);
+        put(&mut out, b")");
+        return Some(true);
+    }
+    let k = string(&data, item(&data, pos, 0))?;
+    let args = array_offsets(&data, pos)?;
+    put(&mut out, b"(.");
+    let valid = write_op(&mut out, &k);
+    if !valid { return None; }
+    if equal(&k, b"arg") {
+        let idx = unsigned(&data, item(&data, pos, 1))?;
+        put(&mut out, b" ");
+        number(&mut out, idx);
+    } else {
+        let size = args.len();
+        if size == 0 { return None; }
+        for j in 1usize..size {
+            if j >= args.len() { return None; }
+            let arg = args[j];
+            put(&mut out, b" ");
+            if (equal(&k, b"signed") || equal(&k, b"slice")) && j + 1 < size
+                || equal(&k, b"pack") && j == 1 {
+                let n = unsigned(&data, arg)?;
+                number(&mut out, n);
+            } else {
+                let ok = expression(&mut out, &data, arg, fuel - 1)?;
+                if !ok { return None; }
+            }
+        }
+        if equal(&k, b"inv") { put(&mut out, b" (.lit 0)"); }
+    }
+    put(&mut out, b")");
+    Some(true)
+}
+
+fn event(out: &mut Writer, data: &[u8], pos: usize) -> Option<bool> uses alloc {
+    let k = string(&data, item(&data, pos, 0))?;
+    if !ident(&k) { return None; }
+    put(&mut out, b".");
+    put(&mut out, &k);
+    let args = array_offsets(&data, pos)?;
+    let size = args.len();
+    if size == 0 { return None; }
+    for j in 1usize..size {
+        if j >= args.len() { return None; }
+        let arg = args[j];
+        put(&mut out, b" ");
+        if j == 1 && equal(&k, b"flag") {
+            let n = unsigned(&data, arg)?;
+            number(&mut out, n);
+        } else {
+            let valid = expression(&mut out, &data, arg, 128)?;
+            if !valid { return None; }
+        }
+    }
+    Some(true)
+}
+
+fn tree(out: &mut Writer, data: &[u8], pos: usize, fuel: usize) -> Option<bool>
+    uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let op = string(&data, item(&data, pos, 0))?;
+    let first = item(&data, pos, 1);
+    if equal(&op, b"finish") && count(&data, pos)? == 2 {
+        let events = array_offsets(&data, first)?;
+        put(&mut out, b"(.finish [");
+        for i in 0usize..events.len() {
+            if i >= events.len() { return None; }
+            if i != 0 { put(&mut out, b", "); }
+            let ok = event(&mut out, &data, events[i])?;
+            if !ok { return None; }
+        }
+        put(&mut out, b"])");
+    } else if equal(&op, b"branch") && count(&data, pos)? == 4 {
+        put(&mut out, b"(.branch ");
+        let valid = expression(&mut out, &data, first, 128)?;
+        if !valid { return None; }
+        for j in 2usize..4 {
+            put(&mut out, b"\n    ");
+            let ok = tree(&mut out, &data, item(&data, pos, j), fuel - 1)?;
+            if !ok { return None; }
+        }
+        put(&mut out, b")");
+    } else { return None; }
+    Some(true)
+}
+
+fn slot(out: &mut Writer, name: &[u8], limit: u64) uses alloc {
+    if equal(&name, b"imm32") { put(&mut out, b".bits 32"); }
+    else if equal(&name, b"carry") { put(&mut out, b".bits 1"); }
+    else if equal(&name, b"shift_t") { put(&mut out, b".kind"); }
+    else if equal(&name, b"setflags") { put(&mut out, b".flag"); }
+    else { put(&mut out, b".integer "); number(&mut out, limit); }
+}
+
+fn definition(out: &mut Writer, rows: &[u8], row: usize, i: usize, name: &[u8]) -> Option<bool> uses alloc {
+    put(&mut out, b"\ndef ");
+    put(&mut out, &name);
+    number(&mut out, i as u64);
+    put(&mut out, b" : Tree :=\n  ");
+    tree(&mut out, &rows, field(&rows, row, &name), 128)
+}
+
+fn definitions(out: &mut Writer, rows: &[u8], indices: &[usize]) -> Option<bool> uses alloc {
+    for i in 0usize..indices.len() {
+        let row = indices[i];
+        let params = array_offsets(&rows, field(&rows, row, b"parameters"))?;
+        let limits = array_offsets(&rows, field(&rows, row, b"limits"))?;
+        if params.len() != limits.len() { return None; }
+        put(&mut out, b"\ndef slots");
+        number(&mut out, i as u64);
+        put(&mut out, b" : List Slot := [");
+        for j in 0usize..params.len() {
+            if j >= params.len() || j >= limits.len() { return None; }
+            if j != 0 { put(&mut out, b","); }
+            let label = string(&rows, item(&rows, params[j], 0))?;
+            let bound = unsigned(&rows, limits[j])?;
+            slot(&mut out, &label, bound);
+        }
+        put(&mut out, b"]");
+        let source = definition(&mut out, &rows, row, i, b"source")?;
+        let generated = definition(&mut out, &rows, row, i, b"generated")?;
+        if !source || !generated { return None; }
+    }
+    Some(true)
+}
+
+fn target_index(rows: &[u8], indices: &[usize], target: &[u8]) -> Option<usize> uses alloc {
+    let mut found = indices.len();
+    for i in 0usize..indices.len() {
+        let name = string(&rows, field(&rows, indices[i], b"target"))?;
+        if equal(&name, &target) {
+            if found != indices.len() { return None; }
+            found = i;
+        }
+    }
+    if found == indices.len() { return None; }
+    Some(found)
+}
+
+fn inventory(out: &mut Writer, rows: &[u8], calls: &[u8]) -> Option<bool> uses alloc {
+    let indices = array_offsets(&rows, 0)?;
+    let sites = array_offsets(&calls, 0)?;
+    if indices.len() != 68 || sites.len() != 146 { return None; }
+    let valid = definitions(&mut out, &rows, &indices)?;
+    if !valid { return None; }
+    put(&mut out, b"\ndef inventory : List Ticket := [\n");
+    for i in 0usize..146 {
+        if i >= sites.len() { return None; }
+        let row = sites[i];
+        let ordinal = unsigned(&calls, item(&calls, row, 0))?;
+        let decoder = string(&calls, item(&calls, row, 1))?;
+        let local = unsigned(&calls, item(&calls, row, 2))?;
+        let target = string(&calls, item(&calls, row, 3))?;
+        let index = unsigned(&calls, item(&calls, row, 4))?;
+        if local != 0 || !ident(&decoder) || !ident(&target) { return None; }
+        let j = target_index(&rows, &indices, &target)?;
+        if i > 0 { put(&mut out, b",\n"); }
+        put(&mut out, b"  \xE2\x9F\xA8");
+        number(&mut out, ordinal);
+        put(&mut out, b",\"");
+        put(&mut out, &decoder);
+        put(&mut out, b"\",\"");
+        put(&mut out, &target);
+        put(&mut out, b"\",\xE2\x9F\xA8");
+        number(&mut out, index);
+        put(&mut out, b",by decide\xE2\x9F\xA9,slots");
+        number(&mut out, j as u64);
+        put(&mut out, b",source");
+        number(&mut out, j as u64);
+        put(&mut out, b",generated");
+        number(&mut out, j as u64);
+        put(&mut out, b"\xE2\x9F\xA9");
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+// Each accepted transfer contributes 32 data selectors and one carry
+// selector. The high bit distinguishes an all-zero word from rejection.
+fn packed(out: &mut Writer, data: &[u8], pos: usize, independent: bool) -> Option<bool> uses alloc {
+    let offsets = array_offsets(&data, pos)?;
+    if offsets.len() == 0 {
+        put(&mut out, b"0");
+        return Some(false);
+    }
+    if offsets.len() != 33 { return None; }
+    if independent {
+        let sum = weighted(&data, &offsets)?;
+        match to_decimal(sum) {
+            Ok(text) => { put(&mut out, &text); return Some(true); },
+            Err(_) => { return None; },
+        }
+    }
+    let mut value: BigUint = 1;
+    let mut i = 33usize;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if i >= offsets.len() { return None; }
+        let n = unsigned(&data, offsets[i])?;
+        if n == 1 || n > 34 { return None; }
+        value = value * 64 + (n as BigUint);
+    }
+    match to_decimal(value) {
+        Ok(text) => { put(&mut out, &text); Some(true) },
+        Err(_) => None,
+    }
+}
+
+fn bank(data: &[u8], pos: usize, name: &[u8], independent: bool) -> Option<Vec<u8>> uses alloc {
+    let groups = array_offsets(&data, pos)?;
+    if groups.len() != 5 { return None; }
+    let mut out = writer();
+    put(&mut out, b"def ");
+    put(&mut out, &name);
+    put(&mut out, b"Bank : List Nat := [\n  ");
+    let mut valid = 0usize;
+    for i in 0usize..5 {
+        if i >= groups.len() { return None; }
+        let row = array_offsets(&data, groups[i])?;
+        if row.len() != 256 { return None; }
+        for j in 0usize..256 {
+            if j >= row.len() { return None; }
+            if i != 0 || j != 0 {
+                if j % 8 == 0 { put(&mut out, b",\n  "); }
+                else { put(&mut out, b","); }
+            }
+            let normal = packed(&mut out, &data, row[j], independent)?;
+            if normal {
+                if valid >= 1280 { return None; }
+                valid += 1;
+            }
+        }
+    }
+    if valid != 1025 { return None; }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
+    let data = json_input(2)?;
+    let template = input(3)?;
+    if count(&data, 0)? != 2 { return None; }
+    let independent = equal(&mode, b"bind");
+    let a = bank(&data, item(&data, 0, 0), b"source", independent)?;
+    let b = bank(&data, item(&data, 0, 1), b"generated", independent)?;
+    let mut out = writer();
+    put(&mut out, &a);
+    put(&mut out, b"\n");
+    put(&mut out, &b);
+    if equal(&mode, b"program") {
+        let rows = json_input(4)?;
+        let calls = json_input(5)?;
+        let ok = inventory(&mut out, &rows, &calls)?;
+        if !ok { return None; }
+        let body = finish(out)?;
+        return replace_unique(&template, b"@BODY@", &body);
+    }
+    if independent {
+        let prior = input(4)?;
+        if !unique(&prior, &a) || !unique(&prior, &b) { return None; }
+        let banks = finish(out)?;
+        return replace_unique(&template, b"@BANKS@", &banks);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mut mode = [0u8; 32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid wiring or proof source\n"); 1 },
+    }
+}

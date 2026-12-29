@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import re
 
-import feature_bank as fb
+import terminal_boot as fb
 import inner_observe as observations
 import inner_requests
 import operand_proofs as proof
@@ -174,7 +174,7 @@ int main(void) {
 
 
 def trial(model,table):
-    import inner_effects_trials as ef
+    import inner_effects as ef
     driver = (ef.ABI+"\n"+ef.native.reset.abi(model)+DRIVER).encode()
     for name in ("struct zHCR_EL2_Type {uint64_t zbits;};","struct zHCR_EL2_Type zHCR_EL2;",
                  "bool zCheckTransactionalSystemAccess("+", ".join(["uint64_t"]*6)+");"):
@@ -320,7 +320,7 @@ def trap(s,c):
 
 
 def empty_key(text,body,wrapper):
-    s = fb.flag.first("ImpDefBool",text)
+    s = fb.sail_function("ImpDefBool",text)
     keys = re.findall(r'if x == "([^"]+)" then',s)
     check('if x == ""' not in s and len(keys)==s.count(" then {") and "assert(false)" in s and
           "zImpDefBool(zx)" in wrapper,"empty implementation key")
@@ -445,7 +445,7 @@ def mutations(s,c):
 
 
 def main():
-    import inner_effects_trials as ef
+    import inner_effects as ef
     p = proof.parser(__doc__)
     for name in ("operands","requests","object","gmp"):
         p.add_argument("--"+name,type=Path,required=name in ("operands","requests"))
@@ -457,7 +457,7 @@ def main():
                      for k,h in abi.source.pin.arm(tree,"new")[0]["inputs"])
     model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
     spans = abi.census.index(model)
-    s = {k:fb.flag.first(k,text) for k in NAMES}
+    s = {k:fb.sail_function(k,text) for k in NAMES}
     c = {k:model[spans["z"+k]].decode() for k in NAMES}
     keys = empty_key(text,model[spans["zImpDefBool"]].decode(),
                      model[spans["z__IMPDEF_boolean"]].decode())

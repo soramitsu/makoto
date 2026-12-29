@@ -1,0 +1,315 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json_string::encode;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::template::render;
+
+fn push(values: &mut Vec<Vec<u8>>, v: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut values, 1);
+    if !room { return None; }
+    vec_push(&mut values, v);
+    Some(())
+}
+
+fn copy(values: &mut Vec<Vec<u8>>, s: &[u8]) -> Option<()> uses alloc {
+    let mut buf = writer();
+    put(&mut buf, &s);
+    push(&mut values, finish(buf)?)
+}
+
+fn label(out: &mut Writer, padded: bool) uses alloc {
+    if padded { put(&mut out, b"Padded"); }
+    else { put(&mut out, b"Plain"); }
+}
+
+fn window_list(d: &[u8], roots: &[usize], bounded: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&d, field(&d, 0, b"windows"))?;
+    if rows.len() == 0 || rows.len() > 4096 { return None; }
+    if bounded && roots.len() != 2 + rows.len() { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= 4096 { return None; }
+        let row = rows[i];
+        if count(&d, row)? != 2 { return None; }
+        if i > 0 {
+            if bounded { put(&mut out, b","); }
+            else { put(&mut out, b", "); }
+        }
+        let addr = string(&d, item(&d, row, 0))?;
+        if addr.len() == 0 { return None; }
+        put(&mut out, b"(");
+        put(&mut out, &addr);
+        if bounded {
+            // Every address must also be a root of the backwards slice.
+            if i+2 >= roots.len() { return None; }
+            let root = string(&d, roots[i+2])?;
+            let width = unsigned(&d, item(&d, row, 1))?;
+            if !equal(&addr, &root) || width == 0 || width > 32 { return None; }
+            put(&mut out, b",");
+            number(&mut out, width);
+        } else {
+            let width = string(&d, item(&d, row, 1))?;
+            if width.len() == 0 { return None; }
+            put(&mut out, b", ");
+            put(&mut out, &width);
+        }
+        put(&mut out, b")");
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn branches(d: &[u8], values: &mut Vec<Vec<u8>>) -> Option<()> uses alloc {
+    let rows = array_offsets(&d, field(&d, 0, b"predicates"))?;
+    if rows.len() == 0 || rows.len() > 4096 { return None; }
+    let mut seen = writer();
+    let mut fixed = writer();
+    put(&mut seen, b"[");
+    put(&mut fixed, b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        if count(&d, row)? != 3 { return None; }
+        let pc = unsigned(&d, item(&d, row, 0))?;
+        let term = string(&d, item(&d, row, 1))?;
+        let value = boolean(&d, item(&d, row, 2))?;
+        if pc%4 != 0 || term.len() == 0 { return None; }
+        if i > 0 { put(&mut seen, b","); put(&mut fixed, b","); }
+        put(&mut seen, b"(");
+        put(&mut fixed, b"(");
+        number(&mut seen, pc);
+        number(&mut fixed, pc);
+        put(&mut seen, b",");
+        put(&mut seen, &term);
+        put(&mut seen, b")");
+        if value { put(&mut fixed, b",true)"); }
+        else { put(&mut fixed, b",false)"); }
+    }
+    put(&mut seen, b"]");
+    put(&mut fixed, b"]");
+    push(&mut values, finish(seen)?)?;
+    push(&mut values, finish(fixed)?)
+}
+
+pub fn candidate(d: &[u8], bounded: bool, guards: bool, fields: &[u8], args: &[u8],
+                 lets: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 || (bounded && guards) { return None; }
+    let mut values: Vec<Vec<u8>> = vec_new();
+    let mut name = writer();
+    if bounded {
+        put(&mut name, b"BoundedHeaderSlot");
+    } else {
+        let padded = boolean(&d, field(&d, 0, b"padded"))?;
+        if guards { put(&mut name, b"HeaderGuards"); }
+        else { put(&mut name, b"HeaderSlot"); }
+        label(&mut name, padded);
+    }
+    push(&mut values, finish(name)?)?;
+    copy(&mut values, &fields)?;
+    copy(&mut values, &args)?;
+    copy(&mut values, &lets)?;
+    let roots = array_offsets(&d, field(&d, 0, b"roots"))?;
+    if roots.len() == 0 { return None; }
+    let domain = string(&d, roots[0])?;
+    if guards {
+        if roots.len() != 1 { return None; }
+        push(&mut values, domain)?;
+        branches(&d, &mut values)?;
+    } else {
+        if roots.len() < 2 || (!bounded && roots.len() != 2) { return None; }
+        let mut model = writer();
+        let common = string(&d, field(&d, 0, b"model"))?;
+        put(&mut model, &common);
+        if bounded {
+            let order = string(&d, field(&d, 0, b"any_order"))?;
+            put(&mut model, b"\n");
+            put(&mut model, &order);
+        }
+        push(&mut values, finish(model)?)?;
+        push(&mut values, domain)?;
+        push(&mut values, string(&d, roots[1])?)?;
+        push(&mut values, window_list(&d, &roots, bounded)?)?;
+    }
+    let template = string(&d, field(&d, 0, b"template"))?;
+    render(&template, &values)
+}
+
+fn decimal(values: &mut Vec<Vec<u8>>, n: u64) -> Option<()> uses alloc {
+    let mut out = writer();
+    number(&mut out, n);
+    push(&mut values, finish(out)?)
+}
+
+fn path(d: &[u8], row: usize, padded: bool, start: u64, words: usize, bound: u64,
+        values: &mut Vec<Vec<u8>>, receipt: &mut Writer) -> Option<u64>
+    uses alloc
+{
+    if boolean(&d, field(&d, row, b"padded"))? != padded { return None; }
+    let visits = array_offsets(&d, field(&d, row, b"visits"))?;
+    let sites = array_offsets(&d, field(&d, row, b"word_sites"))?;
+    if sites.len() != 1 || visits.len() == 0 || visits.len() > 65536 { return None; }
+    let site = unsigned(&d, sites[0])?;
+    let mut matched = false;
+    for i in 0usize..visits.len() {
+        if i >= visits.len() { return None; }
+        let pc = unsigned(&d, visits[i])?;
+        if pc < start || pc%4 != 0 || (pc-start)/4 >= words as u64 { return None; }
+        if i == 0 && pc != start { return None; }
+        if pc == site { matched = true; }
+    }
+    let fuel = visits.len() as u64;
+    if !matched || fuel > 65536 || bound > 18446744073709551615u64-fuel { return None; }
+    let cost = fuel+bound;
+    let mut fields: Vec<Vec<u8>> = vec_new();
+    let mut name = writer();
+    label(&mut name, padded);
+    push(&mut fields, finish(name)?)?;
+    decimal(&mut fields, fuel)?;
+    decimal(&mut fields, cost)?;
+    decimal(&mut fields, site)?;
+    push(&mut fields, string(&d, field(&d, row, b"binders"))?)?;
+    push(&mut fields, string(&d, field(&d, row, b"arguments"))?)?;
+    let template = string(&d, field(&d, 0, b"entry"))?;
+    push(&mut values, render(&template, &fields)?)?;
+    if padded { put(&mut receipt, b","); }
+    put(&mut receipt, b"\"");
+    label(&mut receipt, padded);
+    put(&mut receipt, b"\":{\"caller_instructions\":");
+    number(&mut receipt, fuel);
+    put(&mut receipt, b",\"including_word_writer\":");
+    number(&mut receipt, cost);
+    put(&mut receipt, b"}");
+    Some(cost)
+}
+
+pub fn progress(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let start = unsigned(&d, field(&d, 0, b"start"))?;
+    let code = array_offsets(&d, field(&d, 0, b"code"))?;
+    let callee = unsigned(&d, field(&d, 0, b"callee"))?;
+    let bound = unsigned(&d, field(&d, 0, b"bound"))?;
+    let bzero = unsigned(&d, field(&d, 0, b"bzero"))?;
+    if code.len() == 0 || code.len() > 65536 || bound == 0 { return None; }
+    if start%4 != 0 || callee%4 != 0 || bzero%4 != 0 || bzero == callee { return None; }
+    let mut raw = writer();
+    for i in 0usize..code.len() {
+        if i >= code.len() { return None; }
+        let word = unsigned(&d, code[i])?;
+        if word > 4294967295 { return None; }
+        if i > 0 { put(&mut raw, b", "); }
+        number(&mut raw, word);
+    }
+    let mut values: Vec<Vec<u8>> = vec_new();
+    decimal(&mut values, start)?;
+    push(&mut values, finish(raw)?)?;
+    decimal(&mut values, callee)?;
+    decimal(&mut values, bound)?;
+    decimal(&mut values, bzero)?;
+    push(&mut values, string(&d, field(&d, 0, b"model"))?)?;
+    let paths = array_offsets(&d, field(&d, 0, b"paths"))?;
+    if paths.len() != 2 { return None; }
+    let mut receipt = writer();
+    let plain = path(&d, paths[0], false, start, code.len(), bound, &mut values, &mut receipt)?;
+    let padded = path(&d, paths[1], true, start, code.len(), bound, &mut values, &mut receipt)?;
+    let template = string(&d, field(&d, 0, b"template"))?;
+    let source = render(&template, &values)?;
+    let encoded = encode(&source)?;
+    let data = finish(receipt)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &encoded);
+    put(&mut out, b",{\"frame::write_header\":{\"pc\":");
+    number(&mut out, start);
+    put(&mut out, b",\"instruction_bound_including_ret\":");
+    number(&mut out, if plain > padded { plain } else { padded });
+    put(&mut out, b",\"paths\":{");
+    put(&mut out, &data);
+    put(&mut out, b"}}}]");
+    finish(out)
+}
+
+// A site's three bits record the static indirect classification, a visit
+// by either path, and an observed indirect write. A contracted call does
+// not count as an indirect machine store.
+fn mark(d: &[u8], key: &[u8], flag: u8, start: u64, length: u64, mask: &mut [u8]) -> Option<()>
+    uses alloc
+{
+    let rows = array_offsets(&d, field(&d, 0, &key))?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pc = unsigned(&d, rows[i])?;
+        if pc < start || pc%4 != 0 { return None; }
+        let slot = (pc-start)/4;
+        let j = slot as usize;
+        if slot >= length || j >= mask.len() { return None; }
+        mask[j] = mask[j] | flag;
+    }
+    Some(())
+}
+
+fn site(out: &mut Writer, first: bool, pc: u64) uses alloc {
+    if !first { put(&mut out, b","); }
+    number(&mut out, pc);
+}
+
+pub fn inventory(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let bounded = boolean(&d, field(&d, 0, b"bounded"))?;
+    let start = unsigned(&d, field(&d, 0, b"start"))?;
+    let length = unsigned(&d, field(&d, 0, b"length"))?;
+    if start%4 != 0 || start > 18446744073709535231u64 || length == 0 || length > 4096 { return None; }
+    let mut mask = [0u8;4096];
+    mark(&d, b"static", 1, start, length, &mut mask)?;
+    mark(&d, b"visits", 2, start, length, &mut mask)?;
+    mark(&d, b"writes", 4, start, length, &mut mask)?;
+    let mut out = writer();
+    let mut reached = writer();
+    let mut missing = writer();
+    put(&mut out, b"{\"start\":");
+    number(&mut out, start);
+    put(&mut out, b",\"instructions\":");
+    number(&mut out, length);
+    put(&mut out, b",\"indirect_store_pcs\":[");
+    let mut any = false;
+    let mut active = false;
+    let mut skipped = false;
+    for i in 0usize..length as usize {
+        if i >= mask.len() || i >= 4096 { return None; }
+        let bits = mask[i];
+        if bounded && (bits & 2) == 0 { return None; }
+        if bits == 0 || bits == 2 { continue; }
+        // 001 means an unreached static store. A reached store is 111.
+        if bits != 1 && bits != 7 { return None; }
+        let pc = start+4*(i as u64);
+        site(&mut out, !any, pc);
+        any = true;
+        if bits == 7 {
+            site(&mut reached, !active, pc);
+            active = true;
+        } else {
+            site(&mut missing, !skipped, pc);
+            skipped = true;
+        }
+    }
+    if !bounded {
+        let yes = finish(reached)?;
+        let no = finish(missing)?;
+        put(&mut out, b"],\"reached_indirect_stores\":[");
+        put(&mut out, &yes);
+        put(&mut out, b"],\"unreachable_on_source_domain\":[");
+        put(&mut out, &no);
+    }
+    put(&mut out, b"]}");
+    finish(out)
+}

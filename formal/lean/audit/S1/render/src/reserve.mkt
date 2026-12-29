@@ -1,0 +1,74 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::ends_with;
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::source_text::unique;
+
+// Use the qualified checker throughout the storage proof. Loading
+// AxiomCheck as well would declare its definitions twice in Lean.
+fn reserve_list(out: &mut Writer, doc: &[u8], pos: usize, group: &[u8], prefix: &[u8])
+    -> Option<()> uses alloc
+{
+    let parts = array_offsets(&doc,pos)?;
+    if parts.len() == 0 { return None; }
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let name = string(&doc,parts[i])?;
+        if name.len() == 0 { return None; }
+        for j in 0usize..name.len() {
+            if j >= name.len() || name[j] <= 32 { return None; }
+        }
+        put(&mut out,&group);
+        put(&mut out,&prefix);
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+pub fn reserve_plan(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let mut out = writer();
+    let support = array_offsets(&doc,field(&doc,0,b"support"))?;
+    let mut checked = false;
+    for i in 0usize..support.len() {
+        if i >= support.len() { return None; }
+        let name = string(&doc,support[i])?;
+        if equal(&name,b"AxiomCheck") {
+            if checked { return None; }
+            checked = true;
+        } else {
+            put(&mut out,b"support "); put(&mut out,&name); put(&mut out,b"\n");
+        }
+    }
+    if !checked { return None; }
+    put(&mut out,b"support audit.NativeProof.AxiomCheck\nsupport audit.NativeProof.ByteReserve\n");
+    put(&mut out,b"support audit.NativeProof.WideReserve\n");
+    let model = field(&doc,0,b"model");
+    let extra = field(&doc,0,b"reservation");
+    reserve_list(&mut out,&doc,field(&doc,extra,b"core"),b"modules ",b"")?;
+    reserve_list(&mut out,&doc,field(&doc,model,b"heap_modules"),b"modules ",b"")?;
+    reserve_list(&mut out,&doc,field(&doc,extra,b"bridge"),b"modules ",b"")?;
+    reserve_list(&mut out,&doc,field(&doc,extra,b"owners"),b"owners ",b"")?;
+    put(&mut out,b"imports audit.NativeProof.AxiomCheck\nimports HeapOwnersControls\n");
+    reserve_list(&mut out,&doc,field(&doc,model,b"heap_names"),b"claims ",b"")?;
+    reserve_list(&mut out,&doc,field(&doc,model,b"heap_controls"),b"claims ",b"")?;
+    put(&mut out,b"claims Heap.Contracts.Fixture.reserveSite\n");
+    reserve_list(&mut out,&doc,field(&doc,extra,b"names"),b"claims ",b"Heap.Reservation.")?;
+    reserve_list(&mut out,&doc,field(&doc,extra,b"owner_names"),b"claims ",b"Heap.Reservation.Owners.")?;
+    finish(out)
+}
+
+pub fn reserve_site(calls: &[u8], site: &[u8]) -> Option<Vec<u8>> {
+    if !unique(&calls,b"private theorem checked : [observed program 5, observed program 6,")
+        || !ends_with(&calls,b"end Makoto.S1.Heap.Contracts.Open\n")
+        || !unique(&site,b"theorem reserveSite ")
+        || !unique(&site,b"observed q 6 = expected (.Int .U8) \"u8\" .VecTryReserve") { return None; }
+    concat(&calls,&site)
+}

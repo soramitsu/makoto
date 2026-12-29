@@ -1,0 +1,277 @@
+// Reconstruct the Core integer limits from the enum, bits and signed arms.
+// Bounds are computed independently of the checked Lean declarations.
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+
+fn inside(s: &[u8], before: &[u8], after: &[u8]) -> Option<[usize; 2]> {
+    let i = find(&s, &before, 0);
+    if i >= s.len() || before.len() > s.len() - i || find(&s, &before, i + 1) != s.len() {
+        return None;
+    }
+    let a = i + before.len();
+    let b = find(&s, &after, a);
+    if b <= a || b >= s.len() {
+        return None;
+    }
+    Some([a, b])
+}
+
+fn lookup(names: &[u8], name: &[u8]) -> Option<usize> {
+    let mut first = 0usize;
+    let mut found = 64usize;
+    for index in 0usize..64 {
+        if first == names.len() {
+            break;
+        }
+        let end = find(&names, b",", first);
+        if end <= first || end >= names.len() {
+            return None;
+        }
+        if equal(&names[first..end], &name) {
+            if found != 64 {
+                return None;
+            }
+            found = index;
+        }
+        first = end + 1;
+    }
+    if found >= 64 || first != names.len() {
+        return None;
+    }
+    Some(found)
+}
+
+// Every variant must have one width. The signed list may select a subset.
+fn group(names: &[u8], group: &[u8], values: &mut [usize; 64], value: usize) -> Option<bool> {
+    let mut i = 0usize;
+    while i < group.len()
+        decreases group.len() - i
+    {
+        let end = find(&group, b"|", i);
+        if end <= i || end > group.len() || end - i <= 7 || !equal(&group[i..i + 7], b"IntTy::") {
+            return None;
+        }
+        let index = lookup(&names, &group[i + 7..end])?;
+        if index >= 64 || values[index] != 0 {
+            return None;
+        }
+        values[index] = value;
+        if end == group.len() {
+            return Some(true);
+        }
+        i = end + 1;
+    }
+    None
+}
+
+fn widths(names: &[u8], arms: &[u8], values: &mut [usize; 64]) -> Option<bool> {
+    let mut i = 0usize;
+    while i < arms.len()
+        decreases arms.len() - i
+    {
+        let stop = find(&arms, b",", i);
+        let eq = find(&arms, b"=>", i);
+        if i >= eq || eq >= stop || stop > arms.len() || stop - eq <= 2 {
+            return None;
+        }
+        let value = parse_u64(&arms[eq + 2..stop])?;
+        if value == 0 || value > 128 {
+            return None;
+        }
+        let done = group(&names, &arms[i..eq], &mut values, value as usize);
+        done?;
+        if stop == arms.len() {
+            break;
+        }
+        i = stop + 1;
+    }
+    Some(true)
+}
+
+fn decimal(out: &mut Vec<u8>, value: u128) -> bool
+    uses alloc
+{
+    let mut digits = [0u8; 39];
+    let mut rest = value;
+    let mut i = 39usize;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if i >= 39 {
+            return false;
+        }
+        digits[i] = (48u128 + rest % 10u128) as u8;
+        rest = rest / 10u128;
+        if rest == 0 {
+            break;
+        }
+    }
+    if i >= 39 || rest != 0 {
+        return false;
+    }
+    append(&mut out, &digits[i..39])
+}
+
+fn pow2(n: usize) -> Option<u128> {
+    let mut x = 1u128;
+    for i in 0usize..n {
+        if x > 170141183460469231731687303715884105727u128 {
+            return None;
+        }
+        x = x * 2u128;
+    }
+    Some(x)
+}
+
+fn row(out: &mut Vec<u8>, name: &[u8], bits: usize, signed: bool) -> Option<bool>
+    uses alloc
+{
+    if name.len() < 2 || bits == 0 || bits > 128 {
+        return None;
+    }
+    for i in 0usize..name.len() {
+        let c = name[i];
+        if i == 0 {
+            if c != 73 && c != 85 {
+                return None;
+            }
+        } else if (c < 48 || c > 57) && (c < 97 || c > 122) {
+            return None;
+        }
+    }
+    let lower = [if name[0] == 73 { 105u8 } else { 117u8 }];
+    let a = append(&mut out, b"  | .");
+    let b = append(&mut out, &lower);
+    let c = append(&mut out, &name[1..name.len()]);
+    let d = append(&mut out, b" => (");
+    if !a || !b || !c || !d {
+        return None;
+    }
+    let mut high = u128::MAX;
+    if signed {
+        let n = bits - 1;
+        if n >= 128 {
+            return None;
+        }
+        let absolute = pow2(n)?;
+        let minus = append(&mut out, b"-");
+        let lo = decimal(&mut out, absolute);
+        if !minus || !lo || absolute == 0 {
+            return None;
+        }
+        if !equal(&name, b"U128") {
+            high = absolute - 1;
+        }
+    } else {
+        let zero = append(&mut out, b"0");
+        if !zero {
+            return None;
+        }
+        if bits < 128 && !equal(&name, b"U128") {
+            let limit = pow2(bits)?;
+            if limit == 0 {
+                return None;
+            }
+            high = limit - 1;
+        }
+    }
+    let comma = append(&mut out, b", ");
+    let hi = decimal(&mut out, high);
+    let end = append(&mut out, b")\n");
+    if !comma || !hi || !end {
+        return None;
+    }
+    Some(true)
+}
+
+fn table(names: &[u8], arms: &[u8], signed: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut signs = [0usize; 64];
+    let mut bits = [0usize; 64];
+    let ok = widths(&names, &arms, &mut bits);
+    ok?;
+    let ok = group(&names, &signed, &mut signs, 1);
+    ok?;
+    let mut out: Vec<u8> = vec_new();
+    let mut i = 0usize;
+    for index in 0usize..64 {
+        if i == names.len() {
+            break;
+        }
+        let end = find(&names, b",", i);
+        if end <= i || end >= names.len() {
+            return None;
+        }
+        let rendered = row(&mut out, &names[i..end], bits[index], signs[index] == 1);
+        rendered?;
+        i = end + 1;
+    }
+    if i != names.len() || out.len() == 0 {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn bounds(s: &[u8]) -> Option<Vec<u8>> {
+    if s.len() == 0 {
+        return None;
+    }
+    let a = inside(&s, b"pubenumIntTy{", b"}")?;
+    let b = inside(&s, b"pubfnbits(self)->u32{matchself{", b"}}")?;
+    let c = inside(&s, b"pubfnsigned(self)->bool{matches!(self,", b")}")?;
+    if a[0] >= a[1]
+        || a[1] > s.len()
+        || b[0] >= b[1]
+        || b[1] > s.len()
+        || c[0] >= c[1]
+        || c[1] > s.len() {
+        return None;
+    }
+    let rows = table(&s[a[0]..a[1]], &s[b[0]..b[1]], &s[c[0]..c[1]])?;
+    if rows.len() == 0 {
+        return None;
+    }
+    Some(rows)
+}
+
+pub fn product(s: &[u8]) -> Option<Vec<u8>> {
+    if s.len() == 0 {
+        return None;
+    }
+    let mut value = 1u64;
+    let mut i = 0usize;
+    while i < s.len()
+        decreases s.len() - i
+    {
+        let end = find(&s, b"*", i);
+        if end <= i || end > s.len() {
+            return None;
+        }
+        let factor = parse_u64(&s[i..end])?;
+        if factor == 0
+            || value > 4294967295u64
+            || factor > 4294967295u64
+            || value > 4294967295u64 / factor {
+            return None;
+        }
+        value = ((value as u32) as u64) * ((factor as u32) as u64);
+        if end == s.len() {
+            break;
+        }
+        if end + 1 >= s.len() {
+            return None;
+        }
+        i = end + 1;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let ok = append_decimal(&mut out, value);
+    if !ok {
+        return None;
+    }
+    Some(out)
+}

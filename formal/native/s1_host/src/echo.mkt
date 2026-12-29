@@ -1,0 +1,164 @@
+use std::byte_fields::identifier;
+use std::byte_fields::contains_word;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_object::checked;
+use std::json_members::add;
+use std::json_members::ordered_object;
+
+fn simple(name: &[u8]) -> Option<()> {
+    let token = identifier(&name,0)?;
+    if token.start != 0 || token.end != name.len() { return None; }
+    Some(())
+}
+
+fn path(dir: &[u8], name: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    simple(&name)?;
+    let file = concat(&name,&suffix)?;
+    match std::path::join(&dir,&file) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(dir: &[u8], name: &[u8], suffix: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&dir,&name,&suffix)?;
+    match std::file_snapshot::read(&file,67108864) { Ok(v) => Some(v), Err(_) => None, }
+}
+
+fn save(dir: &[u8], name: &[u8], suffix: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&dir,&name,&suffix)?;
+    match std::fs::write_new(&file,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn value(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put_json(&mut out,&doc,pos)?;
+    finish(out)
+}
+
+pub fn tables(doc: &[u8], dir: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || dir.len() == 0 { return None; }
+    let rows = array_offsets(&doc,field(&doc,0,b"tables"))?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let t = rows[i];
+        let label = string(&doc,field(&doc,t,b"name"))?;
+        let module = string(&doc,field(&doc,t,b"module"))?;
+        let slot = unsigned(&doc,field(&doc,t,b"slot"))?;
+        let suffix = string(&doc,field(&doc,t,b"suffix"))?;
+        let data = value(&doc,field(&doc,t,b"rows"))?;
+        simple(&module)?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"package",b"echo",true)?;
+        add(&mut fields,b"rows",&data,false)?;
+        add(&mut fields,b"suffix",&suffix,true)?;
+        let request = ordered_object(&fields)?;
+        save(&dir,&label,b".rows",&data)?;
+        save(&dir,&label,b".request",&request)?;
+        put(&mut out,&label);
+        put(&mut out,b" ");
+        number(&mut out,slot);
+        put(&mut out,b" ");
+        put(&mut out,&module);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+pub fn base(doc: &[u8], dir: &[u8], lean: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let plan = field(&doc,0,b"proof");
+    let modules = array_offsets(&doc,field(&doc,plan,b"base"))?;
+    let rows = array_offsets(&doc,field(&doc,0,b"tables"))?;
+    let mut claims: Vec<u8> = vec_new();
+    let mut direct = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let t = rows[i];
+        let label = string(&doc,field(&doc,t,b"name"))?;
+        let module = string(&doc,field(&doc,t,b"module"))?;
+        simple(&module)?;
+        let raw = load(&dir,&label,b".claims")?;
+        let obj = checked(&raw)?;
+        let src = string(&obj,field(&obj,0,b"source"))?;
+        add(&mut claims,&module,&src,true)?;
+        put(&mut direct,&module);
+        put(&mut direct,b" ");
+    }
+    // Static modules precede the generated claim tables in the audit.
+    let selected = finish(direct)?;
+    let mut fresh: Vec<u8> = vec_new();
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let name = string(&doc,modules[i])?;
+        if contains_word(&selected,&name) { continue; }
+        let source = load(&lean,&name,b".lean")?;
+        add(&mut fresh,&name,&source,true)?;
+    }
+    if claims.len() > 0 {
+        if fresh.len() > 0 {
+            let separator = std::bytes::append(&mut fresh,b",");
+            if !separator { return None; }
+        }
+        let ok = std::bytes::append(&mut fresh,&claims);
+        if !ok { return None; }
+    }
+    let generated = ordered_object(&fresh)?;
+    let roots = value(&doc,field(&doc,plan,b"roots"))?;
+    let targets = value(&doc,field(&doc,plan,b"targets"))?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"generated",&generated,false)?;
+    add(&mut fields,b"targets",&targets,false)?;
+    add(&mut fields,b"roots",&roots,false)?;
+    add(&mut fields,b"support",b"[]",false)?;
+    add(&mut fields,b"extra",b"[]",false)?;
+    ordered_object(&fields)
+}
+
+pub fn keys(doc: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() < 2 { return None; }
+    let fields = member_offsets(&doc,0)?;
+    let mut out = writer();
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let name = string(&doc,fields[i].key)?;
+        if !subsets::token(&name) { return None; }
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+pub fn without(doc: &[u8], removed: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() < 2 { return None; }
+    let fields = member_offsets(&doc,0)?;
+    let mut kept: Vec<u8> = vec_new();
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let name = string(&doc,fields[i].key)?;
+        if contains_word(&removed,&name) { continue; }
+        let data = string(&doc,fields[i].value)?;
+        add(&mut kept,&name,&data,true)?;
+    }
+    ordered_object(&kept)
+}
+
+pub fn probe(doc: &[u8], name: &[u8], output: &[u8]) -> Option<Vec<u8>> {
+    if name.len() == 0 { return None; }
+    let expected = value(&doc,field(&doc,0,&name))?;
+    let wire = std::json_order::compact_ascii(&expected)?;
+    let lines = std::json_lines::strings(&output)?;
+    let actual = std::json_order::compact_ascii(&lines)?;
+    if !equal(&wire,&actual) { return None; }
+    copy(&output)
+}

@@ -67,7 +67,10 @@ connecting it to the production interpreter remain open S1 work.
 
 ## Reproduce
 
-Use Python 3.12 from the repository root. The archive comparison checks
+Run from the repository root with `KAMOTSU` set to a compiler built
+from this checkout. The [Makoto driver](../../../native/s1_counter_proof)
+checks the four routes and keeps the original package order when
+matching VM verdicts. The archive comparison checks
 all module and script identities, parent reports, the regenerated goal
 archive, package and payload identities and the census. It does not
 execute Lean. The `--matrices` path defaults to the `core-matrices`
@@ -86,7 +89,7 @@ set -- --bundle "$e/qualification-sail-20261221/s1" \
   --recognized "$e/qualification-retry-20261221/recognized-release" \
   --counters "$e/qualification-concrete-20261222/core-counters" \
   --goals "$e/qualification-closure-20261222/core-goals"
-python3.12 -OBS formal/lean/audit/S1/unified.py "$@" \
+bash formal/lean/audit/S1/unified.sh "$@" \
   --archive "$e/qualification-closure-20261222/core-unified"
 ```
 
@@ -100,6 +103,6 @@ and aggregate object trees in this way.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS formal/lean/audit/S1/unified.py "$@" \
+bash formal/lean/audit/S1/unified.sh "$@" \
   --work "$work/replay" --jobs 2
 ```

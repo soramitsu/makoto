@@ -1,0 +1,97 @@
+// The linked image is the result of reservation_words bind. Summarize
+// its address ranges independently of the textual Lean list reader.
+use std::json::field;
+use std::json::item;
+use std::json_value::member_offsets;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_members::add;
+use std::json_members::object;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::sha256::hex;
+use std::decimal::digits;
+
+pub fn pin(files: &[u8]) -> Option<Vec<u8>> {
+    if files.len() == 0 { return None; }
+    let sorted = std::json_file::ordered(&files,false)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    let encoded = std::bytes::concat(&pretty,b"\n")?;
+    let digest = hex(&encoded);
+    if !std::bytes::equal(&digest,b"d0885668dccc868fd301ef63deb73088b1a2a1007053019a1e5d692f55feba13") {
+        return None;
+    }
+    let paths = member_offsets(&sorted,0)?;
+    digits(paths.len() as u64)
+}
+
+fn range(doc: &[u8], row: usize) -> Option<Vec<u8>> uses alloc {
+    let start = unsigned(&doc,item(&doc,row,0))?;
+    let words = array_offsets(&doc,item(&doc,row,1))?;
+    let mut out = writer();
+    for i in 0usize..words.len() {
+        if i >= words.len() { return None; }
+        let value = unsigned(&doc,words[i])?;
+        if value > 4294967295 { return None; }
+        let mut word = [0u8;4];
+        let valid = std::little_endian::store32(&mut word,0,value as u32);
+        if !valid { return None; }
+        put(&mut out,&word);
+    }
+    let raw = finish(out)?;
+    let digest = hex(&raw);
+    let address = digits(start)?;
+    let count = digits(words.len() as u64)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"address",&address,false)?;
+    add(&mut fields,b"words",&count,false)?;
+    add(&mut fields,b"sha256",&digest,true)?;
+    object(&fields)
+}
+
+pub fn assemble(report: &[u8], image: &[u8], cases: &[u8], paths: &[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 || report.len() == 0 { return None; }
+    let functions = member_offsets(&image,0)?;
+    if functions.len() != 7 { return None; }
+    let mut links: Vec<u8> = vec_new();
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let name = string(&image,functions[i].key)?;
+        let summary = range(&image,functions[i].value)?;
+        add(&mut links,&name,&summary,false)?;
+    }
+    let code = object(&links)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"linked",&code,false)?;
+    add(&mut fields,b"reservation",&paths,false)?;
+    add(&mut fields,b"allocation_cases",&cases,false)?;
+    let additions = object(&fields)?;
+    let base = std::json_members::omit_fields(&report,0,b"[\"machine\"]")?;
+    let full = std::json_members::overlay(&base,&additions)?;
+    let sorted = std::json_file::ordered(&full,false)?;
+    std::json_text::indented(&sorted,2)
+}
+
+pub fn totals(report: &[u8], files: &[u8]) -> Option<Vec<u8>> {
+    if report.len() == 0 || files.len() == 0 { return None; }
+    let modules = member_offsets(&report,field(&report,0,b"modules"))?;
+    let inventory = member_offsets(&files,0)?;
+    let mut count = 0u64;
+    for i in 0usize..modules.len() {
+        if i >= modules.len() { return None; }
+        let entries = array_offsets(&report,field(&report,modules[i].value,b"theorems"))?;
+        if entries.len() as u64 > u64::MAX-count { return None; }
+        count += entries.len() as u64;
+    }
+    let checks = digits(count)?;
+    let size = digits(inventory.len() as u64)?;
+    let local = digits(modules.len() as u64)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"modules",&local,false)?;
+    add(&mut fields,b"proof_files",&size,false)?;
+    add(&mut fields,b"reports",&checks,false)?;
+    let data = object(&fields)?;
+    std::json_text::spaced(&data)
+}

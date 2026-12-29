@@ -1,0 +1,247 @@
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::Member;
+use std::json::field;
+use std::json::is_value;
+use std::json::count;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_value::string;
+use std::json_value::same;
+use std::template::render;
+
+struct Reports {
+    body: Vec<usize>,
+    reload: Vec<usize>,
+    normal: Vec<usize>,
+    typed: Vec<Member>,
+    proofs: Vec<usize>,
+    sites: Vec<usize>,
+    calls: Vec<usize>,
+    fatal: u64,
+    variants: u64,
+}
+
+fn value(d: &[u8], row: usize, key: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,row,&key))
+}
+
+fn literal(d: &[u8], row: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put_json(&mut out,&d,field(&d,row,&key))?;
+    finish(out)
+}
+
+fn matching(d: &[u8], rows: &[usize], key: &[u8], name: usize) -> Option<usize> {
+    let mut index = d.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let p = rows[i];
+        if same(&d,field(&d,p,&key),name) {
+            if index < d.len() { return None; }
+            index = p;
+        }
+    }
+    if index == d.len() { return None; }
+    Some(index)
+}
+
+fn admitted(d: &[u8], items: &[Member], key: usize) -> Option<usize> {
+    let mut index = d.len();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        if same(&d,items[i].key,key) {
+            if index < d.len() { return None; }
+            index = items[i].value;
+        }
+    }
+    if index == d.len() { return None; }
+    Some(index)
+}
+
+fn verify_reports(d: &[u8], entries: usize) -> Option<Reports> uses alloc,io {
+    let reports = field(&d,0,b"reports");
+    let body = field(&d,reports,b"body");
+    let reload = field(&d,reports,b"reload");
+    let normal = field(&d,reports,b"normal");
+    let flow = field(&d,reports,b"flow");
+    let linked = field(&d,reports,b"linked");
+    let typed = field(&d,reports,b"typed");
+    let families = [body,reload,normal,flow,linked,typed];
+    let image = field(&d,0,b"image");
+    for i in 0usize..6usize {
+        if !same(&d,image,field(&d,families[i],b"image_sha256")) { return None; }
+    }
+    if !same(&d,field(&d,0,b"core"),field(&d,body,b"sorted_core_json_sha256")) { return None; }
+    let normal_sha = field(&d,0,b"normal_sha");
+    let whole = field(&d,flow,b"proof_sha256");
+    let protected_sha = field(&d,linked,b"proof_sha256");
+    if !same(&d,normal_sha,field(&d,flow,b"guard_contracts_sha256"))
+        || !same(&d,normal_sha,field(&d,linked,b"guard_contracts_sha256"))
+        || !same(&d,whole,field(&d,linked,b"flow_sha256"))
+        || !same(&d,whole,field(&d,typed,b"whole_image_proof_sha256"))
+        || !same(&d,protected_sha,field(&d,typed,b"linked_guard_proof_sha256")) {
+        eprint_bytes(b"disjoint protected guard proofs\n");
+        return None;
+    }
+    let modules = field(&d,0,b"modules");
+    if !same(&d,field(&d,modules,b"body"),field(&d,body,b"source_sha256"))
+        || !same(&d,field(&d,modules,b"reload"),field(&d,reload,b"source_sha256"))
+        || !same(&d,field(&d,modules,b"flow"),whole)
+        || !same(&d,field(&d,modules,b"linked"),protected_sha) { return None; }
+    let fatal = value(&d,0,b"failure_stub")?;
+    if value(&d,flow,b"entries")? != entries as u64 || value(&d,linked,b"entries")? != entries as u64
+        || value(&d,flow,b"failure_stub")? != fatal { return None; }
+    let sites = array_offsets(&d,field(&d,0,b"sites"))?;
+    let n = sites.len();
+    if n == 0 || n > 16777216 || n > entries || value(&d,flow,b"guarded_entries")? != n as u64
+        || value(&d,linked,b"guarded_entries")? != n as u64
+        || value(&d,linked,b"guard_words")? != 6*(n as u64) { return None; }
+    let bodies = array_offsets(&d,field(&d,body,b"entries"))?;
+    let gates = array_offsets(&d,field(&d,reload,b"entries"))?;
+    let exits = array_offsets(&d,field(&d,normal,b"entries"))?;
+    let claims = member_offsets(&d,field(&d,typed,b"entries"))?;
+    let proofs = array_offsets(&d,field(&d,modules,b"normal"))?;
+    let calls = array_offsets(&d,field(&d,0,b"failures"))?;
+    if n != claims.len() {
+        eprint_bytes(b"incomplete typed guarded-entry set\n");
+        return None;
+    }
+    if n != bodies.len() || n != gates.len() || n != exits.len() || n != calls.len() || n != proofs.len() {
+        return None;
+    }
+    Some(Reports {body:bodies,reload:gates,normal:exits,typed:claims,proofs:proofs,sites:sites,
+                  calls:calls,fatal:fatal,variants:value(&d,typed,b"typed_variants")?})
+}
+
+fn typed_labels(d: &[u8], labels: &[usize]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        let name = string(&d,labels[i])?;
+        let theorem = concat(b"admitted_",&name)?;
+        let quoted = encode(&theorem)?;
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,&quoted);
+    }
+    finish(out)
+}
+
+struct Tables { pcs: Writer, words: Writer, checks: Writer, entries: Writer, total: u64 }
+
+fn pair(out: &mut Writer, left: u64, right: u64) uses alloc {
+    put(&mut out,b"(");
+    number(&mut out,left);
+    put(&mut out,b", ");
+    number(&mut out,right);
+    put(&mut out,b")");
+}
+
+fn one(d: &[u8], all: &Reports, i: usize, row: &[u8], out: &mut Tables) -> Option<()> uses alloc,io {
+    if i >= all.reload.len() { return None; }
+    let r = all.reload[i];
+    let key = field(&d,r,b"name");
+    let name = string(&d,key)?;
+    let unique = matching(&d,&all.reload,b"name",key)?;
+    if unique != r { return None; }
+    let b = matching(&d,&all.body,b"name",key)?;
+    let n = matching(&d,&all.normal,b"name",key)?;
+    let t = admitted(&d,&all.typed,key)?;
+    let proof_files = matching(&d,&all.proofs,b"model",field(&d,n,b"model"))?;
+    if !same(&d,field(&d,n,b"sha256"),field(&d,proof_files,b"normal"))
+        || !same(&d,field(&d,t,b"proof_sha256"),field(&d,proof_files,b"typed")) { return None; }
+    let g = matching(&d,&all.sites,b"name",key)?;
+    let start = value(&d,g,b"start")?;
+    let check = value(&d,g,b"checkAt")?;
+    let save = value(&d,g,b"save")?;
+    let fail = value(&d,g,b"failure")?;
+    let depth = value(&d,g,b"frameDepth")?;
+    let spill = signed(&d,field(&d,g,b"fp_offset"))?;
+    let reversed = boolean(&d,field(&d,g,b"reversed_loads"))?;
+    if check > u64::MAX-24 || save > u64::MAX-12 || depth > 0xffffffff || spill < -256 || spill >= 0 {
+        return None;
+    }
+    let reload = if reversed { check+12 } else { check };
+    if value(&d,b,b"start")? != start || value(&d,r,b"start")? != start
+        || value(&d,b,b"save")? != save || value(&d,r,b"save")? != save+12
+        || value(&d,b,b"failure")? != fail || value(&d,r,b"fail")? != fail
+        || value(&d,g,b"branch")? != check+20 || value(&d,b,b"check")? != check
+        || value(&d,n,b"check")? != check || value(&d,t,b"check")? != check
+        || count(&d,field(&d,b,b"claims"))? == 0 || value(&d,r,b"reload")? != reload
+        || value(&d,r,b"next_pc")? != check+24 || value(&d,n,b"next_pc")? != check+24
+        || signed(&d,field(&d,n,b"guard"))? != spill-(depth as i64) {
+        eprint_bytes(b"guard body, reload, normal branch or failure PC differs\n");
+        return None;
+    }
+    let labels = array_offsets(&d,field(&d,n,b"theorems"))?;
+    if labels.len() == 0 || value(&d,t,b"admitted_variants")? != labels.len() as u64 { return None; }
+    let call = matching(&d,&all.calls,b"pc",field(&d,g,b"failure"))?;
+    let w = value(&d,g,b"failure_word")?;
+    if !same(&d,field(&d,call,b"caller"),key) || value(&d,call,b"target")? != all.fatal
+        || !is_value(&d,field(&d,call,b"transfer"),b"\"BL\"")
+        || w >> 26 != 37 || relative(fail,w&0x3ffffff,26,2)? != all.fatal { return None; }
+    if i != 0 {
+        put(&mut out.pcs,b", ");
+        put(&mut out.words,b", ");
+        put(&mut out.checks,b", ");
+        put(&mut out.entries,b",");
+    }
+    number(&mut out.pcs,fail);
+    pair(&mut out.words,fail,w);
+    pair(&mut out.checks,check,spill as% u64);
+    let mut delta = writer();
+    integer(&mut delta,spill);
+    let args = [encode(&name)?,digits(start)?,digits(check)?,finish(delta)?,digits(save+12)?,digits(check+20)?,
+        digits(check+24)?,digits(fail)?,digits(w)?,digits(all.fatal)?,digits(i as u64)?,literal(&d,b,b"claims")?,
+        literal(&d,r,b"theorem")?,typed_labels(&d,&labels)?,literal(&d,t,b"proof_sha256")?];
+    let entry = render(&row,&args)?;
+    put(&mut out.entries,&entry);
+    let variants = labels.len() as u64;
+    if out.total > u64::MAX-variants { return None; }
+    out.total = out.total+variants;
+    Some(())
+}
+
+pub fn protected_calls(d: &[u8], model: &[u8], row: &[u8]) -> Option<Vec<u8>> {
+    if d.len() == 0 { return None; }
+    let starts = array_offsets(&d,field(&d,0,b"starts"))?;
+    let reports = verify_reports(&d,starts.len())?;
+    let mut entries = writer();
+    let mut previous = 0u64;
+    for i in 0usize..starts.len() {
+        if i >= starts.len() { return None; }
+        let pc = unsigned(&d,starts[i])?;
+        if pc%4 != 0 || (i > 0 && pc <= previous) { return None; }
+        if i > 0 { put(&mut entries,b", "); }
+        number(&mut entries,pc);
+        previous = pc;
+    }
+    let mut tables = Tables {pcs:writer(),words:writer(),checks:writer(),entries:writer(),total:0};
+    for i in 0usize..reports.reload.len() {
+        one(&d,&reports,i,&row,&mut tables)?;
+    }
+    if tables.total != reports.variants { return None; }
+    let pcs = take(&mut tables.pcs)?;
+    let words = take(&mut tables.words)?;
+    let checks = take(&mut tables.checks)?;
+    let sites = take(&mut tables.entries)?;
+    let values = [finish(entries)?,pcs,words,checks];
+    let source = render(&model,&values)?;
+    let args = [encode(&source)?,sites];
+    let packet = render(b"[@0@,[@1@]]",&args)?;
+    if packet.len() == 0 { return None; }
+    Some(packet)
+}

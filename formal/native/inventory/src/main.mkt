@@ -1,0 +1,494 @@
+// Adapter input is compact JSON. Entries in function-start order are
+// [Core index, qualified name] or null for a compiler helper. Each group
+// holds one checker's original rows. The binary stream is in the same
+// order and carries each address, byte count, Core flag and code bytes.
+mod calls;
+mod projection;
+use calls::frontier;
+use projection::prepare;
+use projection::report;
+use std::json_order::sorted_ascii;
+use std::little_endian::load64;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+use std::sha256::hex;
+
+fn input(index: usize) -> Vec<u8>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(index, &mut path);
+    if n <= 0 {
+        return vec_new();
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => vec_new(),
+    }
+}
+
+fn number(data: &[u8], pos: usize) -> u64 {
+    let stop = end(&data, pos);
+    if stop <= pos || stop > data.len() {
+        return u64::MAX;
+    }
+    match parse_u64(&data[pos..stop]) {
+        Some(n) => n,
+        None => u64::MAX,
+    }
+}
+
+fn quoted(data: &[u8], pos: usize, text: &[u8]) -> bool {
+    let stop = end(&data, pos);
+    if pos >= data.len() || data[pos] != 34 || stop > data.len() || stop <= pos + 1 {
+        return false;
+    }
+    equal(&data[pos + 1..stop - 1], &text)
+}
+
+// Offsets into the JSON and the machine stream, indexed by function
+// start ordinal. A zero name denotes a helper and cannot receive evidence.
+struct Table {
+    count: usize,
+    names: [usize; 4096],
+    ids: [u64; 4096],
+    starts: [usize; 4096],
+}
+
+fn lookup(data: &[u8], t: &Table, text: &[u8]) -> usize {
+    if text.len() == 0 || t.count > 4096 {
+        return 4096;
+    }
+    for i in 0usize..t.count {
+        if i < 4096 && t.names[i] != 0 && quoted(&data, t.names[i], &text) {
+            return i;
+        }
+    }
+    4096
+}
+
+fn entries(data: &[u8], code: &[u8], t: &mut Table) -> bool {
+    let a = field(&data, 0, b"entries");
+    if a >= data.len() || data[a] != 91 {
+        return false;
+    }
+    let mut p = a + 1;
+    let mut offset = 0usize;
+    while p < data.len() && data[p] != 93
+        decreases data.len() - p
+    {
+        let i = t.count;
+        if i >= 4096 || offset > code.len() || code.len() - offset < 24 {
+            return false;
+        }
+        t.starts[i] = offset;
+        let size = load64(&code, offset + 8);
+        let flag = load64(&code, offset + 16);
+        offset += 24;
+        if size > (code.len() - offset) as u64 {
+            return false;
+        }
+        offset += size as usize;
+        if is_value(&data, p, b"null") {
+            if flag != 0 {
+                return false;
+            }
+        } else {
+            let id = number(&data, item(&data, p, 0));
+            let name = item(&data, p, 1);
+            let stop = end(&data, name);
+            if flag != 1
+                || id == u64::MAX
+                || item(&data, p, 2) != data.len()
+                || name >= data.len()
+                || data[name] != 34
+                || stop > data.len()
+                || stop <= name + 1 {
+                return false;
+            }
+            if stop - 1 == name + 1 || lookup(&data, &t, &data[name + 1..stop - 1]) != 4096 {
+                return false;
+            }
+            for j in 0usize..i {
+                if t.names[j] != 0 && t.ids[j] == id {
+                    return false;
+                }
+            }
+            t.names[i] = name;
+            t.ids[i] = id;
+        }
+        t.count = i + 1;
+        let stop = end(&data, p);
+        if stop <= p || stop >= data.len() {
+            return false;
+        }
+        if data[stop] == 93 {
+            break;
+        }
+        p = stop + 1;
+    }
+    t.count > 0 && offset == code.len()
+}
+
+fn identity(data: &[u8], row: usize, code: &[u8], t: &Table, i: usize) -> bool {
+    if i >= 4096 || i >= t.count || field(&data, row, b"checker") != data.len() {
+        return false;
+    }
+    let start = t.starts[i];
+    if start > code.len() || code.len() - start < 24 {
+        return false;
+    }
+    let id = field(&data, row, b"id");
+    let address = field(&data, row, b"address");
+    let size = field(&data, row, b"bytes");
+    let n = load64(&code, start + 8);
+    if (id < data.len() && number(&data, id) != t.ids[i])
+        || (address < data.len() && number(&data, address) != load64(&code, start))
+        || (size < data.len() && number(&data, size) != n) {
+        return false;
+    }
+    let digest = field(&data, row, b"machine_sha256");
+    if digest == data.len() {
+        return true;
+    }
+    let from = start + 24;
+    if n > (code.len() - from) as u64 {
+        return false;
+    }
+    let actual = hex(&code[from..from + n as usize]);
+    quoted(&data, digest, &actual)
+}
+
+fn push(v: &mut Vec<usize>, value: usize) -> bool
+    uses alloc
+{
+    let ok = vec_try_reserve(&mut v, 1);
+    if !ok {
+        return false;
+    }
+    vec_push(&mut v, value);
+    true
+}
+
+fn dependencies(
+    data: &[u8],
+    p: usize,
+    assumptions: bool,
+    t: &Table,
+    first: usize,
+    rows: &mut Vec<usize>,
+) -> bool
+    uses alloc
+{
+    if p == data.len() {
+        return true;
+    }
+    if p >= data.len() || data[p] != 91 {
+        return false;
+    }
+    let mut at = p + 1;
+    while at < data.len() && data[at] != 93
+        decreases data.len() - at
+    {
+        let stop = end(&data, at);
+        if data[at] != 34 || stop <= at + 1 || stop >= data.len() {
+            return false;
+        }
+        let mut start = at + 1;
+        if !assumptions || find(&data[start..stop - 1], b"::", 0) < stop - 1 - start {
+            if assumptions && find(&data[start..stop - 1], b"certified ", 0) == 0 {
+                if stop - 1 - start < 10 {
+                    return false;
+                }
+                start += 10;
+            }
+            if start > stop - 1 {
+                return false;
+            }
+            let dep = lookup(&data, &t, &data[start..stop - 1]);
+            if dep >= 4096 {
+                return false;
+            }
+            let mut seen = false;
+            if first > rows.len() {
+                return false;
+            }
+            for j in first..rows.len() {
+                if j < rows.len() && rows[j] == dep {
+                    seen = true;
+                }
+            }
+            if !seen {
+                let ok = push(&mut rows, dep);
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        if data[stop] == 93 {
+            break;
+        }
+        at = stop + 1;
+    }
+    true
+}
+
+// Each row stores the next row's offset, its owner and the distinct
+// dependencies. Keep corroborating proofs separate through the fixed point.
+fn records(data: &[u8], code: &[u8], t: &Table, rows: &mut Vec<usize>) -> bool
+    uses alloc
+{
+    let a = field(&data, 0, b"groups");
+    if a >= data.len() || data[a] != 91 {
+        return false;
+    }
+    let mut group = a + 1;
+    let mut last = [0usize; 4096];
+    while group < data.len() && data[group] != 93
+        decreases data.len() - group
+    {
+        if data[group] != 91 {
+            return false;
+        }
+        let mut pos = group + 1;
+        while pos < data.len() && data[pos] != 93
+            decreases data.len() - pos
+        {
+            let name = field(&data, pos, b"name");
+            let stop = end(&data, name);
+            if name >= data.len() || data[name] != 34 || stop > data.len() || stop <= name + 1 {
+                return false;
+            }
+            let owner = lookup(&data, &t, &data[name + 1..stop - 1]);
+            if owner >= 4096 || last[owner] == group || !identity(&data, pos, &code, &t, owner) {
+                return false;
+            }
+            last[owner] = group;
+            let head = rows.len();
+            let space = push(&mut rows, 0);
+            let saved = push(&mut rows, owner);
+            if !space || !saved {
+                return false;
+            }
+            let first = rows.len();
+            let deps = dependencies(
+                &data,
+                field(&data, pos, b"requires_entries"),
+                false,
+                &t,
+                first,
+                &mut rows,
+            );
+            let extra = dependencies(
+                &data,
+                field(&data, pos, b"assumes"),
+                true,
+                &t,
+                first,
+                &mut rows,
+            );
+            if !deps || !extra || head >= rows.len() {
+                return false;
+            }
+            let next = rows.len();
+            rows[head] = next;
+            let comma = end(&data, pos);
+            if comma <= pos || comma >= data.len() {
+                return false;
+            }
+            if data[comma] == 93 {
+                break;
+            }
+            pos = comma + 1;
+        }
+        let comma = end(&data, group);
+        if comma <= group || comma >= data.len() {
+            return false;
+        }
+        if data[comma] == 93 {
+            break;
+        }
+        group = comma + 1;
+    }
+    true
+}
+
+// A single grounded proof establishes a function. Even a corroborating
+// proof must have all of its own premises established before publication.
+fn grounded(rows: &[usize], count: usize) -> bool {
+    if count > 4096 {
+        return false;
+    }
+    let mut known = [false; 4096];
+    for pass in 0usize..count + 1 {
+        let mut progress = false;
+        let mut complete = true;
+        let mut p = 0usize;
+        while p < rows.len()
+            decreases rows.len() - p
+        {
+            let next = rows[p];
+            if rows.len() - p < 2 || next < p + 2 || next > rows.len() {
+                return false;
+            }
+            let owner = rows[p + 1];
+            if owner >= 4096 {
+                return false;
+            }
+            let mut ready = true;
+            for i in p + 2..next {
+                if rows[i] >= 4096 || !known[rows[i]] {
+                    ready = false;
+                }
+            }
+            if !ready {
+                complete = false;
+            } else if !known[owner] {
+                known[owner] = true;
+                progress = true;
+            }
+            p = next;
+        }
+        if complete {
+            return true;
+        }
+        if !progress {
+            return false;
+        }
+    }
+    false
+}
+
+fn emit(rows: &[usize], paths: &[u8], count: usize) -> bool
+    uses io
+{
+    if count > 4096 || paths.len() != count * count {
+        return false;
+    }
+    print_str("[[");
+    let mut p = 0usize;
+    while p < rows.len()
+        decreases rows.len() - p
+    {
+        let next = rows[p];
+        if next <= p || next > rows.len() {
+            return false;
+        }
+        if p > 0 {
+            print_str(",");
+        }
+        print_str("[");
+        for j in p + 1..next {
+            if j > p + 1 {
+                print_str(",");
+            }
+            print_uint(rows[j] as u64);
+        }
+        print_str("]");
+        p = next;
+    }
+    print_str("],[");
+    for i in 0usize..count {
+        if i > 0 {
+            print_str(",");
+        }
+        print_str("[");
+        let mut first = true;
+        for j in 0usize..count {
+            if i >= 4096 || j >= 4096 {
+                return false;
+            }
+            let at = i * count + j;
+            if at >= paths.len() {
+                return false;
+            }
+            if paths[at] != 0 {
+                if !first {
+                    print_str(",");
+                }
+                print_uint(j as u64);
+                first = false;
+            }
+        }
+        print_str("]");
+    }
+    print_str("]]\n");
+    true
+}
+
+fn process(data: &[u8], code: &[u8], linked: bool) -> u8
+    uses alloc, io
+{
+    let mut t = Table {
+        count: 0,
+        names: [0usize; 4096],
+        ids: [0u64; 4096],
+        starts: [0usize; 4096],
+    };
+    let indexed = entries(&data, &code, &mut t);
+    if !indexed {
+        eprint_bytes(b"invalid or ambiguous Core entry table\n");
+        return 1;
+    }
+    let mut rows: Vec<usize> = vec_new();
+    let valid = records(&data, &code, &t, &mut rows);
+    if !valid {
+        eprint_bytes(b"invalid proof identity or dependency\n");
+        return 1;
+    }
+    if !grounded(&rows, t.count) {
+        eprint_bytes(b"circular or ungrounded proof dependencies\n");
+        return 1;
+    }
+    let mut paths: Vec<u8> = vec_new();
+    let ok = frontier(&code, t.count, &mut paths);
+    if !ok {
+        eprint_bytes(b"invalid or recursive native call graph\n");
+        return 1;
+    }
+    if linked {
+        if t.count > 4096 { return 1; }
+        match report(&data, &t.names[0..t.count], &rows, &paths) {
+            Some(out) => { print_bytes(&out); return 0; },
+            None => { eprint_bytes(b"invalid linked proof groups\n"); return 1; },
+        }
+    }
+    let written = emit(&rows, &paths, t.count);
+    if written { 0 } else { 1 }
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    let mut mode = [0u8; 16];
+    let n = os_arg(1, &mut mode);
+    let linked = n == 6 && equal(&mode[0..6], b"linked");
+    if linked {
+        let raw = input(2);
+        let image = input(3);
+        // All names in the compact checker use the same JSON spelling,
+        // even when the host received alternative Unicode escapes.
+        let doc = match sorted_ascii(&raw) {
+            Some(d) => d,
+            None => { return 2; },
+        };
+        match prepare(&doc, &image) {
+            Some(inputs) => process(&inputs.data, &inputs.code, true),
+            None => { eprint_bytes(b"incomplete native entry table\n"); 1 },
+        }
+    } else {
+        let raw = input(1);
+        let code = input(2);
+        match compact(&raw) {
+            Some(doc) => process(&doc, &code, false),
+            None => 2,
+        }
+    }
+}

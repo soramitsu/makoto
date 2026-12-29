@@ -1,0 +1,803 @@
+// Compile each projected source once. The generated C term is never
+// consulted when producing expected register images.
+mod words;
+use words::plus;
+use words::shift;
+use std::byte_fields::identifier;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::ends_with;
+use std::file_args::read_argument;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json::count;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::little_endian::store32;
+use std::little_endian::store64;
+use std::signed_decimal::parse_integer;
+use std::source_text::replace_unique;
+
+enum Operator {
+    Literal, Arg, Carry, Pending, Reg, Shift, Bit, ADC, NZCV, Slice, Zero,
+    Invert, Pack, Signed, Add, Multiply, And, Or, Xor, Equal,
+}
+
+struct Term {
+    op: Operator,
+    literal: BigInt,
+    args: [usize;4],
+    arity: usize,
+}
+
+struct Input {
+    regs: [u32;15],
+    args: [u32;6],
+    count: usize,
+    flags: u32,
+    thumb: u32,
+    pc: u32,
+}
+
+fn operation(name: &[u8], n: usize) -> Option<Operator> {
+    if n == 0 {
+        if equal(&name,b"carry") { return Some(Operator::Carry); }
+        if equal(&name,b"pending") { return Some(Operator::Pending); }
+    } else if n == 1 {
+        if equal(&name,b"reg") { return Some(Operator::Reg); }
+        if equal(&name,b"zero") { return Some(Operator::Zero); }
+        if equal(&name,b"inv") { return Some(Operator::Invert); }
+    } else if n == 2 {
+        if equal(&name,b"arg") { return Some(Operator::Arg); }
+        if equal(&name,b"signed") { return Some(Operator::Signed); }
+        if equal(&name,b"plus") { return Some(Operator::Add); }
+        if equal(&name,b"mul") { return Some(Operator::Multiply); }
+        if equal(&name,b"band") { return Some(Operator::And); }
+        if equal(&name,b"bor") { return Some(Operator::Or); }
+        if equal(&name,b"xor") { return Some(Operator::Xor); }
+        if equal(&name,b"equal") { return Some(Operator::Equal); }
+    } else if n == 3 {
+        if equal(&name,b"adc") { return Some(Operator::ADC); }
+        if equal(&name,b"nzcv") { return Some(Operator::NZCV); }
+        if equal(&name,b"slice") { return Some(Operator::Slice); }
+        if equal(&name,b"pack") { return Some(Operator::Pack); }
+    } else if n == 4 {
+        if equal(&name,b"shift") { return Some(Operator::Shift); }
+        if equal(&name,b"shiftC") { return Some(Operator::Bit); }
+    }
+    None
+}
+
+fn expression(terms: &mut Vec<Term>, doc: &[u8], pos: usize, depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if depth == 0 || pos >= doc.len() { return None; }
+    let mut op = Operator::Literal;
+    let mut literal: BigInt = 0;
+    let mut args = [0usize;4];
+    let mut n = 0usize;
+    if doc[pos] == 91 {
+        let parts = array_offsets(&doc,pos)?;
+        if parts.len() < 1 || parts.len() > 5 { return None; }
+        let name = string(&doc,parts[0])?;
+        n = parts.len()-1;
+        op = operation(&name,n)?;
+        for i in 0usize..n {
+            if i >= 4 || i+1 >= parts.len() { return None; }
+            args[i] = expression(&mut terms,&doc,parts[i+1],depth-1)?;
+        }
+    } else {
+        let stop = end(&doc,pos);
+        if stop <= pos || stop > doc.len() { return None; }
+        literal = parse_integer(&doc[pos..stop])?;
+    }
+    let id = terms.len();
+    let ok = vec_try_reserve(&mut terms,1);
+    if !ok { return None; }
+    vec_push(&mut terms,Term { op: op, literal: literal, args: args, arity: n });
+    Some(id)
+}
+
+fn small(n: BigInt) -> Option<u32> {
+    if n < 0 || n > 4294967295 { return None; }
+    Some(n as u32)
+}
+
+fn width(n: BigInt) -> Option<u32> {
+    if n < 0 || n > 64 { return None; }
+    Some(n as u32)
+}
+
+fn apply(op: &Operator, input: &Input, a: BigInt, b: BigInt, c: BigInt, d: BigInt)
+    -> Option<BigInt>
+{
+    match op {
+        Operator::Arg => {
+            let i = small(a)? as usize;
+            if i >= input.count || i >= 6 { return None; }
+            Some(input.args[i] as BigInt)
+        },
+        Operator::Reg => {
+            let i = small(a)? as usize;
+            if i > 15 { return None; }
+            if i == 15 {
+                let adjust = if input.thumb == 0 { 8u32 } else { 4u32 };
+                return Some((input.pc +% adjust) as BigInt);
+            }
+            Some(input.regs[i] as BigInt)
+        },
+        Operator::Shift => shift(a,b,c,d,false),
+        Operator::Bit => shift(a,b,c,d,true),
+        Operator::ADC => plus(a,b,c,false),
+        Operator::NZCV => plus(a,b,c,true),
+        Operator::Slice => Some((c >> width(a)?) & ((1BigInt << width(b)?)-1)),
+        Operator::Zero => Some(if a == 0 { 1 } else { 0 }),
+        Operator::Invert => Some(a ^ 4294967295),
+        Operator::Pack => Some((b << width(a)?) | c),
+        Operator::Signed => {
+            let n = width(a)?;
+            if n == 0 { return None; }
+            if (b >> (n-1)) & 1 == 1 { return Some(b-(1BigInt << n)); }
+            Some(b)
+        },
+        Operator::Add => Some(a+b),
+        Operator::Multiply => Some(a*b),
+        Operator::And => Some(a & b),
+        Operator::Or => Some(a | b),
+        Operator::Xor => Some(a ^ b),
+        Operator::Equal => Some(if a == b { 1 } else { 0 }),
+        _ => None,
+    }
+}
+
+fn eval(terms: &[Term], i: usize, input: &Input, depth: usize) -> Option<BigInt>
+    decreases depth
+{
+    if i >= terms.len() || depth == 0 { return None; }
+    let children = terms[i].args;
+    match terms[i].op {
+        Operator::Literal => Some(terms[i].literal),
+        Operator::Carry => Some(((input.flags >> 1) & 1) as BigInt),
+        Operator::Pending => Some(0),
+        _ => {
+            let n = terms[i].arity;
+            if n == 0 || n > 4 { return None; }
+            let a = eval(&terms,children[0],&input,depth-1)?;
+            let mut b: BigInt = 0;
+            let mut c: BigInt = 0;
+            let mut d: BigInt = 0;
+            if n >= 2 { b = eval(&terms,children[1],&input,depth-1)?; }
+            if n >= 3 { c = eval(&terms,children[2],&input,depth-1)?; }
+            if n == 4 { d = eval(&terms,children[3],&input,depth-1)?; }
+            apply(&terms[i].op,&input,a,b,c,d)
+        },
+    }
+}
+
+const BRANCH: u8 = 0;
+const DONE: u8 = 1;
+const REQUEST: u8 = 2;
+const PUT: u8 = 3;
+const FLAG: u8 = 4;
+const WRITE_PC: u8 = 5;
+const EXCEPTION: u8 = 6;
+
+struct Step {
+    op: u8,
+    args: [usize;4],
+    other: usize,
+}
+
+struct Program {
+    terms: Vec<Term>,
+    steps: Vec<Step>,
+    request: bool,
+    exception: bool,
+}
+
+fn push(program: &mut Program, op: u8, args: [usize;4]) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut program.steps,1);
+    if !ok { return None; }
+    vec_push(&mut program.steps,Step { op: op, args: args, other: 0 });
+    Some(())
+}
+
+fn effects(program: &mut Program, doc: &[u8], pos: usize) -> Option<()> uses alloc {
+    let events = array_offsets(&doc,pos)?;
+    for i in 0usize..events.len() {
+        if i >= events.len() { return None; }
+        let parts = array_offsets(&doc,events[i])?;
+        if parts.len() == 0 { return None; }
+        let op = string(&doc,parts[0])?;
+        // Reads and AddWithCarry calls are already inlined in their
+        // expression trees. A shift request can distinguish the runtimes.
+        if equal(&op,b"get") || equal(&op,b"getC") || equal(&op,b"sum") { continue; }
+        let mut code = 0u8;
+        if equal(&op,b"request") && parts.len() == 5 { code = REQUEST; program.request = true; }
+        else if equal(&op,b"put") && parts.len() == 3 { code = PUT; }
+        else if equal(&op,b"flag") && parts.len() == 3 { code = FLAG; }
+        else if equal(&op,b"pc") && parts.len() == 2 { code = WRITE_PC; }
+        else if equal(&op,b"exception") && parts.len() == 2 {
+            program.exception = true;
+            push(&mut program,EXCEPTION,[0usize;4])?;
+            continue;
+        } else { return None; }
+        let mut args = [0usize;4];
+        for j in 1usize..parts.len() {
+            if j >= parts.len() || j < 1 || j > 4 { return None; }
+            args[j-1] = expression(&mut program.terms,&doc,parts[j],256)?;
+        }
+        push(&mut program,code,args)?;
+    }
+    push(&mut program,DONE,[0usize;4])
+}
+
+// Every arm ends in a finish node. The false arm always starts at
+// a strictly later index and no backwards transfer is possible.
+fn compile(program: &mut Program, doc: &[u8], pos: usize, depth: usize)
+    -> Option<()> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let fields = array_offsets(&doc,pos)?;
+    if fields.len() < 2 { return None; }
+    let op = string(&doc,fields[0])?;
+    if fields.len() == 2 && equal(&op,b"finish") {
+        return effects(&mut program,&doc,fields[1]);
+    }
+    if fields.len() != 4 || !equal(&op,b"branch") { return None; }
+    let mut args = [0usize;4];
+    args[0] = expression(&mut program.terms,&doc,fields[1],256)?;
+    let here = program.steps.len();
+    push(&mut program,BRANCH,args)?;
+    compile(&mut program,&doc,fields[2],depth-1)?;
+    let target = program.steps.len();
+    if here >= target { return None; }
+    program.steps[here].other = target;
+    compile(&mut program,&doc,fields[3],depth-1)
+}
+
+const NORMAL: u8 = 0;
+const PC: u8 = 1;
+const BLOCKED: u8 = 2;
+const REGRESSION: u8 = 3;
+const OVERSHIFT: u8 = 4;
+const ALIGN: u8 = 5;
+
+struct Outcome {
+    regs: [u32;15],
+    flags: u32,
+    pc: u32,
+    thumb: u32,
+    route: u8,
+}
+
+// Keep the input bank immutable. All register and carry expressions
+// denote the original architectural state, including aliased targets.
+fn execute(program: &Program, input: &Input, repaired: bool) -> Option<Outcome> {
+    let mut out = Outcome { regs: input.regs, flags: input.flags, pc: input.pc,
+                            thumb: input.thumb, route: NORMAL };
+    let mut next = 0usize;
+    for i in 0usize..program.steps.len() {
+        if i < next { continue; }
+        if i >= program.steps.len() { return None; }
+        let op = program.steps[i].op;
+        if op == DONE { return Some(out); }
+        if op == EXCEPTION { out.route = BLOCKED; return Some(out); }
+        let args = program.steps[i].args;
+        let a = eval(&program.terms,args[0],&input,256)?;
+        if op == BRANCH {
+            if a == 0 { next = program.steps[i].other; }
+            continue;
+        }
+        if op == WRITE_PC {
+            let address = small(a)?;
+            if out.thumb == 0 && (address&3) == 2 {
+                out.route = ALIGN;
+                return Some(out);
+            }
+            out.route = PC;
+            out.thumb = out.thumb | (address&1);
+            out.pc = address & 4294967294;
+            continue;
+        }
+        let b = eval(&program.terms,args[1],&input,256)?;
+        if op == REQUEST {
+            let n = eval(&program.terms,args[2],&input,256)?;
+            let c = eval(&program.terms,args[3],&input,256)?;
+            if !repaired && b == 2 && n > 32 && (a >> 31) != 0 {
+                out.route = OVERSHIFT;
+                return Some(out);
+            }
+        } else if op == PUT {
+            let id = small(a)? as usize;
+            if id >= 15 { return None; }
+            out.regs[id] = small(b)?;
+        } else if op == FLAG {
+            let id = small(a)?;
+            let bit = small(b)?;
+            if id >= 4 || bit > 1 { return None; }
+            out.flags = (out.flags & (4294967295u32 ^ (1u32 <<% id))) | (bit <<% id);
+        } else { return None; }
+    }
+    None
+}
+
+fn target(doc: &[u8], row: usize) -> Option<Vec<u8>> uses alloc {
+    let text = string(&doc,field(&doc,row,b"target"))?;
+    let name = identifier(&text,0)?;
+    if name.start != 0 || name.end != text.len() { return None; }
+    Some(text)
+}
+
+fn formal(name: &[u8]) -> Option<usize> {
+    if equal(&name,b"n") { return Some(0); }
+    if equal(&name,b"m") { return Some(1); }
+    if equal(&name,b"a") { return Some(2); }
+    if equal(&name,b"s") { return Some(3); }
+    if equal(&name,b"dHi") { return Some(4); }
+    if equal(&name,b"dLo") { return Some(5); }
+    if equal(&name,b"d") { return Some(6); }
+    if equal(&name,b"imm32") { return Some(7); }
+    if equal(&name,b"shift_n") { return Some(8); }
+    if equal(&name,b"shift_t") { return Some(9); }
+    if equal(&name,b"carry") { return Some(10); }
+    if equal(&name,b"setflags") { return Some(11); }
+    None
+}
+
+struct Domain {
+    target: Vec<u8>,
+    index: u32,
+    count: usize,
+    params: [usize;6],
+    present: [bool;12],
+    limits: [u32;12],
+}
+
+fn domain(doc: &[u8], row: usize, index: usize) -> Option<Domain> uses alloc {
+    let name = target(&doc,row)?;
+    let names = array_offsets(&doc,field(&doc,row,b"parameters"))?;
+    let bounds = array_offsets(&doc,field(&doc,row,b"limits"))?;
+    if index > 4294967295 || names.len() > 6 || names.len() != bounds.len() { return None; }
+    let mut d = Domain { target: name, index: index as u32, count: names.len(),
+                         params: [0usize;6], present: [false;12], limits: [0u32;12] };
+    for i in 0usize..names.len() {
+        if i >= 6 || i >= names.len() || i >= bounds.len() { return None; }
+        let key = string(&doc,item(&doc,names[i],0))?;
+        let j = formal(&key)?;
+        if j >= 12 || d.present[j] { return None; }
+        let limit = unsigned(&doc,bounds[i])?;
+        if limit > 4294967295 { return None; }
+        d.params[i] = j;
+        d.present[j] = true;
+        d.limits[j] = limit as u32;
+    }
+    Some(d)
+}
+
+fn sample(i: u32) -> u32 {
+    let words = [0u32,1,4294967295,2147483648,2147483647,2147483649,1431655765,2863311530];
+    if i%16 < 8 { return words[(i%8) as usize]; }
+    (i *% 0x94d049bb) +% 0x9e3779b9
+}
+
+struct Trial {
+    i: u32,
+    kind: u32,
+    amount: u32,
+    route: u8,
+    edge: bool,
+    pattern: u32,
+    carry: u32,
+}
+
+fn trial(i: u32, kind: u32, amount: u32, route: u8) -> Trial {
+    Trial { i: i, kind: kind, amount: amount, route: route, edge: false, pattern: 0, carry: 0 }
+}
+
+fn prepare(d: &Domain, t: &Trial) -> Option<Input> {
+    let i = t.i;
+    if i > 1024 || t.amount > 255 { return None; }
+    let mut regs = [0u32;15];
+    for j in 0usize..15 {
+        regs[j] = sample(i+3*(j as u32));
+    }
+    let mut flags = i%16;
+    let pc = if i%5 == 0 { 0xfffffffcu32 } else { 0x20200u32+i*4 };
+    let dest = if i%3 == 0 { 1u32 } else { 0u32 };
+    let mut vals = [1u32,2,3,4,5,6,dest,sample(i+9),t.amount,t.kind,(i/4)%2,(i/16)%2];
+    if !d.present[8] {
+        let src = if d.present[3] { 4usize } else { 2usize };
+        regs[src] = (regs[src] & 0xffffff00) | t.amount;
+    }
+    if t.edge {
+        vals[6] = 0;
+        vals[11] = 1;
+        if t.carry > 1 { return None; }
+        flags = (flags & 13) | (2*t.carry);
+        regs[2] = t.pattern;
+    } else if t.route == NORMAL {
+        if i%7 == 0 && d.limits[0] == 15 { vals[0] = 15; }
+        if i%11 == 0 && d.limits[1] == 15 { vals[1] = 15; }
+        if i%7 == 0 && d.present[4] { vals[4] = 3; vals[5] = 3; }
+        if i%13 == 0 && d.limits[6] == 15 { vals[6] = 14; }
+    } else {
+        vals[6] = 15;
+        vals[11] = if t.route == BLOCKED { 1 } else { 0 };
+    }
+    let mut args = [0u32;6];
+    for j in 0usize..d.count {
+        if j >= 6 { return None; }
+        let slot = d.params[j];
+        if slot >= 12 || vals[slot] > d.limits[slot] { return None; }
+        args[j] = vals[slot];
+    }
+    Some(Input { regs: regs, args: args, count: d.count, flags: flags, thumb: (i/2)%2, pc: pc })
+}
+
+struct Batch {
+    requests: Writer,
+    answers: Writer,
+    labels: Writer,
+    counts: [u64;5],
+    offset: u64,
+}
+
+fn request(out: &mut Writer, d: &Domain, x: &Input, amount: u32, route: u8) -> Option<()> uses alloc {
+    let mut data = [0u8;108];
+    let deny = if route == BLOCKED { 1u32 } else if route == REGRESSION { 2u32 } else { 0u32 };
+    let head = [d.index,deny,x.thumb,x.flags,x.pc];
+    for i in 0usize..5 {
+        let ok = store32(&mut data,4*i,head[i]);
+        if !ok { return None; }
+    }
+    for i in 0usize..15 {
+        let ok = store32(&mut data,20+4*i,x.regs[i]);
+        if !ok { return None; }
+    }
+    for i in 0usize..6 {
+        let ok = store32(&mut data,80+4*i,x.args[i]);
+        if !ok { return None; }
+    }
+    let ok = store32(&mut data,104,amount);
+    if !ok { return None; }
+    put(&mut out,&data);
+    Some(())
+}
+
+fn response(out: &mut Writer, y: &Outcome) -> Option<u64> uses alloc {
+    if y.route == BLOCKED { let status = [1u8]; put(&mut out,&status); return Some(1); }
+    if y.route == REGRESSION { let status = [2u8]; put(&mut out,&status); return Some(1); }
+    let fields = [y.pc,y.flags >> 3,(y.flags >> 2)&1,(y.flags >> 1)&1,y.flags&1,y.thumb];
+    let mut data = [0u8;168];
+    for i in 0usize..6 {
+        let ok = store64(&mut data,8*i,fields[i] as u64);
+        if !ok { return None; }
+    }
+    for i in 0usize..15 {
+        let ok = store64(&mut data,48+8*i,y.regs[i] as u64);
+        if !ok { return None; }
+    }
+    put(&mut out,&data);
+    Some(168)
+}
+
+fn label(out: &mut Writer, route: u8) uses alloc {
+    if route == NORMAL { put(&mut out,b"normal"); }
+    else if route == PC { put(&mut out,b"pc"); }
+    else if route == BLOCKED { put(&mut out,b"blocked"); }
+    else if route == REGRESSION { put(&mut out,b"regression"); }
+    else { put(&mut out,b"excluded"); }
+}
+
+fn observe(batch: &mut Batch, d: &Domain, p: &Program, t: &Trial, repaired: bool) -> Option<()> uses alloc {
+    let mut x = prepare(&d,&t)?;
+    let mut y = execute(&p,&x,repaired)?;
+    if y.route == ALIGN {
+        x.thumb = 1;
+        y = execute(&p,&x,repaired)?;
+    }
+    if y.route == OVERSHIFT {
+        if batch.counts[3] > 0 {
+            if batch.counts[4] == u64::MAX { return None; }
+            batch.counts[4] += 1;
+            return Some(());
+        }
+        y.route = REGRESSION;
+    } else if y.route != t.route { return None; }
+    let k = y.route as usize;
+    if k >= 4 || batch.counts[k] == u64::MAX { return None; }
+    batch.counts[k] += 1;
+    request(&mut batch.requests,&d,&x,t.amount,y.route)?;
+    let bytes = response(&mut batch.answers,&y)?;
+    if batch.offset > 0 { put(&mut batch.labels,b","); }
+    put(&mut batch.labels,b"[");
+    number(&mut batch.labels,batch.offset);
+    put(&mut batch.labels,b",\"");
+    put(&mut batch.labels,&d.target);
+    put(&mut batch.labels,b"\",");
+    number(&mut batch.labels,t.i as u64);
+    put(&mut batch.labels,b",\"");
+    label(&mut batch.labels,y.route);
+    put(&mut batch.labels,b"\"]");
+    if bytes > u64::MAX-batch.offset { return None; }
+    batch.offset += bytes;
+    Some(())
+}
+
+fn group(batch: &mut Batch, doc: &[u8], row: usize, index: usize, repaired: bool)
+    -> Option<()> uses alloc
+{
+    let d = domain(&doc,row,index)?;
+    let mut p = Program { terms: vec_new(), steps: vec_new(), request: false, exception: false };
+    compile(&mut p,&doc,field(&doc,row,b"source"),256)?;
+    if d.present[9] {
+        for i in 0usize..1024 {
+            let t = trial(i as u32,(i/256) as u32,(i%256) as u32,NORMAL);
+            observe(&mut batch,&d,&p,&t,repaired)?;
+        }
+        if d.present[8] {
+            for i in 0usize..32 {
+                let t = trial(i as u32,4,1,NORMAL);
+                observe(&mut batch,&d,&p,&t,repaired)?;
+            }
+        }
+    } else {
+        for i in 0usize..256 {
+            let n = if d.present[8] || p.request { i as u32 } else { 0u32 };
+            let t = trial(i as u32,0,n,NORMAL);
+            observe(&mut batch,&d,&p,&t,repaired)?;
+        }
+    }
+    if ends_with(&d.target,b"_MOV_r_Op_A_txt") || ends_with(&d.target,b"_MOV_rr_Op_A_txt") {
+        let n = if d.present[8] { 1025usize } else { 1024usize };
+        for i in 0usize..n {
+            let amount = if i == 1024 { 1u32 } else { (i%256) as u32 };
+            for m in 0usize..8 {
+                for c in 0usize..2 {
+                    let mut t = trial(i as u32,(i/256) as u32,amount,NORMAL);
+                    t.edge = true;
+                    t.pattern = sample(m as u32);
+                    t.carry = c as u32;
+                    observe(&mut batch,&d,&p,&t,repaired)?;
+                }
+            }
+        }
+    }
+    if p.exception {
+        for i in 0usize..16 {
+            let t = trial(i as u32,(i%4) as u32,i as u32,PC);
+            observe(&mut batch,&d,&p,&t,repaired)?;
+        }
+        let t = trial(0,0,1,BLOCKED);
+        observe(&mut batch,&d,&p,&t,repaired)?;
+    }
+    Some(())
+}
+
+fn cases(doc: &[u8], repaired: bool) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() == 0 { return None; }
+    let mut batch = Batch { requests: writer(), answers: writer(), labels: writer(),
+                            counts: [0u64;5], offset: 0 };
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        group(&mut batch,&doc,rows[i],i,repaired)?;
+    }
+    let mut out = writer();
+    put(&mut out,b"[{");
+    let mut first = true;
+    let order = [2u8,4,0,1,3];
+    for i in 0usize..5 {
+        let k = order[i] as usize;
+        if k >= 5 { return None; }
+        if batch.counts[k] == 0 { continue; }
+        if !first { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        label(&mut out,order[i]);
+        put(&mut out,b"\":");
+        number(&mut out,batch.counts[k]);
+        first = false;
+    }
+    put(&mut out,b"},[");
+    let details = take(&mut batch.labels)?;
+    put(&mut out,&details);
+    put(&mut out,b"]]\n");
+    let requests = take(&mut batch.requests)?;
+    let answers = take(&mut batch.answers)?;
+    put(&mut out,&requests);
+    put(&mut out,&answers);
+    finish(out)
+}
+
+fn present(model: &[u8], line: &[u8]) -> Option<()> uses alloc {
+    let mut pattern = writer();
+    put(&mut pattern,b"\n");
+    put(&mut pattern,&line);
+    put(&mut pattern,b"\n");
+    let needle = finish(pattern)?;
+    if find(&model,&needle,0) == model.len() { return None; }
+    Some(())
+}
+
+fn registers(out: &mut Writer, model: &[u8]) -> Option<()> uses alloc {
+    let mut refs = writer();
+    let mut line = writer();
+    put(&mut out,b"extern uint64_t ");
+    for i in 0usize..31 {
+        put(&mut line,b"uint64_t zR");
+        number(&mut line,i as u64);
+        put(&mut line,b";");
+        let decl = take(&mut line)?;
+        present(&model,&decl)?;
+        if i != 0 { put(&mut out,b","); put(&mut refs,b","); }
+        put(&mut out,b"zR");
+        number(&mut out,i as u64);
+        put(&mut refs,b"&zR");
+        number(&mut refs,i as u64);
+    }
+    let addresses = finish(refs)?;
+    put(&mut out,b";\nstatic uint64_t *const gprs[]={");
+    put(&mut out,&addresses);
+    put(&mut out,b"};\n");
+    Some(())
+}
+
+fn prototype(out: &mut Writer, calls: &mut Writer, model: &[u8], doc: &[u8], row: usize, i: usize)
+    -> Option<()> uses alloc
+{
+    let name = target(&doc,row)?;
+    let params = array_offsets(&doc,field(&doc,row,b"parameters"))?;
+    if params.len() > 6 { return None; }
+    let mut decl = writer();
+    put(&mut decl,b"unit ");
+    put(&mut decl,&name);
+    put(&mut decl,b"(");
+    if i > 0 { put(&mut calls,b"\n"); }
+    put(&mut calls,b"        case ");
+    number(&mut calls,i as u64);
+    put(&mut calls,b": return ");
+    put(&mut calls,&name);
+    put(&mut calls,b"(");
+    for j in 0usize..params.len() {
+        if j >= params.len() { return None; }
+        let p = params[j];
+        let n = count(&doc,p)?;
+        if n == 0 { return None; }
+        let ty = string(&doc,item(&doc,p,n-1))?;
+        if !equal(&ty,b"enum zSRType") {
+            let token = identifier(&ty,0)?;
+            if token.start != 0 || token.end != ty.len() { return None; }
+        }
+        if j > 0 { put(&mut decl,b", "); put(&mut calls,b","); }
+        put(&mut decl,&ty);
+        if equal(&ty,b"sail_int") { put(&mut calls,b"amount"); }
+        else {
+            put(&mut calls,b"a[");
+            number(&mut calls,j as u64);
+            put(&mut calls,b"]");
+        }
+    }
+    put(&mut decl,b");");
+    put(&mut calls,b");");
+    let signature = finish(decl)?;
+    present(&model,&signature)?;
+    put(&mut out,&signature);
+    put(&mut out,b"\n");
+    Some(())
+}
+
+fn harness(doc: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() == 0 { return None; }
+    let model = read_argument(3,512*1024*1024)?;
+    let abi = read_argument(4,1024*1024)?;
+    let pre = read_argument(5,1024*1024)?;
+    let body = read_argument(6,1024*1024)?;
+    let kinds = b"enum zSRType { zSRType_LSL, zSRType_LSR, zSRType_ASR, zSRType_ROR, zSRType_RRX };";
+    present(&model,&kinds)?;
+    let mut out = writer();
+    put(&mut out,&pre);
+    put(&mut out,b"\n");
+    put(&mut out,&abi);
+    put(&mut out,b"\n");
+    put(&mut out,&kinds);
+    put(&mut out,b"\n");
+    registers(&mut out,&model)?;
+    let mut calls = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        prototype(&mut out,&mut calls,&model,&doc,rows[i],i)?;
+    }
+    let arms = finish(calls)?;
+    let text = replace_unique(&body,b"SWITCH",&arms)?;
+    put(&mut out,&text);
+    finish(out)
+}
+
+fn window(out: &mut Writer, data: &[u8], start: usize) -> Option<()> uses alloc {
+    if start > data.len() { return None; }
+    let stop = if data.len()-start > 8 { start+8 } else { data.len() };
+    if stop < start || stop > data.len() { return None; }
+    hex_bytes(&mut out,&data[start..stop],false);
+    Some(())
+}
+
+fn compare(doc: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc, io {
+    let actual = read_argument(3,16*1024*1024)?;
+    let expected = read_argument(4,16*1024*1024)?;
+    if equal(&actual,&expected) { return copy(b"ok"); }
+    let mut at = 0usize;
+    while at < actual.len() && at < expected.len()
+        decreases actual.len()-at
+    {
+        if actual[at] != expected[at] { break; }
+        at += 1;
+    }
+    let rows = array_offsets(&doc,0)?;
+    let mut i = rows.len();
+    while i > 0
+        invariant i <= rows.len()
+        decreases i
+    {
+        i -= 1;
+        let row = rows[i];
+        let pos = unsigned(&doc,item(&doc,row,0))? as usize;
+        if pos > at { continue; }
+        let name = string(&doc,item(&doc,row,1))?;
+        let trial = unsigned(&doc,item(&doc,row,2))?;
+        let route = string(&doc,item(&doc,row,3))?;
+        let mut message = writer();
+        put(&mut message,b"native disagreement ");
+        put(&mut message,&name);
+        put(&mut message,b" input ");
+        number(&mut message,trial);
+        put(&mut message,b" ");
+        put(&mut message,&route);
+        put(&mut message,b" byte ");
+        number(&mut message,(at-pos) as u64);
+        put(&mut message,b", ");
+        window(&mut message,&actual,at)?;
+        put(&mut message,b" expected ");
+        window(&mut message,&expected,at)?;
+        let text = finish(message)?;
+        eprint_bytes(&text);
+        return Some(vec_new());
+    }
+    None
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc, io {
+    let raw = read_argument(2,16*1024*1024)?;
+    let doc = compact(&raw)?;
+    if equal(&mode,b"harness") { return harness(&doc); }
+    if equal(&mode,b"baseline") { return cases(&doc,false); }
+    if equal(&mode,b"clamped") { return cases(&doc,true); }
+    if equal(&mode,b"compare") { return compare(&doc); }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => {
+            if data.len() == 0 { return 1; }
+            print_bytes(&data);
+            0
+        },
+        None => { eprint_bytes(b"invalid A32 trial, domain or ABI\n"); 1 },
+    }
+}

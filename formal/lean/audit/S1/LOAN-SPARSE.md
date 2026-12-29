@@ -21,7 +21,7 @@ This audit derives the conditions at the actual count and step sites.
    and `DirectAffineGoal.accepted_refutes` to rule out counterexamples.
    The comparison covers 426 observed rows, 48 nonzero weights
    and 16 calls. No new weights are searched.
-3. [The generator](loan_nested_sparse.py) makes a separate Lean lemma
+3. [The Makoto generator](loan_cases/src/support.mkt) makes a separate Lean lemma
    for each of 44 supported rows using just its indicated premise,
    resolved guard or counterexample inequality. Zero coefficients in
    every nonscalar column are checked. The proof for each branch
@@ -81,6 +81,11 @@ domain. The sparse witnesses establish strict decrease.
 
 ## Reproduction
 
+The [Makoto binding driver](loan_cases/src/binding.mkt) specializes 20 support
+modules, generates six altered claims and checks both proof split points.
+Run `sh formal/lean/audit/S1/loan_cases/check.sh` for the local comparisons.
+Add `--rust` to check the interpreter traces from all three releases.
+
 Set `prior` to the extracted Sail qualification, `packet` to the
 dispatch qualification, and `work` to a fresh scratch directory.
 Run these comparisons without a Lean installation.
@@ -88,11 +93,11 @@ Run these comparisons without a Lean installation.
 ~~~sh
 x=formal/lean/audit/S1
 s="$packet/s1"
-python3.12 -OBS "$x/loan_nested_binding.py" --bundle "$prior/s1" \
+bash "$x/loan_nested_sparse.sh" --stage binding --bundle "$prior/s1" \
   --combined "$s/combined" --nested "$s/nested" \
   --observed "$s/nested-observed.json.gz" --archive "$s/binding"
 for part in flow sparse; do
-  python3.12 -OBS "$x/loan_nested_${part}.py" --bundle "$prior/s1" \
+  bash "$x/loan_nested_sparse.sh" --stage "$part" --bundle "$prior/s1" \
     --dispatch "$s" --archive "$s/$part"
 done
 ~~~
@@ -104,12 +109,12 @@ to compile the entire dependency graph again.
 
 ~~~sh
 if [ "$(uname)" = Darwin ]; then ulimit -S -s 65520; fi
-python3.12 -OBS "$x/loan_nested_binding.py" --bundle "$prior/s1" \
+bash "$x/loan_nested_sparse.sh" --stage binding --bundle "$prior/s1" \
   --combined "$s/combined" --nested "$s/nested" \
   --observed "$s/nested-observed.json.gz" --jobs 2 --work "$work/binding"
-python3.12 -OBS "$x/loan_nested_flow.py" --bundle "$prior/s1" \
+bash "$x/loan_nested_sparse.sh" --stage flow --bundle "$prior/s1" \
   --dispatch "$s" --jobs 2 --work "$work/flow"
-python3.12 -OBS "$x/loan_nested_sparse.py" --bundle "$prior/s1" \
+bash "$x/loan_nested_sparse.sh" --bundle "$prior/s1" \
   --dispatch "$s" --jobs 2 --checked "$work/flow" --work "$work/sparse"
 cmp "$work/flow/report.json" "$s/flow/report.json"
 cmp "$work/sparse/report.json" "$s/sparse/report.json"

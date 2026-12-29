@@ -1,0 +1,918 @@
+mod controls;
+use controls::unpack;
+// Reconstruct a failed insertion, the following call and final destruction.
+// Concrete allocation and stack addresses are the only process inputs to
+// the predictions. In particular the JSON fields come from the commands.
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::decimal::argument;
+use std::file_args::read_argument;
+use std::fs::read;
+use std::fs::write_new;
+use std::json_text::compact;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::little_endian::store16;
+use std::little_endian::store64;
+use std::little_endian::load16;
+
+fn token(out: &mut Writer, n: u64) uses alloc {
+    put(&mut out, b" ");
+    number(&mut out, n);
+}
+
+fn bit(x: bool) -> u64 { if x { 1 } else { 0 } }
+
+fn payload(raw: &[u8], start: usize) -> Option<Vec<u8>> uses alloc {
+    let entries = array_offsets(&raw, start)?;
+    if entries.len() > 8 { return None; }
+    let mut out = writer();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let x = unsigned(&raw, entries[i])?;
+        if x > 255 { return None; }
+        let one = [x as u8];
+        put(&mut out, &one);
+    }
+    finish(out)
+}
+
+struct Call {
+    key: Vec<u8>, value: Vec<u8>, insert: bool, refused: u64, slot: u64,
+    ids: [u64;3], sizes: [u64;3], serial: u64,
+}
+
+fn make(raw: &[u8], start: usize, first: bool, before: u64) -> Option<Call> uses alloc {
+    let args = array_offsets(&raw, start)?;
+    if args.len() < 2 || args.len() > 3 || before > 2 || (first && args.len() != 2) { return None; }
+    let mut refused = 1u64;
+    let mut k = 0usize;
+    if !first {
+        refused = unsigned(&raw, args[0])?;
+        if refused > 2 { return None; }
+        k = 1;
+    }
+    let key = payload(&raw, args[k])?;
+    let insert = k+1 < args.len();
+    let mut value: Vec<u8> = vec_new();
+    if insert { value = payload(&raw, args[k+1])?; }
+    let mut slot = 0u64;
+    for i in 0usize..key.len() {
+        if i >= key.len() || slot >= 4 { return None; }
+        slot = (3*slot + key[i] as u64)%4;
+    }
+    let bucket = if insert && refused != 1 { 48u64 } else { 0u64 };
+    let sizes = [key.len() as u64, value.len() as u64, bucket];
+    let mut ids = [0u64;3];
+    let mut serial = before;
+    for i in 0usize..3usize {
+        if sizes[i] > 0 {
+            if serial >= 5 { return None; }
+            serial += 1;
+            ids[i] = serial;
+        }
+    }
+    Some(Call { key: key, value: value, insert: insert, refused: refused, slot: slot,
+                ids: ids, sizes: sizes, serial: serial })
+}
+
+fn command(out: &mut Writer, c: &Call) uses alloc {
+    number(&mut out, bit(c.insert));
+    token(&mut out, c.refused);
+    token(&mut out, c.sizes[0]);
+    for i in 0usize..c.key.len() { token(&mut out, c.key[i] as u64); }
+    if c.insert {
+        token(&mut out, c.sizes[1]);
+        for i in 0usize..c.value.len() { token(&mut out, c.value[i] as u64); }
+    }
+    put(&mut out, b"\n");
+}
+
+fn vector(out: &mut Writer, bytes: &[u8]) uses alloc {
+    put(&mut out, b"[");
+    for i in 0usize..bytes.len() {
+        if i != 0 { put(&mut out, b","); }
+        number(&mut out, bytes[i] as u64);
+    }
+    put(&mut out, b"]");
+}
+
+fn buckets(out: &mut Writer, c: &Call, owners: bool) uses alloc {
+    put(&mut out, b",\"buckets\":[");
+    for i in 0usize..4usize {
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        if c.ids[2] != 0 && i as u64 == c.slot {
+            put(&mut out, b"[");
+            if owners { number(&mut out, c.ids[0]); } else { vector(&mut out, &c.key); }
+            put(&mut out, b",");
+            if owners { number(&mut out, c.ids[1]); } else { vector(&mut out, &c.value); }
+            put(&mut out, b"]");
+        }
+        put(&mut out, b"]");
+    }
+    if owners { put(&mut out, b"],\"storage\":["); } else { put(&mut out, b"],\"capacity\":["); }
+    for i in 0usize..4usize {
+        if i != 0 { put(&mut out, b","); }
+        let grant = if i as u64 == c.slot { c.ids[2] } else { 0u64 };
+        if owners { number(&mut out, grant); } else { number(&mut out, bit(grant > 0)); }
+    }
+    put(&mut out, b"]}\n");
+}
+
+fn reply(c: &Call) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if c.insert { put(&mut out, b"{\"attempts\":1,\"requests\":[48]"); }
+    else { put(&mut out, b"{\"attempts\":0,\"requests\":[]"); }
+    if c.insert && c.refused == 1 { put(&mut out, b",\"reply\":\"error\""); }
+    else { put(&mut out, b",\"reply\":\"ok\""); }
+    put(&mut out, b",\"previous\":null");
+    buckets(&mut out, &c, false);
+    finish(out)
+}
+
+fn drops(out: &mut Writer, c: &Call, bucket: bool) uses alloc {
+    let mut comma = false;
+    for i in 0usize..3usize {
+        if c.ids[i] != 0 && (i < 2 || bucket) {
+            if comma { put(&mut out, b","); }
+            number(&mut out, c.ids[i]);
+            comma = true;
+        }
+    }
+}
+
+fn owners(c: &Call) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"{\"key\":");
+    number(&mut out, c.ids[0]);
+    put(&mut out, b",\"value\":");
+    if c.insert { number(&mut out, c.ids[1]); } else { put(&mut out, b"null"); }
+    if c.insert { put(&mut out, b",\"request\":48"); } else { put(&mut out, b",\"request\":0"); }
+    put(&mut out, b",\"grant\":");
+    number(&mut out, c.ids[2]);
+    let failed = c.insert && c.refused == 1;
+    if failed { put(&mut out, b",\"error\":true"); } else { put(&mut out, b",\"error\":false"); }
+    put(&mut out, b",\"previous\":null,\"inside\":[");
+    if failed { drops(&mut out, &c, false); }
+    put(&mut out, b"],\"caller\":[");
+    if !c.insert { drops(&mut out, &c, false); }
+    put(&mut out, b"],\"retired\":[]");
+    buckets(&mut out, &c, true);
+    finish(out)
+}
+
+fn cleanup(c: &Call) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"{\"cleanup\":[");
+    if c.ids[2] > 0 { drops(&mut out, &c, true); }
+    put(&mut out, b"],\"payload_cleanup\":[");
+    if c.ids[2] > 0 { drops(&mut out, &c, false); }
+    put(&mut out, b"]}\n");
+    finish(out)
+}
+
+fn field(data: &[u8], index: usize) -> Option<u64> {
+    let mut i = 0usize;
+    for j in 0usize..index {
+        let part = word(&data, i)?;
+        i = part.next;
+    }
+    let part = word(&data, i)?;
+    if part.start >= part.end || part.end > data.len() { return None; }
+    parse_u64(&data[part.start..part.end])
+}
+
+fn image(ptr: u64, n: u64) -> Option<Vec<u8>> uses alloc {
+    let mut raw = [0u8;24];
+    let p = store64(&mut raw, 0, ptr);
+    let len = store64(&mut raw, 8, n);
+    let cap = store64(&mut raw, 16, n);
+    if !p || !len || !cap { return None; }
+    let mut data = writer();
+    for i in 0usize..24usize { hexadecimal(&mut data, raw[i] as u64, 2); }
+    finish(data)
+}
+
+fn append_row(out: &mut Writer, tag: &[u8], args: &[u64]) uses alloc {
+    put(&mut out, &tag);
+    for i in 0usize..args.len() { token(&mut out, args[i]); }
+}
+
+fn row(tag: &[u8], args: &[u64]) -> Option<Vec<u8>> uses alloc {
+    let mut data = writer();
+    append_row(&mut data, &tag, &args);
+    put(&mut data, b"\n");
+    finish(data)
+}
+
+fn cell(address: u64, data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"D");
+    token(&mut out, address);
+    put(&mut out, b" ");
+    put(&mut out, &data);
+    put(&mut out, b"\n");
+    finish(out)
+}
+
+struct Reader { pos: usize, }
+
+fn consume(r: &mut Reader, data: &[u8], expected: &[u8]) -> bool {
+    let i = r.pos;
+    if i > data.len() || expected.len() > data.len()-i { return false; }
+    let end = i + expected.len();
+    if !equal(&data[i..end], &expected) { return false; }
+    r.pos = end;
+    true
+}
+
+fn starts(data: &[u8], pos: usize, tag: u8) -> bool {
+    pos < data.len() && data[pos] == tag
+}
+
+fn disjoint(a: u64, n: u64, b: u64, m: u64) -> bool {
+    a as u128 + n as u128 <= b as u128 || b as u128 + m as u128 <= a as u128
+}
+
+struct Frame {
+    ptr: [u64;3],
+    count: u64,
+    grants: u64,
+}
+
+fn segment(r: &mut Reader, data: &[u8], base: u64, c: &Call, f: &mut Frame, final: bool)
+    -> Result<(), u8> uses alloc
+{
+    let mut stop = r.pos;
+    let mut count = 0u64;
+    while stop < data.len()
+        decreases data.len()-stop
+    {
+        if data[stop] != 65 && data[stop] != 70 { break; }
+        let s = match line(&data, stop) { Some(v) => { v }, None => { return Err(1); } };
+        if s.next <= stop || s.next > data.len() || count >= 6 { return Err(2); }
+        count += 1;
+        stop = s.next;
+    }
+    let grants = (if c.ids[0] > 0 { 1u64 } else { 0u64 }) +
+                 (if c.ids[1] > 0 { 1u64 } else { 0u64 }) +
+                 (if c.ids[2] > 0 { 1u64 } else { 0u64 });
+    if grants > 3 || base > 18446744073709520896 { return Err(1); }
+    let stored = c.ids[2] > 0;
+    let drops = final == stored;
+    let expected = if final { 0u64 } else { grants };
+    if count != expected + (if drops { grants } else { 0u64 }) { return Err(2); }
+    f.count = count;
+    f.grants = grants;
+    let mut slot = 0u64;
+    for pass in 0usize..2usize {
+        let release = pass == 1;
+        if (release && drops) || (!release && !final) {
+            for i in 0usize..3usize {
+                if c.ids[i] != 0 {
+                    let start = r.pos;
+                    let s = match line(&data, start) { Some(v) => { v }, None => { return Err(1); } };
+                    if start >= s.end || s.end >= data.len() { return Err(1); }
+                    let ptr = match field(&data[start..s.end], 2) { Some(v) => { v }, None => { return Err(1); } };
+                    let size = match field(&data[start..s.end], 3) { Some(v) => { v }, None => { return Err(1); } };
+                    let tag = if release { b"F" } else { b"A" };
+                    let args = [c.ids[i], ptr, size];
+                    let want = match row(&tag, &args) { Some(v) => { v }, None => { return Err(1); } };
+                    let matches = consume(&mut r, &data, &want);
+                    if !matches { return Err(3); }
+                    if ptr == 0 || ptr%8 != 0 || size == 0 || size > 384 ||
+                       ptr as u128 + size as u128 > 18446744073709551616u128 { return Err(1); }
+                    if release {
+                        if ptr != f.ptr[i] || size != c.sizes[i] { return Err(4); }
+                    } else {
+                        if size != c.sizes[i] { return Err(5); }
+                        for j in 0usize..i {
+                            if j >= 3 { return Err(1); }
+                            if !disjoint(ptr, size, f.ptr[j], c.sizes[j]) { return Err(6); }
+                        }
+                        if slot >= 3 || base > 18446744073709520896 { return Err(1); }
+                        if base != 0 && ptr != base+384*slot { return Err(7); }
+                        f.ptr[i] = ptr;
+                        slot += 1;
+                    }
+                }
+            }
+        }
+    }
+    if r.pos != stop { return Err(2); }
+    if stored && !final {
+        let first = match line(&data, r.pos) { Some(v) => { v }, None => { return Err(8); } };
+        if !starts(&data, first.next, 68) { return Err(8); }
+        for i in 0usize..2usize {
+            let at = r.pos;
+            if at >= data.len() || !starts(&data, at, 68) { return Err(8); }
+            let addr = match field(&data[at..data.len()], 1) { Some(v) => { v }, None => { return Err(1); } };
+            if f.ptr[2] > 18446744073709551568 || addr != f.ptr[2]+24*(i as u64) { return Err(9); }
+            let bytes = match image(f.ptr[i], c.sizes[i]) { Some(v) => { v }, None => { return Err(1); } };
+            let want = match cell(addr, &bytes) { Some(v) => { v }, None => { return Err(1); } };
+            let matches = consume(&mut r, &data, &want);
+            if !matches { return Err(10); }
+        }
+    }
+    if starts(&data, r.pos, 68) { return Err(8); }
+    Ok(())
+}
+
+struct Capture {
+    base: u64,
+    a: Frame,
+    b: Frame,
+    end: Frame,
+    owner_a: Vec<u8>,
+    owner_b: Vec<u8>,
+    reply_a: Vec<u8>,
+    reply_b: Vec<u8>,
+    cleanup: Vec<u8>,
+}
+
+fn fresh() -> Frame { Frame { ptr: [0u64;3], count: 0, grants: 0 } }
+
+fn public_records(a: &Call, b: &Call, reuse: bool, out: &[u8], err: &[u8]) -> Result<Capture,u8> uses alloc {
+    let reply_a = match reply(&a) { Some(v) => { v }, None => { return Err(1); } };
+    let reply_b = match reply(&b) { Some(v) => { v }, None => { return Err(1); } };
+    let mut replies = Reader { pos: 0 };
+    let x = consume(&mut replies, &out, &reply_a);
+    let y = consume(&mut replies, &out, &reply_b);
+    if !x || !y || replies.pos != out.len() { return Err(11); }
+
+    let mut data = Reader { pos: 0 };
+    let mut base = 0u64;
+    if reuse {
+        base = match field(&err, 1) { Some(n) => { n }, None => { return Err(1); } };
+        if base < 384 || base%8 != 0 || base > 18446744073709520896 { return Err(7); }
+        let args = [base, 30720u64];
+        let header = match row(b"B", &args) { Some(v) => { v }, None => { return Err(1); } };
+        let ok = consume(&mut data, &err, &header);
+        if !ok { return Err(7); }
+    }
+    let owner_a = match owners(&a) { Some(v) => { v }, None => { return Err(1); } };
+    let owner_b = match owners(&b) { Some(v) => { v }, None => { return Err(1); } };
+    let final = match cleanup(&b) { Some(v) => { v }, None => { return Err(1); } };
+    let mut first = fresh();
+    let ok_a = consume(&mut data, &err, &owner_a);
+    if !ok_a { return Err(12); }
+    segment(&mut data, &err, base, &a, &mut first, false)?;
+    let mut second = fresh();
+    let ok_b = consume(&mut data, &err, &owner_b);
+    if !ok_b { return Err(12); }
+    segment(&mut data, &err, base, &b, &mut second, false)?;
+    let mut end = Frame { ptr: [second.ptr[0], second.ptr[1], second.ptr[2]], count: 0, grants: 0 };
+    let ok_c = consume(&mut data, &err, &final);
+    if !ok_c { return Err(12); }
+    segment(&mut data, &err, base, &b, &mut end, true)?;
+    if data.pos != err.len() { return Err(1); }
+    Ok(Capture { base: base, a: first, b: second, end: end, owner_a: owner_a, owner_b: owner_b,
+                 reply_a: reply_a, reply_b: reply_b, cleanup: final })
+}
+
+// Read only the table and the address of each input stack site. Check
+// their ranges against the live heap before using them to predict records.
+struct Places { table: u64, first: [u64;8], second: [u64;8], }
+
+fn separated_locals(loc: &[u64], table: u64, f: &Frame, c: &Call) -> bool {
+    if loc.len() != 8 { return false; }
+    let end = if c.insert { 8usize } else { 4usize };
+    for j in 0usize..end {
+        if j >= 8 { return false; }
+        let p = if j == 0 { table } else { loc[j] };
+        let n = if j == 0 { 96u64 } else if j < 5 { 24u64 } else { 48u64 };
+        if p == 0 || p%8 != 0 || p as u128 + n as u128 > 18446744073709551616u128 { return false; }
+        if j > 0 && !disjoint(p,n,table,96) { return false; }
+        for k in 0usize..3usize {
+            if !disjoint(p,n,f.ptr[k],c.sizes[k]) { return false; }
+        }
+    }
+    disjoint(loc[1],24,loc[2],24) && (!c.insert || disjoint(loc[3],24,loc[4],24))
+}
+
+fn places(raw: &[u8], p: &Capture, a: &Call, b: &Call) -> Option<Places> {
+    let mut pos = 0usize;
+    let mut loc = Places { table: 0, first: [0u64;8], second: [0u64;8] };
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let s = line(&raw, pos)?;
+        if pos >= s.end || s.end >= raw.len() || s.next <= pos { return None; }
+        let row = field(&raw[pos..s.end], 1)?;
+        if raw[pos] == 66 && row == 1 && loc.table == 0 { loc.table = field(&raw[pos..s.end], 3)?; }
+        if raw[pos] == 76 && (row == 1 || row == 2) {
+            let site = field(&raw[pos..s.end], 3)?;
+            if site >= 1 && site <= 7 {
+                let address = field(&raw[pos..s.end], 4)?;
+                let index = site as usize;
+                if index >= 8 { return None; }
+                if row == 1 { loc.first[index] = address; }
+                else { loc.second[index] = address; }
+            }
+        }
+        pos = s.next;
+    }
+    if !separated_locals(&loc.first, loc.table, &p.a, &a) ||
+       !separated_locals(&loc.second, loc.table, &p.b, &b) { return None; }
+    Some(loc)
+}
+
+// Request particular primitive ranges from the independent submission
+// planner. Offset cuts capture guard decisions interrupting JSON lines.
+struct Trace { row: u64, tick: u64, count: u64, requests: Writer, }
+
+fn send(t: &mut Trace, tag: u8, start: u8, end: u8, data: &[u8]) -> Option<()> uses alloc {
+    if data.len() > 4096 { return None; }
+    let mut header = [start, end, tag, 0u8, 0u8];
+    let ok = store16(&mut header, 3, data.len() as u16);
+    if !ok { return None; }
+    put(&mut t.requests, &header);
+    put(&mut t.requests, &data);
+    Some(())
+}
+
+fn event(t: &Trace, tag: &[u8], args: &[u64]) -> Writer uses alloc {
+    let mut text = writer();
+    put(&mut text, &tag);
+    token(&mut text, t.row);
+    token(&mut text, t.tick);
+    for j in 0usize..args.len() { token(&mut text, args[j]); }
+    text
+}
+
+fn emit(t: &mut Trace, channel: u8, text: Writer) -> Option<()> uses alloc {
+    let mut out = text;
+    put(&mut out, b"\n");
+    let bytes = finish(out)?;
+    if channel == 84 {
+        if t.count > 500 { return None; }
+        t.count += 1;
+        send(&mut t, 84, 97, 0, b"")?;
+    }
+    send(&mut t, channel, 0, 255, &bytes)?;
+    if channel == 84 { send(&mut t, 84, 99, 0, b"")?; }
+    Some(())
+}
+
+fn mark(t: &mut Trace, tag: &[u8], args: &[u64]) -> Option<()> uses alloc {
+    let text = event(&t, &tag, &args);
+    emit(&mut t, 84, text)?;
+    Some(())
+}
+
+fn search(t: &mut Trace, channel: u8, tag: &[u8], args: &[u64]) -> Option<()> uses alloc {
+    if channel == 76 {
+        let none = [0u64;1];
+        let mut u = event(&t, b"U", &none[0..0]);
+        put(&mut u, b" ");
+        put(&mut u, &tag);
+        emit(&mut t, 84, u)?;
+    }
+    let text = event(&t, &tag, &args);
+    emit(&mut t, channel, text)?;
+    Some(())
+}
+
+fn guard(t: &mut Trace, site: u64, flag: bool) -> Option<()> uses alloc {
+    let args = [site, bit(flag)];
+    mark(&mut t, b"G", &args)?;
+    Some(())
+}
+
+fn sample(t: &mut Trace, site: u64, ptr: u64, data: &[u8]) -> Option<()> uses alloc {
+    let args = [site, ptr, (data.len()/2) as u64];
+    let mut s = event(&t, b"L", &args);
+    put(&mut s, b" ");
+    put(&mut s, &data);
+    emit(&mut t, 84, s)?;
+    Some(())
+}
+
+fn header(t: &mut Trace, tag: &[u8], table: u64, slot: u64, bucket: u64) -> Option<()> uses alloc {
+    let args = [table];
+    let mut h = event(&t, &tag, &args);
+    put(&mut h, b" ");
+    for i in 0usize..4usize {
+        let live = i as u64 == slot && bucket != 0;
+        let data = image(if live { bucket } else { 0u64 }, bit(live))?;
+        put(&mut h, &data);
+    }
+    emit(&mut t, 84, h)?;
+    Some(())
+}
+
+fn dispose(t: &mut Trace, addr: u64, ptr: u64, n: u64, key: bool) -> Option<()> uses alloc {
+    let data = image(ptr, n)?;
+    if key { sample(&mut t, 40, addr, &data)?; }
+    sample(&mut t, 41, addr, &data)?;
+    let decision = [41u64,n,0u64,bit(n > 0)];
+    mark(&mut t, b"D", &decision)?;
+    if n != 0 {
+        let free = [1u64,ptr,n,1u64];
+        mark(&mut t, b"F", &free)?;
+        if t.tick > 8 { return None; }
+        t.tick += 1;
+    }
+    Some(())
+}
+
+fn destroy(t: &mut Trace, addr: u64, c: &Call, f: &Frame, pair: &[u8]) -> Option<()> uses alloc {
+    if addr > 18446744073709551591 { return None; }
+    sample(&mut t, 39, addr, &pair)?;
+    dispose(&mut t, addr, f.ptr[0], c.sizes[0], true)?;
+    dispose(&mut t, addr+24, f.ptr[1], c.sizes[1], false)?;
+    Some(())
+}
+
+fn events(t: &mut Trace, c: &Call, f: &Frame, final: bool) -> Option<()> uses alloc {
+    for pass in 0usize..2usize {
+        let release = pass == 1;
+        if (!release && !final) || (release && final == (c.ids[2] != 0)) {
+            for i in 0usize..3usize {
+                if c.ids[i] != 0 {
+                    let args = [c.ids[i], f.ptr[i], c.sizes[i]];
+                    let tag = if release { b"F" } else { b"A" };
+                    let data = row(&tag, &args)?;
+                    send(&mut t, 65, 0, 255, &data)?;
+                }
+            }
+        }
+    }
+    if !final && f.ptr[2] != 0 {
+        for i in 0usize..2usize {
+            let data = image(f.ptr[i], c.sizes[i])?;
+            if f.ptr[2] > 18446744073709551591 { return None; }
+            let text = cell(f.ptr[2]+24*(i as u64), &data)?;
+            send(&mut t, 65, 0, 255, &text)?;
+        }
+    }
+    Some(())
+}
+
+fn lookup(t: &mut Trace, mode: u8, c: &Call, f: &Frame, cell: u64, loc: u64) -> Option<()> uses alloc {
+    send(&mut t, 76, mode, 0, b"")?;
+    let ptr = f.ptr[0];
+    let n = c.sizes[0];
+    let query = [loc,ptr,n,n];
+    search(&mut t, 76, b"Q", &query)?;
+    let mut slot = 0u64;
+    for i in 0usize..c.key.len() {
+        let x = c.key[i] as u64;
+        if slot >= 4 || ptr as u128 + i as u128 >= 18446744073709551616u128 { return None; }
+        slot = (3*slot+x)%4;
+        let args = [i as u64, (ptr as u128 + i as u128) as u64, x, slot];
+        search(&mut t, 76, b"H", &args)?;
+    }
+    let bucket = [cell,0u64,0u64,0u64];
+    search(&mut t, 76, b"B", &bucket)?;
+    let end = [slot,0u64,0u64,0u64,0u64,bit(c.insert),bit(c.insert)];
+    search(&mut t, 76, b"E", &end)?;
+    send(&mut t, 76, 99, 0, b"")?;
+    Some(())
+}
+
+fn growth(t: &mut Trace, c: &Call, f: &Frame, loc: &[u64], cell: u64, pair: &[u8]) -> Option<()> uses alloc {
+    if loc.len() != 8 || cell > 18446744073709551599 { return None; }
+    for site in 5usize..8usize { sample(&mut t, site as u64, loc[site], &pair)?; }
+    let bucket = f.ptr[2];
+    if bucket > 0 {
+        if t.tick > 2 { return None; }
+        t.tick += 1;
+        let cap = [0u64,cell+16,1u64,0u64];
+        mark(&mut t, b"W", &cap)?;
+    }
+    let grow = [1u64,cell,bucket,bit(bucket != 0)];
+    mark(&mut t, b"W", &grow)?;
+    sample(&mut t, 8, loc[7], &pair)?;
+    guard(&mut t, 4, bucket == 0)?;
+    if bucket > 0 {
+        let decision = [28u64,0u64,1u64,0u64];
+        mark(&mut t, b"D", &decision)?;
+        let source = [1u64,loc[7],48u64];
+        let mut text = event(&t, b"T", &source);
+        put(&mut text, b" ");
+        put(&mut text, &pair);
+        token(&mut text, bucket);
+        put(&mut text, b" ");
+        put(&mut text, &pair);
+        emit(&mut t, 84, text)?;
+        let size = [2u64,cell+8,1u64,0u64];
+        mark(&mut t, b"W", &size)?;
+    } else { destroy(&mut t, loc[7], &c, &f, &pair)?; }
+    guard(&mut t, 5, bucket == 0)?;
+    guard(&mut t, 6, bucket == 0)?;
+    guard(&mut t, 7, false)?;
+    guard(&mut t, 8, bucket != 0)?;
+    Some(())
+}
+
+fn call(t: &mut Trace, c: &Call, f: &Frame, table: u64, loc: &[u64], owner: &[u8], answer: &[u8])
+    -> Option<()> uses alloc
+{
+    if t.row >= 2 || loc.len() != 8 || table > 18446744073709551520 || c.slot >= 4 { return None; }
+    t.row += 1;
+    t.tick = if c.ids[0] != 0 { 1u64 } else { 0u64 };
+    if c.ids[1] != 0 { t.tick += 1; }
+    let cell = table+24*c.slot;
+    let ptr = f.ptr[0];
+    let n = c.sizes[0];
+    let bucket = f.ptr[2];
+    let left = image(ptr,n)?;
+    let right = image(f.ptr[1],c.sizes[1])?;
+    let mut parts = writer();
+    put(&mut parts, &left);
+    put(&mut parts, &right);
+    let pair = finish(parts)?;
+    send(&mut t, 65, 0, 2, &owner)?;
+    let mode = if t.row == 1 { 119u8 } else { 97u8 };
+    lookup(&mut t, mode, &c, &f, cell, loc[1])?;
+    header(&mut t, b"B", table, c.slot, 0)?;
+    sample(&mut t, 1, loc[1], &left)?;
+    sample(&mut t, 2, loc[2], &right)?;
+    guard(&mut t, 1, c.insert)?;
+    send(&mut t, 80, mode, 0, b"")?;
+    let addr = if c.insert { loc[3] } else { loc[1] };
+    let begin = [table,addr];
+    search(&mut t, 80, b"T", &begin)?;
+    sample(&mut t, 3, addr, &left)?;
+    if c.insert { sample(&mut t, 4, loc[4], &right)?; }
+    let query = [addr,ptr,n,n];
+    search(&mut t, 80, b"Q", &query)?;
+    for i in 0usize..c.key.len() {
+        let args = [addr,ptr,n,n,i as u64,i as u64,c.key[i] as u64];
+        search(&mut t, 80, b"R", &args)?;
+    }
+    let slot = [cell,0u64,0u64,0u64,addr];
+    search(&mut t, 80, b"S", &slot)?;
+    let zeros = [0u64,0u64];
+    search(&mut t, 80, b"E", &zeros)?;
+    send(&mut t, 80, 99, 0, b"")?;
+    mark(&mut t, b"S", &zeros[0..0])?;
+    guard(&mut t, if c.insert { 2u64 } else { 3u64 }, false)?;
+    if c.insert { growth(&mut t, &c, &f, &loc, cell, &pair)?; }
+    guard(&mut t, 9, false)?;
+    header(&mut t, b"E", table, c.slot, bucket)?;
+    send(&mut t, 65, 2, 4, &owner)?;
+    guard(&mut t, 10, !c.insert)?;
+    if !c.insert { dispose(&mut t, loc[1], ptr, n, true)?; }
+    let cut = if c.insert { 3u8 } else { 2u8 };
+    send(&mut t, 82, 0, cut, &answer)?;
+    guard(&mut t, 11, false)?;
+    send(&mut t, 82, cut, 255, &answer)?;
+    send(&mut t, 65, 4, 255, &owner)?;
+    if t.tick != f.count { return None; }
+    events(&mut t, &c, &f, false)?;
+    if bucket != 0 {
+        t.row = 3;
+        t.tick = 0;
+        destroy(&mut t, bucket, &c, &f, &pair)?;
+        let args = [1u64,bucket,48u64,8u64];
+        mark(&mut t, b"F", &args)?;
+    }
+    Some(())
+}
+
+fn get(name: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    match read(&name, 1024*1024) { Ok(bytes) => { Some(bytes) }, Err(_) => { None } }
+}
+
+fn arg(i: usize, expected: &[u8]) -> bool uses env {
+    let mut data = [0u8;32];
+    let n = os_arg(i, &mut data);
+    n > 0 && n <= 32 && equal(&data[0..n as usize], &expected)
+}
+
+fn requests(p: &Capture, a: &Call, b: &Call, loc: &Places) -> Option<u64> uses alloc, fs {
+    let mut t = Trace { row: 0, tick: 0, count: 0, requests: writer() };
+    if p.base > 0 {
+        let args = [p.base,30720u64];
+        let start = row(b"B", &args)?;
+        send(&mut t, 65, 0, 255, &start)?;
+    }
+    call(&mut t, &a, &p.a, loc.table, &loc.first, &p.owner_a, &p.reply_a)?;
+    call(&mut t, &b, &p.b, loc.table, &loc.second, &p.owner_b, &p.reply_b)?;
+    send(&mut t, 65, 0, 255, &p.cleanup)?;
+    events(&mut t, &b, &p.end, true)?;
+    let count = t.count;
+    let buf = mem_replace(&mut t.requests, writer());
+    let bytes = finish(buf)?;
+    match write_new(b"requests", &bytes) { Ok(_) => { Some(count) }, Err(_) => { None } }
+}
+
+struct Status { code: u8, }
+
+fn validate(s: &mut Status, a: &Call, b: &Call, reuse: bool, observed: bool) -> Option<Vec<u8>> uses alloc, fs {
+    let stdout = get(b"stdout")?;
+    let stderr = get(b"stderr")?;
+    let p = match public_records(&a, &b, reuse, &stdout, &stderr) {
+        Ok(v) => { v },
+        Err(e) => { s.code = e; return None; },
+    };
+    let mut count = 0u64;
+    if observed {
+        let transfer = get(b"transfer.log")?;
+        let loc = match places(&transfer, &p, &a, &b) {
+            Some(v) => { v },
+            None => { s.code = 13; return None; },
+        };
+        count = requests(&p, &a, &b, &loc)?;
+    }
+    let bucket = p.b.ptr[2];
+    let reused = bucket != 0 && (bucket == p.a.ptr[0] || bucket == p.a.ptr[1]);
+    let mut out = writer();
+    number(&mut out, bit(reused));
+    token(&mut out, p.end.count);
+    token(&mut out, if bucket > 0 { 2u64 } else { 0u64 });
+    token(&mut out, bit(bucket > 0));
+    token(&mut out, bit(!b.insert));
+    token(&mut out, bit(b.insert && b.refused == 1));
+    token(&mut out, p.b.grants);
+    token(&mut out, count);
+    finish(out)
+}
+
+fn pairs(s: &mut Status) -> Option<Vec<u8>> uses env, fs, alloc {
+    let x = read_argument(2,4096)?;
+    let y = read_argument(3,4096)?;
+    let first = compact(&x)?;
+    let second = compact(&y)?;
+    let xs = array_offsets(&first, 0)?;
+    let ys = array_offsets(&second, 0)?;
+    if xs.len() != 5 || ys.len() != 15 { return None; }
+    let mut out = writer();
+    if arg(1,b"commands") {
+        for i in 0usize..5usize {
+            if i >= xs.len() { return None; }
+            let a = make(&first, xs[i], true, 0)?;
+            for j in 0usize..15usize {
+                if j >= ys.len() { return None; }
+                let b = make(&second, ys[j], false, a.serial)?;
+                put(&mut out, b"2\n");
+                command(&mut out, &a);
+                command(&mut out, &b);
+            }
+        }
+        return finish(out);
+    }
+    let observed = arg(1,b"observed");
+    let reuse = arg(5,b"Reuse");
+    if (!observed && !arg(1,b"plain")) || (!reuse && !arg(5,b"System")) { return None; }
+    let index = argument(4,74)? as usize;
+    let i = index/15;
+    let j = index%15;
+    if i >= xs.len() || j >= ys.len() { return None; }
+    let a = make(&first, xs[i], true, 0)?;
+    let b = make(&second, ys[j], false, a.serial)?;
+    put(&mut out, b"2\n");
+    command(&mut out, &a);
+    command(&mut out, &b);
+    let expected = finish(out)?;
+    let cmd = get(b"cmd")?;
+    if !equal(&expected, &cmd) { return None; }
+    let answer = validate(&mut s, &a, &b, reuse, observed)?;
+    Some(answer)
+}
+
+fn diagnostic(code: u8) uses io {
+    match code {
+        2 => { eprint_bytes(b"wrong arena event count\n"); },
+        3 => { eprint_bytes(b"wrong arena event or serial\n"); },
+        4 => { eprint_bytes(b"wrong live range on release\n"); },
+        5 => { eprint_bytes(b"wrong arena grant\n"); },
+        6 => { eprint_bytes(b"overlapping live allocations\n"); },
+        7 => { eprint_bytes(b"wrong arena slot\n"); },
+        8 => { eprint_bytes(b"wrong arena field count\n"); },
+        9 => { eprint_bytes(b"wrong arena field position\n"); },
+        10 => { eprint_bytes(b"arena field does not match its live payload\n"); },
+        11 => { eprint_bytes(b"wrong reply or bucket contents\n"); },
+        12 => { eprint_bytes(b"changed C owners\n"); },
+        13 => { eprint_bytes(b"wrong transfer stream\n"); },
+        14 => { eprint_bytes(b"wrong search stream\n"); },
+        15 => { eprint_bytes(b"wrong lookup stream\n"); },
+        16 => { eprint_bytes(b"wrong primitive or submission order\n"); },
+        _ => { eprint_bytes(b"invalid second-call capture or control\n"); },
+    }
+}
+
+// The descriptor reader checks the paired readbacks independently. First
+// compare the five projections of the predicted calls. Then compare the
+// actual primitive, channel and payload of every non-readback operation.
+fn next(raw: &[u8], i: usize) -> Option<usize> {
+    if i > raw.len() || raw.len()-i < 5 { return None; }
+    let n = load16(&raw, i+3) as usize;
+    if n > 4096 || n > raw.len()-i-5 { return None; }
+    Some(i+5+n)
+}
+
+fn projection(expected: &[u8], tag: u8, name: &[u8]) -> Option<bool> uses fs, alloc {
+    let mut out = writer();
+    let mut i = 0usize;
+    while i < expected.len()
+        decreases expected.len()-i
+    {
+        let stop = next(&expected, i)?;
+        if stop <= i || stop > expected.len() || stop-i < 5 { return None; }
+        if expected[i+2] == tag { put(&mut out, &expected[i+5..stop]); }
+        i = stop;
+    }
+    let bytes = finish(out)?;
+    let data = get(&name)?;
+    Some(equal(&bytes, &data))
+}
+
+fn compare(status: &mut Status) -> Option<Vec<u8>> uses fs, alloc {
+    let expected = get(b"expected")?;
+    if !projection(&expected, 65, b"stderr")? || !projection(&expected, 82, b"stdout")? { return None; }
+    if !projection(&expected, 80, b"plain.search")? { status.code = 14; return None; }
+    if !projection(&expected, 84, b"transfer.log")? { status.code = 13; return None; }
+    if !projection(&expected, 76, b"lookup.log")? { status.code = 15; return None; }
+    let raw = get(b"submissions.bin")?;
+    let mut calls = writer();
+    let mut pos = 0usize;
+    let mut count = 0u64;
+    while pos < raw.len()
+        decreases raw.len()-pos
+    {
+        let end = next(&raw, pos)?;
+        if end <= pos || end > raw.len() || end-pos < 5 { return None; }
+        if raw[pos] != 111 {
+            let pair = [raw[pos],0u8];
+            put(&mut calls, &pair);
+            put(&mut calls, &raw[pos+2..end]);
+            if count >= 4096 { return None; }
+            count += 1;
+        }
+        pos = end;
+    }
+    let actual = finish(calls)?;
+    if !equal(&actual, &expected) { status.code = 16; return None; }
+    let mut result_bytes = writer();
+    number(&mut result_bytes, count);
+    finish(result_bytes)
+}
+
+fn summary(reuse: bool, observed: bool) -> Option<Vec<u8>> uses alloc, fs {
+    let data = get(b"totals")?;
+    let mut pos = 0usize;
+    let mut total = [0u64;9];
+    for i in 0usize..75usize {
+        let s = line(&data, pos)?;
+        if s.end <= pos || s.end >= data.len() { return None; }
+        let mut at = pos;
+        for j in 0usize..9usize {
+            let token = word(&data, at)?;
+            if token.start >= token.end || token.end > s.end { return None; }
+            let value = parse_u64(&data[token.start..token.end])?;
+            if total[j] > 1000000 || value > 4096 { return None; }
+            total[j] += value;
+            at = token.next;
+        }
+        if at != s.end { return None; }
+        pos = s.next;
+    }
+    let stdio = if reuse { 36605u64 } else { 36530u64 };
+    if pos != data.len() || (reuse && total[0] != 16) || total[0] > 40 || total[1] != 80 ||
+       total[2] != 80 || total[3] != 40 || total[4] != 15 || total[5] != 20 || total[6] != 110 ||
+       (observed && (total[7] != 5060 || total[8] != stdio)) ||
+       (!observed && (total[7] != 0 || total[8] != 0)) { return None; }
+    let mut out = writer();
+    put(&mut out, b"75 pairs {'bucket_reuse': ");
+    number(&mut out, total[0]);
+    put(&mut out, b", 'cleanup': 80, 'descriptors': 80, 'inserted': 40, 'missed': 15, 'refused': 20, 'second_grants': 110");
+    if observed {
+        put(&mut out, b", 'stdio': ");
+        number(&mut out, total[8]);
+        put(&mut out, b", 'transfer': 5060");
+    }
+    put(&mut out, b"}\n");
+    finish(out)
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut status = Status { code: 1 };
+    let mut answer: Option<Vec<u8>> = None;
+    if arg(1,b"unpack") {
+        let edits = get(b"edits");
+        match edits { Some(data) => { answer = unpack(&data); }, None => {}, }
+    }
+    else if arg(1,b"compare") { answer = compare(&mut status); }
+    else if arg(1,b"summary") {
+        if (arg(2,b"System") || arg(2,b"Reuse")) && (arg(3,b"plain") || arg(3,b"observed")) {
+            answer = summary(arg(2,b"Reuse"), arg(3,b"observed"));
+        }
+    }
+    else { answer = pairs(&mut status); }
+    match answer {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { diagnostic(status.code); 1 },
+    }
+}

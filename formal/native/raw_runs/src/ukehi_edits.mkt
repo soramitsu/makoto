@@ -1,0 +1,104 @@
+use files::load;
+use files::store;
+use std::byte_fields::word;
+use std::byte_fields::line;
+use std::byte_fields::identifier;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::bytes::starts_with;
+use std::decimal::canonical_u64;
+use std::directory::names;
+use std::frequency::Entry;
+use std::frequency::frequency;
+use std::frequency::record;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::template::captures;
+
+pub fn collect(folder: &[u8], prior: &[u8], output: &[u8]) -> Option<()> {
+    if folder.len() == 0 || prior.len() == 0 || output.len() == 0 { return None; }
+    let list = match names(&folder,32768) { Ok(v) => v, Err(_) => { return None; }, };
+    let mut changed = false;
+    for i in 0usize..list.len() {
+        if i >= list.len() { return None; }
+        if ends_with(&list[i],b".goals") {
+            let before = load(&prior,&list[i])?;
+            let after = load(&folder,&list[i])?;
+            if !equal(&before,&after) {
+                let n = list[i].len();
+                if n <= 6 { return None; }
+                let file = concat(&list[i][0..n-6],b".json")?;
+                let original = load(&prior,&file)?;
+                let core = load(&folder,&file)?;
+                if !equal(&original,&core) { return None; }
+                store(&output,&file,&core)?;
+                store(&output,&list[i],&after)?;
+                changed = true;
+            }
+        }
+    }
+    if changed { Some(()) } else { None }
+}
+
+fn mismatch(folder: &[u8], name: &[u8], id: &[u8], found: &mut Vec<Entry>) -> Option<()> uses alloc,fs {
+    let key = identifier(&name,0)?;
+    if key.start != 0 || key.end != name.len() { return None; }
+    let file = concat(&name,b".json")?;
+    let core = load(&folder,&file)?;
+    let index = canonical_u64(&id)?;
+    let f = item(&core,field(&core,0,b"fns"),index as usize);
+    let function = string(&core,field(&core,field(&core,f,b"name"),b"name"))?;
+    record(&mut found,&function)?;
+    Some(())
+}
+
+pub fn contrast(folder: &[u8], log: &[u8], label: &[u8], cases: &[u8]) -> Option<Vec<u8>> {
+    if folder.len() == 0 || cases.len() == 0 { return None; }
+    let mut found: Vec<Entry> = vec_new();
+    let mut pos = 0usize;
+    while pos < log.len() decreases log.len()-pos {
+        let row = line(&log,pos)?;
+        if ends_with(&log[row.start..row.end],b" differs:") {
+            let a = captures(&log[row.start..row.end],b"@0@ function @1@ differs:")?;
+            if a.len() != 2 { return None; }
+            let lean = line(&log,row.next)?;
+            let ukehi = line(&log,lean.next)?;
+            if !starts_with(&log[lean.start..lean.end],b"  Lean  ") ||
+                !starts_with(&log[ukehi.start..ukehi.end],b"  Ukehi ") { return None; }
+            mismatch(&folder,&a[0],&a[1],&mut found)?;
+        } else {
+            match captures(&log[row.start..row.end],b"@0@ function @1@ differs: @2@ obligations, Ukehi @3@") {
+                Some(fields) => {
+                    if fields.len() != 4 { return None; }
+                    let left = canonical_u64(&fields[2])?;
+                    let right = canonical_u64(&fields[3])?;
+                    if left == right { return None; }
+                    mismatch(&folder,&fields[0],&fields[1],&mut found)?;
+                },
+                None => {},
+            }
+        }
+        pos = row.next;
+    }
+    let mut p = 0usize;
+    while p < cases.len() decreases cases.len()-p {
+        let key = word(&cases,p)?;
+        if frequency(&found,&cases[key.start..key.end]) == 0 { return None; }
+        p = key.next;
+    }
+    let mut out = writer();
+    put(&mut out,b"Changed Ukehi ");
+    put(&mut out,&label);
+    put(&mut out,b" differs in ");
+    number(&mut out,found.len() as u64);
+    put(&mut out,b" functions, among them ");
+    put(&mut out,&cases);
+    put(&mut out,b"\n");
+    finish(out)
+}

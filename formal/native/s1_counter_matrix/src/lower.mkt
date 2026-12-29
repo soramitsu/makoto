@@ -1,0 +1,253 @@
+// Intern structurally equal gates in encounter order. The small
+// generated formulas allow a linear lookup and ordered parent visits.
+use syntax::Ty;
+use syntax::Op;
+use syntax::Tree;
+use std::integer_vector::combine;
+
+fn intern(g: &mut Graph, op: Gate, a: usize, b: usize, row: Vec<BigInt>) -> Option<usize> uses alloc {
+    for i in 0usize..g.nodes.len() {
+        if i >= g.nodes.len() { return None; }
+        if g.nodes[i].op == op && g.nodes[i].a == a && g.nodes[i].b == b &&
+            std::integer_vector::equal(&g.nodes[i].row,&row) { return Some(i); }
+    }
+    let n = g.nodes.len();
+    let room = vec_try_reserve(&mut g.nodes,1);
+    if !room { return None; }
+    vec_push(&mut g.nodes,Clause { op:op, a:a, b:b, row:row });
+    Some(n)
+}
+
+fn constant(g: &mut Graph, value: bool) -> Option<usize> uses alloc {
+    let bit = if value { 1usize } else { 0usize };
+    intern(&mut g,Gate::Constant,bit,0,vec_new())
+}
+
+fn negate(g: &mut Graph, a: usize) -> Option<usize> uses alloc {
+    if a >= g.nodes.len() { return None; }
+    if g.nodes[a].op == Gate::Not { return Some(g.nodes[a].a); }
+    if g.nodes[a].op == Gate::Constant {
+        let opposite = g.nodes[a].a == 0;
+        return constant(&mut g,opposite);
+    }
+    intern(&mut g,Gate::Not,a,0,vec_new())
+}
+
+fn binary(g: &mut Graph, op: Gate, a: usize, b: usize) -> Option<usize> uses alloc {
+    if a >= g.nodes.len() || b >= g.nodes.len() { return None; }
+    if a == b {
+        if op == Gate::Iff { return constant(&mut g,true); }
+        return Some(a);
+    }
+    if (g.nodes[a].op == Gate::Not && g.nodes[a].a == b) ||
+       (g.nodes[b].op == Gate::Not && g.nodes[b].a == a) { return constant(&mut g,op == Gate::Or); }
+    for side in 0usize..2usize {
+        let i = if side == 0 { a } else { b };
+        let j = if side == 0 { b } else { a };
+        if i >= g.nodes.len() { return None; }
+        if g.nodes[i].op == Gate::Constant {
+            let value = g.nodes[i].a != 0;
+            if op == Gate::Iff {
+                if value { return Some(j); }
+                return negate(&mut g,j);
+            }
+            return Some(if value == (op == Gate::Or) { i } else { j });
+        }
+    }
+    intern(&mut g,op,a,b,vec_new())
+}
+
+fn nonnegative(g: &mut Graph, row: &[BigInt]) -> Option<usize> uses alloc {
+    if row.len() == 0 { return None; }
+    for i in 1usize..row.len() {
+        if i >= row.len() { return None; }
+        if row[i] != 0 {
+            let normalized = std::integer_vector::primitive_nonnegative(&row)?;
+            return intern(&mut g,Gate::Atom,0,0,normalized);
+        }
+    }
+    constant(&mut g,row[0] >= 0)
+}
+
+fn basis(n: usize, column: usize, value: BigInt) -> Option<Vec<BigInt>> uses alloc {
+    if n == usize::MAX || column > n { return None; }
+    let mut row: Vec<BigInt> = vec_new();
+    for i in 0usize..n+1 {
+        let room = vec_try_reserve(&mut row,1);
+        if !room { return None; }
+        vec_push(&mut row,if i == column { value } else { 0BigInt });
+    }
+    Some(row)
+}
+
+// Outside is distinct from a malformed subterm or allocation failure:
+// only a well-typed term outside the projection may be skipped.
+enum Value { Outside, Linear(Vec<BigInt>), Logical(usize) }
+
+fn column(g: &mut Graph, ty: Ty, col: usize) -> Option<Value> uses alloc {
+    if ty == Ty::Pair { return Some(Value::Outside); }
+    if col >= g.active.len() { return None; }
+    let row = basis(g.active.len(),col+1,1)?;
+    if g.active[col] == 0 {
+        g.active[col] = 1;
+        if ty == Ty::Integers || ty == Ty::Pairs {
+            let atom = nonnegative(&mut g,&row)?;
+            let room = vec_try_reserve(&mut g.premises,1);
+            if !room { return None; }
+            vec_push(&mut g.premises,atom);
+        }
+    }
+    if ty == Ty::Bool {
+        let gate = nonnegative(&mut g,&row)?;
+        return Some(Value::Logical(gate));
+    }
+    Some(Value::Linear(row))
+}
+
+fn logic(g: &mut Graph, op: Op, a: usize, b: usize) -> Option<Value> uses alloc {
+    if op == Op::Eq || op == Op::Ne {
+        let gate = binary(&mut g,Gate::Iff,a,b)?;
+        if op == Op::Eq { return Some(Value::Logical(gate)); }
+        let complement = negate(&mut g,gate)?;
+        return Some(Value::Logical(complement));
+    }
+    if op != Op::And && op != Op::Or && op != Op::Implies { return None; }
+    let lhs = if op == Op::Implies { negate(&mut g,a)? } else { a };
+    let kind = if op == Op::And { Gate::And } else { Gate::Or };
+    let gate = binary(&mut g,kind,lhs,b)?;
+    Some(Value::Logical(gate))
+}
+
+fn linear(g: &mut Graph, op: Op, a: &[BigInt], b: &[BigInt]) -> Option<Value> uses alloc {
+    if op == Op::Plus { return Some(Value::Linear(combine(&a,&b,1)?)); }
+    let row = combine(&a,&b,-1)?;
+    if op == Op::Minus { return Some(Value::Linear(row)); }
+    let gate = if op == Op::Eq || op == Op::Ne {
+        let lhs = nonnegative(&mut g,&row)?;
+        let opposite = combine(&b,&a,-1)?;
+        let rhs = nonnegative(&mut g,&opposite)?;
+        binary(&mut g,Gate::And,lhs,rhs)?
+    } else if op == Op::Lt {
+        nonnegative(&mut g,&row)?
+    } else if op == Op::Gt || op == Op::Le {
+        let opposite = combine(&b,&a,-1)?;
+        nonnegative(&mut g,&opposite)?
+    } else { return None; };
+    if op == Op::Le || op == Op::Eq { return Some(Value::Logical(gate)); }
+    let complement = negate(&mut g,gate)?;
+    Some(Value::Logical(complement))
+}
+
+fn term(g: &mut Graph, t: &Tree, at: usize, premise: bool, depth: usize)
+    -> Option<Value> uses alloc decreases depth {
+    if at >= t.nodes.len() || depth == 0 { return None; }
+    let node = t.nodes[at];
+    let op = node.op;
+    if op == Op::Var { return column(&mut g,node.ty,node.a); }
+    if op == Op::Int {
+        if node.a >= t.numbers.len() { return None; }
+        return Some(Value::Linear(basis(t.binders,0,t.numbers[node.a])?));
+    }
+    if op == Op::Bool {
+        let gate = constant(&mut g,node.a != 0)?;
+        return Some(Value::Logical(gate));
+    }
+    if op == Op::Field || op == Op::With || op == Op::Slice || op == Op::All || op == Op::Get {
+        return Some(Value::Outside);
+    }
+    if node.a >= t.nodes.len() { return None; }
+    let lhs = term(&mut g,&t,node.a,false,depth-1)?;
+    if op == Op::Decide || op == Op::Length || op == Op::Update { return Some(lhs); }
+    match lhs {
+        Value::Outside => Some(Value::Outside),
+        Value::Logical(a) => {
+            let rhs = term(&mut g,&t,node.b,false,depth-1)?;
+            match rhs {
+                Value::Outside => Some(Value::Outside),
+                Value::Logical(b) => logic(&mut g,op,a,b),
+                Value::Linear(_) => None,
+            }
+        },
+        Value::Linear(a) => {
+            let rhs = term(&mut g,&t,node.b,false,depth-1)?;
+            let ty = t.nodes[node.a].ty;
+            if (ty == Ty::Integers || ty == Ty::Pairs) && !(premise && op == Op::Eq) {
+                return Some(Value::Outside);
+            }
+            match rhs {
+                Value::Outside => Some(Value::Outside),
+                Value::Linear(b) => linear(&mut g,op,&a,&b),
+                Value::Logical(_) => None,
+            }
+        },
+    }
+}
+
+fn compact(row: &[BigInt], active: &[u8]) -> Option<Vec<BigInt>> uses alloc {
+    if row.len() == 0 || active.len() != row.len()-1 { return None; }
+    let mut out: Vec<BigInt> = vec_new();
+    for i in 0usize..row.len() {
+        if i >= row.len() { return None; }
+        if i > 0 && (i-1 >= active.len() || active[i-1] == 0) { continue; }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,row[i]);
+    }
+    Some(out)
+}
+
+pub fn build(tree: &Tree) -> Option<Graph> {
+    let mut g = Graph { active:std::bytes::repeat(0,tree.binders)?, nodes:vec_new(),
+                        premises:vec_new(), claim:0, width:0 };
+    let claim = term(&mut g,&tree,tree.claim,false,260)?;
+    g.claim = match claim {
+        Value::Logical(k) => k, Value::Outside => { return None; }, Value::Linear(_) => { return None; },
+    };
+    let mut roots: Vec<usize> = vec_new();
+    for i in 0usize..tree.hypotheses.len() {
+        if i >= tree.hypotheses.len() { return None; }
+        let h = term(&mut g,&tree,tree.hypotheses[i],true,260)?;
+        match h {
+            Value::Outside => {},
+            Value::Linear(_) => { return None; },
+            Value::Logical(k) => {
+                let room = vec_try_reserve(&mut roots,1);
+                if !room { return None; }
+                vec_push(&mut roots,k);
+            },
+        }
+    }
+    // All length roots collected before a dropped premise remain. Visit
+    // the completed premises in reverse order, then lengths in first-use order.
+    let mut order: Vec<usize> = vec_new();
+    let mut left = roots.len();
+    while left > 0 decreases left {
+        left -= 1;
+        if left >= roots.len() { return None; }
+        let room = vec_try_reserve(&mut order,1);
+        if !room { return None; }
+        vec_push(&mut order,roots[left]);
+    }
+    for i in 0usize..g.premises.len() {
+        if i >= g.premises.len() { return None; }
+        let room = vec_try_reserve(&mut order,1);
+        if !room { return None; }
+        vec_push(&mut order,g.premises[i]);
+    }
+    g.premises = order;
+    let mut width = 0usize;
+    for i in 0usize..g.active.len() {
+        if i >= g.active.len() || width == usize::MAX { return None; }
+        if g.active[i] != 0 { width += 1; }
+    }
+    g.width = width;
+    for i in 0usize..g.nodes.len() {
+        if i >= g.nodes.len() { return None; }
+        if g.nodes[i].op == Gate::Atom {
+            let row = compact(&g.nodes[i].row,&g.active)?;
+            g.nodes[i].row = row;
+        }
+    }
+    if g.claim >= g.nodes.len() || g.width > tree.binders { return None; }
+    Some(g)
+}

@@ -1,0 +1,83 @@
+use std::bytes::equal;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+pub fn released(raw: &[u8], archive: &[u8], countdown: bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let n = if raw[raw.len()-1] == 10 { raw.len()-1 } else { raw.len() };
+    let digest = std::makoto_digest::v1(b"core",&raw[0..n])?;
+    let expected = string(&archive,field(&archive,0,b"core"))?;
+    if !equal(&digest,&expected) { return None; }
+    let goals = array_offsets(&archive,field(&archive,0,b"obligations"))?;
+    if countdown {
+        if goals.len() != 5 || !is_value(&archive,field(&archive,0,b"assumptions"),b"[]") { return None; }
+        for i in 0usize..goals.len() {
+            if i >= goals.len() || !is_value(&archive,field(&archive,goals[i],b"axioms"),b"[]") { return None; }
+        }
+    } else if goals.len() != 1 { return None; }
+    let d = std::json_object::checked(&raw[0..n])?;
+    if d.len() == 0 { return None; }
+    Some(d)
+}
+
+fn function(d: &[u8], countdown: bool) -> Option<usize> uses alloc {
+    let functions = array_offsets(&d,field(&d,0,b"fns"))?;
+    let mut found = d.len();
+    for i in 0usize..functions.len() {
+        if i >= functions.len() { return None; }
+        let name = field(&d,functions[i],b"name");
+        let wanted = if countdown { is_value(&d,name,b"{\"module\":\"main\",\"name\":\"countdown\"}") }
+                     else { is_value(&d,name,b"{\"module\":\"main\",\"name\":\"compare\"}") };
+        if wanted {
+            if found != d.len() { return None; }
+            found = functions[i];
+        }
+    }
+    if found >= d.len() { return None; }
+    Some(found)
+}
+
+fn locals(d: &[u8], f: usize, countdown: bool) -> Option<()> uses alloc {
+    let params = field(&d,f,b"params");
+    if countdown {
+        if !is_value(&d,params,b"[{\"local\":0,\"mode\":\"Value\"}]") { return None; }
+    } else if !is_value(&d,params,b"[{\"local\":0,\"mode\":\"Value\"},{\"local\":1,\"mode\":\"Value\"}]") { return None; }
+    let slots = array_offsets(&d,field(&d,f,b"locals"))?;
+    let size = if countdown { 5usize } else { 3usize };
+    if slots.len() != size { return None; }
+    for i in 0usize..slots.len() {
+        if i >= slots.len() { return None; }
+        let entry = slots[i];
+        let ty = field(&d,entry,b"ty");
+        let allowed = if i == 2 { is_value(&d,ty,b"\"Bool\"") }
+            else if countdown { is_value(&d,ty,b"{\"Int\":\"U32\"}") } else { is_value(&d,ty,b"{\"Int\":\"I32\"}") };
+        if !allowed || !is_value(&d,field(&d,entry,b"ghost"),b"false")
+            || std::json_value::boolean(&d,field(&d,entry,b"mutable"))? != (countdown && i == 1) { return None; }
+    }
+    Some(())
+}
+
+pub fn body(d: &[u8], countdown: bool) -> Option<usize> {
+    let f = function(&d,countdown)?;
+    locals(&d,f,countdown)?;
+    if !is_value(&d,field(&d,f,b"requires"),b"[]") || !is_value(&d,field(&d,f,b"ensures"),b"[]")
+        || !is_value(&d,field(&d,f,b"effects"),b"[]") || !is_value(&d,field(&d,f,b"decreases"),b"[]")
+        || !is_value(&d,field(&d,f,b"intrinsic"),b"null") || !is_value(&d,field(&d,f,b"ret"),b"\"Unit\"") { return None; }
+    let statements = field(&d,f,b"body");
+    let n = if countdown { 4usize } else { 3usize };
+    if statements >= d.len() || count(&d,statements)? != n { return None; }
+    let last = item(&d,statements,n-1);
+    if !is_value(&d,field(&d,last,b"kind"),b"{\"Return\":{\"value\":null}}") { return None; }
+    Some(statements)
+}
+
+pub fn site(d: &[u8], stmt: usize, name: &[u8], kind: &[u8]) -> Option<Vec<u8>> {
+    if stmt >= d.len() { return None; }
+    let id = std::decimal::digits(unsigned(&d,field(&d,stmt,b"site"))?)?;
+    std::template::render_three(b"main::@0@#s@1@.@2@.1",&name,&id,&kind)
+}

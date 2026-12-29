@@ -5,16 +5,19 @@ Only trusted sources and local Lean and LLVM tools are used. All files
 under --archive are read as data, including the measured Mach-O image.
 """
 import argparse
+from hashlib import sha256
 import json
-import struct
 from pathlib import Path
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import closure_verify, deferred_code, delta_verify as base
+    from . import arm, closure_verify, delta_verify as base, trajectory
 else:
     import closure_verify
-    import deferred_code
+    import arm
+    import trajectory
     import delta_verify as base
 
 HERE = Path(__file__).resolve().parent
@@ -46,40 +49,67 @@ PRINTS = {
 }
 
 
+COUNT = 354
+BODY = "61b09af387cde41e7e63abfae5aa5bdc12e86409abc4313c2f09a13fead815c2"
+# Anchor LLVM operands as data too, even when no Lean process is run.
+OPERANDS = "00f1ce4720848787880eae36f034225c54f7974ba5ee36d848ede6d28a7a174f"
+CHECKER = "reconciliation/deferred_checks"
+operation = arm.llvm_operation(5, COUNT)
+
+
+def listing(image: Path, out: Path, objdump=None, *, saved=None):
+    """Use local objdump for a fresh listing or validate a retained listing as data."""
+    binary = arm.Image(image)
+    base, raw = binary.symbol(arm.SYMBOL)
+    require(raw == arm.linked(image) and len(raw) == COUNT * 4 and sha256(raw).hexdigest() == BODY,
+            "different deferred batch")
+    log = out / "deferred-llvm.txt"
+    if saved is not None:
+        text = saved.read_text(encoding="utf-8")
+        ops = arm.llvm_listing(text, base, raw, count=COUNT, parse=operation)
+        log.write_text(text, encoding="utf-8")
+    else:
+        objdump = objdump or shutil.which("llvm-objdump") or subprocess.check_output(
+            ["xcrun", "--find", "llvm-objdump"], text=True).strip()
+        ops = arm.disassemble(objdump, binary.data, base, raw, log, count=COUNT, parse=operation)
+    require(sha256(("\n".join(ops) + "\n").encode()).hexdigest() == OPERANDS,
+            "changed deferred LLVM operands")
+    return raw, ops
+
+
 def plan(folder):
     raw, closure = closure_verify.extract(folder, base.MANIFESTS["delta-run"])
-    adapter = verify.wrapper.lift(folder / "measure")
+    adapter = verify.arm.adapter(folder / "measure")
     expect("calling sequence", [len(closure["calls"]), adapter["instructions"], adapter["frame_bytes"],
                                 adapter["target"]], [16, 77, 160, hex(closure["batch"])])
-    words = list(struct.unpack("<281I", raw))
-    count, gap = closure_verify.driver.changed(words, closure["start"], closure["adapter"], closure["panic"])
+    count, gap = arm.timing_reader("changes", raw, closure["start"], closure["adapter"], closure["panic"])
     expect("caller edits", count, 17)
-    controls = verify.wrapper.check_mutations(folder / "measure")
+    controls = verify.arm.adapter(folder / "measure", controls=True)
     expect("adapter edits", controls, {"wrapper_bit_mutations": 2464, "wrapper_binding_mutations": 3})
 
-    def ranges(calls):
-        return ", ".join(f"({lo}, {hi})" for _, lo, hi in calls)
-
-    template = (HERE / "DeferredPlan.lean.in").read_text()
-    for key, text in (("@GUARD@", adapter["expression"]), ("@RANGES@", ranges(closure["calls"])),
-                      ("@GAP@", ranges(gap))):
-        require(template.count(key) == 1, "missing or repeated placeholder " + key)
-        template = template.replace(key, text)
-    return template.encode(), {"closure": closure, "adapter": adapter, "controls": {
+    request = {"guard": adapter["expression"], "calls": closure["calls"], "gap": gap}
+    source = trajectory.run_checker(CHECKER, ["plan"], [trajectory.encoded(request)],
+                                    trailing=[HERE / "DeferredPlan.lean.in"])
+    return source, {"closure": closure, "adapter": adapter, "controls": {
         **controls, "caller": count, "gap": 1}}
 
 
 def generate(root, objdump=None, *, saved=None):
     with TemporaryDirectory(prefix="deferred-code-") as temp:
         out = Path(temp)
-        meta = deferred_code.generate(root / "delta-run/measure", out, objdump, saved=saved)
-        expect("ARM64 inventory", [meta["instructions"], meta["branches"], meta["constructors"],
-                                   len(meta["changes"]), len(meta["invalid"])], [354, 67, 37, 32, 23])
-        source, meta["plan"] = plan(root / "delta-run")
-        (out / "DeferredPlan.lean").write_bytes(source)
-        modules = {name: ((out if name in ("DeferredCode", "DeferredPlan") else HERE) / (name + ".lean")).read_bytes()
-                   for name in PRINTS}
-        return modules, meta, (out / "deferred-llvm.txt").read_bytes()
+        raw, ops = listing(root / "delta-run/measure", out, objdump, saved=saved)
+        log = (out / "deferred-llvm.txt").read_bytes()
+    projected = json.loads(trajectory.run_checker(CHECKER, ["project"], [raw, trajectory.encoded(ops), log],
+                                                  trailing=[HERE / "DeferredCode.lean.in"]))
+    meta = projected["machine"]
+    expect("batch body", meta["body_sha256"], BODY)
+    expect("ARM64 inventory", [meta["instructions"], meta["branches"], meta["constructors"],
+                               len(meta["changes"]), len(meta["invalid"])], [354, 67, 37, 32, 23])
+    source, meta["plan"] = plan(root / "delta-run")
+    generated = {"DeferredCode": projected["source"].encode(), "DeferredPlan": source}
+    modules = {name: generated[name] if name in generated else (HERE / (name + ".lean")).read_bytes()
+               for name in PRINTS}
+    return modules, meta, log
 
 
 def report(out, modules, machine, typed):

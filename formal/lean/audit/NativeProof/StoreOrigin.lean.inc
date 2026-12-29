@@ -1,4 +1,4 @@
--- Appended to the exact declarations checked by kvstore_decrease.py.
+-- Appended to the exact declarations checked by kvstore_decrease.sh.
 -- The comparison is extensional, including the case of an absent old key.
 namespace NativeProof.StoreOrigin
 

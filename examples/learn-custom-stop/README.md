@@ -68,14 +68,18 @@ cases with successful allocation.
 
 ## Native benchmarks
 
+Use jq and the Makoto tools built from this checkout. The POSIX launcher
+links the [Makoto driver](../learn-function-table/bench/src/main.mkt) to
+the newly fitted library in a temporary directory.
+
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+"$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph.json"
-python3 -B "$pkg/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+"$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph-all.json"
 ```
 
-The [driver](benchmark.py) replays the proof and checks both functions
+The [launcher](benchmark.sh) replays the proof. The driver checks both functions
 against an independent formula that sums all senders and clips once.
 It checks 65,536 sender pairs, 768 cases around the stopping boundary and
 eight malformed or oversized inputs. The [native bridge](../learn-stream-graph/bench.c)

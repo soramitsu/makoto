@@ -1,0 +1,61 @@
+/// A set of source-bound callee and guard reports for one linked image.
+pub struct Inputs {
+    pub normal_dir: Vec<u8>,
+    pub domains: Vec<u8>,
+    pub normal: Vec<u8>,
+    pub reload: Vec<u8>,
+    pub formatter: Vec<u8>,
+    pub crc: u64,
+    pub parser: u64,
+}
+
+pub struct Guard {
+    pub model: Vec<u8>,
+    pub theorem: Vec<u8>,
+    pub binders: Vec<u8>,
+    pub observes: Vec<u8>,
+    pub next: u64,
+    pub fail: u64,
+}
+
+pub fn load(hash: &[u8]) -> Option<Inputs> uses fs,alloc,env
+    ensures match result { Some(ctx) => hash.len() == 64, None => true, };
+
+pub fn guard(ctx: &Inputs, name: &[u8], start: u64) -> Option<Guard> uses alloc,fs
+    ensures match result { Some(g) => g.next >= 4, None => true, };
+
+/// Match the exact set of reached internal calls and all destinations.
+/// Return the common frame size needed by the per-call proofs.
+pub fn certify(ctx: &Inputs, name: &[u8], calls: &[u8]) -> Option<u64> uses alloc
+    ensures match result { Some(n) => n > 0, None => true, };
+
+example load(b"") admits None;
+example load(b"bad") forbids Some(Inputs { normal_dir: [], domains: [], normal: [], reload: [], formatter: [], crc: 0, parser: 0 });
+example certify(Inputs { normal_dir: [], domains: [], normal: [], reload: [], formatter: [], crc: 0, parser: 0 }, b"x",b"[]") admits None;
+example guard(Inputs { normal_dir: [], domains: [], normal: [], reload: [], formatter: [], crc: 0, parser: 0 }, b"x",0) admits None;
+
+example certify(Inputs { normal_dir: [], domains: [], normal: [], reload: [], formatter: [], crc: 0, parser: 0 }, b"x",b"[]") forbids Some(0);
+example guard(Inputs { normal_dir: [], domains: [], normal: [], reload: [], formatter: [], crc: 0, parser: 0 }, b"x",0)
+    forbids Some(Guard { model: [], theorem: [], binders: [], observes: [], next: 0, fail: 0 });
+
+pub struct Text {
+    pub guard: Guard,
+    pub loans: Vec<u8>,
+    pub limit: Vec<u8>,
+    pub normal: Vec<u8>,
+}
+
+/// Bind the entry, validator, writer, call sites and canary check to one image.
+pub fn text(hash: &[u8], name: &[u8], start: u64, utf: u64, write: u64) -> Option<Text> uses env,fs,alloc
+    ensures match result { Some(t) => hash.len() == 64 && t.guard.next >= 24, None => true, };
+
+example text(b"",b"x",0,0,0) admits None;
+example text(b"bad",b"x",0,0,0) forbids Some(Text {
+    guard: Guard { model: [], theorem: [], binders: [], observes: [], next: 0, fail: 0 },
+    loans: [], limit: [], normal: [] });
+
+pub fn callees(hash: &[u8], utf: u64, crc: u64) -> Option<()> uses alloc,env,fs
+    ensures match result { Some(_) => hash.len() == 64 && utf != crc, None => true, };
+
+example callees(b"",0,0) admits None;
+example callees(b"",0,0) forbids Some(());

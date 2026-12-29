@@ -1,0 +1,116 @@
+use std::byte_fields::identifier;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::intern;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::bytes::equal;
+
+// These tokens are C identifiers and compiler diagnostic codes. A digit
+// may start a component, as it may follow "makoto_" or appear after "::".
+fn word(text: &[u8], at: usize) -> usize {
+    match identifier(&text, at) {
+        Some(s) => if s.start == at { s.end } else { at },
+        None => at,
+    }
+}
+
+fn component(text: &[u8], at: usize) -> usize {
+    if at >= text.len() || text.len() - at < 3 || text[at] != 58 || text[at+1] != 58 {
+        return at;
+    }
+    let stop = word(&text, at+2);
+    if stop == at+2 { at } else { stop }
+}
+
+pub fn named(text: &[u8]) -> Option<Changed> {
+    let mut names = pool();
+    let mut out = writer();
+    let mut at = 0usize;
+    while at < text.len()
+        invariant at <= text.len()
+        decreases text.len() - at
+    {
+        let start = find(&text, b"makoto_", at);
+        if start == text.len() {
+            put(&mut out, &text[at..text.len()]);
+            at = text.len();
+            continue;
+        }
+        if start < at || start >= text.len() || text.len() - start < 7 { return None; }
+        let first = start + 7;
+        let mut stop = word(&text, first);
+        if stop < first || stop > text.len() { return None; }
+        if stop == first || component(&text, stop) == stop {
+            put(&mut out, &text[at..first]);
+            at = first;
+            continue;
+        }
+        // The final underscore separates the module prefix and first type.
+        let mut begin = first;
+        for i in first..stop {
+            if i >= text.len() { return None; }
+            if text[i] == 95 { begin = i+1; }
+        }
+        if begin < at || begin > stop { return None; }
+        put(&mut out, &text[at..begin]);
+        while stop < text.len()
+            invariant begin <= stop && stop <= text.len()
+            decreases text.len() - stop
+        {
+            let next = component(&text, stop);
+            if next == stop { break; }
+            if next <= stop || next > text.len() || next-stop < 3 { return None; }
+            number(&mut out, (stop-begin) as u64);
+            put(&mut out, &text[begin..stop]);
+            begin = stop+2;
+            stop = next;
+        }
+        if stop <= at || stop > text.len() || start >= stop || begin > stop { return None; }
+        put(&mut out, b"_");
+        put(&mut out, &text[begin..stop]);
+        let id = intern(&mut names, &text[start..stop])?;
+        at = stop;
+    }
+    let count = size(&names);
+    if count > text.len() { return None; }
+    Some(Changed { text: finish(out)?, names: count })
+}
+
+fn digit(x: u8) -> bool {
+    x >= 48 && x <= 57
+}
+
+// Match complete words, keeping the order and rejecting extra codes.
+fn codes(text: &[u8], earlier: bool) -> bool {
+    let mut at = 0usize;
+    let mut matched = 0usize;
+    while at < text.len()
+        invariant at <= text.len()
+        decreases text.len() - at
+    {
+        let s = match identifier(&text, at) { Some(x) => x, None => { break; }, };
+        if s.end <= at || s.end > text.len() || s.start >= s.end { return false; }
+        at = s.end;
+        let i = s.start;
+        if s.end-i != 5 || (text[i] != 69 && text[i] != 85) { continue; }
+        if !digit(text[i+1]) || !digit(text[i+2]) || !digit(text[i+3]) || !digit(text[i+4]) { continue; }
+        if earlier && matched == 0 {
+            if !equal(&text[i..s.end], b"E0890") { return false; }
+        } else if earlier && matched == 1 {
+            if !equal(&text[i..s.end], b"E0916") && !equal(&text[i..s.end], b"E0920") && !equal(&text[i..s.end], b"E0921") { return false; }
+        } else if earlier || matched != 0 || !equal(&text[i..s.end], b"E0668") { return false; }
+        if matched >= 2 { return false; }
+        matched += 1;
+    }
+    if earlier { matched == 2 } else { matched == 1 }
+}
+
+pub fn refusal(before: &[u8], missing: bool, after: &[u8]) -> u8 {
+    if !codes(&after, false) { return 0; }
+    if missing { return 1; }
+    if codes(&before, true) { 2 } else { 0 }
+}

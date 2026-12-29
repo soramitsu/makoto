@@ -3,14 +3,16 @@
 # frozen Makoto inputs. Store every generated file under a new directory.
 set -eu
 if [ "$#" != 3 ]; then
-    echo "usage: $0 claims|examples|audit FROZEN_COMPILER_PACKAGE NEW_OUTPUT_DIRECTORY" >&2
+    echo "usage: $0 claims|examples|audit|share FROZEN_COMPILER_PACKAGE NEW_OUTPUT_DIRECTORY" >&2
     exit 2
 fi
+common='binding claim logic reduce statement variant witness inventory bundle digest files'
 case $1 in
     claims) root=claims; extra=''; compiler='lex';;
     examples) root=regenerate; extra='examples'; compiler='number tokens lex';;
     audit) root=audit; extra='records search branches'; compiler='lex';;
-    *) echo 'expected claims, examples or audit' >&2; exit 2;;
+    share) root=share; extra=''; compiler='tokens lex'; common=files;;
+    *) echo 'expected claims, examples, audit or share' >&2; exit 2;;
 esac
 seed=$2
 out=$3
@@ -22,7 +24,7 @@ mkdir -p "$(dirname "$out")"
 mkdir "$out"
 mkdir "$pkg" "$pkg/src"
 cp "$here/tools/$root.mkt" "$pkg/src/main.mkt"
-for module in $extra binding claim logic reduce statement variant witness inventory bundle digest files; do
+for module in $extra $common; do
     cp "$here/tools/$module.mkt" "$here/tools/$module.spec.mkt" "$pkg/src/"
 done
 for module in $compiler; do

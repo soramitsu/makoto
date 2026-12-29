@@ -1,0 +1,588 @@
+mod reach;
+use std::bit_fields::relative;
+use reach::closure;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_text::compact;
+use std::template::render;
+
+// The observer supplies the seven Core routines in this order, with
+// separate Flow depth proposals for the two validators.
+const EMPTY: usize = 0;
+const ASSIGN: usize = 1;
+const COPY: usize = 2;
+const VALID: usize = 3;
+const WORDS: usize = 4;
+const BLOCK: usize = 5;
+const WRAPPER: usize = 6;
+const MEMCPY: usize = 7;
+const MEMMOVE: usize = 8;
+const STOP: usize = 9;
+
+struct Routine {
+    base: u64,
+    code: Vec<u64>,
+    depths: Vec<u64>,
+}
+
+struct Site {
+    caller: usize,
+    callee: usize,
+    index: usize,
+    pc: u64,
+    target: u64,
+    word: u64,
+}
+
+struct Calls {
+    memory: Vec<Site>,
+    internal: Vec<Site>,
+}
+
+fn values(d: &[u8], row: usize, limit: u64) -> Option<Vec<u64>> uses alloc {
+    let offsets = array_offsets(&d, row)?;
+    if offsets.len() > 4096 { return None; }
+    let mut out: Vec<u64> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let v = unsigned(&d, offsets[i])?;
+        let ok = vec_try_reserve(&mut out, 1);
+        if !ok || v > limit { return None; }
+        vec_push(&mut out, v);
+    }
+    Some(out)
+}
+
+fn entries(d: &[u8], starts: &[u64]) -> Option<Vec<Routine>> uses alloc {
+    let offsets = array_offsets(&d, field(&d, 0, b"routines"))?;
+    if offsets.len() != 7 { return None; }
+    let mut out: Vec<Routine> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let row = offsets[i];
+        if count(&d, row)? != 3 { return None; }
+        let base = unsigned(&d, item(&d, row, 0))?;
+        let code = values(&d, item(&d, row, 1), 4294967295)?;
+        let depths = values(&d, item(&d, row, 2), u64::MAX)?;
+        if code.len() == 0 || code.len() > 1024 || base%4 != 0 || base > u64::MAX-8192 { return None; }
+        if !contains(&starts, base) { return None; }
+        for j in 0usize..out.len() {
+            if j >= out.len() || out[j].base == base { return None; }
+        }
+        let room = vec_try_reserve(&mut out, 1);
+        if !room { return None; }
+        vec_push(&mut out, Routine { base: base, code: code, depths: depths });
+    }
+    Some(out)
+}
+
+fn contains(values: &[u64], key: u64) -> bool {
+    for i in 0usize..values.len() {
+        if values[i] == key { return true; }
+    }
+    false
+}
+
+fn target_id(d: &[u8], all: &[Routine], imports: &[usize], pc: u64) -> Option<usize> uses alloc {
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        if all[i].base == pc { return Some(i); }
+    }
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        let row = imports[i];
+        if unsigned(&d, item(&d, row, 0))? == pc {
+            let name = string(&d, item(&d, row, 1))?;
+            if equal(&name, b"_memcpy") { return Some(MEMCPY); }
+            if equal(&name, b"_memmove") { return Some(MEMMOVE); }
+            if equal(&name, b"___stack_chk_fail") { return Some(STOP); }
+            return None;
+        }
+    }
+    None
+}
+
+fn record(out: &mut Vec<Site>, item: Site) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut out, 1);
+    if !ok { return None; }
+    vec_push(&mut out, item);
+    Some(())
+}
+
+// Follow the four roots in stack order. Include internal tail transfers,
+// ignore local jumps, and require the exact seven memory-call outcomes.
+fn inventory(d: &[u8], all: &[Routine], imports: &[usize], probes: &[u64]) -> Option<Calls> uses alloc {
+    if all.len() != 7 { return None; }
+    let mut calls = Calls { memory: vec_new(), internal: vec_new() };
+    let mut todo: Vec<usize> = vec_new();
+    let ok = vec_try_reserve(&mut todo, 4);
+    if !ok { return None; }
+    let roots = [EMPTY, ASSIGN, COPY, WRAPPER];
+    vec_extend_from_slice(&mut todo, &roots);
+    let mut seen = [false;7];
+    let mut sites = [0u8;7];
+    // At most one visit plus one queued target per word in each body.
+    for step in 0usize..7173 {
+        if todo.len() == 0 { break; }
+        let last = todo.len()-1;
+        let caller = vec_remove(&mut todo, last);
+        if caller >= 7 || caller >= all.len() { return None; }
+        if seen[caller] { continue; }
+        seen[caller] = true;
+        let base = all[caller].base;
+        let size = all[caller].code.len();
+        if base > u64::MAX-4096 || size > 1024 { return None; }
+        for j in 0usize..size {
+            if j >= 1024 || j >= all[caller].code.len() { return None; }
+            let word = all[caller].code[j];
+            let pc = base+4*(j as u64);
+            if word == 0xd63f0200 && !contains(&probes, pc) { return None; }
+            if word >> 26 != 5 && word >> 26 != 37 { continue; }
+            let target = relative(pc, word & 0x03ffffff, 26, 2)?;
+            if word >> 26 == 5 && target >= base && target < base+4*(size as u64) { continue; }
+            let callee = target_id(&d, &all, &imports, target)?;
+            if callee == STOP { continue; }
+            let site = Site { caller: caller, callee: callee, index: j, pc: pc, target: target, word: word };
+            if callee < 7 {
+                let more = vec_try_reserve(&mut todo, 1);
+                if !more { return None; }
+                vec_push(&mut todo, callee);
+                record(&mut calls.internal, site)?;
+            } else {
+                let flag = if callee == MEMCPY { 1u8 } else { 2u8 };
+                if (sites[caller] & flag) != 0 { return None; }
+                sites[caller] = sites[caller] | flag;
+                record(&mut calls.memory, site)?;
+            }
+        }
+    }
+    if todo.len() != 0 { return None; }
+    for i in 0usize..7 {
+        let expected = if i == ASSIGN || i == COPY { 3u8 } else if i == BLOCK || i == WRAPPER { 0u8 } else { 1u8 };
+        if !seen[i] || sites[i] != expected { return None; }
+    }
+    Some(calls)
+}
+
+fn n(out: &mut Writer, prefix: &[u8], value: u64) uses alloc {
+    put(&mut out, &prefix);
+    number(&mut out, value);
+}
+
+fn array(out: &mut Writer, values: &[u64]) -> Option<()> uses alloc {
+    put(&mut out, b"#[");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        if i > 0 { put(&mut out, b","); }
+        number(&mut out, values[i]);
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn targets(out: &mut Writer, sites: &[Site], offset: usize) -> Option<()> uses alloc {
+    if offset > 8192 || sites.len() > 8192 { return None; }
+    for i in 0usize..sites.len() {
+        if i >= sites.len() || i >= 8192 { return None; }
+        let w = sites[i].word;
+        n(&mut out, b"theorem target", (offset+i) as u64);
+        if w >> 26 == 5 {
+            n(&mut out, b" : (", w);
+            n(&mut out, b" : Nat) >>> 26 = 5 ∧ target ", sites[i].pc);
+            n(&mut out, b" (bits ", w);
+            n(&mut out, b" 0 26) 26 = some ", sites[i].target);
+        } else {
+            n(&mut out, b" : blTarget ", sites[i].pc);
+            n(&mut out, b" ", w);
+            n(&mut out, b" = some ", sites[i].target);
+        }
+        put(&mut out, b" := by decide +kernel\n");
+    }
+    Some(())
+}
+
+fn append(args: &mut Vec<Vec<u8>>, x: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut args, 1);
+    if !ok { return None; }
+    vec_push(&mut args, x);
+    Some(())
+}
+
+fn decimal(args: &mut Vec<Vec<u8>>, x: u64) -> Option<()> uses alloc {
+    let mut w = writer();
+    number(&mut w, x);
+    append(&mut args, finish(w)?)
+}
+
+fn literal(args: &mut Vec<Vec<u8>>, text: &[u8]) -> Option<()> uses alloc {
+    let mut w = writer();
+    put(&mut w, &text);
+    append(&mut args, finish(w)?)
+}
+
+// Render a slice as Lean decimal words, with at most one controlled edit.
+fn list(args: &mut Vec<Vec<u8>>, code: &[u64], left: usize, right: usize,
+        edit: usize, mask: u64) -> Option<()> uses alloc {
+    if left >= right || right > code.len() || (mask != 0 && (edit < left || edit >= right)) { return None; }
+    let mut w = writer();
+    put(&mut w, b"[");
+    for i in left..right {
+        if i >= code.len() { return None; }
+        if i != left { put(&mut w, b", "); }
+        let x = if i == edit { code[i] ^ mask } else { code[i] };
+        number(&mut w, x);
+    }
+    put(&mut w, b"]");
+    append(&mut args, finish(w)?)
+}
+
+fn emit(out: &mut Writer, template: &[u8], args: &[Vec<u8>]) -> Option<()> uses alloc {
+    let text = render(&template, &args)?;
+    put(&mut out, &text);
+    Some(())
+}
+
+fn unique(sites: &[Site], caller: usize, callee: usize) -> Option<usize> {
+    let mut index = usize::MAX;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        if sites[i].caller != caller { continue; }
+        if sites[i].callee == callee {
+            if index != usize::MAX { return None; }
+            index = sites[i].index;
+        } else if callee == VALID { return None; }
+    }
+    if index == usize::MAX { return None; }
+    Some(index)
+}
+
+fn constructor(out: &mut Writer, code: &[u64], sites: &[Site], template: &[u8]) -> Option<()> uses alloc {
+    let j = unique(&sites, EMPTY, MEMCPY)?;
+    if j < 2 || j >= code.len() || code.len() <= 9 { return None; }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    decimal(&mut args, code[0])?;
+    decimal(&mut args, code[8])?;
+    decimal(&mut args, code[9])?;
+    decimal(&mut args, code[j-2])?;
+    decimal(&mut args, code[j-1])?;
+    decimal(&mut args, code[j-1] ^ 32)?;
+    emit(&mut out, &template, &args)
+}
+
+fn registers(args: &mut Vec<Vec<u8>>, assign: bool) -> Option<()> uses alloc {
+    decimal(&mut args, if assign { 19u64 } else { 0u64 })?;
+    decimal(&mut args, 1)?;
+    decimal(&mut args, if assign { 20u64 } else { 3u64 })
+}
+
+fn dispatch(out: &mut Writer, routine: &Routine, sites: &[Site], caller: usize,
+            template: &[u8], setup: &[u8], changed: &[u8]) -> Option<()> uses alloc {
+    let assign = caller == ASSIGN;
+    let k = if assign { 22usize } else { 11usize };
+    let width = if assign { 2usize } else { 1usize };
+    let base = routine.base;
+    let a = unique(&sites, caller, MEMCPY)?;
+    let b = unique(&sites, caller, MEMMOVE)?;
+    if base > u64::MAX-8192 || a < width || b < width || a >= 1024 || b >= 1024 { return None; }
+    let start = base+4*(k as u64);
+    let mut args: Vec<Vec<u8>> = vec_new();
+    if assign { literal(&mut args, b"assign")?; } else { literal(&mut args, b"copy")?; }
+    decimal(&mut args, start)?;
+    registers(&mut args, assign)?;
+    list(&mut args, &routine.code, k, k+9, 0, 0)?;
+    decimal(&mut args, base + if assign { 320u64 } else { 188u64 })?;
+    decimal(&mut args, base+4*((a-width) as u64))?;
+    decimal(&mut args, base+4*((b-width) as u64))?;
+    decimal(&mut args, start+36)?;
+    let mut setters = writer();
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        if sites[i].caller != caller { continue; }
+        let j = sites[i].index;
+        if j < width { return None; }
+        let mut prefix: Vec<Vec<u8>> = vec_new();
+        let mut name = writer();
+        if assign { put(&mut name, b"assign"); } else { put(&mut name, b"copy"); }
+        if sites[i].callee == MEMCPY { put(&mut name, b"memcpy"); }
+        else { put(&mut name, b"memmove"); }
+        append(&mut prefix, finish(name)?)?;
+        list(&mut prefix, &routine.code, j-width, j, 0, 0)?;
+        registers(&mut prefix, assign)?;
+        emit(&mut setters, &setup, &prefix)?;
+    }
+    append(&mut args, finish(setters)?)?;
+    emit(&mut out, &template, &args)?;
+    if assign {
+        if a < 2 { return None; }
+        let mut edits: Vec<Vec<u8>> = vec_new();
+        decimal(&mut edits, start)?;
+        registers(&mut edits, true)?;
+        list(&mut edits, &routine.code, k, k+9, k+6, 1)?;
+        list(&mut edits, &routine.code, a-2, a, a-1, 65536)?;
+        emit(&mut out, &changed, &edits)?;
+    }
+    Some(())
+}
+
+fn marshal(out: &mut Writer, all: &[Routine], calls: &[Site], template: &[u8]) -> Option<()> uses alloc {
+    let k = unique(&calls, ASSIGN, VALID)?;
+    if unique(&calls, WRAPPER, VALID)? != 6 || k < 4 || all.len() != 7 { return None; }
+    let base = all[ASSIGN].base;
+    if base > u64::MAX-56 || all[WORDS].base > u64::MAX-36 || all[WORDS].code.len() <= 9 ||
+        all[ASSIGN].code.len() <= 8 || k >= all[ASSIGN].code.len() { return None; }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    list(&mut args, &all[ASSIGN].code, k-4, k, 0, 0)?;
+    decimal(&mut args, all[WORDS].base+36)?;
+    decimal(&mut args, all[WORDS].code[9] ^ 1)?;
+    list(&mut args, &all[WRAPPER].code, 0, 6, 0, 0)?;
+    let mut setup = [0u64;11];
+    for i in 0usize..7 { setup[i] = all[ASSIGN].code[i]; }
+    for j in 0usize..4 { setup[7+j] = all[ASSIGN].code[k-4+j]; }
+    list(&mut args, &setup, 0, 11, 0, 0)?;
+    decimal(&mut args, base+28)?;
+    decimal(&mut args, all[ASSIGN].code[7])?;
+    decimal(&mut args, all[ASSIGN].code[8])?;
+    decimal(&mut args, base+56)?;
+    decimal(&mut args, base+36)?;
+    emit(&mut out, &template, &args)
+}
+
+fn tail(out: &mut Writer, base: u64, code: &[u64], call: usize,
+        public_entry: bool, template: &[u8]) -> Option<()> uses alloc {
+    if base > u64::MAX-8192 || call < 10 || call >= code.len() || code.len() > 1024 { return None; }
+    let pre = if public_entry { 2usize } else { 5usize };
+    let frame = if public_entry { 128u64 } else { 160u64 };
+    let slot = if public_entry { 96u64 } else { 80u64 };
+    let mut vector = code.len();
+    let mut ascii = code.len();
+    for i in 0usize..code.len() {
+        if i >= code.len() || i >= 1024 { return None; }
+        if code[i] == 0x3cc10434 {
+            if vector != code.len() { return None; }
+            vector = i;
+        }
+        if code[i] == 0x91010021 && i+1 < code.len() && code[i+1] == 0xd1010042 {
+            if ascii != code.len() { return None; }
+            ascii = i;
+        }
+    }
+    if vector == 0 || vector >= code.len() || ascii >= code.len() || pre >= code.len() { return None; }
+    if code[call-10] != 0xd1004042 || code[call-9] != 0xf1003c5f ||
+        (code[call-5] & 0xff00001f) != 0xb4000002 || (code[call-8] & 0xff00001f) != 0x54000008 { return None; }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    if public_entry { literal(&mut args, b"validator")?; }
+    else { literal(&mut args, b"words")?; }
+    let pc = base+4*(call as u64);
+    decimal(&mut args, pc-32)?;
+    decimal(&mut args, code[call-8])?;
+    decimal(&mut args, base+4*((vector-1) as u64))?;
+    list(&mut args, &code, ascii, ascii+3, 0, 0)?;
+    decimal(&mut args, code[vector])?;
+    list(&mut args, &code, call-10, call-8, 0, 0)?;
+    decimal(&mut args, code[call-5])?;
+    decimal(&mut args, pc-20)?;
+    decimal(&mut args, pc+20)?;
+    decimal(&mut args, frame)?;
+    decimal(&mut args, code[0])?;
+    decimal(&mut args, code[pre])?;
+    decimal(&mut args, code[call-4])?;
+    decimal(&mut args, slot)?;
+    decimal(&mut args, frame-16)?;
+    decimal(&mut args, frame-16-slot)?;
+    emit(&mut out, &template, &args)?;
+    if public_entry {
+        n(&mut out, b"theorem corruptedTailTarget : tailArgs ", code[0]);
+        n(&mut out, b" ", code[pre]);
+        n(&mut out, b" ", code[call-4] ^ 0x400);
+        put(&mut out, b" 4096 512 7 ≠ some ⟨4064,512,7⟩ := by decide +kernel\n");
+    }
+    Some(())
+}
+
+fn validator(out: &mut Writer, routine: &Routine, calls: &Calls, caller: usize,
+             tail_claim: &[u8], roots: &[u8]) -> Option<usize> uses alloc {
+    let public_entry = caller == VALID;
+    let call = unique(&calls.memory, caller, MEMCPY)?;
+    let base = routine.base;
+    if base > u64::MAX-1044 { return None; }
+    tail(&mut out, base, &routine.code, call, public_entry, &tail_claim)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    if public_entry {
+        literal(&mut args, b"valid")?;
+        list(&mut args, &routine.code, 0, 19, 0, 0)?;
+        literal(&mut args, b"")?;
+        literal(&mut args, b"validPrelude")?;
+    } else {
+        literal(&mut args, b"word")?;
+        list(&mut args, &routine.code, 0, 15, 0, 0)?;
+        literal(&mut args, b"    (interval : first ≤ last ∧ last ≤ size)\n")?;
+        literal(&mut args, b"wordsPrelude")?;
+    }
+    decimal(&mut args, base)?;
+    decimal(&mut args, base + if public_entry { 1044u64 } else { 60u64 })?;
+    decimal(&mut args, base + if public_entry { 472u64 } else { 712u64 })?;
+    emit(&mut out, &roots, &args)?;
+    let mut excluded: Vec<usize> = vec_new();
+    for i in 0usize..calls.internal.len() {
+        if i >= calls.internal.len() { return None; }
+        if calls.internal[i].caller == caller {
+            let ok = vec_try_reserve(&mut excluded, 1);
+            if !ok { return None; }
+            vec_push(&mut excluded, calls.internal[i].index);
+        }
+    }
+    let reached = closure(base, &routine.code, &routine.depths, public_entry, &excluded)?;
+    put(&mut out, &reached.body);
+    Some(reached.retained)
+}
+
+fn name(out: &mut Writer, id: usize) -> Option<()> uses alloc {
+    if id == EMPTY { put(&mut out, b"text::empty"); }
+    else if id == ASSIGN { put(&mut out, b"text::assign"); }
+    else if id == COPY { put(&mut out, b"text::copy"); }
+    else if id == VALID { put(&mut out, b"simdutf8::valid_utf8"); }
+    else if id == WORDS { put(&mut out, b"simdutf8::utf8_words"); }
+    else if id == BLOCK { put(&mut out, b"simdutf8::utf8_block"); }
+    else if id == WRAPPER { put(&mut out, b"payload::valid_utf8"); }
+    else if id == MEMCPY { put(&mut out, b"_memcpy"); }
+    else if id == MEMMOVE { put(&mut out, b"_memmove"); }
+    else { return None; }
+    Some(())
+}
+
+fn domains(out: &mut Writer, caller: usize, callee: usize) uses alloc {
+    if callee == MEMCPY || callee == MEMMOVE {
+        if caller == EMPTY {
+            put(&mut out, b",\"arguments\":[\"X8 indirect Text result\",\"entry SP - 65584 + 8\",\"65535\"]");
+            put(&mut out, b",\"admitted\":\"all valid indirect result objects\"");
+        } else if caller == COPY || caller == ASSIGN {
+            put(&mut out, b",\"arguments\":[\"");
+            if caller == ASSIGN { put(&mut out, b"Text storage"); }
+            else { put(&mut out, b"output base + cursor"); }
+            put(&mut out, b"\",\"source base\",\"byte count\"]");
+            if callee == MEMCPY {
+                put(&mut out, b",\"raw_dispatch\":\"nonoverlap\",\"admitted\":\"positive count");
+                if caller == ASSIGN { put(&mut out, b" after validation"); }
+                put(&mut out, b"\"");
+            } else {
+                put(&mut out, b",\"raw_dispatch\":\"destination < source < destination + count\"");
+                put(&mut out, b",\"admitted\":\"unreachable on disjoint Makoto loans\"");
+            }
+        } else {
+            if caller == VALID {
+                put(&mut out, b",\"admitted\":\"after a full SIMD vector and nonempty short tail\"");
+                put(&mut out, b",\"arguments\":[\"entry SP - 128 + 96\"");
+            } else {
+                put(&mut out, b",\"admitted\":\"on its own valid span; unreachable from text::assign\"");
+                put(&mut out, b",\"arguments\":[\"entry SP - 160 + 80\"");
+            }
+            put(&mut out, b",\"slice base + consumed cursor\",\"remaining bytes, 1..15\"]");
+        }
+    } else if caller == VALID {
+        put(&mut out, b",\"admitted\":\"unreachable\",\"domain\":\"all ABI-valid descriptors and all start/end values\"");
+    } else if caller == WORDS {
+        put(&mut out, b",\"admitted\":\"unreachable\",\"domain\":\"all start <= end <= descriptor length\"");
+    } else if caller == ASSIGN {
+        put(&mut out, b",\"admitted\":\"length <= 65535\",\"arguments\":[\"private copied descriptor\",\"0\",\"descriptor length\"]");
+    } else if caller == WRAPPER {
+        put(&mut out, b",\"admitted\":\"all ABI-valid descriptors and unsigned start/end, including invalid spans\"");
+        put(&mut out, b",\"arguments\":[\"private copied descriptor at entry SP - 32\",\"original start\",\"original end\"]");
+    }
+}
+
+fn records(out: &mut Writer, sites: &[Site]) -> Option<()> uses alloc {
+    put(&mut out, b"[");
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"{\"caller\":\"");
+        name(&mut out, sites[i].caller)?;
+        put(&mut out, b"\",\"callee\":\"");
+        name(&mut out, sites[i].callee)?;
+        n(&mut out, b"\",\"index\":", sites[i].index as u64);
+        n(&mut out, b",\"pc\":", sites[i].pc);
+        n(&mut out, b",\"target\":", sites[i].target);
+        if sites[i].word >> 26 == 5 { put(&mut out, b",\"transfer\":\"tail\""); }
+        else { put(&mut out, b",\"transfer\":\"call\""); }
+        domains(&mut out, sites[i].caller, sites[i].callee);
+        put(&mut out, b"}");
+    }
+    put(&mut out, b"]");
+    Some(())
+}
+
+fn packet(calls: &Calls, valid: usize, private_words: usize, source: Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"{\"memory_sites\":");
+    records(&mut out, &calls.memory)?;
+    put(&mut out, b",\"internal_sites\":");
+    records(&mut out, &calls.internal)?;
+    n(&mut out, b",\"utf8_retained_words\":{\"simdutf8::valid_utf8\":", valid as u64);
+    n(&mut out, b",\"simdutf8::utf8_words\":", private_words as u64);
+    put(&mut out, b"},\"mutation_checks\":5}\n");
+    put(&mut out, &source);
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let raw = read_argument(1, 4194304)?;
+    let d = compact(&raw)?;
+    let starts = values(&d, field(&d, 0, b"starts"), u64::MAX)?;
+    let imports = array_offsets(&d, field(&d, 0, b"imports"))?;
+    let probes = values(&d, field(&d, 0, b"probes"), u64::MAX)?;
+    let all = entries(&d, &starts)?;
+    let calls = inventory(&d, &all, &imports, &probes)?;
+    let mut extra = [0u8;1];
+    let more = os_arg(10, &mut extra);
+    if more != -2 { return None; }
+    let model = read_argument(2, 1048576)?;
+    let init = read_argument(3, 1048576)?;
+    let arms = read_argument(4, 1048576)?;
+    let setup = read_argument(5, 1048576)?;
+    let changed = read_argument(6, 1048576)?;
+    let tail_claim = read_argument(7, 1048576)?;
+    let roots = read_argument(8, 1048576)?;
+    let mapping = read_argument(9, 1048576)?;
+    let mut out = writer();
+    put(&mut out, b"import Flow\nimport Std.Tactic\nset_option maxRecDepth 8192\nset_option linter.unusedSimpArgs false\n");
+    put(&mut out, &model);
+    put(&mut out, b"\nopen Norito.Release.TextImports\nopen Norito.Native.Flow\ndef env : Env := ⟨");
+    array(&mut out, &starts)?;
+    put(&mut out, b",#[");
+    for i in 0usize..imports.len() {
+        if i >= imports.len() { return None; }
+        if i != 0 { put(&mut out, b","); }
+        number(&mut out, unsigned(&d, item(&d, imports[i], 0))?);
+    }
+    put(&mut out, b"],#[],");
+    array(&mut out, &probes)?;
+    put(&mut out, b"⟩\n");
+    targets(&mut out, &calls.memory, 0)?;
+    targets(&mut out, &calls.internal, calls.memory.len())?;
+    if all.len() != 7 { return None; }
+    constructor(&mut out, &all[EMPTY].code, &calls.memory, &init)?;
+    dispatch(&mut out, &all[ASSIGN], &calls.memory, ASSIGN, &arms, &setup, &changed)?;
+    dispatch(&mut out, &all[COPY], &calls.memory, COPY, &arms, &setup, &changed)?;
+    let active = validator(&mut out, &all[VALID], &calls, VALID, &tail_claim, &roots)?;
+    let private_count = validator(&mut out, &all[WORDS], &calls, WORDS, &tail_claim, &roots)?;
+    marshal(&mut out, &all, &calls.internal, &mapping)?;
+    packet(&calls, active, private_count, finish(out)?)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Text import observations\n"); 1 },
+    }
+}

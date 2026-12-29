@@ -1,0 +1,262 @@
+// Intern structural keys across the two independent interpreters. A
+// matching ID means every operand matches, including literal shift counts.
+// The sample evaluation only rejects bad lifts early. All remaining
+// unequal pairs must be discharged universally by Lean.
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::entry;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::little_endian::store64;
+
+struct Table {
+    keys: Pool,
+    nodes: Vec<[u64;3]>,
+    samples: Vec<u64>,
+    mask: u64,
+}
+
+fn evaluate(t: &Table, node: [u64;3]) -> Option<u64> uses alloc {
+    let tag = node[0];
+    if tag == 0 { return Some(node[1]&t.mask); }
+    if tag == 1 {
+        if node[1] < 97 || node[1] > 122 { return None; }
+        let mut out = writer();
+        put(&mut out,b"('");
+        let prefix = [node[1] as u8];
+        put(&mut out,&prefix);
+        number(&mut out,node[2]);
+        put(&mut out,b"',)");
+        let key = finish(out)?;
+        let digest = std::sha256::digest(&key)?;
+        return Some(std::little_endian::load64(&digest,0)&t.mask);
+    }
+    let x = node[1] as usize;
+    let y = node[2] as usize;
+    if x >= t.samples.len() { return None; }
+    let a = t.samples[x];
+    if tag == 2 { return Some(a^t.mask); }
+    if tag == 3 || tag == 4 {
+        if y >= 64 { return None; }
+        let n = y as u32;
+        if tag == 3 { return Some((a<<%n)&t.mask); }
+        return Some(a>>n);
+    }
+    if y >= t.samples.len() { return None; }
+    let b = t.samples[y];
+    if tag == 5 { return Some((a+%b)&t.mask); }
+    if tag == 6 { return Some(a|b); }
+    if tag == 7 { return Some(a^b); }
+    if tag == 8 { return Some(a&b); }
+    None
+}
+
+fn canonical(t: &mut Table, node: [u64;3]) -> Option<usize> uses alloc {
+    let mut key = [0u8;24];
+    for j in 0usize..3 {
+        if j >= 3 { return None; }
+        let ok = store64(&mut key,j*8,node[j]);
+        if !ok { return None; }
+    }
+    let id = intern(&mut t.keys,&key)?;
+    if id > t.nodes.len() { return None; }
+    if id == t.nodes.len() {
+        let x = evaluate(&t,node)?;
+        let space = vec_try_reserve(&mut t.nodes,1);
+        let room = vec_try_reserve(&mut t.samples,1);
+        if !space || !room { return None; }
+        vec_push(&mut t.nodes,node);
+        vec_push(&mut t.samples,x);
+    }
+    Some(id)
+}
+
+fn operand(map: &[usize], local: u64) -> Option<u64> {
+    let i = local as usize;
+    if i >= map.len() || map[i] == usize::MAX { return None; }
+    Some(map[i] as u64)
+}
+
+fn trace(t: &mut Table, rows: &[[u64;3]]) -> Option<Vec<[u64;3]>> uses alloc {
+    let mut map: Vec<usize> = vec_new();
+    let mut cuts: Vec<[u64;3]> = vec_new();
+    if rows.len() > 65536 { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let tag = row[0];
+        let mut id = usize::MAX;
+        if tag <= 8 {
+            let a = if tag >= 2 { operand(&map,row[1])? } else { row[1] };
+            let b = if tag >= 5 { operand(&map,row[2])? } else { row[2] };
+            id = canonical(&mut t,[tag,a,b])?;
+        } else if tag >= 32 {
+            if tag > 36 || (tag == 36 && cuts.len() == 0) { return None; }
+            let a = if tag == 36 { operand(&map,row[1])? } else { row[1] };
+            let space = vec_try_reserve(&mut cuts,1);
+            if !space { return None; }
+            vec_push(&mut cuts,[tag,a,row[2]]);
+        }
+        let room = vec_try_reserve(&mut map,1);
+        if !room { return None; }
+        vec_push(&mut map,id);
+    }
+    Some(cuts)
+}
+
+fn mark(nodes: &[[u64;3]], seen: &mut [u8], i: usize, side: u8, depth: usize) -> Option<()>
+    decreases depth
+{
+    if i >= seen.len() || i >= nodes.len() || depth == 0 { return None; }
+    if (seen[i]&side) != 0 { return Some(()); }
+    seen[i] = seen[i]|side;
+    let node = nodes[i];
+    if node[0] >= 2 { mark(&nodes,&mut seen,node[1] as usize,side,depth-1)?; }
+    if node[0] >= 5 { mark(&nodes,&mut seen,node[2] as usize,side,depth-1)?; }
+    Some(())
+}
+
+struct Equation {
+    out: Writer,
+    names: Pool,
+    bits: u64,
+    remaining: usize,
+}
+
+// Preserve first occurrence numbering across both sides. Keep AND and
+// complement visible so the audited choice/majority lemmas can apply.
+fn emit(eq: &mut Equation, nodes: &[[u64;3]], seen: &[u8], i: usize, depth: usize) -> Option<()>
+    uses alloc
+    decreases depth
+{
+    if i >= seen.len() || i >= nodes.len() || depth == 0 || eq.remaining == 0 { return None; }
+    eq.remaining -= 1;
+    let node = nodes[i];
+    let tag = node[0];
+    if tag == 1 || (seen[i] == 3 && tag != 2 && tag != 8) {
+        let mut key = [0u8;8];
+        let ok = store64(&mut key,0,i as u64);
+        if !ok { return None; }
+        let name = intern(&mut eq.names,&key)?;
+        put(&mut eq.out,b"v");
+        number(&mut eq.out,name as u64);
+        return Some(());
+    }
+    put(&mut eq.out,b"(");
+    if tag == 0 {
+        number(&mut eq.out,node[1]);
+        put(&mut eq.out,b" : BitVec ");
+        number(&mut eq.out,eq.bits);
+    } else {
+        if tag == 2 { put(&mut eq.out,b"~~~"); }
+        emit(&mut eq,&nodes,&seen,node[1] as usize,depth-1)?;
+        if tag == 3 || tag == 4 {
+            if tag == 3 { put(&mut eq.out,b" <<< "); }
+            else { put(&mut eq.out,b" >>> "); }
+            number(&mut eq.out,node[2]);
+        } else if tag >= 5 {
+            if tag == 5 { put(&mut eq.out,b" + "); }
+            else if tag == 6 { put(&mut eq.out,b" ||| "); }
+            else if tag == 7 { put(&mut eq.out,b" ^^^ "); }
+            else if tag == 8 { put(&mut eq.out,b" &&& "); }
+            else { return None; }
+            emit(&mut eq,&nodes,&seen,node[2] as usize,depth-1)?;
+        }
+    }
+    put(&mut eq.out,b")");
+    Some(())
+}
+
+fn equation(t: &Table, a: usize, b: usize, bits: u64) -> Option<Vec<u8>> uses alloc,io {
+    if a >= t.samples.len() || b >= t.samples.len() { return None; }
+    if t.samples[a] != t.samples[b] {
+        eprint_bytes(b"counterexample to SHA compression cutpoint equality\n");
+        return None;
+    }
+    let mut seen = std::bytes::repeat(0,t.nodes.len())?;
+    mark(&t.nodes,&mut seen,a,1,128)?;
+    mark(&t.nodes,&mut seen,b,2,128)?;
+    let mut eq = Equation { out: writer(), names: pool(), bits: bits, remaining: 4096 };
+    emit(&mut eq,&t.nodes,&seen,a,128)?;
+    put(&mut eq.out,b" = ");
+    emit(&mut eq,&t.nodes,&seen,b,128)?;
+    let mut out = writer();
+    let count = size(&eq.names);
+    if count != 0 {
+        put(&mut out,b"(");
+        for j in 0usize..count {
+            if j != 0 { put(&mut out,b" "); }
+            put(&mut out,b"v");
+            number(&mut out,j as u64);
+        }
+        put(&mut out,b" : BitVec ");
+        number(&mut out,bits);
+        put(&mut out,b")");
+    }
+    put(&mut out,b" : ");
+    let body = std::byte_writer::take(&mut eq.out)?;
+    put(&mut out,&body);
+    finish(out)
+}
+
+fn label(out: &mut Writer, bits: u64, id: usize) uses alloc {
+    put(&mut out,b"step");
+    number(&mut out,bits);
+    put(&mut out,b"_");
+    number(&mut out,id as u64);
+}
+
+fn module(forms: &Pool, bits: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for k in 0usize..size(&forms) {
+        let text = entry(&forms,k)?;
+        put(&mut out,b"theorem ");
+        label(&mut out,bits,k);
+        put(&mut out,b" ");
+        put(&mut out,&text);
+        put(&mut out,b" := by\n  first | rfl | ac_rfl | (simp only [shaChoice, shaMajor, shaMajorR]; ac_rfl)\n\n");
+    }
+    for k in 0usize..size(&forms) {
+        put(&mut out,b"run_cmd checkCoreAxioms `");
+        label(&mut out,bits,k);
+        put(&mut out,b" false\n");
+    }
+    finish(out)
+}
+
+pub fn render(left: &[[u64;3]], right: &[[u64;3]], bits: u64) -> Option<Proof> {
+    if bits != 32 && bits != 64 { return None; }
+    let mask = if bits == 32 { 4294967295u64 } else { u64::MAX };
+    let mut t = Table { keys: pool(), nodes: vec_new(), samples: vec_new(), mask: mask };
+    let core = trace(&mut t,&left)?;
+    let machine = trace(&mut t,&right)?;
+    if core.len() != machine.len() { eprint_bytes(b"different checkpoint lengths\n"); return None; }
+    let mut forms = pool();
+    let mut n = 0usize;
+    for j in 0usize..core.len() {
+        if j >= core.len() || j >= machine.len() { return None; }
+        let l = core[j];
+        let r = machine[j];
+        if l[0] != r[0] || l[2] != r[2] || (l[0] != 36 && l[1] != r[1]) {
+            eprint_bytes(b"schedule or round index mismatch\n"); return None;
+        }
+        if l[0] == 36 {
+            if l[1] != r[1] {
+                let form = equation(&t,l[1] as usize,r[1] as usize,bits)?;
+                let k = intern(&mut forms,&form)?;
+            }
+        } else {
+            if n >= 146 { return None; }
+            n += 1;
+        }
+    }
+    let expected = if bits == 32 { 114usize } else { 146usize };
+    if n != expected { return None; }
+    let lean = module(&forms,bits)?;
+    Some(Proof { lean: lean, cuts: n, equations: size(&forms) })
+}

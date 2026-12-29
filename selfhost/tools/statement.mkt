@@ -84,7 +84,7 @@ fn decimal_literal(s: &[u8], a: &mut [u64; 65535]) -> usize {
 // Explicit arrays of bound integers can contain repeated names. Construct
 // a singleton and append in source order. No such list has a literal byte
 // span, even when the hypotheses happen to assign constants to its items.
-fn variable_list(s: &[u8], a: &mut [u64; 65535]) -> usize {
+fn variable_list(s: &[u8], a: &mut [u64; 65535], names: &[u64]) -> usize {
     let mut xs: usize = 0;
     let mut n: usize = 0;
     while n < 4096
@@ -93,7 +93,7 @@ fn variable_list(s: &[u8], a: &mut [u64; 65535]) -> usize {
         let start: usize = a[1] as usize;
         let stop: usize = name_end(&s, start);
         if stop <= start || stop > s.len() { return 0; }
-        let v: usize = variable(&s, &a, start, stop);
+        let v: usize = variable(&s, &a, &names, start, stop);
         if v == 0 || a[v + 4] != 1 { return 0; }
         a[1] = stop as u64;
         if n == 0 {
@@ -115,14 +115,14 @@ fn variable_list(s: &[u8], a: &mut [u64; 65535]) -> usize {
 
 // Store the exact span, element count and whether all elements are bytes.
 // Integer literals in this fragment are nonnegative, with no wraparound.
-fn list_literal(s: &[u8], a: &mut [u64; 65535]) -> usize {
+fn list_literal(s: &[u8], a: &mut [u64; 65535], names: &[u64]) -> usize {
     let first: u64 = a[1];
     let mut __mkc_test_2978: bool = false;
     let __mkc_call_2982 = take_token(&s, &mut a, b"([");
     __mkc_test_2978 = !__mkc_call_2982;
     if __mkc_test_2978 { return 0; }
     let head: u8 = at_byte(&s, a[1] as usize);
-    if head != 40 && head != 93 { return variable_list(&s, &mut a); }
+    if head != 40 && head != 93 { return variable_list(&s, &mut a, &names); }
     let mut n: usize = 0;
     let mut op: u64 = 6;
     let mut word: [u64; 1] = [0; 1];
@@ -161,12 +161,12 @@ fn list_literal(s: &[u8], a: &mut [u64; 65535]) -> usize {
 
 // Both projections of a literal Vec use the corresponding field directly.
 // Capacity and sequence length are independent.
-fn vector_field(s: &[u8], a: &mut [u64; 65535], cap: bool) -> usize {
+fn vector_field(s: &[u8], a: &mut [u64; 65535], names: &[u64], cap: bool) -> usize {
     let mut __mkc_test_3818: bool = false;
     let __mkc_call_3822 = take_token(&s, &mut a, b"({ elems := ");
     __mkc_test_3818 = !__mkc_call_3822;
     if __mkc_test_3818 { return 0; }
-    let xs: usize = list_literal(&s, &mut a);
+    let xs: usize = list_literal(&s, &mut a, &names);
     let mut __mkc_test_3926: bool = false;
     __mkc_test_3926 = xs == 0;
     if !__mkc_test_3926 {
@@ -222,31 +222,54 @@ fn name_end(s: &[u8], start: usize) -> usize {
     return p;
 }
 
-fn variable(s: &[u8], a: &[u64], start: usize, stop: usize) -> usize {
-    if a.len() < 3 || start > stop || stop > s.len() { return 0; }
-    let mut k: usize = 6;
-    let end: usize = a[2] as usize;
-    while k < end
-        decreases end - k
+// At most 1,024 outer binders occupy 2,048 slots. Probe through all
+// collisions and compare the full original names. The slot never
+// becomes a term identifier. Only the source node offset does.
+fn variable_slot(s: &[u8], a: &[u64], names: &[u64], start: usize, stop: usize) -> usize {
+    if names.len() != 2048 || start > stop || stop > s.len() { return 2048; }
+    let mut k: usize = 0;
+    let mut i = start;
+    while i < stop
+        invariant stop <= s.len()
+        decreases stop - i
     {
-        if k > 65529 || k >= a.len() || a.len() - k < 3 { return 0; }
-        let begin: usize = a[k + 1] as usize;
-        let finish: usize = a[k + 2] as usize;
-        if begin > finish || finish > s.len() { return 0; }
-        if bytes_equal(&s[start..stop], &s[begin..finish]) { return k; }
-        k += 6;
+        k = ((k & 2047) * 131 + s[i] as usize) & 2047;
+        i += 1;
     }
-    return 0;
+    let mut left: usize = 2048;
+    while left > 0
+        decreases left
+    {
+        if k >= names.len() || k >= 2048 { return 2048; }
+        let v = names[k] as usize;
+        if v == 0 { return k; }
+        if v > 65529 || v >= a.len() || a.len() - v < 3 { return 2048; }
+        let begin = a[v + 1] as usize;
+        let finish = a[v + 2] as usize;
+        if begin > finish || finish > s.len() { return 2048; }
+        if bytes_equal(&s[start..stop], &s[begin..finish]) { return k; }
+        k = (k + 1) & 2047;
+        left -= 1;
+    }
+    return 2048;
 }
 
-fn outer_binder(s: &[u8], a: &mut [u64; 65535]) -> bool {
+fn variable(s: &[u8], a: &[u64], names: &[u64], start: usize, stop: usize) -> usize {
+    let slot = variable_slot(&s, &a, &names, start, stop);
+    if slot >= names.len() || slot >= 2048 || names[slot] > 65529 { return 0; }
+    return names[slot] as usize;
+}
+
+fn outer_binder(s: &[u8], a: &mut [u64; 65535], names: &mut [u64; 2048]) -> bool {
     let mut __mkc_test_5374: bool = false;
     let __mkc_call_5378 = take_token(&s, &mut a, b" (");
     __mkc_test_5374 = !__mkc_call_5378;
     if __mkc_test_5374 { return false; }
     let first: usize = a[1] as usize;
     let stop: usize = name_end(&s, first);
-    if stop <= first || stop > s.len() || stop - first > 128 || variable(&s, &a, first, stop) != 0 { return false; }
+    if stop <= first || stop > s.len() || stop - first > 128 { return false; }
+    let slot = variable_slot(&s, &a, &names, first, stop);
+    if slot >= 2048 || names[slot] != 0 { return false; }
     let mut num: usize = first + 1;
     if starts(&s, first, b"cr") || starts(&s, first, b"cw") { num = num + 1; }
     else if s[first] == 119 {
@@ -282,6 +305,7 @@ fn outer_binder(s: &[u8], a: &mut [u64; 65535]) -> bool {
         __mkc_test_6342 = __mkc_call_6358 == 0;
     }
     if __mkc_test_6342 { return false; }
+    names[slot] = a[2];
     a[2] = a[0];
     return true;
 }
@@ -448,6 +472,7 @@ pub fn statement_tree(s: &[u8], a: &mut [u64; 65535]) -> usize {
     a[0] = 6;
     a[1] = 0;
     a[2] = 6;
+    let mut names: [u64; 2048] = [0; 2048];
     a[3] = 0;
     a[4] = 0;
     if symbol(&s, 0, 136, 128) {
@@ -458,7 +483,7 @@ pub fn statement_tree(s: &[u8], a: &mut [u64; 65535]) -> usize {
             decreases 1024 - count
         {
             let mut __mkc_test_20380: bool = false;
-            let __mkc_call_20384 = outer_binder(&s, &mut a);
+            let __mkc_call_20384 = outer_binder(&s, &mut a, &mut names);
             __mkc_test_20380 = !__mkc_call_20384;
             if __mkc_test_20380 { return 0; }
             count += 1;
@@ -493,8 +518,8 @@ pub fn statement_tree(s: &[u8], a: &mut [u64; 65535]) -> usize {
             }
             if __mkc_test_20743 { return 0; }
             let mut hyp: usize = 0;
-            if symbol(&s, a[1] as usize, 136, 128) { hyp = parse_term(&s, &mut a, 1, 512); }
-            else { hyp = parse_term(&s, &mut a, 0, 512); }
+            if symbol(&s, a[1] as usize, 136, 128) { hyp = parse_term(&s, &mut a, &names, 1, 512); }
+            else { hyp = parse_term(&s, &mut a, &names, 0, 512); }
             let mut __mkc_test_21067: bool = false;
             __mkc_test_21067 = hyp == 0;
             if !__mkc_test_21067 {
@@ -519,7 +544,7 @@ pub fn statement_tree(s: &[u8], a: &mut [u64; 65535]) -> usize {
         }
         }
     }
-    let claim: usize = parse_term(&s, &mut a, 0, 512);
+    let claim: usize = parse_term(&s, &mut a, &names, 0, 512);
     if claim == 0 || a[claim + 4] != 4 || a[1] as usize != s.len() { return 0; }
     a[3] = claim as u64;
     return claim;
@@ -527,15 +552,15 @@ pub fn statement_tree(s: &[u8], a: &mut [u64; 65535]) -> usize {
 
 // The expression grammar has four mutually dependent entry points.
 // Consume one unit of the original recursion budget at each descent.
-fn parse_term(s: &[u8], a: &mut [u64; 65535], rule_id: usize, fuel: usize) -> usize {
+fn parse_term(s: &[u8], a: &mut [u64; 65535], names: &[u64], rule_id: usize, fuel: usize) -> usize {
     // statement_expr
     if rule_id == 0 {
         if fuel == 0 { return 0; }
-        let x: usize = parse_term(&s, &mut a, 3, fuel - 1);
+        let x: usize = parse_term(&s, &mut a, &names, 3, fuel - 1);
         if x == 0 { return 0; }
         let op: u64 = operator(&s, &mut a);
         if op == 0 { return x; }
-        let y: usize = parse_term(&s, &mut a, 3, fuel - 1);
+        let y: usize = parse_term(&s, &mut a, &names, 3, fuel - 1);
         if y == 0 || a[x + 4] != a[y + 4] { return 0; }
         let sort: u64 = a[x + 4];
         if op == 10 || op == 11 || op == 29 || op == 44 || op == 45 {
@@ -559,7 +584,7 @@ fn parse_term(s: &[u8], a: &mut [u64; 65535], rule_id: usize, fuel: usize) -> us
         if __mkc_test_12074 { return 0; }
         let save: u64 = a[0];
         a[4] = 1;
-        let body: usize = parse_term(&s, &mut a, 0, fuel - 1);
+        let body: usize = parse_term(&s, &mut a, &names, 0, fuel - 1);
         if body == 0 { return 0; }
         let mut rule: [u64; 2] = [0; 2];
         let xs: usize = range_list(&s, &a, body, &mut rule);
@@ -586,16 +611,19 @@ fn parse_term(s: &[u8], a: &mut [u64; 65535], rule_id: usize, fuel: usize) -> us
         // Every parsed literal is a nonnegative u64. Values beyond the
         // list length also fit because Seq.get returns zero there.
         if a[xs] == 6 || rule[0] == 39 || rule[0] == 40 { truth = 1; }
-        return node(&mut a, 2, truth, 0, 0, 4);
+        // Retain the origin of this folded literal. Contextual replay
+        // may evaluate the bounded predicate. Direct lowering must
+        // still see an unsupported nested quantifier at this site.
+        return node(&mut a, 2, truth, 0, 1, 4);
     }
     // grouped
     if rule_id == 2 {
         if fuel == 0 { return 0; }
-        if starts(&s, a[1] as usize, b"({ elems := ") { return vector_field(&s, &mut a, false); }
+        if starts(&s, a[1] as usize, b"({ elems := ") { return vector_field(&s, &mut a, &names, false); }
         let mut __mkc_test_13530: bool = false;
         __mkc_test_13530 = take_token(&s, &mut a, b"if ");
         if __mkc_test_13530 {
-            let condition: usize = parse_term(&s, &mut a, 0, fuel - 1);
+            let condition: usize = parse_term(&s, &mut a, &names, 0, fuel - 1);
             let mut __mkc_test_13643: bool = false;
             __mkc_test_13643 = condition == 0;
             if !__mkc_test_13643 {
@@ -606,7 +634,7 @@ fn parse_term(s: &[u8], a: &mut [u64; 65535], rule_id: usize, fuel: usize) -> us
                 __mkc_test_13643 = !__mkc_call_13690;
             }
             if __mkc_test_13643 { return 0; }
-            let yes: usize = parse_term(&s, &mut a, 0, fuel - 1);
+            let yes: usize = parse_term(&s, &mut a, &names, 0, fuel - 1);
             let mut __mkc_test_13809: bool = false;
             __mkc_test_13809 = yes == 0;
             if !__mkc_test_13809 {
@@ -614,16 +642,16 @@ fn parse_term(s: &[u8], a: &mut [u64; 65535], rule_id: usize, fuel: usize) -> us
                 __mkc_test_13809 = !__mkc_call_13825;
             }
             if __mkc_test_13809 { return 0; }
-            let no: usize = parse_term(&s, &mut a, 0, fuel - 1);
+            let no: usize = parse_term(&s, &mut a, &names, 0, fuel - 1);
             let sort: u64 = a[yes + 4];
             if no == 0 || a[no + 4] != sort { return 0; }
             return node(&mut a, 12, condition as u64, yes as u64, no as u64, sort);
         }
-        if symbol(&s, a[1] as usize, 136, 128) { return parse_term(&s, &mut a, 1, fuel - 1); }
+        if symbol(&s, a[1] as usize, 136, 128) { return parse_term(&s, &mut a, &names, 1, fuel - 1); }
         let mut __mkc_test_14203: bool = false;
         __mkc_test_14203 = take_token(&s, &mut a, b"decide ");
         if __mkc_test_14203 {
-            let prop: usize = parse_term(&s, &mut a, 3, fuel - 1);
+            let prop: usize = parse_term(&s, &mut a, &names, 3, fuel - 1);
             if prop == 0 || a[prop + 4] != 4 { return 0; }
             return node(&mut a, 13, prop as u64, 0, 0, 2);
         }
@@ -642,7 +670,7 @@ fn parse_term(s: &[u8], a: &mut [u64; 65535], rule_id: usize, fuel: usize) -> us
             if __mkc_test_14656 { return 0; }
             let size: usize = node(&mut a, 1, count[0], 0, 0, 1);
             if size == 0 { return 0; }
-            let item: usize = parse_term(&s, &mut a, 3, fuel - 1);
+            let item: usize = parse_term(&s, &mut a, &names, 3, fuel - 1);
             if item == 0 || a[item + 4] != 1 { return 0; }
             return node(&mut a, 41, size as u64, item as u64, 0, 3);
         }
@@ -712,11 +740,11 @@ fn parse_term(s: &[u8], a: &mut [u64; 65535], rule_id: usize, fuel: usize) -> us
             let is_or32: bool = take_token(&s, &mut a, b"Makoto.bor (32 : Nat) false ");
             if is_or32 { op = 53; }
         }
-        if op == 0 { return parse_term(&s, &mut a, 0, fuel - 1); }
+        if op == 0 { return parse_term(&s, &mut a, &names, 0, fuel - 1); }
         if op == 32 && starts(&s, a[1] as usize, b"({ elems := ") {
-            return vector_field(&s, &mut a, true);
+            return vector_field(&s, &mut a, &names, true);
         }
-        let first: usize = parse_term(&s, &mut a, 3, fuel - 1);
+        let first: usize = parse_term(&s, &mut a, &names, 3, fuel - 1);
         if first == 0 { return 0; }
         let ty: u64 = a[first + 4];
         if op == 32 {
@@ -739,7 +767,7 @@ fn parse_term(s: &[u8], a: &mut [u64; 65535], rule_id: usize, fuel: usize) -> us
         let __mkc_call_16989 = take_token(&s, &mut a, b" ");
         __mkc_test_16985 = !__mkc_call_16989;
         if __mkc_test_16985 { return 0; }
-        let second: usize = parse_term(&s, &mut a, 3, fuel - 1);
+        let second: usize = parse_term(&s, &mut a, &names, 3, fuel - 1);
         if op == 48 {
             if second == 0 || a[second + 4] != 3 { return 0; }
             return node(&mut a, op, first as u64, second as u64, 0, 3);
@@ -751,14 +779,14 @@ fn parse_term(s: &[u8], a: &mut [u64; 65535], rule_id: usize, fuel: usize) -> us
             let __mkc_call_17427 = take_token(&s, &mut a, b" ");
             __mkc_test_17423 = !__mkc_call_17427;
             if __mkc_test_17423 { return 0; }
-            let third: usize = parse_term(&s, &mut a, 3, fuel - 1);
+            let third: usize = parse_term(&s, &mut a, &names, 3, fuel - 1);
             if third == 0 || a[third + 4] != 1 { return 0; }
             if op == 50 {
                 let mut __mkc_test_17619: bool = false;
                 let __mkc_call_17623 = take_token(&s, &mut a, b" ");
                 __mkc_test_17619 = !__mkc_call_17623;
                 if __mkc_test_17619 { return 0; }
-                let replacement: usize = parse_term(&s, &mut a, 3, fuel - 1);
+                let replacement: usize = parse_term(&s, &mut a, &names, 3, fuel - 1);
                 if replacement == 0 || a[replacement + 4] != 3 { return 0; }
                 let pair: usize = node(&mut a, 49, second as u64, third as u64, 0, 7);
                 if pair == 0 { return 0; }
@@ -776,10 +804,10 @@ fn parse_term(s: &[u8], a: &mut [u64; 65535], rule_id: usize, fuel: usize) -> us
         if s[p] == 40 {
             let next: u8 = at_byte(&s, p + 1);
             if next == 45 || (next >= 48 && next <= 57) { return decimal_literal(&s, &mut a); }
-            if next == 91 { return list_literal(&s, &mut a); }
+            if next == 91 { return list_literal(&s, &mut a, &names); }
             if a[1] > 262143 { return 0; }
             a[1] = a[1] + 1;
-            let inner: usize = parse_term(&s, &mut a, 2, fuel - 1);
+            let inner: usize = parse_term(&s, &mut a, &names, 2, fuel - 1);
             let mut __mkc_test_18649: bool = false;
             __mkc_test_18649 = inner == 0;
             if !__mkc_test_18649 {
@@ -792,14 +820,14 @@ fn parse_term(s: &[u8], a: &mut [u64; 65535], rule_id: usize, fuel: usize) -> us
         if s[p] == 194 && at_byte(&s, p + 1) == 172 {
             if a[1] > 262143 { return 0; }
             a[1] = a[1] + 2;
-            let inner_prop: usize = parse_term(&s, &mut a, 3, fuel - 1);
+            let inner_prop: usize = parse_term(&s, &mut a, &names, 3, fuel - 1);
             if inner_prop == 0 || a[inner_prop + 4] != 4 { return 0; }
             return node(&mut a, 15, inner_prop as u64, 0, 0, 4);
         }
         let mut __mkc_test_19014: bool = false;
         __mkc_test_19014 = take_token(&s, &mut a, b"!");
         if __mkc_test_19014 {
-            let inner_bool: usize = parse_term(&s, &mut a, 3, fuel - 1);
+            let inner_bool: usize = parse_term(&s, &mut a, &names, 3, fuel - 1);
             if inner_bool == 0 || a[inner_bool + 4] != 2 { return 0; }
             return node(&mut a, 14, inner_bool as u64, 0, 0, 2);
         }
@@ -824,7 +852,7 @@ fn parse_term(s: &[u8], a: &mut [u64; 65535], rule_id: usize, fuel: usize) -> us
         let stop: usize = name_end(&s, p);
         if stop <= p { return 0; }
         a[1] = stop as u64;
-        let var: usize = variable(&s, &a, p, stop);
+        let var: usize = variable(&s, &a, &names, p, stop);
         if var == 0 { return 0; }
         let mut __mkc_test_19830: bool = false;
         __mkc_test_19830 = take_token(&s, &mut a, b".elems");
@@ -847,7 +875,7 @@ fn node_tag(a: &[u64], i: usize) -> u64 {
 // This does not change the individual statement or syntax arena limits.
 fn statement_stream(h: i64, out: &mut Vec<u8>) -> bool uses fs, alloc {
     let mut buffer: [u8; 16384] = [0; 16384];
-    let mut left: usize = 67108865;
+    let mut left: usize = 201326593;
     while left > 0
         decreases left
     {
@@ -870,5 +898,5 @@ pub fn read_statements(path: &[u8], out: &mut Vec<u8>) -> bool {
     if h <= 0 { return false; }
     let ok: bool = statement_stream(h, &mut out);
     let closed: i64 = os_close(h);
-    return ok && closed == 0 && out.len() <= 67108864;
+    return ok && closed == 0 && out.len() <= 201326592;
 }

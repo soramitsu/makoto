@@ -11,7 +11,6 @@ import gzip
 from hashlib import sha256
 import json
 from pathlib import Path
-import re
 
 if __package__:
     from . import vector_hidden as hidden
@@ -21,7 +20,7 @@ else:
 HERE = Path(__file__).resolve().parent
 check, read = hidden.check, hidden.read_regular
 MODULE = "HiddenDispatchData"
-DATA_SHA = "9cd411411343024440ed90e7a68ca8340e38518b82bdff254d0ce19a6347f335"
+CHECKER = "reconciliation/dispatch_planes"
 PRINTS = {
     MODULE: (MODULE, ""),
     "HiddenDispatch": ("HiddenDispatch", "matchBits bitmap modeBit deniedBit layout impossible "
@@ -44,15 +43,9 @@ def model(snapshot):
 
 
 def mode_tests(body):
-    """Check each encoding comparison and its matching call and next case."""
-    targets = {"A64": "zExecuteA64", "A32": "zExecuteA32",
-               "T16": "zExecuteT16", "T32": "zExecuteT32__1"}
-    clauses = re.findall(r"if \(\(z__(\w+) != zenc\)\) goto (case_\d+);(.*?)\n  \2: ;", body, re.S)
-    check([key for key, _, _ in clauses] == list(targets), "different encoding guards")
-    for key, _, actions in clauses:
-        check(re.findall(r"= (zExecute\w+)\(", actions) == [targets[key]],
-              "encoding dispatched to another implementation")
-    check(set(targets.values()) == hidden.A32 | {"zExecuteA64"}, "inconsistent A32 gate")
+    """Bind generated goto labels and calls to the same ARM32 gate as the graph."""
+    targets = json.loads(hidden.run_checker(CHECKER, ["modes"], [body.encode()]))
+    check(set(targets) == hidden.A32, "inconsistent A32 gate")
 
 
 def rows(src, support):
@@ -93,40 +86,19 @@ def rows(src, support):
 
 
 def columns(patterns):
-    """Transpose 32 literal bit tests into bitsets of ordered edge indices."""
-    check(len(patterns) == 2815, "wrong number of clauses")
-    arm32 = [i for i, p in enumerate(patterns) if p is None]
-    check(arm32 == [2747, 2748, 2749], "different mode dispatch")
-    masks, values = [0]*32, [0]*32
-    for i, row in enumerate(patterns):
-        if row is None:
-            continue
-        mask, value, _ = row
-        check(type(mask) is int and type(value) is int and 0 <= mask < 2**32 and
-              value & mask == value, "invalid decoder test")
-        for bit in range(32):
-            masks[bit] |= ((mask >> bit) & 1) << i
-            values[bit] |= ((value >> bit) & 1) << i
-    return arm32, list(zip(masks, values, strict=True))
+    """Decode native little-endian columns for independent row comparisons."""
+    planes = hidden.run_checker(CHECKER, ["columns"], [hidden.encoded(patterns)])
+    fields = (int.from_bytes(planes[i:i+352], "little") for i in range(0, len(planes), 352))
+    return [2747, 2748, 2749], list(zip(fields, fields, strict=True))
 
 
 def render(patterns, selected):
-    arm32, pairs = columns(patterns)
-    check(len(selected) == 65 and sorted(set(selected)) == selected and
-          all(type(i) is int and 0 <= i < 96909 for i in selected), "wrong retained edge indices")
-    planes = ",\n   ".join(f"({hex(m)}, {hex(v)})" for m, v in pairs)
-    text = (f"import HiddenClosure\n\nnamespace NiuePay.{MODULE}\n\n"
-            f"def modeEdges : List Nat := {arm32}\n"
-            f"def retainedEdges : List Nat := {selected}\n"
-            f"def planes : List (Nat × Nat) :=\n  [{planes}]\n\n"
-            f"end NiuePay.{MODULE}\n")
-    return text.encode()
+    return hidden.run_checker(CHECKER, ["render"], [hidden.encoded(patterns), hidden.encoded(selected)])
 
 
 def source(snapshot, support):
-    data = render(*rows(model(snapshot), support))
-    check(digest(data) == DATA_SHA, "different C dispatch projection")
-    return data
+    patterns, selected = rows(model(snapshot), support)
+    return hidden.run_checker(CHECKER, ["source"], [hidden.encoded(patterns), hidden.encoded(selected)])
 
 
 def proof_inputs(snapshot, support):

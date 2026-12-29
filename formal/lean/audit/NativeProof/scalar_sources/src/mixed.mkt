@@ -1,0 +1,115 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::field;
+use std::json::count;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use scalar::Binder;
+
+fn fresh(names: &[Binder], id: u64, name: &[u8]) -> bool {
+    if !std::lean_tokens::identifier(&name,false) || std::bytes::find(&name,b"'",0) < name.len() { return false; }
+    for i in 0usize..names.len() {
+        if names[i].id == id || equal(&names[i].name,&name) { return false; }
+    }
+    true
+}
+
+fn introduction(d: &[u8], source: usize, goal: usize) -> Option<Introduction> uses alloc {
+    let binders = array_offsets(&d,field(&d,source,b"binders"))?;
+    let spellings = array_offsets(&d,field(&d,source,b"spellings"))?;
+    let printed = array_offsets(&d,field(&d,goal,b"binders"))?;
+    if binders.len() != spellings.len() || binders.len() != printed.len() { return None; }
+    let mut names: Vec<Binder> = vec_new();
+    let mut intro = writer();
+    let mut terms = writer();
+    put(&mut terms,b"[");
+    if binders.len() != 0 { put(&mut intro,b"\xe2\x88\x80 "); }
+    for i in 0usize..binders.len() {
+        if i >= binders.len() || i >= spellings.len() || i >= printed.len() { return None; }
+        let raw = array_offsets(&d,binders[i])?;
+        let text = array_offsets(&d,printed[i])?;
+        if raw.len() != 2 || text.len() != 2 { return None; }
+        let id = unsigned(&d,raw[0])?;
+        let kind = string(&d,raw[1])?;
+        if !equal(&kind,b"Int") && !equal(&kind,b"Bool") && !equal(&kind,b"Prop") { return None; }
+        let name = string(&d,spellings[i])?;
+        let label = string(&d,text[0])?;
+        let ty = string(&d,text[1])?;
+        if !fresh(&names,id,&name) || !equal(&name,&label) || !equal(&kind,&ty) { return None; }
+        if i != 0 { put(&mut intro,b" "); put(&mut terms,b", "); }
+        put(&mut intro,b"(");
+        put(&mut intro,&name);
+        put(&mut intro,b" : ");
+        put(&mut intro,&kind);
+        put(&mut intro,b")");
+        let sort = std::bytes::ascii_lowercase(&kind)?;
+        put(&mut terms,b"(");
+        number(&mut terms,id);
+        put(&mut terms,b",.");
+        put(&mut terms,&sort);
+        put(&mut terms,b")");
+        let ok = vec_try_reserve(&mut names,1);
+        if !ok { return None; }
+        vec_push(&mut names,Binder { id:id, name:name });
+    }
+    put(&mut terms,b"]");
+    if binders.len() != 0 { put(&mut intro,b",\n  "); }
+    Some(Introduction { names:names, prefix:finish(intro)?, declarations:finish(terms)? })
+}
+
+pub fn lift(d: &[u8]) -> Option<Lift> {
+    let source = field(&d,0,b"mixedSource");
+    let goal = field(&d,0,b"goal");
+    if count(&d,goal)? != 4 { return None; }
+    let intro = introduction(&d,source,goal)?;
+    let raw = array_offsets(&d,field(&d,source,b"hyps"))?;
+    let printed = array_offsets(&d,field(&d,goal,b"hyps"))?;
+    if raw.len() != printed.len() { return None; }
+    let mut premises: Vec<Vec<u8>> = vec_new();
+    let mut out = writer();
+    put(&mut out,&intro.prefix);
+    for i in 0usize..raw.len() {
+        if i >= raw.len() || i >= printed.len() { return None; }
+        let h = scalar::term(&d,raw[i],&intro.names)?;
+        let text = string(&d,printed[i])?;
+        if !equal(&text,&h.text) { return None; }
+        put(&mut out,b"(h");
+        number(&mut out,(i+1) as u64);
+        put(&mut out,b" : ");
+        put(&mut out,&h.text);
+        put(&mut out,b") \xe2\x86\x92\n");
+        if intro.names.len() != 0 { put(&mut out,b"  "); }
+        let ok = vec_try_reserve(&mut premises,1);
+        if !ok { return None; }
+        let lifted = std::bytes::copy(&h.lean)?;
+        vec_push(&mut premises,lifted);
+    }
+    let claim = scalar::term(&d,field(&d,source,b"claim"),&intro.names)?;
+    put(&mut out,&claim.text);
+    let rendered = finish(out)?;
+    let conclusion = string(&d,field(&d,goal,b"claim"))?;
+    let statement = string(&d,field(&d,goal,b"statement"))?;
+    let wanted = string(&d,field(&d,0,b"statement"))?;
+    if !equal(&conclusion,&claim.text) || !equal(&statement,&rendered) || !equal(&wanted,&rendered) || claim.lean.len() == 0 { return None; }
+    let checked = std::bytes::copy(&claim.lean)?;
+    if checked.len() == 0 { return None; }
+    Some(Lift { intro:intro, premises:premises, claim:checked })
+}
+
+pub fn lines(g: &Lift) -> Option<Vec<u8>> {
+    let mut out = writer();
+    for i in 0usize..g.premises.len() {
+        if i >= g.premises.len() { return None; }
+        put(&mut out,&g.premises[i]);
+        put(&mut out,b"\n");
+    }
+    put(&mut out,&g.claim);
+    put(&mut out,b"\n");
+    let body = finish(out)?;
+    if body.len() <= g.claim.len() { return None; }
+    Some(body)
+}

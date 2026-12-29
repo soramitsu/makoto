@@ -228,12 +228,27 @@ no ranges. Those of [data_slice](data_slice.md) do.
 
 ## Reproduction
 
-Lean 4.30.0 and `leanchecker` must be on the path.
+Build Kamotsu from this checkout and put it on the path or set
+`KAMOTSU` to the executable. A fresh replay also needs Cargo with the
+locked dependencies cached, Lean 4.30.0 and `leanchecker`. Set `original`
+to the source closure for the published archive.
 
 ```sh
 cd formal/lean/audit/S1
-python3.12 -B data_static.py --work /path/to/new/folder --jobs 2
-python3.12 -B data_static.py --archive /path/to/new/folder
+sh data_static.sh --sources "$original" --work /path/to/new/folder --jobs 2
+sh data_static.sh --sources "$original" --archive /path/to/new/folder
+```
+
+The [Makoto replay](../../../native/raw_runs/src/verdicts.mkt) also
+supports a separate source snapshot at `7013f4fc`. Git supplies its
+sources when `--sources` is omitted. Its report digest is
+`8e3777dd2561c259b3977576f86ae84d530f6e037426173b4b050eda7f4d118f`.
+The default still requires the published digest
+`4d08224aca603cc52c230fadf6e67ce62df1371844cfb1d1329f8a93b8909301`.
+
+```sh
+sh data_static.sh --snapshot --work /path/to/fresh/snapshot --jobs 2
+sh data_static.sh --snapshot --archive /path/to/fresh/snapshot
 ```
 
 `--work` builds both harnesses in a copy of the source tree, replays all

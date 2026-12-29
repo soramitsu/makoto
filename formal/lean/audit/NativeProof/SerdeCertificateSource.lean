@@ -1,4 +1,4 @@
--- Generated from the expanded serde Serialize implementations by serde_certificate.py.
+-- Generated from the expanded serde Serialize implementations by serde_certificate.sh.
 import audit.NativeProof.SerdeValueWriter
 
 namespace NativeProof.SerdeCertificateSource

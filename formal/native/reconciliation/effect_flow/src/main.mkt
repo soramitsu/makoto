@@ -1,0 +1,473 @@
+mod names;
+use names::encode;
+mod dataflow;
+use dataflow::terms;
+mod rows;
+use rows::generate;
+mod guards;
+use guards::constants;
+use guards::possibilities;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json_text::compact;
+use std::json_string::encode_ascii;
+mod links;
+use links::Step;
+use links::Event;
+use links::normalize;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::concat;
+use std::bytes::starts_with;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::json_value::array_offsets;
+
+struct Graph {
+    c: bool,
+    finite: usize,
+    steps: Vec<Step>,
+    labels: Pool,
+    destinations: Vec<usize>,
+    folds: Writer,
+    first: bool,
+}
+
+fn append_step(g: &mut Graph, step: Step) -> Option<usize> uses alloc {
+    let i = g.steps.len();
+    let ok = vec_try_reserve(&mut g.steps,1);
+    if !ok { return None; }
+    vec_push(&mut g.steps,step);
+    Some(i)
+}
+
+fn fresh(c: bool, finite: usize) -> Option<Graph> uses alloc {
+    let mut g = Graph { c: c, finite: finite, steps: vec_new(), labels: pool(),
+                        destinations: vec_new(), folds: writer(), first: true };
+    append_step(&mut g,Step::Exit)?;
+    append_step(&mut g,Step::Invalid)?;
+    put(&mut g.folds,b"[");
+    Some(g)
+}
+
+fn label(g: &mut Graph, name: &[u8], define: bool, next: usize) -> Option<usize> uses alloc {
+    let k = intern(&mut g.labels,&name)?;
+    if k == g.destinations.len() {
+        let ok = vec_try_reserve(&mut g.destinations,1);
+        if !ok { return None; }
+        vec_push(&mut g.destinations,usize::MAX);
+    }
+    if define {
+        if k >= g.destinations.len() || g.destinations[k] != usize::MAX { return None; }
+        g.destinations[k] = next;
+        return Some(next);
+    }
+    append_step(&mut g,Step::Jump(k))
+}
+
+fn fork(g: &mut Graph, yes: usize, no: usize) -> Option<usize> uses alloc {
+    if yes == no { return Some(yes); }
+    append_step(&mut g,Step::Decide(yes,no))
+}
+
+fn action(g: &mut Graph, alphabet: &Pool, key: &[u8], next: usize) -> Option<usize> uses alloc {
+    match locate(&alphabet,&key) {
+        Some(k) => append_step(&mut g,Step::Act(k,next)),
+        None => Some(next),
+    }
+}
+
+// Encode each Sail binder separately. Dotted destinations contain
+// several binders, but a callee is always a single name.
+
+fn store(g: &mut Graph, alphabet: &Pool, name: &[u8], next: usize) -> Option<usize> uses alloc {
+    if g.c {
+        let key = concat(b"store ",&name)?;
+        return action(&mut g,&alphabet,&key,next);
+    }
+    let key = encode(&name,true)?;
+    let mut out = writer();
+    put(&mut out,b"store ");
+    put(&mut out,&key);
+    if equal(&key,b"zSCR") || equal(&key,b"zRGSR_EL1") || equal(&key,b"zFPSR") {
+        put(&mut out,b".zbits");
+    }
+    let dest = finish(out)?;
+    action(&mut g,&alphabet,&dest,next)
+}
+
+fn tag(doc: &[u8], p: usize, wanted: &[u8]) -> bool {
+    is_value(&doc,item(&doc,p,0),&wanted)
+}
+
+fn bits(doc: &[u8], p: usize) -> bool {
+    let mut x = p;
+    for i in 0usize..doc.len() {
+        let key = item(&doc,x,1);
+        if tag(&doc,x,b"\"call\"") {
+            return is_value(&doc,key,b"\"D_read\"") || is_value(&doc,key,b"\"not_vec\"")
+                || is_value(&doc,key,b"\"ROR\"") || is_value(&doc,key,b"\"Elem_read\"");
+        }
+        if !tag(&doc,x,b"\"&\"") && !tag(&doc,x,b"\"|\"") { return false; }
+        x = key;
+    }
+    false
+}
+
+fn base(doc: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let mut x = p;
+    for i in 0usize..doc.len() {
+        if tag(&doc,x,b"\"var\"") { return string(&doc,item(&doc,x,1)); }
+        if !tag(&doc,x,b"\"slice\"") && !tag(&doc,x,b"\"at\"") { return None; }
+        x = item(&doc,x,1);
+    }
+    None
+}
+
+fn reversed(doc: &[u8], arm: usize) -> Option<bool> uses alloc {
+    let first = item(&doc,arm,0);
+    if !tag(&doc,first,b"\"goto\"") { return Some(false); }
+    let name = string(&doc,item(&doc,first,1))?;
+    Some(starts_with(&name,b"for_end_") || starts_with(&name,b"wend_")
+         || starts_with(&name,b"case_"))
+}
+
+fn binders(doc: &[u8], names: usize) -> bool {
+    let key = item(&doc,names,0);
+    if is_value(&doc,names,b"[]") { return true; }
+    key < doc.len() && doc[key] == 34 && !is_value(&doc,key,b"\"var\"")
+        && !is_value(&doc,key,b"\"lit\"") && !is_value(&doc,key,b"\"call\"")
+        && !is_value(&doc,key,b"\"slice\"") && !is_value(&doc,key,b"\"pack\"")
+        && !is_value(&doc,key,b"\"at\"")
+}
+
+// Compile backwards by continuation. Source and target share sequence
+// construction, but each has its own call and control conventions.
+fn emit(g: &mut Graph, alphabet: &Pool, doc: &[u8], p: usize, next: usize, depth: usize)
+    -> Option<usize> uses alloc decreases depth
+{
+    if depth == 0 { return None; }
+    let xs = array_offsets(&doc,p)?;
+    if xs.len() == 0 { return Some(next); }
+    let mut tail = next;
+    let mut first = 0usize;
+    if xs[0] >= doc.len() { return None; }
+    if doc[xs[0]] == 34 {
+        let op = string(&doc,xs[0])?;
+        first = 1;
+        if equal(&op,b"call") {
+            if xs.len() != 3 { return None; }
+            let k = string(&doc,xs[1])?;
+            let args = xs[2];
+            let arg = item(&doc,args,0);
+            let name = item(&doc,arg,1);
+            if g.c {
+                if equal(&k,b"sail_match_failure") { return append_step(&mut g,Step::Invalid); }
+                if equal(&k,b"sail_assert") { tail = action(&mut g,&alphabet,b"assert",tail)?; }
+                else { tail = action(&mut g,&alphabet,&k,tail)?; }
+                if tag(&doc,arg,b"\"ref\"") {
+                    let dst = string(&doc,name)?;
+                    tail = store(&mut g,&alphabet,&dst,tail)?;
+                }
+            } else {
+                if equal(&k,b"X_read") && is_value(&doc,args,b"[[\"lit\",\"31\"],[\"lit\",\"64\"]]") {
+                    return Some(next);
+                }
+                if equal(&k,b"throw") {
+                    if !tag(&doc,arg,b"\"call\"") || (!is_value(&doc,name,b"\"Error_Undefined\"")
+                        && !is_value(&doc,name,b"\"Error_Unpredictable\"")) { return None; }
+                    let fault = append_step(&mut g,Step::Fault)?;
+                    return emit(&mut g,&alphabet,&doc,arg,fault,depth-1);
+                }
+                let unknown = (equal(&k,b"Mk_SPSR_hyp_Type") || equal(&k,b"Mk_SPSR_svc_Type"))
+                    && tag(&doc,arg,b"\"call\"") && is_value(&doc,name,b"\"__UNKNOWN_bits\"");
+                if equal(&k,b"return") { tail = 0; }
+                else if equal(&k,b"assert") { tail = action(&mut g,&alphabet,b"assert",tail)?; }
+                else if !unknown {
+                    let key = encode(&k,false)?;
+                    tail = action(&mut g,&alphabet,&key,tail)?;
+                }
+            }
+            return emit(&mut g,&alphabet,&doc,args,tail,depth-1);
+        }
+        if equal(&op,b"if") {
+            if xs.len() != 4 { return None; }
+            let guard = xs[1];
+            if !g.c {
+                let answer = possibilities(&doc,g.finite,guard)?;
+                if answer == 1 || answer == 2 {
+                    if !g.first { put(&mut g.folds,b","); }
+                    g.first = false;
+                    put(&mut g.folds,b"[");
+                    put_json(&mut g.folds,&doc,guard)?;
+                    if answer == 1 { put(&mut g.folds,b",false]"); }
+                    else { put(&mut g.folds,b",true]"); }
+                    let chosen = if answer == 1 { xs[3] } else { xs[2] };
+                    return emit(&mut g,&alphabet,&doc,chosen,next,depth-1);
+                }
+            }
+            let yes = emit(&mut g,&alphabet,&doc,xs[2],next,depth-1)?;
+            let no = emit(&mut g,&alphabet,&doc,xs[3],next,depth-1)?;
+            if g.c && is_value(&doc,guard,b"[\"var\",\"have_exception\"]") {
+                return append_step(&mut g,Step::Pending(yes,no));
+            }
+            let flip = g.c && reversed(&doc,xs[2])?;
+            tail = if flip { fork(&mut g,no,yes)? } else { fork(&mut g,yes,no)? };
+            return emit(&mut g,&alphabet,&doc,guard,tail,depth-1);
+        }
+        if equal(&op,b"assign") {
+            if xs.len() != 4 { return None; }
+            let name = string(&doc,xs[1])?;
+            if g.c && equal(&name,b"have_exception") {
+                if !is_value(&doc,xs[2],b"[\"var\",\"true\"]") { return None; }
+                return append_step(&mut g,Step::Throw(next));
+            }
+            if g.c || !boolean(&doc,xs[3])? { tail = store(&mut g,&alphabet,&name,next)?; }
+            return emit(&mut g,&alphabet,&doc,xs[2],tail,depth-1);
+        }
+        if g.c {
+            if equal(&op,b"declare") { return Some(next); }
+            if equal(&op,b"label") || equal(&op,b"goto") {
+                if xs.len() != 2 { return None; }
+                let name = string(&doc,xs[1])?;
+                return label(&mut g,&name,equal(&op,b"label"),next);
+            }
+            if equal(&op,b"return") {
+                if xs.len() != 2 { return None; }
+                return emit(&mut g,&alphabet,&doc,xs[1],0,depth-1);
+            }
+        } else {
+            if equal(&op,b"replace") {
+                if xs.len() != 3 { return None; }
+                let dst = base(&doc,xs[1])?;
+                tail = store(&mut g,&alphabet,&dst,next)?;
+            }
+            if equal(&op,b"flags") {
+                if xs.len() != 2 { return None; }
+                tail = store(&mut g,&alphabet,b"PSTATE.V",tail)?;
+                tail = store(&mut g,&alphabet,b"PSTATE.C",tail)?;
+                tail = store(&mut g,&alphabet,b"PSTATE.Z",tail)?;
+                tail = store(&mut g,&alphabet,b"PSTATE.N",tail)?;
+            }
+            if equal(&op,b"|") || equal(&op,b"&") {
+                if xs.len() != 3 { return None; }
+                if !bits(&doc,xs[2]) {
+                    let yes = emit(&mut g,&alphabet,&doc,xs[2],next,depth-1)?;
+                    tail = if equal(&op,b"&") { fork(&mut g,yes,next)? } else { fork(&mut g,next,yes)? };
+                    return emit(&mut g,&alphabet,&doc,xs[1],tail,depth-1);
+                }
+            }
+            if equal(&op,b"match") || equal(&op,b"case") {
+                if xs.len() != 3 { return None; }
+                let scrutinee = xs[1];
+                let arms = array_offsets(&doc,xs[2])?;
+                if arms.len() == 0 { return None; }
+                for j in 0usize..arms.len() {
+                    if j >= arms.len() { return None; }
+                    let expr = item(&doc,arms[arms.len()-1-j],1);
+                    let code = emit(&mut g,&alphabet,&doc,expr,next,depth-1)?;
+                    tail = if j == 0 { code } else { fork(&mut g,code,tail)? };
+                }
+                return emit(&mut g,&alphabet,&doc,scrutinee,tail,depth-1);
+            }
+            if equal(&op,b"each") {
+                if xs.len() != 7 { return None; }
+                let head = append_step(&mut g,Step::Invalid)?;
+                let code = emit(&mut g,&alphabet,&doc,xs[6],head,depth-1)?;
+                if head >= g.steps.len() { return None; }
+                g.steps[head] = Step::Decide(code,next);
+                tail = emit(&mut g,&alphabet,&doc,xs[4],head,depth-1)?;
+                tail = emit(&mut g,&alphabet,&doc,xs[3],tail,depth-1)?;
+                return emit(&mut g,&alphabet,&doc,xs[2],tail,depth-1);
+            }
+            if equal(&op,b"while") {
+                if xs.len() != 3 { return None; }
+                let head = append_step(&mut g,Step::Invalid)?;
+                let begin = emit(&mut g,&alphabet,&doc,xs[1],head,depth-1)?;
+                let code = emit(&mut g,&alphabet,&doc,xs[2],begin,depth-1)?;
+                if head >= g.steps.len() { return None; }
+                g.steps[head] = Step::Decide(code,next);
+                return Some(begin);
+            }
+            if equal(&op,b"tuple") && xs.len() == 4 && binders(&doc,xs[1]) { first = 2; }
+        }
+    }
+    for j in 0usize..xs.len() {
+        if j >= xs.len() { return None; }
+        let i = xs.len()-1-j;
+        if i < first { break; }
+        let x = xs[i];
+        if x >= doc.len() { return None; }
+        if doc[x] == 91 { tail = emit(&mut g,&alphabet,&doc,x,tail,depth-1)?; }
+        else if first == 0 { return None; }
+    }
+    Some(tail)
+}
+
+fn vocabulary(doc: &[u8]) -> Option<Pool> uses alloc {
+    let mut names = pool();
+    intern(&mut names,b"return")?;
+    intern(&mut names,b"fault")?;
+    intern(&mut names,b"?")?;
+    for j in 0usize..2usize {
+        let offsets = array_offsets(&doc,item(&doc,0,j))?;
+        for i in 0usize..offsets.len() {
+            if i >= offsets.len() { return None; }
+            let name = string(&doc,offsets[i])?;
+            let before = size(&names);
+            let id = if j == 0 { intern(&mut names,&name)? }
+                     else {
+                         let key = concat(b"store ",&name)?;
+                         intern(&mut names,&key)?
+                     };
+            if id != before { return None; }
+        }
+    }
+    Some(names)
+}
+
+fn quoted(names: &Pool, key: usize, out: &mut Writer) -> Option<()> uses alloc {
+    let raw = entry(&names,key)?;
+    let text = encode_ascii(&raw)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn graph(events: &[Event], alphabet: &Pool, protocol: &[u8], c: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..events.len() {
+        if i > 0 { put(&mut out,b","); }
+        let k = events[i].op;
+        if k >= protocol.len() { return None; }
+        put(&mut out,b"[");
+        quoted(&alphabet,k,&mut out)?;
+        let checked = if c { events[i].checked } else { protocol[k] == 2 };
+        if checked { put(&mut out,b",true"); }
+        else { put(&mut out,b",false"); }
+        if k >= 2 {
+            put(&mut out,b",");
+            number(&mut out,events[i].yes as u64);
+        }
+        if k == 2 {
+            put(&mut out,b",");
+            number(&mut out,events[i].no as u64);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn project(doc: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    let names = vocabulary(&doc)?;
+    let mut protocol: Vec<u8> = vec_new();
+    for i in 0usize..size(&names) {
+        let ok = vec_try_reserve(&mut protocol,1);
+        if !ok { return None; }
+        vec_push(&mut protocol,0);
+    }
+    let targets = array_offsets(&doc,item(&doc,0,2))?;
+    let mut pairs = pool();
+    let mut ids = writer();
+    let mut reductions = writer();
+    for i in 0usize..targets.len() {
+        if i >= targets.len() { return None; }
+        let row = array_offsets(&doc,targets[i])?;
+        if row.len() != 4 { return None; }
+        let mut s = fresh(false,row[1])?;
+        let mut c = fresh(true,row[1])?;
+        let a = emit(&mut s,&names,&doc,row[2],0,512)?;
+        let b = emit(&mut c,&names,&doc,row[3],1,512)?;
+        let src = normalize(&s.steps,&s.destinations,a,false,&mut protocol)?;
+        let dst = normalize(&c.steps,&c.destinations,b,true,&mut protocol)?;
+        // All source actions have a C counterpart or equality fails here.
+        // Later targets may extend but never change the established protocol.
+        let left = graph(&src,&names,&protocol,false)?;
+        let right = graph(&dst,&names,&protocol,true)?;
+        if !equal(&left,&right) {
+            let key = string(&doc,row[0])?;
+            eprint_bytes(b"execution projection mismatch ");
+            eprint_bytes(&key);
+            eprint_bytes(b"\n");
+            return None;
+        }
+        let mut pair = writer();
+        put(&mut pair,b"[");
+        put(&mut pair,&left);
+        put(&mut pair,b",");
+        put(&mut pair,&right);
+        put(&mut pair,b"]");
+        let data = finish(pair)?;
+        let id = intern(&mut pairs,&data)?;
+        if i != 0 { put(&mut ids,b","); put(&mut reductions,b","); }
+        number(&mut ids,id as u64);
+        put(&mut s.folds,b"]");
+        let folds = take(&mut s.folds)?;
+        put(&mut reductions,&folds);
+    }
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..size(&pairs) {
+        let pair = entry(&pairs,i)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&pair);
+    }
+    let indices = finish(ids)?;
+    let folds = finish(reductions)?;
+    put(&mut out,b"],[");
+    put(&mut out,&indices);
+    put(&mut out,b"],[");
+    put(&mut out,&folds);
+    put(&mut out,b"],[");
+    let mut first = true;
+    for i in 0usize..protocol.len() {
+        if i >= protocol.len() { return None; }
+        if protocol[i] == 2 {
+            if !first { put(&mut out,b","); }
+            first = false;
+            quoted(&names,i,&mut out)?;
+        }
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, io, fs, env {
+    let raw = read_argument(2,256*1024*1024)?;
+    let doc = compact(&raw)?;
+    if equal(&mode,b"terms-s") { return terms(&doc,false); }
+    if equal(&mode,b"terms-c") { return terms(&doc,true); }
+    if equal(&mode,b"rows") {
+        let template = read_argument(3,65536)?;
+        return generate(&doc,&template);
+    }
+    if equal(&mode,b"guards") { return constants(&doc); }
+    if equal(&mode,b"project") { return project(&doc); }
+    None
+}
+
+fn main() -> u8 uses alloc, io, fs, env {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid execution graph or pending protocol\n"); 1 },
+    }
+}

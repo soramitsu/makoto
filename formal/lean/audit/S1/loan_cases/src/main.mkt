@@ -1,0 +1,442 @@
+mod lengths;
+use summary::effects;
+use summary::forwarding;
+mod summary;
+use summary::summary;
+mod cold;
+use cold::join;
+use cold::replay;
+mod resumed;
+use resumed::resume;
+mod support;
+use support::support;
+mod loop_edits;
+use loop_edits::edits;
+mod receipts;
+use receipts::direct;
+use receipts::weights;
+use receipts::issued;
+use receipts::grouped;
+mod binding;
+use binding::bind;
+use binding::issue;
+use binding::specialize;
+use binding::altered;
+use core_tree::tree;
+use core_tree::sample;
+mod closing;
+use closing::changed;
+use closing::check_claims;
+use closing::check_inputs;
+use closing::check_counter;
+mod census;
+use census::inventory;
+use census::check_census;
+mod rows;
+use rows::rows;
+mod stages;
+use stages::audit;
+use stages::stack;
+use stages::walk;
+use stages::report;
+use stages::verdicts;
+mod claims;
+use claims::literals;
+use claims::claims;
+use claims::published;
+// Independent checks of the Rust interpreter records and rows emitted by
+// the Lean differential driver. Every row has two 28-byte object images.
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::sha256::hex;
+
+fn input(index: usize) -> Option<Vec<u8>> uses alloc, env, fs {
+    read_argument(index, 16 * 1024 * 1024)
+}
+
+fn at(doc: &[u8], row: usize, index: usize) -> Option<u64> {
+    unsigned(&doc, item(&doc, row, index))
+}
+
+// Each release has its own pinned execution profile. The step function
+// is shared. The nested variants have a separate zero-input branch.
+fn profile(pin: &[u8]) -> Option<usize> {
+    if equal(&pin,b"8b82b502f95033a78e5e2fdcb28d56e4848f3b4a107ea31075fe6117e749013d") { return Some(0); }
+    if equal(&pin,b"33713d3f431301369081c3623f915306b95aaa9e218c925b7e654e4622094325") { return Some(1); }
+    if equal(&pin,b"f78a5d373cff04229026c4e2bb36524ddeece4eb476ba54c82cdac64fd1b76ea") { return Some(2); }
+    None
+}
+
+fn costs(mode: usize, i: usize, steps: u64, checks: u64) -> bool {
+    if i >= 256 { return steps == 43 && checks == 6; }
+    let n = i as u64;
+    if mode == 0 { return steps == 47 + 49*n && checks == 6 + 8*n; }
+    if n == 0 { return steps == 88 && checks == 10; }
+    if mode == 1 { return steps == 47 + 96*n && checks == 6 + 13*n; }
+    steps == 42 + 139*n && checks == 5 + 17*n
+}
+
+fn image(data: &[u8], row: usize, i: usize) -> Option<[u64;59]> {
+    if i >= 511 || count(&data, row)? != 7 { return None; }
+    let mut values = [0u64;59];
+    let id = at(&data, row, 0)?;
+    let x = at(&data, row, 1)?;
+    let answer = at(&data, row, 5)?;
+    if i < 256 {
+        if id != 9 || x != i as u64 || answer != x { return None; }
+    } else {
+        if id != 10 || x != (i-255) as u64 || answer != (i-256) as u64 { return None; }
+    }
+    if x > 255 { return None; }
+    values[0] = id;
+    values[1] = x;
+    values[2] = answer;
+    let start = item(&data, row, 4);
+    let stop = item(&data, row, 6);
+    if count(&data, start)? != 28 || count(&data, stop)? != 28 { return None; }
+    for j in 0usize..28 {
+        let before = at(&data, start, j)?;
+        let after = at(&data, stop, j)?;
+        if before != (x+89*(j as u64))%256 { return None; }
+        let wanted = if j == 14 || j == 21 { (x+89*13)%256 }
+                     else if j == 16 || j == 22 { 8u64 }
+                     else if j == 20 || j == 27 { 9u64 }
+                     else { before };
+        if after != wanted { return None; }
+        values[j+3] = before;
+        values[j+31] = after;
+    }
+    Some(values)
+}
+
+fn agrees(expected: &[u64], observed: &[u64]) -> bool {
+    if expected.len() != 59 || observed.len() != 59 { return false; }
+    for i in 0usize..59 {
+        if expected[i] != observed[i] { return false; }
+    }
+    true
+}
+
+fn compare(expected: &[u64], bytes: &[u8], controls: bool) -> Option<()> uses alloc {
+    let row = compact(&bytes)?;
+    let positions = array_offsets(&row, 0)?;
+    if positions.len() != 59 { return None; }
+    let mut actual = [0u64;59];
+    for i in 0usize..59 {
+        if i >= positions.len() { return None; }
+        actual[i] = unsigned(&row, positions[i])?;
+    }
+    if !agrees(&expected, &actual) { return None; }
+    if controls {
+        let columns = [0usize,1,2,3,30,31,44,45,58];
+        for j in 0usize..9 {
+            let k = columns[j];
+            if k >= 59 { return None; }
+            actual[k] = actual[k] ^ 1;
+            if agrees(&expected, &actual) { return None; }
+            actual[k] = actual[k] ^ 1;
+        }
+    }
+    Some(())
+}
+
+fn observations(rust: &[u8], lean: &[u8], both: bool, controls: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    let tag = hex(&rust);
+    let mode = profile(&tag)?;
+    let data = compact(&rust)?;
+    let rows = array_offsets(&data, 0)?;
+    if rows.len() != 511 { return None; }
+    let mut steps = 0u64;
+    let mut checks = 0u64;
+    let mut p = 0usize;
+    for i in 0usize..511 {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let n = at(&data, row, 2)?;
+        let m = at(&data, row, 3)?;
+        if !costs(mode, i, n, m) { return None; }
+        if n > 40000 || m > 5000 || steps > 21000000 || checks > 3000000 { return None; }
+        steps += n;
+        checks += m;
+        let expected = image(&data, row, i)?;
+        if both {
+            let part = line(&lean, p)?;
+            let ok = compare(&expected, &lean[part.start..part.end], controls && i == 255)?;
+            p = part.next;
+        }
+    }
+    if p != lean.len() { return None; }
+    let mut out = writer();
+    if controls {
+        put(&mut out,b"9\n");
+        return finish(out);
+    }
+    put(&mut out, b"{");
+    if both { put(&mut out, b"\"bytes_written\":14308,"); }
+    put(&mut out, b"\"checks\":");
+    number(&mut out, checks);
+    if both { put(&mut out, b",\"comparisons\":511"); }
+    put(&mut out,b",\"count\":256");
+    if both {
+        let digest = hex(&lean);
+        put(&mut out,b",\"lean\":\"");
+        put(&mut out,&digest);
+        put(&mut out,b"\"");
+    }
+    put(&mut out,b",\"step\":255,\"steps\":");
+    number(&mut out,steps);
+    put(&mut out,b",\"trace\":\"");
+    put(&mut out,&tag);
+    put(&mut out,b"\"}\n");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, alloc, fs {
+    if equal(&mode,b"length-edits") {
+        let source = input(2)?;
+        let name = std::file_args::path_argument(3)?;
+        return lengths::edits(&source,&name);
+    }
+    if equal(&mode,b"lengths") {
+        let name = std::file_args::path_argument(2)?;
+        let base = std::file_args::path_argument(3)?;
+        let cases = std::file_args::path_argument(4)?;
+        return lengths::generate(&name,&base,&cases);
+    }
+    if equal(&mode,b"effects") {
+        let raw = input(2)?;
+        return effects(&raw);
+    }
+    if equal(&mode,b"forwarding") {
+        let header = input(2)?;
+        let first = input(3)?;
+        let second = input(4)?;
+        let third = input(5)?;
+        return forwarding(&header,&first,&second,&third);
+    }
+    if equal(&mode,b"summary") {
+        let index = input(2)?;
+        let raw = input(3)?;
+        let inventory = input(4)?;
+        let manifest = input(5)?;
+        let mut path = [0u8;4096];
+        let n = os_arg(6,&mut path);
+        if n <= 0 { return None; }
+        let source = input(7)?;
+        let ticket = input(8)?;
+        return summary(&index,&raw,&inventory,&manifest,&path[0..n as usize],&source,&ticket);
+    }
+    if equal(&mode,b"cold") {
+        let plan = input(2)?;
+        let regenerated = input(3)?;
+        return join(&plan,&regenerated);
+    }
+    if equal(&mode,b"cold_record") {
+        let plan = input(2)?;
+        let reference = input(3)?;
+        let report = input(4)?;
+        let parent = input(5)?;
+        return replay(&plan,&reference,&report,&parent);
+    }
+    if equal(&mode,b"resume") {
+        let config = input(2)?;
+        let metadata = input(3)?;
+        return resume(&config,&metadata);
+    }
+    if equal(&mode,b"support27") || equal(&mode,b"support29") {
+        let plan = input(2)?;
+        let traces = input(3)?;
+        let source = input(4)?;
+        let row_template = input(5)?;
+        return support(&plan,&traces,&source,&row_template,equal(&mode,b"support29"));
+    }
+    if equal(&mode,b"loop_edits") {
+        let data = input(2)?;
+        let checked = tree(&data)?;
+        return edits(&data);
+    }
+    if equal(&mode,b"grouped") {
+        let inventory = input(2)?;
+        let previous = input(3)?;
+        let definitions = input(4)?;
+        let prior = input(5)?;
+        let template = input(6)?;
+        return grouped(&inventory,&previous,&definitions,&prior,&template);
+    }
+    if equal(&mode,b"literal_suffix") {
+        let raw = input(2)?;
+        let template = input(3)?;
+        return direct(&raw,&template);
+    }
+    if equal(&mode,b"issued") || equal(&mode,b"issued29") || equal(&mode,b"project") {
+        let manifest = input(2)?;
+        let inventory = input(3)?;
+        let definitions = input(4)?;
+        let traces = input(5)?;
+        let mut folder = [0u8;4096];
+        let n = os_arg(6,&mut folder);
+        if n <= 0 { return None; }
+        let template = input(7)?;
+        if equal(&mode,b"issued29") {
+            return issued(&manifest,&inventory,&definitions,&traces,&folder[0..n as usize],b"",&template,true);
+        }
+        let row = input(8)?;
+        if equal(&mode,b"project") {
+            return weights(&manifest,&inventory,&definitions,&traces,&folder[0..n as usize],&template,&row);
+        }
+        return issued(&manifest,&inventory,&definitions,&traces,&folder[0..n as usize],&template,&row,false);
+    }
+    if equal(&mode,b"specialize") {
+        let text = input(2)?;
+        return specialize(&text);
+    }
+    if equal(&mode,b"issue") {
+        let plan = input(2)?;
+        let fragments = input(3)?;
+        let inventory = input(4)?;
+        let previous = input(5)?;
+        let template = input(6)?;
+        return issue(&plan,&fragments,&inventory,&previous,&template);
+    }
+    if equal(&mode,b"bind") {
+        let plan = input(2)?;
+        let fragments = input(3)?;
+        let reader = input(4)?;
+        return bind(&plan,&fragments,&reader);
+    }
+    if equal(&mode,b"altered") {
+        let plan = input(2)?;
+        let template = input(3)?;
+        return altered(&plan,&template);
+    }
+    if equal(&mode,b"changed") {
+        let template = input(2)?;
+        return changed(&template);
+    }
+    if equal(&mode,b"claims_log") {
+        let log = input(2)?;
+        return check_claims(&log);
+    }
+    if equal(&mode,b"counter_archive") || equal(&mode,b"counter_record") {
+        let config = input(2)?;
+        let expected = input(3)?;
+        let doc = input(4)?;
+        return check_counter(&config,&expected,&doc,equal(&mode,b"counter_archive"));
+    }
+    if equal(&mode,b"tree") {
+        let raw = input(2)?;
+        return tree(&raw);
+    }
+    if equal(&mode,b"sample") {
+        let raw = input(2)?;
+        let template = input(3)?;
+        return sample(&raw,&template);
+    }
+    if equal(&mode,b"census") {
+        let plan = input(2)?;
+        let listing = input(3)?;
+        return inventory(&plan,&listing);
+    }
+    if equal(&mode,b"census_archive") || equal(&mode,b"census_record") {
+        let plan = input(2)?;
+        let wanted = input(3)?;
+        let report = input(4)?;
+        let controls = input(5)?;
+        return check_census(&plan,&wanted,&report,&controls,equal(&mode,b"census_archive"));
+    }
+    if equal(&mode,b"published27") || equal(&mode,b"published29") {
+        let raw = input(2)?;
+        let template = input(3)?;
+        return published(&raw,&template,equal(&mode,b"published29"));
+    }
+    if equal(&mode,b"vacancy") || equal(&mode,b"inner") || equal(&mode,b"order")
+       || equal(&mode,b"frame") || equal(&mode,b"final") {
+        let plan = input(2)?;
+        let template = input(3)?;
+        let extension = input(4)?;
+        return stack(&mode,&plan,&template,&extension);
+    }
+    if equal(&mode,b"rows") {
+        let plan = input(2)?;
+        let source = input(3)?;
+        let tail = input(4)?;
+        let invoice = input(5)?;
+        return rows(&plan,&source,&tail,&invoice);
+    }
+    if equal(&mode,b"archive") || equal(&mode,b"record") {
+        let plan = input(2)?;
+        let expected = input(3)?;
+        let raw = input(4)?;
+        return report(&plan,&expected,&raw,equal(&mode,b"archive"));
+    }
+    if equal(&mode,b"verdicts") {
+        let plan = input(2)?;
+        return verdicts(&plan);
+    }
+    if equal(&mode,b"walk") {
+        let plan = input(2)?;
+        let template = input(3)?;
+        return walk(&plan,&template);
+    }
+    if equal(&mode,b"control") || equal(&mode,b"direct") || equal(&mode,b"frames")
+       || equal(&mode,b"rules") || equal(&mode,b"recognize") || equal(&mode,b"step") || equal(&mode,b"combined")
+       || equal(&mode,b"caller") || equal(&mode,b"borrower") || equal(&mode,b"main")
+       || equal(&mode,b"open_core") || equal(&mode,b"open_loans") || equal(&mode,b"open_boxes")
+       || equal(&mode,b"aggregate") || equal(&mode,b"counter")
+       || equal(&mode,b"counter_goals") || equal(&mode,b"unified")
+       || equal(&mode,b"agreement") || equal(&mode,b"open_combined") || equal(&mode,b"nested")
+       || equal(&mode,b"traced") || equal(&mode,b"weights")
+       || equal(&mode,b"summaries") || equal(&mode,b"forward")
+       || equal(&mode,b"binding") || equal(&mode,b"flow") || equal(&mode,b"receipts")
+       || equal(&mode,b"canonical") || equal(&mode,b"loops")
+       || equal(&mode,b"sparse") || equal(&mode,b"issuance") {
+        let plan = input(2)?;
+        let template = input(3)?;
+        return audit(&mode,&plan,&template);
+    }
+    if equal(&mode,b"literal") {
+        let raw = input(2)?;
+        let template = input(3)?;
+        let literal_item = input(4)?;
+        return literals(&raw,&template,&literal_item);
+    }
+    if equal(&mode,b"claims") || equal(&mode,b"goals") {
+        let raw = input(2)?;
+        let scalar = input(3)?;
+        let template = input(4)?;
+        if equal(&mode,b"goals") {
+            let borrower = input(5)?;
+            let prefix = check_inputs(&raw,&borrower)?;
+        }
+        return claims(&raw,&scalar,&template);
+    }
+    let rust = input(2)?;
+    if equal(&mode,b"trace") { return observations(&rust, b"", false, false); }
+    let controls = equal(&mode,b"controls");
+    if !controls && !equal(&mode,b"compare") { return None; }
+    let lean = input(3)?;
+    observations(&rust, &lean, true, controls)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid loan counter source or observation\n"); 1 },
+    }
+}

@@ -1,0 +1,366 @@
+// Extract proposed frame equalities for the retail trajectory. The export
+// host authenticates the boot image, trace and closing captures before
+// invoking this tool. Lean computes each transition without the trace.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::byte_writer::hex_integer;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::decimal::argument;
+use std::file_args::read_argument;
+use std::file_buffer::refill;
+use std::little_endian::load64;
+use std::little_endian::store64;
+
+// All 4,976 bytes are compared at each checkpoint. The first eight
+// hold the PC, followed by 97 register words, 4096 stack bytes and 96
+// output bytes. The Lean Frame does not include the output bytes.
+struct Tape {
+    image: [u8;4976],
+    count: usize,
+    handle: i64,
+    buf: [u8;32768],
+    start: usize,
+    end: usize,
+    eof: bool,
+}
+
+fn initial(boot: &[u8], handle: i64) -> Option<Tape> {
+    if boot.len() < 5216 { return None; }
+    let mut image = [0u8;4976];
+    for i in 0usize..8 { image[i] = boot[i]; }
+    for i in 0usize..776 { image[8+i] = boot[40+i]; }
+    for i in 0usize..4192 { image[784+i] = boot[1024+i]; }
+    Some(Tape { image: image, count: 0, handle: handle, buf: [0u8;32768],
+        start: 0, end: 0, eof: false })
+}
+
+fn fill(t: &mut Tape) -> Option<()> uses fs {
+    let read = refill(t.handle,&mut t.buf,t.start,t.end);
+    let n = match read {
+        Ok(k) => k,
+        Err(_) => { return None; },
+    };
+    t.start = 0;
+    t.end = n;
+    t.eof = n < 32768;
+    Some(())
+}
+
+fn store_byte(image: &mut [u8;4976], addr: u64, value: u8) -> Option<()> {
+    if addr >= 0x30ffff000 && addr < 0x310000000 {
+        image[784+((addr-0x30ffff000) as usize)] = value;
+    } else if addr >= 0x330000fa0 && addr < 0x330001000 {
+        image[4880+((addr-0x330000fa0) as usize)] = value;
+    } else { return None; }
+    Some(())
+}
+
+// Each record consists of a 16-byte header, tags, byte observations
+// and register updates. Read observations advance the cursor without
+// changing the state. Stores and register changes apply in list order.
+fn advance(t: &mut Tape, steps: usize) -> Option<()> uses fs {
+    if steps == 0 || steps > 20069979 || t.count > 20069979-steps { return None; }
+    let reached = t.count+steps;
+    for i in 0usize..steps {
+        if t.start > t.end || t.end > 32768 { return None; }
+        // Even with all three counts at 255, a record fits in 4861 bytes.
+        if !t.eof && t.end-t.start < 4861 { fill(&mut t)?; }
+        let p = t.start;
+        if p > 32768-16 || p+16 > t.end { return None; }
+        let tags = t.buf[p+12] as usize;
+        let count = t.buf[p+13] as usize;
+        let store = t.buf[p+14] != 0;
+        let changes = t.buf[p+15] as usize;
+        let bytes = p+16+tags;
+        let regs = bytes+9*count;
+        let next = regs+9*changes;
+        if next > t.end || next > 32768 { return None; }
+        if store {
+            for k in 0usize..count {
+                let pos = bytes+9*k;
+                if pos > 32768-9 { return None; }
+                let addr = load64(&t.buf,pos);
+                let byte = t.buf[pos+8];
+                store_byte(&mut t.image,addr,byte)?;
+            }
+        }
+        for k in 0usize..changes {
+            let pos = regs+9*k;
+            if pos > 32768-9 { return None; }
+            let slot = t.buf[pos] as usize;
+            if slot >= 97 { return None; }
+            let value = load64(&t.buf,pos+1);
+            let stored = store64(&mut t.image,8+8*slot,value);
+            if !stored { return None; }
+        }
+        if i+1 == steps {
+            let pc = load64(&t.buf,p);
+            let stored = store64(&mut t.image,0,pc);
+            if !stored { return None; }
+        }
+        t.start = next;
+    }
+    t.count = reached;
+    Some(())
+}
+
+fn at_end(t: &mut Tape) -> Option<()> uses fs {
+    if t.start != t.end { return None; }
+    if !t.eof { fill(&mut t)?; }
+    if t.start != t.end || !t.eof { return None; }
+    Some(())
+}
+
+fn check(t: &Tape, checkpoints: &[u8], index: usize) -> Option<()> {
+    if index >= 33 || checkpoints.len() != 33*4976 { return None; }
+    let pos = 4976*index;
+    if !equal(&t.image,&checkpoints[pos..pos+4976]) { return None; }
+    Some(())
+}
+
+fn frame(out: &mut Writer, t: &Tape) -> Option<()> uses alloc {
+    let flags = load64(&t.image,264);
+    if (flags & 0xffffffff0fffffff) != 0 { return None; }
+    put(&mut out,b"\xe2\x9f\xa80x");
+    hexadecimal(&mut out,load64(&t.image,0),0);
+    put(&mut out,b",\xe2\x9f\xa8");
+    for i in 0usize..32 {
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"0x");
+        hexadecimal(&mut out,load64(&t.image,8+8*i),0);
+    }
+    put(&mut out,b",0x");
+    hexadecimal(&mut out,flags >> 28,0);
+    for i in 0usize..32 {
+        put(&mut out,b",0x");
+        hex_integer(&mut out,&t.image[272+16*i..288+16*i],true);
+    }
+    put(&mut out,b"\xe2\x9f\xa9,0x");
+    hex_integer(&mut out,&t.image[784..4880],true);
+    put(&mut out,b",true\xe2\x9f\xa9");
+    Some(())
+}
+
+// The first and last columns contain bytes. The six columns in between
+// contain little-endian words. Pack every column, including unused rows.
+fn window(out: &mut Writer, boot: &[u8], start: usize, count: usize) -> Option<()> uses alloc {
+    if boot.len() != 50542768 || start > 1000000 || count > 1000000-start { return None; }
+    put(&mut out,b"\xe2\x9f\xa80x");
+    hexadecimal(&mut out,start as u64,0);
+    put(&mut out,b",0x");
+    hexadecimal(&mut out,count as u64,0);
+    for i in 0usize..8 {
+        let off = if i == 0 { 542768usize } else { 1542768+(i-1)*8000000 };
+        let words = i > 0 && i < 7;
+        let lo = if words { off+8*start } else { off+start };
+        let hi = if words { lo+8*count } else { lo+count };
+        if lo > hi || hi > boot.len() { return None; }
+        put(&mut out,b",0x");
+        hex_integer(&mut out,&boot[lo..hi],true);
+    }
+    put(&mut out,b"\xe2\x9f\xa9");
+    Some(())
+}
+
+// Sum kind[i] << i with carries, even when a byte is not a single bit.
+// The last eight positions flush the remaining carry.
+fn kinds(out: &mut Writer, boot: &[u8], start: usize, tail: usize) -> Option<usize> uses alloc {
+    if tail > 255 || start > 1000000-tail || boot.len() != 50542768 { return None; }
+    let mut packed = [0u8;33];
+    let mut carry = 0usize;
+    let mut weight = 0usize;
+    for i in 0usize..tail+8
+        invariant carry <= 255 && weight <= i
+    {
+        let byte = if i < tail { boot[542768+start+i] as usize } else { 0usize };
+        let sum = byte+carry;
+        let bit = sum%2;
+        let j = i/8;
+        packed[j] = packed[j] | ((bit as u8) <<% ((i%8) as u32));
+        weight += bit;
+        carry = sum/2;
+    }
+    if carry != 0 { return None; }
+    hex_integer(&mut out,&packed,true);
+    Some(weight)
+}
+
+fn index(out: &mut Writer, value: usize) uses alloc {
+    if value < 10 { put(&mut out,b"0"); }
+    number(&mut out,value as u64);
+}
+
+fn module_name(out: &mut Writer, call: usize, page: usize, edge: bool) uses alloc {
+    put(&mut out,b"Call");
+    index(&mut out,call);
+    if edge { put(&mut out,b"Edges"); }
+    else {
+        put(&mut out,b"Page");
+        index(&mut out,page);
+    }
+}
+
+fn header(out: &mut Writer, call: usize, page: usize, edge: bool) uses alloc {
+    module_name(&mut out,call,page,edge);
+    put(&mut out,b"\nimport TrajectoryBatch\nnamespace NiuePay.Trajectory.");
+    module_name(&mut out,call,page,edge);
+    put(&mut out,b"\nset_option maxRecDepth 250000\nset_option maxHeartbeats 200000000\n");
+}
+
+fn footer(out: &mut Writer, call: usize, page: usize, edge: bool) uses alloc {
+    put(&mut out,b"\nend NiuePay.Trajectory.");
+    module_name(&mut out,call,page,edge);
+    put(&mut out,b"\n\0");
+}
+
+fn page(out: &mut Writer, t: &mut Tape, boot: &[u8], call: usize, part: usize,
+        start: usize, groups: usize) -> Option<()> uses alloc, fs {
+    if groups == 0 || groups > 8 || start > 1000000 { return None; }
+    header(&mut out,call,part,false);
+    put(&mut out,b"def state0 : Frame := ");
+    frame(&mut out,&t)?;
+    for i in 0usize..groups {
+        advance(&mut t,5121)?;
+        put(&mut out,b"\ndef data");
+        number(&mut out,i as u64);
+        put(&mut out,b" : Window := ");
+        window(&mut out,&boot,start+256*i,256)?;
+        put(&mut out,b"\ndef state");
+        number(&mut out,(i+1) as u64);
+        put(&mut out,b" : Frame := ");
+        frame(&mut out,&t)?;
+        put(&mut out,b"\ntheorem check");
+        number(&mut out,i as u64);
+        put(&mut out,b" : Computed (batch data");
+        number(&mut out,i as u64);
+        put(&mut out,b") state");
+        number(&mut out,i as u64);
+        put(&mut out,b" state");
+        number(&mut out,(i+1) as u64);
+        put(&mut out,b" := by\n  apply compute\n  decide +kernel\n#print axioms check");
+        number(&mut out,i as u64);
+    }
+    footer(&mut out,call,part,false);
+    Some(())
+}
+
+fn section(out: &mut Writer, t: &mut Tape, boot: &[u8], states: &[u8], call: usize) -> Option<usize> uses alloc, fs {
+    if call >= 16 { return None; }
+    let callers = [96usize,88,88,89,89,90,90,89,89,90,90,90,90,90,90,90];
+    let first = call*65535;
+    let rows = if call < 15 { 65535usize } else { 1000000-first };
+    let count = rows/256;
+    let tail = rows%256;
+    advance(&mut t,callers[call])?;
+    check(&t,&states,2*call)?;
+    // Hold the two initial states until their page proofs have been emitted.
+    let mut edges = writer();
+    header(&mut edges,call,0,true);
+    put(&mut edges,b"def entry : Frame := ");
+    frame(&mut edges,&t)?;
+    advance(&mut t,67)?;
+    put(&mut edges,b"\ndef start : Frame := ");
+    frame(&mut edges,&t)?;
+    if count > 255 { return None; }
+    for part in 0usize..(count+7)/8 {
+        if part*8 >= count { return None; }
+        let n = if count-part*8 < 8 { count-part*8 } else { 8usize };
+        page(&mut out,&mut t,&boot,call,part,first+2048*part,n)?;
+    }
+    put(&mut edges,b"\ndef last : Frame := ");
+    frame(&mut edges,&t)?;
+    let mut bits = writer();
+    let weight = kinds(&mut bits,&boot,first+count*256,tail)?;
+    if weight > 263 { return None; }
+    advance(&mut t,140+29*tail+8*weight+67)?;
+    check(&t,&states,2*call+1)?;
+    put(&mut edges,b"\ndef done : Frame := ");
+    frame(&mut edges,&t)?;
+    put(&mut edges,b"\ndef data : Window := ");
+    window(&mut edges,&boot,first+count*256,tail)?;
+    put(&mut edges,b"\ndef bits : Nat := 0x");
+    let literal = finish(bits)?;
+    put(&mut edges,&literal);
+    put(&mut edges,b"\ntheorem prologue : Computed (setup (reader data)) entry start := by\n  apply compute\n  decide +kernel");
+    put(&mut edges,b"\ntheorem epilogue : Computed (suffix data bits) last done := by\n  apply compute\n  decide +kernel");
+    put(&mut edges,b"\n#print axioms prologue\n#print axioms epilogue");
+    footer(&mut edges,call,0,true);
+    let code = finish(edges)?;
+    put(&mut out,&code);
+    Some(count)
+}
+
+fn pages(t: &mut Tape, boot: &[u8], states: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    if boot.len() != 50542768 || states.len() != 33*4976 { return None; }
+    let mut out = writer();
+    let mut groups = 0usize;
+    for call in 0usize..16 {
+        let count = section(&mut out,&mut t,&boot,&states,call)?;
+        if groups > 3891 || count > 255 { return None; }
+        groups += count;
+    }
+    advance(&mut t,34)?;
+    check(&t,&states,32)?;
+    if t.count != 20069979 || groups != 3891 { return None; }
+    at_end(&mut t)?;
+    finish(out)
+}
+
+fn process(handle: i64, boot: &[u8], states: &[u8], steps: usize) -> Option<Vec<u8>> uses fs, alloc {
+    let mut t = initial(&boot,handle)?;
+    if steps == 0 { return pages(&mut t,&boot,&states); }
+    advance(&mut t,steps)?;
+    at_end(&mut t)?;
+    let mut out = writer();
+    frame(&mut out,&t)?;
+    finish(out)
+}
+
+fn from_trace(index: usize, boot: &[u8], states: &[u8], steps: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut path = [0u8;4096];
+    let len = os_arg(index,&mut path);
+    if len <= 0 { return None; }
+    let handle = os_open(&path,len as usize,0);
+    if handle < 1 { return None; }
+    let data = process(handle,&boot,&states,steps);
+    let closed = os_close(handle);
+    if closed != 0 { return None; }
+    data
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    if equal(&mode,b"pages") {
+        let boot = read_argument(2,50542768)?;
+        let states = read_argument(4,33*4976)?;
+        return from_trace(3,&boot,&states,0);
+    }
+    if equal(&mode,b"frame") {
+        let steps = argument(2,20069979)? as usize;
+        if steps == 0 { return None; }
+        let boot = read_argument(3,50542768)?;
+        return from_trace(4,&boot,b"",steps);
+    }
+    if equal(&mode,b"window") {
+        let start = argument(2,1000000)? as usize;
+        let count = argument(3,256)? as usize;
+        let boot = read_argument(4,50542768)?;
+        let mut out = writer();
+        window(&mut out,&boot,start,count)?;
+        return finish(out);
+    }
+    None
+}
+
+fn main() -> u8 uses io, env, fs, alloc {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid trajectory window, step capture or checkpoint\n"); 1 },
+    }
+}

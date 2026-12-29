@@ -1,6 +1,6 @@
 # SVE predicate writes and condition flags
 
-The [predicate qualification](effect_predicate.py) adds 43 targets
+The [predicate qualification](vector_tables/src/main.mkt) adds 43 targets
 to the [vector qualification](effect-vector.md). The target sets
 are disjoint. The new sites cover all five supported vector lengths.
 
@@ -19,6 +19,15 @@ by global position across the 11,235 calls and checks that every
 comparison uses one of EQ, NE, GE, GT, LT and LE. It reads the
 enumeration order from both models. The branch order differs from
 the enumeration order for LT and GT.
+
+To test the [symbolic C evaluator](vector_reader/src/machine.mkt)
+and the [reference events](vector_reader/src/expected.mkt) without the
+ARM archive, run `sh formal/native/reconciliation/vector_reader/test.sh`
+from the checkout with a current Kamotsu, `jq` and `shasum`. The synthetic
+fixtures exercise 13 predicate transfers, including all 116 normal
+paths and the access exception. They cover flag extraction, the
+comparison tag order and invalidation of loop temporaries. The
+archived counts below require the original model inputs.
 
 ## Scope of the proof
 
@@ -46,7 +55,7 @@ Both executions produce the same enabled result or trap in the X, Z,
 P and NZCV projection. The caller's pending-flag check and identity
 cleanup retain the projected result.
 
-The [readers](effect_predicate_reader.py) match Sail bodies against
+The [readers](vector_reader/src/main.mkt) match Sail bodies against
 closed templates and evaluate the repaired C separately over 9,495
 flattened statements and 788 normal symbolic paths. They check the
 access exception edge, conditional reads, comparisons, per-cell
@@ -65,12 +74,12 @@ remain separate obligations.
 
 ## Tests and replay
 
-The [native driver](effect_predicate_trials.py) invokes each target
+The [native driver](predicate_trials/README.md) invokes each target
 in the repaired object. For each supported length and element size,
 12 trials exercise mask patterns, aliases and register data. Comparisons
 cover six relations and both signedness choices. These direct calls
 can include parameters that the corresponding decoder never emits.
-All 7,440 results match the independent Python calculation of the full
+All 7,440 results match the independent Makoto calculation of the full
 256-bit destination and NZCV. The driver also checks the other
 predicate registers, Z registers, general registers, PC, SP_EL0,
 the remaining PSTATE fields, vector length, pending flag and unit
@@ -87,7 +96,7 @@ The command takes that proof directory as an input. Use a new output
 directory for the predicate qualification.
 
 ```sh
-python3.12 -OBS "$d/effect_predicate.py" --packet "$packet" --arm "$arm" \
+python3.12 -OBS "$d/effect_vector.py" --run-predicate --packet "$packet" --arm "$arm" \
   --root "$root" --operands "$operands" --inner "$inner" --vector "$proofdir" \
   --object "$object" --gmp "$gmp" --lean-bin "$leanbin" --jobs 2 --out "$predicatedir"
 ```

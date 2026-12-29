@@ -1,0 +1,198 @@
+use std::decimal::argument;
+use std::decimal::parse_u64;
+use std::mt19937::seed;
+use std::mt19937::shuffle;
+
+fn value(n: u64)
+    uses io
+{
+    print_uint(n);
+    print_str(" ");
+}
+
+fn choices(index: usize, selected: &mut [u8]) -> bool
+    uses env
+{
+    let mut args = [0u8; 4096];
+    let size = os_arg(index, &mut args);
+    if size <= 0 {
+        return false;
+    }
+    let n = size as usize;
+    let mut start = 0usize;
+    for i in 0usize..n
+        invariant start <= i
+    {
+        if args[i] == 44 || i + 1 == n {
+            if i + 1 == n && args[i] == 44 {
+                return false;
+            }
+            let stop = if args[i] == 44 { i } else { i + 1 };
+            let k = match parse_u64(&args[start..stop]) {
+                Some(v) => v,
+                None => {
+                    return false;
+                },
+            };
+            if k == 0 || k >= selected.len() as u64 {
+                return false;
+            }
+            if index == 2 && k != 20 && k != 40 && k != 80 && k != 160 && k != 320 && k != 640 {
+                return false;
+            }
+            selected[k as usize] = 1;
+            start = i + 1;
+        }
+    }
+    true
+}
+
+fn schedule(d: usize, f: usize, instance: usize, scaled: bool) -> bool
+    uses io
+{
+    if d > 640 || f > 24 || instance > 15 {
+        return false;
+    }
+    let key = d * 100000 + f * 100 + instance;
+    let mut solvers = [0u32, 1, 2, 3, 4, 5];
+    let mut state = [0u32; 624];
+    let mut cursor = [0usize; 1];
+    seed(&mut state, key as u32);
+    let ok = shuffle(&mut state, &mut cursor, &mut solvers);
+    if !ok {
+        return false;
+    }
+    value(d as u64);
+    value(f as u64);
+    value(instance as u64);
+    value(key as u64);
+    let budget = if scaled { 16 * d / 5 } else { 1024usize };
+    value(budget as u64);
+    for i in 0usize..6 {
+        value(solvers[i] as u64);
+    }
+    println();
+    true
+}
+
+fn plan(scaled: bool) -> u8
+    uses io, env
+{
+    let mut dimensions = [0u8; 641];
+    let mut functions = [0u8; 25];
+    let mut instances = [0u8; 16];
+    let ds = choices(2, &mut dimensions);
+    let fs = choices(3, &mut functions);
+    let ids = choices(4, &mut instances);
+    if !ds || !fs || !ids {
+        return 2;
+    }
+    // Warm each worker with a fixed-budget case before measuring.
+    let warmed = schedule(20, 1, 15, false);
+    if !warmed {
+        return 1;
+    }
+    let dims = [640usize, 320, 160, 80, 40, 20];
+    for i in 0usize..6 {
+        let d = dims[i];
+        if d >= 641 {
+            return 1;
+        }
+        if dimensions[d] == 1 {
+            for j in 0usize..24 {
+                let f = 24usize - j;
+                for k in 0usize..15 {
+                    let instance = 15usize - k;
+                    if functions[f] == 1 && instances[instance] == 1 {
+                        let sent = schedule(d, f, instance, scaled);
+                        if !sent {
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+// Compatibility mode for pre-normalized traces. Live runs compute gaps in
+// results/src/main.mkt. Nonnegative binary64 values sort in unsigned bit
+// order. The three limits are nearest to 0.5, 0.1 and 0.01.
+fn score() -> u8
+    uses env, io
+{
+    let budget = match argument(2, 2048) {
+        Some(k) => k as usize,
+        None => {
+            return 2;
+        },
+    };
+    let mut data = [0u8; 65535];
+    let size = os_arg(3, &mut data);
+    if size <= 0 {
+        return 2;
+    }
+    let n = size as usize;
+    let limits = [0x3fe0000000000000u64, 0x3fb999999999999a, 0x3f847ae147ae147b];
+    let mut hits = [0usize; 3];
+    let mut last = 0x3ff0000000000000u64;
+    let mut calls = 0usize;
+    let mut start = 0usize;
+    for i in 0usize..n
+        invariant start <= i && calls <= i
+    {
+        if data[i] == 44 || i + 1 == n {
+            if i + 1 == n && data[i] == 44 {
+                return 2;
+            }
+            let stop = if data[i] == 44 { i } else { i + 1 };
+            let gap = match parse_u64(&data[start..stop]) {
+                Some(v) => v,
+                None => {
+                    return 2;
+                },
+            };
+            if gap > last || (calls == 0 && gap != last) {
+                return 1;
+            }
+            last = gap;
+            calls += 1;
+            if calls > budget {
+                return 1;
+            }
+            for t in 0usize..3 {
+                if gap <= limits[t] && hits[t] == 0 {
+                    hits[t] = calls;
+                }
+            }
+            start = i + 1;
+        }
+    }
+    let points = [64usize, 128, 256, 512, 1024];
+    for i in 0usize..5 {
+        let p = points[i];
+        let at = if p > budget { 0usize } else if p > calls { calls } else { p };
+        value(at as u64);
+    }
+    for i in 0usize..3 {
+        value(hits[i] as u64);
+    }
+    println();
+    0
+}
+
+fn main() -> u8
+    uses io, env
+{
+    let mode = match argument(1, 2) {
+        Some(m) => m,
+        None => {
+            return 2;
+        },
+    };
+    if mode == 2 {
+        return score();
+    }
+    plan(mode == 1)
+}

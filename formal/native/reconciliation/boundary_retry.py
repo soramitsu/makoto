@@ -371,7 +371,7 @@ def check(image):
         require(address == BASE + target, "wrong check_case target " + suffix)
     calls = [i for i, word in enumerate(words)
              if word >> 26 == 0x25 and
-             start + 4*(i + code.driver.arm.signed(word & 0x3ffffff, 26)) == BASE + 0x755c]
+             start + 4*(i + code.arm.signed(word & 0x3ffffff, 26)) == BASE + 0x755c]
     require(calls == [318, 675], "unexpected check_case calls to record_batch")
     ranges, controls = {}, {}
     for lo, hi, reader in (

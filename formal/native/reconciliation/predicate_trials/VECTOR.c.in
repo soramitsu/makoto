@@ -1,0 +1,43 @@
+
+    sail_int nums[8];
+    for(int j=0;j<8;j++) CREATE(sail_int)(&nums[j]);
+    mpz_t bank[4], pred;
+    for(int j=0;j<4;j++) mpz_init(bank[j]);
+    mpz_init(pred);
+    int64_t fields[12];
+    uint64_t storage[132];
+    for(;;) {
+        size_t len=fread(fields,1,sizeof fields,stdin);
+        if(!len && feof(stdin)) break;
+        if(len!=sizeof fields || fread(storage,1,sizeof storage,stdin)!=sizeof storage) return 12;
+        int target=fields[0],d=fields[1],w=fields[2];
+        const int64_t *a=fields+4;
+        if(d<0 || d>=32 || a[0]<128 || a[0]>2048) return 13;
+        for(int j=0;j<4;j++) mpz_import(bank[j],32,-1,8,0,0,storage+j*32);
+        mpz_import(pred,4,-1,8,0,0,storage+128);
+        for(int j=0;j<31;j++) *gprs[j]=storage[(j%4)*32]+j;
+        for(int j=0;j<32;j++) mpz_set(*z_Z.data[j].bits,bank[j%4]);
+        for(int j=0;j<16;j++) mpz_set(*z_P.data[j].bits,pred);
+        for(int j=0;j<8;j++) mpz_set_si(nums[j],a[j]);
+        flags(fields[3]);
+        struct zProcState pst=zPSTATE;
+        zZCR_EL3.zbits=(a[0]/128)-1;
+        if(zCurrentVL_read(UNIT)!=a[0] || have_exception) return 14;
+        unit result=invoke(target,a,w,nums);
+        if(result!=UNIT || have_exception || z_PC!=pc || zSP_EL0!=sp ||
+           zCurrentVL_read(UNIT)!=a[0] || z_Z.len!=32 || z_P.len!=16) return 15;
+        if(memcmp(&pst,&zPSTATE,sizeof pst)!=0) return 16;
+        for(int j=0;j<31;j++) if(*gprs[j]!=storage[(j%4)*32]+j) return 17;
+        for(int j=0;j<32;j++)
+            if(z_Z.data[j].len!=2048 || (j!=d && mpz_cmp(*z_Z.data[j].bits,bank[j%4]))) return 18;
+        for(int j=0;j<16;j++)
+            if(z_P.data[j].len!=256 || mpz_cmp(*z_P.data[j].bits,pred)) return 19;
+        if(mpz_sgn(*z_Z.data[d].bits)<0 || mpz_size(*z_Z.data[d].bits)>32) return 20;
+        for(int j=0;j<32;j++) output(mpz_getlimbn(*z_Z.data[d].bits,j));
+    }
+    mpz_clear(pred);
+    for(int j=0;j<4;j++) mpz_clear(bank[j]);
+    for(int j=0;j<8;j++) KILL(sail_int)(&nums[j]);
+    model_fini();
+    return fflush(stdout)!=0;
+}

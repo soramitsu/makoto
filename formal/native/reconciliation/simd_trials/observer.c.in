@@ -1,0 +1,38 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <setjmp.h>
+#include <signal.h>
+extern void run_vector(uint64_t *, unsigned);
+static sigjmp_buf restore;
+static volatile sig_atomic_t checking;
+static void invalid(int sig) {
+    if (sig != SIGILL || !checking) _Exit(17);
+    siglongjmp(restore,1);
+}
+static int run(uint64_t *state, unsigned selector) {
+    if (sigsetjmp(restore,1)) {
+        checking = 0;
+        return 1;
+    }
+    checking = 1;
+    run_vector(state,selector);
+    checking = 0;
+    return 0;
+}
+int main(void) {
+    struct sigaction act = {0};
+    act.sa_handler = invalid;
+    sigemptyset(&act.sa_mask);
+    if (sigaction(SIGILL,&act,NULL)) return 18;
+    uint64_t state[15];
+    while (fread(state,sizeof state,1,stdin)==1) {
+        for (unsigned i=0;i<@COUNT@;i++) {
+            uint64_t output[16];
+            for (unsigned j=0;j<15;j++) output[j+1]=state[j];
+            output[0]=run(output+1,i);
+            if (fwrite(output,sizeof output,1,stdout)!=1) return 19;
+        }
+    }
+    return ferror(stdin)||fflush(stdout);
+}

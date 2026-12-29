@@ -216,16 +216,16 @@ the other 23 functions. Both builds hit 196 fixed and 206 scaled targets.
 
 ## Reproduce
 
-Run from `examples/learn-minimize/scaling`. The [audit](../reconsider.py)
-checks the archived measurements with the standard library alone.
+Run from `examples/learn-minimize/scaling`. The [audit](../study.sh)
+checks the archived measurements with Kamotsu, gzip and shell utilities.
 
 ```sh
-python3 -S reconsider.py
+./study.sh reconsider
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 unset PYTHONPATH
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -241,10 +241,11 @@ patch -d "$src" -F0 -p1 < horizon5/previous.patch
 patch -d "$src" -F0 -p1 < range14/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -F0 -p1 < reconsider/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R reconsider crossing "$runner/"
-python "$runner/reconsider.py" --replay "$old"
-python "$runner/overhead.py" --previous "$old" --check-inputs
+"$runner/study.sh" reconsider --replay "$old"
+"$runner/overhead.sh" --previous "$old" --check-inputs
 ```
 
 The live replay rebuilds both versions, reconstructs the decision
@@ -252,7 +253,7 @@ at the first altered input, checks the next 16 probes against the
 expected center and radius and compares the running minimum on all
 six cases through 4,096 calls.
 
-For the 5,800 earlier problems, [the recorder](../reconsider_paths.py)
+For the 5,800 earlier problems, [the recorder](../reconsider_paths.sh)
 checks the old cost sequence against the previous archive and records
 a [digest and first differing call](paths.csv.gz) for each case. The
 [Rust comparison](path.rs) regenerates the old inputs and compares

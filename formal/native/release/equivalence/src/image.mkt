@@ -1,0 +1,138 @@
+// Parse only the three load commands whose payloads can differ. The
+// independent Mach-O decoder still supplies the complete loaded model.
+use std::bytes::append;
+use std::little_endian::load32;
+use std::bytes::find;
+
+fn blank(data: &mut [u8], start: usize, stop: usize) -> bool {
+    if start > stop || stop > data.len() {
+        return false;
+    }
+    for i in start..stop {
+        data[i] = 0;
+    }
+    true
+}
+
+fn numbered(name: &[u8]) -> bool {
+    if name.len() <= 6 || find(&name, b"_mk_fn", 0) != 0 {
+        return false;
+    }
+    for i in 6usize..name.len() {
+        if name[i] < 48 || name[i] > 57 {
+            return false;
+        }
+    }
+    true
+}
+
+fn mask_symbol(strings: &[u8], pos: usize, origin: usize, out: &mut [u8]) -> bool {
+    let stop = find(&strings, b"\0", pos);
+    if pos >= strings.len() || stop < pos || stop == strings.len() {
+        return false;
+    }
+    if !numbered(&strings[pos..stop]) {
+        return true;
+    }
+    if stop - pos <= 6 || origin > usize::MAX - stop {
+        return false;
+    }
+    blank(&mut out, origin + pos + 6, origin + stop)
+}
+
+fn mask_locals(raw: &[u8], cmd: usize, link: usize, signature: usize, out: &mut [u8]) -> bool {
+    if cmd >= raw.len() || raw.len() - cmd < 24 {
+        return false;
+    }
+    let table = (load32(&raw, cmd + 8) as usize);
+    let count = (load32(&raw, cmd + 12) as usize);
+    let strings = (load32(&raw, cmd + 16) as usize);
+    let length = (load32(&raw, cmd + 20) as usize);
+    if link > table || table + count * 16 > strings || strings + length > signature || signature > raw.len() {
+        return false;
+    }
+    for i in 0usize..count {
+        let pos = table + i * 16;
+        if pos >= raw.len() || raw.len() - pos < 16 {
+            return false;
+        }
+        // A local defined Mach-O N_SECT symbol (no N_EXT flag).
+        if raw[pos + 4] == 14 {
+            let offset = (load32(&raw, pos) as usize);
+            let ok = mask_symbol(&raw[strings..strings + length], offset, strings, &mut out);
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn normalize(raw: &[u8], link: usize, size: usize, out: &mut [u8]) -> bool {
+    if raw.len() < 32 || (load32(&raw, 12) as usize) != 2 {
+        return false;
+    }
+    let commands = (load32(&raw, 16) as usize);
+    let stop = 32 + (load32(&raw, 20) as usize);
+    if stop > raw.len() || stop > link {
+        return false;
+    }
+    let mut uuid = 0usize;
+    let mut signature = 0usize;
+    let mut symbols = 0usize;
+    let mut pos = 32usize;
+    for i in 0usize..commands {
+        if pos >= stop || stop - pos < 8 {
+            return false;
+        }
+        let code = (load32(&raw, pos) as usize);
+        let length = (load32(&raw, pos + 4) as usize);
+        if length < 8 || length % 8 != 0 || length > stop - pos {
+            return false;
+        }
+        if code == 27 {
+            if uuid != 0 || length != 24 {
+                return false;
+            }
+            uuid = pos;
+        } else if code == 29 {
+            if signature != 0 || length != 16 {
+                return false;
+            }
+            signature = pos;
+        } else if code == 2 {
+            if symbols != 0 || length != 24 {
+                return false;
+            }
+            symbols = pos;
+        }
+        pos += length;
+    }
+    if pos != stop || uuid == 0 || signature == 0 || symbols == 0
+        || signature > raw.len() - 16 || uuid > raw.len() - 24 {
+        return false;
+    }
+    let offset = (load32(&raw, signature + 8) as usize);
+    let length = (load32(&raw, signature + 12) as usize);
+    if offset < link || offset + length != raw.len() || link > raw.len() || raw.len() - link > size {
+        return false;
+    }
+    let a = blank(&mut out, uuid + 8, uuid + 24);
+    let b = blank(&mut out, offset, raw.len());
+    if !a || !b {
+        return false;
+    }
+    mask_locals(&raw, symbols, link, offset, &mut out)
+}
+
+pub fn normalized(raw: &[u8], link_offset: usize, link_size: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = vec_new();
+    let saved = append(&mut out, &raw);
+    if saved {
+        let ok = normalize(&raw, link_offset, link_size, &mut out);
+        if ok && out.len() == raw.len() {
+            return out;
+        }
+    }
+    vec_new()
+}

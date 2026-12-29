@@ -1,0 +1,47 @@
+fn operand_slot(&mut self, fr: &mut Frame<'p>, o: &Operand) -> X<Slot<'p>> {
+    let (Operand::Copy(l) | Operand::Move(l)) = o else {
+        return self.operand(fr, o).map(Slot::Val);
+    };
+    let Some(slot) = fr.slots.get_mut(l.index()).filter(|slot| slot.value().is_some()) else {
+        return internal(format!("{}: local #{} has no executable value", fr.f.name, l.0));
+    };
+    Ok(if matches!(o, Operand::Move(_)) {
+        std::mem::replace(slot, Slot::Uninit)
+    } else {
+        slot.snapshot()
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Slot<'p> {
+    Uninit, Val(Value), Shared(Arc<Value>), Borrowed(&'p Value), Ghost(SpecValue), GhostUnknown(String),
+}
+
+pub fn value(&self) -> Option<&Value> {
+    match self { Self::Val(v) => Some(v), Self::Shared(v) => Some(v), Self::Borrowed(v) => Some(v), _ => None, }
+}
+
+pub fn take_value(&mut self) -> Option<Value> {
+    self.value()?;
+    match std::mem::replace(self, Self::Uninit) {
+        Self::Val(v) => Some(v),
+        Self::Shared(v) => Some(Arc::unwrap_or_clone(v)),
+        Self::Borrowed(v) => Some(v.clone()),
+        _ => unreachable!("checked executable slot"),
+    }
+}
+
+pub fn value_mut(&mut self) -> Option<&mut Value> {
+    if let Self::Borrowed(v) = self {
+        *self = Self::Val((*v).clone());
+    }
+    match self { Self::Val(v) => Some(v), Self::Shared(v) => Some(Arc::make_mut(v)), _ => None, }
+}
+
+pub fn snapshot(&mut self) -> Self {
+    if let Self::Val(v @ (Value::Array(_) | Value::Struct(..) | Value::Variant(..) | Value::Vec(..) | Value::Box(_))) = self {
+        let value = std::mem::replace(v, Value::Unit);
+        *self = Self::Shared(Arc::new(value));
+    }
+    self.clone()
+}

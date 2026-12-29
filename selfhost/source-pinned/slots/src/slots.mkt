@@ -1,0 +1,148 @@
+pub fn valid(start: usize, end: usize) -> bool {
+    start <= end
+}
+
+fn size(start: usize, end: usize) -> Option<usize>
+    ensures match result {
+        Some(v) => start <= end && v == end,
+        None => start > end,
+    }
+{
+    if start > end { return None; }
+    Some(end)
+}
+
+fn fit(start: usize, end: usize, capacity: usize) -> Option<usize>
+    ensures match result {
+        Some(v) => true,
+        None => start > end || end > capacity,
+    }
+{
+    let size = match size(start, end) {
+        Some(v) => v,
+        None => { return None; }
+    };
+    if size > capacity { return None; }
+    Some(size)
+}
+
+fn amount(value: usize, mode: Kind) -> usize
+    ensures result == (if mode == Kind::Fixed { 8 } else { value })
+{
+    if mode == Kind::Fixed { return 8; }
+    value
+}
+
+fn wrapped(value: usize) -> Option<usize>
+    ensures match result {
+        Some(v) => v == value,
+        None => false,
+    }
+{
+    let length = amount(value, Kind::Compact);
+    Some(length)
+}
+
+fn write(out: &mut [u8], at: usize, data: &[u8]) -> Option<usize>
+    requires at + 1 + data.len() <= out.len()
+    ensures match result {
+        Some(v) => (v <= out.len() && at <= v) && (at <= v ==> v == at + 1 + data.len()
+            && forall |j in 0..data.len()| out[at + 1 + j] == data[j]),
+        None => true,
+    }
+    ensures match result {
+        Some(v) => (v <= out.len() && at <= v) && frame(old(out), out, at as int, v as int)
+            && forall |j in 0..data.len()| out[at + 1 + j] == data[j],
+        None => true,
+    }
+{
+    let n = data.len();
+    out[at] = 1;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n
+        invariant frame(old(out), out, at as int, at + 1 + i)
+        invariant forall |j in 0..i| out[at + 1 + j] == data[j]
+        decreases n - i
+    {
+        out[at + 1 + i] = data[i];
+        i += 1;
+    }
+    Some(at + 1 + n)
+}
+
+fn point(out: &mut [u8], at: usize) -> Option<usize>
+    ensures match result {
+        Some(v) => frame(old(out), out, at as int, v as int) && v <= out.len(),
+        None => true,
+    }
+{
+    if at >= out.len() { return None; }
+    Some(at)
+}
+
+fn forward(out: &mut [u8], at: usize) -> Option<usize>
+    requires at > 4
+    ensures match result {
+        Some(v) => at <= 4 ==> v == 0,
+        None => true,
+    }
+    ensures match result {
+        Some(v) => ((at > 4 && at <= at) && v <= out.len()) && (at <= 4 ==> v == 0),
+        None => true,
+    }
+{
+    point(&mut out, at)
+}
+
+fn next(out: &mut [u8], at: usize) -> usize {
+    let pos = point(&mut out, at);
+    let value = match pos {
+        Some(v) => v,
+        None => { return 0; }
+    };
+    value + 8
+}
+
+fn bounded(n: usize, data: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(v) => n <= data.len() && v == n,
+        None => true,
+    }
+{
+    if n > data.len() { return None; }
+    Some(n)
+}
+
+fn total(out: &mut [u8], at: usize, n: usize, data: &[u8]) -> usize {
+    let upper = match bounded(n, &data) {
+        Some(v) => v,
+        None => { return 0; }
+    };
+    let pos = point(&mut out, at);
+    let value = match pos {
+        Some(v) => v,
+        None => { return 0; }
+    };
+    value + upper
+}
+
+fn tag(out: &mut [u8], at: usize, mode: Kind) -> Option<usize>
+    requires at + 8 <= out.len()
+    ensures match result {
+        Some(v) => (v <= out.len() && at <= v) && ((mode == Kind::Fixed ==> v <= out.len())
+            && (!(mode == Kind::Fixed) ==> v == at + 4 && v <= out.len())),
+        None => out == old(out) && at + (if mode == Kind::Fixed { 8 } else { 4 }) > out.len(),
+    }
+{
+    Some(at + 4)
+}
+
+fn confirmed(out: &mut [u8], at: usize) -> usize
+    requires at + 8 <= out.len()
+{
+    let result_tag = tag(&mut out, at, Kind::Compact);
+    let expected = at + 4;
+    assert result_tag == Some(expected);
+    expected
+}

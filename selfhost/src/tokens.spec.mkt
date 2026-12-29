@@ -1,3 +1,20 @@
+pub fn shared_call(s: &[u8], open: usize, stop: usize) -> bool
+    ensures result ==> open < stop && stop < s.len();
+example shared_call(b"(&x)", 0, 3) admits true;
+example shared_call(b"(&mut x)", 0, 7) admits false;
+example shared_call(b"(f(&mut x))", 0, 10) admits false;
+example shared_call(b"(/* mut */x)", 0, 11) admits true;
+example shared_call(b"()", 0, 2) forbids true;
+
+pub fn assertion_end(s: &[u8], first: usize, limit: usize) -> usize
+    ensures result <= s.len()
+    ensures result < s.len() ==> result < limit;
+example assertion_end(b"f([0;4]);", 0, 9) admits 8;
+example assertion_end(b"x by bits;", 0, 10) admits 2;
+example assertion_end(b"[0;4];", 0, 4) forbids 5;
+example assertion_end(b"[0;4];", 0, 4) admits 6;
+example assertion_end([], 0, 0) forbids 1;
+
 pub fn opener(s: &[u8], p: usize) -> bool
     ensures result == (p < s.len() && (s[p] == 40 || s[p] == 91 || s[p] == 123));
 
@@ -19,6 +36,23 @@ pub fn closing(s: &[u8], start: usize) -> usize
           || (s[start] == 91 && s[result] == 93)
           || (s[start] == 123 && s[result] == 125));
 
+fn scan_group(s: &[u8], start: usize, fuel: usize) -> usize
+    decreases fuel
+    ensures result <= s.len()
+    ensures result < s.len() ==> start < result
+    ensures start < result && result < s.len() ==>
+        ((s[start] == 40 && s[result] == 41)
+          || (s[start] == 91 && s[result] == 93)
+          || (s[start] == 123 && s[result] == 125));
+
+pub fn body_close(s: &[u8], start: usize) -> usize
+    ensures result <= s.len()
+    ensures result < s.len() ==> start < result
+    ensures start < result && result < s.len() ==> s[start] == 123 && s[result] == 125;
+example body_close(b"{([0])}", 0) admits 6;
+example body_close(b"{([)]}", 0) admits 6;
+example body_close(b"{/*}*/}", 0) forbids 4;
+
 pub fn arm_end(s: &[u8], first: usize, limit: usize) -> usize
     ensures first <= s.len() ==> result <= s.len();
 example arm_end(b"f(a,b),", 0, 7) admits 6;
@@ -29,6 +63,11 @@ pub fn snapshot_end(s: &[u8], start: usize) -> usize
     ensures result <= s.len();
 example snapshot_end(b"{a}", 0) admits 2;
 example snapshot_end([], 0) forbids 1;
+
+pub fn map_end(s: &[u8], p: usize) -> usize
+    ensures result <= s.len();
+example map_end(b"Map<Seq<u8>,Seq<u8>>", 0) admits 20;
+example map_end(b"Map<Seq<u8>,Seq<u8>>", 0) forbids 21;
 
 pub fn boundary(s: &[u8], first: usize, limit: usize) -> usize
     ensures first <= result
@@ -42,3 +81,13 @@ example closing(b"(]", 0) admits 2;
 example closing(b"(]", 0) forbids 1;
 example boundary(b"f(a,b),c", 0, 8) admits 6;
 example boundary(b"a,b", 2, 3) forbids 1;
+
+pub fn loop_boundary(s: &[u8], first: usize, limit: usize, whole: bool) -> usize
+    ensures first <= result
+    ensures first <= s.len() ==> result <= s.len()
+    ensures first >= limit ==> result == first;
+
+example loop_boundary(b"if x {0} else {1} {}", 0, 20, false) admits 18;
+example loop_boundary(b"a invariant b {}", 0, 16, true) admits 14;
+example loop_boundary(b"a invariant b {}", 0, 16, false) admits 2;
+example loop_boundary(b"a invariant b {}", 12, 16, false) forbids 2;

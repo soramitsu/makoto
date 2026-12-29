@@ -1,0 +1,72 @@
+use files::put_decimal;
+use files::append_bytes;
+
+// Decimal byte lengths are canonical and followed by one LF. EOF at
+// a frame boundary is distinct from a truncated length, empty payload
+// or read failure. Valid lengths fit in eight decimal digits.
+pub fn read_size(fd: i64) -> usize {
+    if fd <= 0 { return 67108866; }
+    let mut b: [u8; 1] = [0; 1];
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < 9
+        invariant n <= 67108864
+        decreases 9 - i
+    {
+        let got = os_read(fd, &mut b, 0, 1);
+        if got == 0 && i == 0 { return 67108865; }
+        if got != 1 { return 67108866; }
+        let c = b[0];
+        if c == 10 && i > 0 { return n; }
+        if c < 48 || c > 57 || (i > 0 && n == 0) { return 67108866; }
+        n = n * 10 + (c - 48) as usize;
+        if n > 67108864 { return 67108866; }
+        i += 1;
+    }
+    return 67108866;
+}
+
+// No read may consume the first byte of the next header. A short
+// read is allowed, but running out of input inside a frame is fatal.
+pub fn read_payload(fd: i64, length: usize, out: &mut Vec<u8>) -> bool {
+    if fd <= 0 || length > 67108864 || out.len() != 0 { return false; }
+    let mut buffer: [u8; 16384] = [0; 16384];
+    let mut left = length;
+    while left > 0
+        decreases left
+    {
+        let mut want = left;
+        if want > 16384 { want = 16384; }
+        let got = os_read(fd, &mut buffer, 0, want);
+        if got <= 0 || got > 16384 { return false; }
+        let n = got as usize;
+        if n == 0 || n > left || n > 16384 { return false; }
+        let room = vec_try_reserve(&mut out, n);
+        if !room { return false; }
+        vec_extend_from_slice(&mut out, &buffer[0..n]);
+        left -= n;
+    }
+    return out.len() == length;
+}
+
+// A complete proof stream may exceed one function's allowance. Keep
+// it private until the last group, count and commitment all match.
+pub fn save_frame(wire: &[u8], out: &mut Vec<u8>) -> bool {
+    if wire.len() > 16777216 { return false; }
+    let mut header: Vec<u8> = vec_new();
+    let encoded = put_decimal(&mut header, wire.len() as u64);
+    if !encoded { return false; }
+    let line = append_bytes(&mut header, b"\n");
+    if !line || header.len() > 9 { return false; }
+    let need = header.len() + wire.len();
+    if need > 134217728 || out.len() > 134217728 - need { return false; }
+    let prior = out.len();
+    let room = vec_try_reserve(&mut out, header.len());
+    if !room { return false; }
+    vec_extend_from_slice(&mut out, &header);
+    let payload = vec_try_reserve(&mut out, wire.len());
+    if !payload { return false; }
+    vec_extend_from_slice(&mut out, &wire);
+    if out.len() <= prior || out.len() > 134217728 { return false; }
+    return wire.len() == 0 || (out.len() > 0 && out[out.len()-1] == wire[wire.len()-1]);
+}

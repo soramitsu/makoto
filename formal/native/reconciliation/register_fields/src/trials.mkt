@@ -1,0 +1,148 @@
+use layout::Field;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::ordered;
+use std::byte_pool::entry;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::words64_le;
+use std::byte_writer::finish;
+use std::template::render_two;
+
+fn declaration(f: &Field) -> Option<Vec<u8>> uses alloc {
+    if !f.setter { return render_two(b"extern uint64_t @0@(struct @1@);",&f.key,&f.tag); }
+    if f.width == 128 {
+        return render_two(b"extern void @0@(struct @1@ *, struct @1@, uint64_t);",&f.key,&f.tag);
+    }
+    render_two(b"extern struct @1@ @0@(struct @1@,uint64_t);",&f.key,&f.tag)
+}
+
+fn action(f: &Field) -> Option<Vec<u8>> uses alloc {
+    if !f.setter { return std::template::render_one(b"lo = @0@(x);",&f.key); }
+    if f.width != 128 { return std::template::render_one(b"lo = @0@(x,v).zbits;",&f.key); }
+    render_two(b"struct @1@ y = { dst };\n              @0@(&y,x,v);\n              if (y.zbits.len != 128 || y.zbits.bits != dst.bits ||\n                  mpz_sgn(*dst.bits)<0 || mpz_sizeinbase(*dst.bits,2)>128) return 3;\n              lo = mpz_get_ui(*dst.bits);\n              mpz_fdiv_q_2exp(t,*dst.bits,64);\n              hi = mpz_get_ui(t);",&f.key,&f.tag)
+}
+
+pub fn driver(rows: &[Field], harness: &[u8]) -> Option<Vec<u8>> {
+    let mut types = pool();
+    let mut wide: Vec<bool> = vec_new();
+    let mut defs = writer();
+    let mut decl = writer();
+    let mut cases = writer();
+    for i in 0usize..rows.len() {
+        let id = intern(&mut types,&rows[i].tag)?;
+        let big = rows[i].width == 128;
+        if id == wide.len() {
+            let room = vec_try_reserve(&mut wide,1);
+            if !room { return None; }
+            vec_push(&mut wide,big);
+        } else if id > wide.len() || wide[id] != big { return None; }
+        if i != 0 { put(&mut cases,b"\n"); put(&mut decl,b"\n"); }
+        let signature = declaration(&rows[i])?;
+        put(&mut decl,&signature);
+        put(&mut cases,b"case ");
+        number(&mut cases,i as u64);
+        put(&mut cases,b": { struct ");
+        put(&mut cases,&rows[i].tag);
+        if big { put(&mut cases,b" x = { src }; "); }
+        else { put(&mut cases,b" x = { word[2] }; "); }
+        let body = action(&rows[i])?;
+        put(&mut cases,&body);
+        put(&mut cases,b" break; }");
+    }
+    let order = ordered(&types)?;
+    for i in 0usize..order.len() {
+        if i >= order.len() { return None; }
+        let id = order[i];
+        if id >= wide.len() { return None; }
+        let name = entry(&types,id)?;
+        if i != 0 { put(&mut defs,b"\n"); }
+        put(&mut defs,b"struct ");
+        put(&mut defs,&name);
+        if wide[id] { put(&mut defs,b" { lbits zbits; };"); }
+        else { put(&mut defs,b" { uint64_t zbits; };"); }
+    }
+    let a = finish(defs)?;
+    let b = finish(decl)?;
+    let c = finish(cases)?;
+    let program = std::template::render_three(&harness,&a,&b,&c)?;
+    if rows.len() == 0 || program.len() == 0 { return None; }
+    Some(program)
+}
+
+// Independent of the generated C templates. Number field bits from the
+// low end of the last component and visit each bit within its source word.
+pub fn positions(f: &Field) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec_new();
+    if f.width != 32 && f.width != 64 && f.width != 128 { return None; }
+    for n in 0usize..f.parts.len() {
+        let i = f.parts.len()-1-n;
+        let pair = f.parts[i];
+        let high = pair[0];
+        let low = pair[1];
+        if high >= f.width || low > high { return None; }
+        for bit in low..high+1 {
+            if out.len() >= 64 { return None; }
+            let ok = vec_try_reserve(&mut out,1);
+            if !ok { return None; }
+            vec_push(&mut out,bit as u8);
+        }
+    }
+    let check = std::bit_fields::gather128(0,&out)?;
+    if check != 0 || out.len() == 0 || out.len() > 64 { return None; }
+    Some(out)
+}
+
+struct Batch {
+    id: u64,
+    setter: bool,
+    positions: Vec<u8>,
+}
+
+fn sample(out: &mut Writer, row: &Batch, word: u128, arg: u64, expect: bool) -> Option<()> uses alloc {
+    if !expect {
+        let input = [row.id,(word >> 64) as% u64,word as% u64,arg];
+        words64_le(&mut out,&input);
+        return Some(());
+    }
+    let answer = if row.setter { std::bit_fields::scatter128(word,&row.positions,arg)? }
+                 else { std::bit_fields::gather128(word,&row.positions)? as u128 };
+    let data = [(answer >> 64) as% u64,answer as% u64];
+    words64_le(&mut out,&data);
+    Some(())
+}
+
+pub fn samples(rows: &[Field], expect: bool) -> Option<Vec<u8>> {
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        let width = rows[i].width;
+        let bits = positions(&rows[i])?;
+        let n = bits.len();
+        if width > 128 || width < 1 || n > 64 || n == 0 { return None; }
+        let full = u128::MAX >> (128-(width as u32));
+        let ones = u64::MAX >> (64-(n as u32));
+        let row = Batch { id:i as u64,setter:rows[i].setter,positions:bits };
+        let alt = full / 3;
+        sample(&mut out,&row,0,0,expect)?;
+        sample(&mut out,&row,full,ones,expect)?;
+        sample(&mut out,&row,alt,ones/3,expect)?;
+        sample(&mut out,&row,full ^ alt,ones ^ (ones/3),expect)?;
+        for j in 0u64..width {
+            let bit = 1u128 <<% (j as u32);
+            sample(&mut out,&row,bit,ones,expect)?;
+            sample(&mut out,&row,full ^ bit,0,expect)?;
+        }
+        if row.setter {
+            for j in 0usize..n {
+                let bit = 1u64 <<% (j as u32);
+                sample(&mut out,&row,0,bit,expect)?;
+                sample(&mut out,&row,full,ones ^ bit,expect)?;
+            }
+        }
+    }
+    let bytes = finish(out)?;
+    if rows.len() == 0 || bytes.len() == 0 || bytes.len()%16 != 0 { return None; }
+    Some(bytes)
+}

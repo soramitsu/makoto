@@ -1,0 +1,2188 @@
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+
+// Read one family per invocation. The entry points generate, fixture and
+// control near the end of this file preserve case and edit order. For every
+// variant, emit walks the parameters twice, first for the source and again
+// for the expected Lean shape. Neither walk has access to observed Core.
+const CHAIN: usize = 1;
+const FOREST: usize = 2;
+const GRID: usize = 3;
+const NEST: usize = 4;
+const WEIGHTED: usize = 5;
+const INTERLEAVE: usize = 6;
+const DISPATCH: usize = 7;
+const BLEND: usize = 8;
+const CROSS: usize = 9;
+const MULTI: usize = 10;
+const ARRAY: usize = 11;
+const DUAL: usize = 12;
+const SPLIT: usize = 13;
+const FRAME: usize = 14;
+const MULTI_FRAME: usize = 15;
+const SIGNED_TREE: usize = 16;
+const WIDE: usize = 17;
+const SCATTER: usize = 18;
+const WOVEN: usize = 19;
+
+// Positions in the compact JSON. A changed field shadows the corresponding
+// entry in base. A missing edit uses the end of the buffer as its sentinel.
+struct Program {
+    family: usize,
+    sizes: usize,
+    roots: usize,
+    base: usize,
+    edit: usize,
+}
+
+fn family_id(s: &[u8]) -> Option<usize> {
+    let name = field(&s, 0, b"family");
+    if is_value(&s, name, b"\"Chain\"") { return Some(CHAIN); }
+    if is_value(&s, name, b"\"Forest\"") { return Some(FOREST); }
+    if is_value(&s, name, b"\"Grid\"") { return Some(GRID); }
+    if is_value(&s, name, b"\"Nest\"") { return Some(NEST); }
+    if is_value(&s, name, b"\"Weighted\"") { return Some(WEIGHTED); }
+    if is_value(&s, name, b"\"Interleave\"") { return Some(INTERLEAVE); }
+    if is_value(&s, name, b"\"Dispatch\"") { return Some(DISPATCH); }
+    if is_value(&s, name, b"\"Blend\"") { return Some(BLEND); }
+    if is_value(&s, name, b"\"Cross\"") { return Some(CROSS); }
+    if is_value(&s, name, b"\"Multi\"") { return Some(MULTI); }
+    if is_value(&s, name, b"\"Array\"") { return Some(ARRAY); }
+    if is_value(&s, name, b"\"DualMix\"") { return Some(DUAL); }
+    if is_value(&s, name, b"\"SplitMix\"") { return Some(SPLIT); }
+    if is_value(&s, name, b"\"FrameLoop\"") { return Some(FRAME); }
+    if is_value(&s, name, b"\"MultiFrame\"") { return Some(MULTI_FRAME); }
+    if is_value(&s, name, b"\"SignedTree\"") { return Some(SIGNED_TREE); }
+    if is_value(&s, name, b"\"WideMix\"") { return Some(WIDE); }
+    if is_value(&s, name, b"\"ScatterMix\"") { return Some(SCATTER); }
+    if is_value(&s, name, b"\"Woven\"") { return Some(WOVEN); }
+    None
+}
+
+fn key(s: &[u8], p: &Program, name: &[u8]) -> usize {
+    let change = field(&s, p.edit, &name);
+    if change < s.len() { change } else { field(&s, p.base, &name) }
+}
+
+fn length(s: &[u8], offset: usize) -> Option<usize> {
+    if offset >= s.len() || s[offset] != 91 { return None; }
+    for n in 0usize..257 {
+        if item(&s, offset, n) == s.len() { return Some(n); }
+    }
+    None
+}
+
+fn tuple(s: &[u8], pos: usize, n: usize) -> Option<usize> {
+    if length(&s, pos)? != n { return None; }
+    Some(pos)
+}
+
+fn value(s: &[u8], pos: usize) -> Option<u64> {
+    let stop = end(&s, pos);
+    if pos >= stop || stop > s.len() { return None; }
+    parse_u64(&s[pos..stop])
+}
+
+fn number(s: &[u8], list: usize, index: usize) -> Option<u64> {
+    value(&s, item(&s, list, index))
+}
+
+fn root(s: &[u8], p: &Program, list: usize, index: usize) -> Option<u64> {
+    let r = number(&s, list, index)?;
+    if r >= p.roots as u64 { return None; }
+    Some(r)
+}
+
+fn raw(s: &[u8], pos: usize) -> Option<bool>
+    uses io
+{
+    let stop = end(&s, pos);
+    if pos >= stop || stop > s.len() { return None; }
+    print_bytes(&s[pos..stop]);
+    Some(true)
+}
+
+fn bit(b: bool)
+    uses io
+{
+    if b { print_str("true"); } else { print_str("false"); }
+}
+
+fn pad(depth: usize)
+    uses io
+{
+    for i in 0usize..depth { print_str("    "); }
+}
+
+fn ident(letter: &[u8], n: usize)
+    uses io
+{
+    print_bytes(&letter);
+    print_uint(n as u64);
+}
+
+fn put()
+    uses io
+{
+    print_str("fn put(a: &mut [u8], b: &[u8], c: &mut [u8], z: Box<u8>)\\n");
+    print_str("    requires a.len() > 0\\n    requires b.len() > 0\\n    requires c.len() > 0\\n");
+    print_str("{\\n    a[0] = b[0];\\n    c[0] = *z;\\n}\\n\\nfn fill(");
+}
+
+fn grant(depth: usize)
+    uses io
+{
+    pad(depth);
+    print_str("match box_try_new(x) {\\n");
+    pad(depth);
+    print_str("    Some(z) => {\\n");
+    pad(depth);
+    print_str("        put(");
+}
+
+fn close_grant(depth: usize)
+    uses io
+{
+    print_str(", z);\\n");
+    pad(depth);
+    print_str("    }\\n");
+    pad(depth);
+    print_str("    None => {}\\n");
+    pad(depth);
+    print_str("}\\n");
+}
+
+fn close(depth: usize)
+    uses io
+{
+    pad(depth);
+    print_str("}\\n");
+}
+
+fn coefficient(s: &[u8], pair: usize, index: usize) -> Option<bool>
+    uses io
+{
+    let pos = item(&s, pair, index);
+    if pos >= s.len() { return None; }
+    if s[pos] == 45 {
+        print_str("-");
+        print_uint(value(&s, pos + 1)?);
+    } else {
+        print_uint(value(&s, pos)?);
+    }
+    Some(true)
+}
+
+// The signed family passes runtime coefficients, with both endpoints in
+// the contract. The shape stores the intervals in argument order.
+fn factors(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    let items = key(&s, &p, b"factors");
+    let count = length(&s, items)?;
+    if shape { print_str("["); }
+    for i in 0usize..count {
+        let pair = tuple(&s, item(&s, items, i), 2)?;
+        if shape {
+            if i != 0 { print_str(", "); }
+            print_str("⟨");
+            coefficient(&s, pair, 0)?;
+            print_str(",");
+            coefficient(&s, pair, 1)?;
+            print_str("⟩");
+        } else {
+            print_str("    requires ");
+            coefficient(&s, pair, 0)?;
+            print_str(" <= ");
+            ident(b"c", i);
+            print_str("\\n    requires ");
+            ident(b"c", i);
+            print_str(" <= ");
+            coefficient(&s, pair, 1)?;
+            print_str("\\n");
+        }
+    }
+    if shape { print_str("],"); }
+    Some(true)
+}
+
+fn post(r: u64, n: u64, shape: bool)
+    uses io
+{
+    if shape {
+        print_str("(");
+        print_uint(r);
+        print_str(", ");
+        print_uint(n);
+        print_str(")");
+    } else {
+        print_str("    ensures p");
+        print_uint(r);
+        print_str(".len() == ");
+        print_uint(n);
+        print_str("\\n");
+    }
+}
+
+fn posts(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    let list = key(&s, &p, b"posts");
+    if shape { print_str("["); }
+    if p.family == FOREST && is_value(&s, list, b"null") {
+        if p.roots == 0 { return None; }
+        post((p.roots - 1) as u64, number(&s, p.sizes, p.roots - 1)?, shape);
+    } else {
+        let count = length(&s, list)?;
+        for i in 0usize..count {
+            if shape && i != 0 { print_str(", "); }
+            let pair = tuple(&s, item(&s, list, i), 2)?;
+            post(root(&s, &p, pair, 0)?, number(&s, pair, 1)?, shape);
+        }
+    }
+    if shape { print_str("]"); }
+    Some(true)
+}
+
+fn bounds(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    let blend = p.family == BLEND;
+    let scaled = p.family == INTERLEAVE;
+    let n = if blend || scaled { 3usize } else { 2usize };
+    let limits = tuple(&s, key(&s, &p, b"limits"), n)?;
+    let high_i = number(&s, limits, if blend { 1usize } else { 0usize })?;
+    let high_j = number(&s, limits, if blend { 2usize } else { 1usize })?;
+    if shape {
+        print_uint(high_i);
+        if p.family <= WEIGHTED { print_str(", "); } else { print_str(","); }
+        print_uint(high_j);
+        if p.family <= WEIGHTED { print_str(", "); } else { print_str(","); }
+        if blend || scaled {
+            print_uint(number(&s, limits, if blend { 0usize } else { 2usize })?);
+            print_str(",");
+        }
+    } else {
+        if blend {
+            print_str("    requires ");
+            print_uint(number(&s, limits, 0)?);
+            print_str(" <= i\\n");
+        }
+        print_str("    requires i <= ");
+        print_uint(high_i);
+        print_str("\\n    requires j <= ");
+        print_uint(high_j);
+        print_str("\\n");
+        if scaled {
+            print_str("    requires scale <= ");
+            print_uint(number(&s, limits, 2)?);
+            print_str("\\n");
+        }
+    }
+    if blend { factors(&s, &p, shape)?; }
+    Some(true)
+}
+
+fn header(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    if shape { print_str("⟨["); } else { put(); }
+    for i in 0usize..p.roots {
+        if i > 0 { print_str(", "); }
+        if !shape {
+            ident(b"p", i);
+            print_str(": &mut [u8; ");
+        }
+        print_uint(number(&s, p.sizes, i)?);
+        if !shape { print_str("]"); }
+    }
+    if shape {
+        if p.family <= WEIGHTED { print_str("], "); } else { print_str("],"); }
+    } else {
+        print_str(", i: usize, x: u8");
+        if p.family != FOREST { print_str(", j: usize"); }
+        if p.family == INTERLEAVE { print_str(", scale: usize"); }
+        if p.family == BLEND {
+            let count = length(&s, key(&s, &p, b"factors"))?;
+            for i in 0usize..count {
+                print_str(", ");
+                ident(b"c", i);
+                print_str(": i64");
+            }
+        }
+        print_str(")\\n    uses alloc\\n");
+    }
+    if p.family == FOREST {
+        if !shape {
+            print_str("    requires i <= ");
+            print_uint(value(&s, key(&s, &p, b"limit"))?);
+            print_str("\\n");
+        }
+    } else {
+        bounds(&s, &p, shape)?;
+    }
+    if !shape {
+        posts(&s, &p, false)?;
+        if p.family != FOREST { print_str("{\\n"); }
+    }
+    Some(true)
+}
+
+// Index 0 is the original parameter, 1 and 2 the single countdowns.
+// A numbered loop gets index 3 plus its preorder ordinal.
+fn index_name(family: usize, index: usize)
+    uses io
+{
+    if index == 0 { print_str("i"); }
+    else if index == 1 { print_str("n"); }
+    else if index == 2 { print_str("j"); }
+    else if family == DISPATCH { ident(b"n", index - 3); }
+    else { ident(b"k", index - 3); }
+}
+
+// Cross, Multi and Chain share the same countdown and branch forms.
+// Forest substitutes a straight block for a branch and always steps by one.
+fn single(s: &[u8], p: &Program, shape: bool) -> Option<usize>
+    uses io
+{
+    let chain = p.family != FOREST;
+    let kind = key(&s, &p, b"kind");
+    let limit = value(&s, key(&s, &p, b"limit"))?;
+    let is_loop = is_value(&s, kind, b"\"Loop\"");
+    let recursive = is_value(&s, kind, b"\"Recur\"");
+    let inv = if chain { value(&s, key(&s, &p, b"inv"))? }
+        else { value(&s, key(&s, &p, b"invariant"))? };
+    let delta = if chain { value(&s, key(&s, &p, b"delta"))? } else { 1u64 };
+    if shape {
+        if is_loop { print_str(".loop "); }
+        else if recursive { print_str(".recur "); }
+        else if chain { print_str(".branch "); }
+        else { print_str(".straight "); }
+        print_uint(limit);
+        if is_loop {
+            print_str(" ");
+            print_uint(inv);
+        }
+        if chain && (recursive || is_loop) {
+            print_str(" ");
+            print_uint(delta);
+        }
+    } else if is_loop {
+        print_str("{\\n    let mut n = i;\\n    while n > 0\\n        invariant n <= ");
+        print_uint(inv);
+        print_str("\\n        decreases n as int\\n    {\\n        n = n - ");
+        print_uint(delta);
+        print_str(";\\n");
+    } else if recursive {
+        print_str("    decreases i as int\\n{\\n    if i > 0 {\\n        let j = i - ");
+        print_uint(delta);
+        print_str(";\\n");
+    } else if chain {
+        print_str("{\\n    if i < ");
+        print_uint(limit);
+        print_str(" {\\n");
+    } else {
+        print_str("{\\n");
+    }
+    if recursive { return Some(2); }
+    if is_loop { return Some(1); }
+    if (chain && is_value(&s, kind, b"\"Branch\"")) || (!chain && is_value(&s, kind, b"\"Straight\"")) {
+        return Some(0);
+    }
+    None
+}
+
+fn limit(s: &[u8], p: &Program) -> Option<bool>
+    uses io
+{
+    if !is_value(&s, key(&s, &p, b"kind"), b"\"Branch\"") {
+        print_str("    requires i <= ");
+        print_uint(value(&s, key(&s, &p, b"limit"))?);
+        print_str("\\n");
+    }
+    Some(true)
+}
+
+fn cross(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    let mode = key(&s, &p, b"mode");
+    let take = is_value(&s, mode, b"\"Box\"");
+    let boxed = take || is_value(&s, mode, b"\"Drop\"");
+    let get = is_value(&s, mode, b"\"Get\"");
+    if !boxed && !get && !is_value(&s, mode, b"\"\"") { return None; }
+    let first = value(&s, key(&s, &p, b"first"))?;
+    let gap = value(&s, key(&s, &p, b"gap"))?;
+    let high = value(&s, key(&s, &p, b"hi"))?;
+    let pos = value(&s, key(&s, &p, b"pos"))?;
+    let size = value(&s, key(&s, &p, b"size"))?;
+    let read = value(&s, key(&s, &p, b"index"))?;
+    if shape {
+        print_str("⟨4,");
+        single(&s, &p, true)?;
+        for v in 0usize..5 {
+            print_str(",");
+            print_uint([first, gap, high, pos, size][v]);
+        }
+        if take { print_str(",.take 3"); }
+        else if boxed { print_str(",.drop 2 3"); }
+        else if get { print_str(",.get 1 "); print_uint(read); }
+        else { print_str(",.value 2"); }
+        print_str("⟩");
+        return Some(true);
+    }
+    print_str("fn put(a: &mut [u8], b: &[u8], x: u8");
+    if boxed { print_str(", z: Box<u8>"); }
+    print_str(")\\n    requires a.len() > 0\\n    requires b.len() > 0\\n{\\n    a[");
+    print_uint(pos);
+    print_str("] = ");
+    if take { print_str("*z"); }
+    else if get { print_str("b["); print_uint(read); print_str("]"); }
+    else { print_str("x"); }
+    print_str(";\\n}\\n\\nfn fill(p: &mut [u8; 4], i: usize, x: u8)\\n");
+    if boxed { print_str("    uses alloc\\n"); }
+    limit(&s, &p)?;
+    print_str("    ensures p.len() == ");
+    print_uint(size);
+    print_str("\\n");
+    let index = single(&s, &p, false)?;
+    if boxed { grant(2); } else { print_str("        put("); }
+    print_str("&mut p[");
+    index_name(CROSS, index);
+    print_str("..");
+    index_name(CROSS, index);
+    print_str(" + ");
+    print_uint(first);
+    print_str("], &p[");
+    index_name(CROSS, index);
+    print_str(" + ");
+    print_uint(gap);
+    print_str("..");
+    print_uint(high);
+    print_str("], x");
+    if boxed { close_grant(2); } else { print_str(");\\n"); }
+    if index == 2 { print_str("        fill(&mut p, j, x);\\n"); }
+    close(1);
+    Some(true)
+}
+
+fn writeback(index: usize, reverse: bool, fixed: Option<u64>)
+    uses io
+{
+    if reverse { print_str("put(&mut q["); } else { print_str("put(&mut p["); }
+    match fixed {
+        Some(n) => print_uint(n),
+        None => index_name(MULTI, index),
+    }
+    if reverse { print_str("], &mut p["); } else { print_str("], &mut q["); }
+    index_name(MULTI, index);
+    print_str("], x);\\n");
+}
+
+fn tail(s: &[u8], body: usize, index: usize, shape: bool, fuel: usize) -> Option<bool>
+    uses io
+    decreases fuel
+{
+    if fuel == 0 || fuel > 16 { return None; }
+    let depth = 18 - fuel;
+    let n = length(&s, body)?;
+    for i in 0usize..n {
+        let step = tuple(&s, item(&s, body, i), 2)?;
+        let tag = item(&s, step, 0);
+        let arg = item(&s, step, 1);
+        if !shape { pad(depth); }
+        if is_value(&s, tag, b"\"if\"") {
+            tuple(&s, arg, 2)?;
+            if shape { print_str("(.guard "); }
+            else { print_str("if "); index_name(MULTI, index); print_str(" < "); }
+            print_uint(number(&s, arg, 0)?);
+            if shape { print_str(" "); } else { print_str(" {\\n"); }
+            tail(&s, item(&s, arg, 1), index, shape, fuel - 1)?;
+            if shape { print_str(" "); } else { close(depth); }
+        } else {
+            let reverse = is_value(&s, tag, b"\"q\"");
+            if !reverse && !is_value(&s, tag, b"\"p\"") { return None; }
+            let fixed = if is_value(&s, arg, b"null") { None } else { Some(value(&s, arg)?) };
+            if shape {
+                print_str("(.call ");
+                bit(reverse);
+                match fixed {
+                    Some(v) => { print_str(" (some "); print_uint(v); print_str(") "); },
+                    None => print_str(" none "),
+                }
+            } else { writeback(index, reverse, fixed); }
+        }
+    }
+    if shape {
+        print_str(".done");
+        for i in 0usize..n { print_str(")"); }
+    }
+    Some(true)
+}
+
+fn size(s: &[u8], pos: usize, default_size: u64) -> Option<u64> {
+    if is_value(&s, pos, b"null") { return Some(default_size); }
+    value(&s, pos)
+}
+
+fn multi(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    let n = value(&s, key(&s, &p, b"n"))?;
+    let m = value(&s, key(&s, &p, b"m"))?;
+    let first = size(&s, key(&s, &p, b"size_p"), n)?;
+    let second = size(&s, key(&s, &p, b"size_q"), m)?;
+    if shape {
+        print_str("⟨"); print_uint(n); print_str(","); print_uint(m); print_str(",");
+    } else {
+        print_str("fn put(a: &mut u8, b: &mut u8, x: u8) {\\n    a = b;\\n    b = x;\\n}\\n\\n");
+        print_str("fn fill(p: &mut [u8; "); print_uint(n); print_str("], q: &mut [u8; ");
+        print_uint(m); print_str("], i: usize, x: u8)\\n");
+        limit(&s, &p)?;
+        print_str("    ensures p.len() == "); print_uint(first);
+        print_str("\\n    ensures q.len() == "); print_uint(second); print_str("\\n");
+    }
+    let index = single(&s, &p, shape)?;
+    if shape { print_str(","); } else { pad(2); writeback(index, false, None); }
+    tail(&s, key(&s, &p, b"tail"), index, shape, 16)?;
+    if shape {
+        print_str(","); print_uint(first); print_str(","); print_uint(second); print_str("⟩");
+    } else {
+        if index == 2 { print_str("        fill(&mut p, &mut q, j, x);\\n"); }
+        close(1);
+    }
+    Some(true)
+}
+
+// Arrays have user-chosen argument order. Parameters get slots 1, 2, ...
+// (slot zero is the array), then each computed endpoint advances the temporary
+// counter once and each projection advances it by the number of endpoints.
+struct ArrayCall {
+    order: usize,
+    count: usize,
+    names: usize,
+    base: u64,
+    exclusive: bool,
+    read: u8,
+}
+
+fn word(s: &[u8], pos: usize) -> Option<bool>
+    uses io
+{
+    let stop = end(&s, pos);
+    if stop > s.len() || stop <= pos || stop - pos <= 2 || s[pos] != 34 { return None; }
+    for i in pos + 1..stop - 1 {
+        if s[i] < 97 || s[i] > 122 { return None; }
+    }
+    print_bytes(&s[pos + 1..stop - 1]);
+    Some(true)
+}
+
+fn slot(s: &[u8], names: usize, name: usize) -> Option<u64> {
+    let stop = end(&s, name);
+    if name >= stop || stop > s.len() { return None; }
+    let count = length(&s, names)?;
+    for i in 0usize..count {
+        if is_value(&s, item(&s, names, i), &s[name..stop]) {
+            return Some(i as u64 + 1);
+        }
+    }
+    None
+}
+
+fn argument(s: &[u8], a: &ArrayCall, letter: u8) -> Option<u64> {
+    if a.order >= s.len() || a.count > s.len() - a.order { return None; }
+    for i in 0usize..a.count {
+        if s[a.order + i] == letter { return Some(i as u64); }
+    }
+    None
+}
+
+fn params(s: &[u8], p: &Program, a: &ArrayCall, shape: bool) -> Option<bool>
+    uses io
+{
+    if shape { print_str("⟨8, ["); } else { print_str("fn fill(p: &mut [u8; 8], "); }
+    let n = length(&s, a.names)?;
+    for i in 0usize..n {
+        let name = item(&s, a.names, i);
+        let byte = is_value(&s, name, b"\"x\"");
+        let boxed = is_value(&s, name, b"\"z\"");
+        if i != 0 { print_str(", "); }
+        if shape { print_str("(\\\""); }
+        word(&s, name)?;
+        if shape {
+            if byte { print_str("\\\", .byte)"); }
+            else if boxed { print_str("\\\", .box)"); }
+            else { print_str("\\\", .size)"); }
+        } else if byte { print_str(": u8"); }
+        else if boxed { print_str(": Box<u8>"); }
+        else { print_str(": usize"); }
+    }
+    if shape { print_str("], ["); } else { print_str(")\\n"); }
+    let pre = key(&s, &p, b"pre");
+    let m = length(&s, pre)?;
+    for i in 0usize..m {
+        let test = tuple(&s, item(&s, pre, i), 3)?;
+        let left = item(&s, test, 0);
+        let op = item(&s, test, 1);
+        let right = item(&s, test, 2);
+        let strict = is_value(&s, op, b"\"<\"");
+        if !strict && !is_value(&s, op, b"\"<=\"") { return None; }
+        if right >= s.len() { return None; }
+        if shape {
+            if i != 0 { print_str(", "); }
+            print_str("⟨"); bit(strict); print_str(", ");
+            print_uint(slot(&s, a.names, left)?);
+            if s[right] == 34 {
+                print_str(", .reg "); print_uint(slot(&s, a.names, right)?);
+            } else {
+                print_str(", .lit "); print_uint(value(&s, right)?);
+            }
+            print_str("⟩");
+        } else {
+            print_str("    requires "); word(&s, left)?;
+            if strict { print_str(" < "); } else { print_str(" <= "); }
+            if s[right] == 34 { word(&s, right)?; }
+            else { print_uint(value(&s, right)?); }
+            print_str("\\n");
+        }
+    }
+    if shape { print_str("], ["); } else { print_str("{\\n    put("); }
+    Some(true)
+}
+
+const FORMALS: usize = 0;
+const ACTUALS: usize = 1;
+const STEPS: usize = 2;
+const OPERANDS: usize = 3;
+
+fn place(s: &[u8], a: &ArrayCall, part: usize, mode: usize, start: u64) -> Option<u64>
+    uses io
+{
+    let mut temp = start;
+    let mut ends = [0u64; 2];
+    let count = length(&s, part)?;
+    if count == 0 || count > 2 || a.base > 257 || start > 1024 { return None; }
+    for i in 0usize..count {
+        if i >= 2 || temp > 1026 { return None; }
+        let term = item(&s, part, i);
+        let arity = length(&s, term)?;
+        let name = item(&s, term, 0);
+        let register = slot(&s, a.names, name)?;
+        if mode == ACTUALS {
+            if i != 0 { print_str(".."); }
+            word(&s, name)?;
+        }
+        if arity == 1 { ends[i] = register; }
+        else if arity == 3 {
+            let op = item(&s, term, 1);
+            let add = is_value(&s, op, b"\"+\"");
+            if !add && !is_value(&s, op, b"\"-\"") { return None; }
+            let amount = number(&s, term, 2)?;
+            ends[i] = a.base + temp;
+            if mode == ACTUALS {
+                if add { print_str(" + "); } else { print_str(" - "); }
+                print_uint(amount);
+            } else if mode == STEPS {
+                if temp != 0 { print_str(", "); }
+                if add { print_str(".add "); } else { print_str(".sub "); }
+                print_uint(ends[i]); print_str(" "); print_uint(register);
+                print_str(" "); print_uint(amount); print_str(" "); print_uint(temp);
+            }
+            temp += 1;
+        } else { return None; }
+    }
+    if temp > 1028 { return None; }
+    let dst = a.base + temp;
+    if mode == STEPS {
+        if temp != 0 { print_str(", "); }
+        if count == 2 { print_str(".range "); } else { print_str(".index "); }
+        print_uint(dst);
+        print_str(" "); print_uint(ends[0]);
+        if count == 2 { print_str(" "); print_uint(ends[1]); }
+        print_str(" "); print_uint(temp);
+    } else if mode == OPERANDS {
+        print_str(" "); print_uint(dst);
+    }
+    Some(temp + count as u64)
+}
+
+fn arguments(s: &[u8], p: &Program, a: &ArrayCall, mode: usize) -> Option<bool>
+    uses io
+{
+    if a.order >= s.len() || a.count > s.len() - a.order || a.base > 257 { return None; }
+    let mut temp = 0u64;
+    for j in 0usize..a.count {
+        let i = a.order + j;
+        if i >= s.len() { return None; }
+        let letter = s[i];
+        if argument(&s, &a, letter)? != j as u64 { return None; }
+        let value_arg = letter == 120 || letter == 122;
+        if !value_arg && (letter < 97 || letter > 100) { return None; }
+        if mode != STEPS && j != 0 { print_str(", "); }
+        if mode == OPERANDS { print_str("(\\\""); }
+        if mode != STEPS && (mode != ACTUALS || value_arg) { print_bytes(&s[i..i + 1]); }
+        if mode == FORMALS { print_str(": "); }
+        if mode == OPERANDS { print_str("\\\", ."); }
+        if value_arg {
+            if mode == FORMALS {
+                if letter == 120 { print_str("u8"); } else { print_str("Box<u8>"); }
+            } else if mode == OPERANDS {
+                if letter == 120 { print_str("byte "); } else { print_str("box "); }
+                let expected = if letter == 120 { b"\"x\"" } else { b"\"z\"" };
+                let mut found = false;
+                for k in 0usize..length(&s, a.names)? {
+                    if is_value(&s, item(&s, a.names, k), &expected) {
+                        print_uint(k as u64 + 1);
+                        found = true;
+                    }
+                }
+                if !found { return None; }
+            }
+        } else {
+            let part = key(&s, &p, &s[i..i + 1]);
+            let slice = length(&s, part)? == 2;
+            let exclusive = letter == 97 || (letter == 99 && a.exclusive);
+            if mode == FORMALS || mode == ACTUALS {
+                if exclusive { print_str("&mut "); } else { print_str("&"); }
+            }
+            if mode == FORMALS {
+                if slice { print_str("[u8]"); } else { print_str("u8"); }
+            } else {
+                if mode == ACTUALS { print_str("p["); }
+                if mode == OPERANDS {
+                    if slice { print_str("slice "); } else { print_str("elem "); }
+                    bit(exclusive);
+                }
+                temp = place(&s, &a, part, mode, temp)?;
+                if mode == ACTUALS { print_str("]"); }
+            }
+        }
+        if mode == OPERANDS { print_str(")"); }
+    }
+    Some(true)
+}
+
+fn helper(s: &[u8], p: &Program, a: &ArrayCall, shape: bool) -> Option<bool>
+    uses io
+{
+    let store = value(&s, key(&s, &p, b"pos"))?;
+    let read = value(&s, key(&s, &p, b"index"))?;
+    let dst = argument(&s, &a, 97)?;
+    let src = argument(&s, &a, a.read)?;
+    let boxed = argument(&s, &a, 122);
+    if shape { print_str("], ["); } else { print_str(")\\n"); }
+    let letters = b"abcd";
+    for i in 0usize..4 {
+        let letter = letters[i];
+        if letter == 97 || letter == 98 || letter == a.read {
+            match argument(&s, &a, letter) {
+                Some(pos) => {
+                    if shape {
+                        if i > 0 { print_str(", "); }
+                        print_uint(pos);
+                    } else {
+                        print_str("    requires "); print_bytes(&letters[i..i + 1]);
+                        print_str(".len() > 0\\n");
+                    }
+                },
+                None => {},
+            }
+        }
+    }
+    if shape {
+        print_str("], "); print_uint(dst); print_str(", "); print_uint(store); print_str(", .");
+        match boxed {
+            Some(z) => {
+                if a.read == 122 { print_str("take "); print_uint(z); }
+                else if a.read == 120 {
+                    print_str("drop "); print_uint(src); print_str(" "); print_uint(z);
+                } else { return None; }
+            },
+            None => {
+                if a.read == 120 { print_str("value "); print_uint(src); }
+                else { print_str("get "); print_uint(src); print_str(" "); print_uint(read); }
+            },
+        }
+        print_str("⟩");
+    } else {
+        print_str("{\\n    a["); print_uint(store); print_str("] = ");
+        if a.read == 120 { print_str("x"); }
+        else if a.read == 122 { print_str("*z"); }
+        else { word(&s, key(&s, &p, b"read"))?; print_str("["); print_uint(read); print_str("]"); }
+        print_str(";\\n}\\n\\n");
+    }
+    Some(true)
+}
+
+fn array_call(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    let names = key(&s, &p, b"sizes");
+    let order = key(&s, &p, b"order");
+    let stop = end(&s, order);
+    let read = key(&s, &p, b"read");
+    if order >= stop || stop > s.len() || stop - order < 4 || s[order] != 34
+        || read >= s.len() || s.len() - read < 3 || end(&s, read) != read + 3 || s[read] != 34 {
+        return None;
+    }
+    let count = length(&s, names)?;
+    if count > 256 { return None; }
+    let a = ArrayCall {
+        order: order + 1,
+        count: stop - order - 2,
+        names: names,
+        base: count as u64 + 1,
+        exclusive: is_value(&s, key(&s, &p, b"exclusive"), b"true"),
+        read: s[read + 1],
+    };
+    if shape {
+        params(&s, &p, &a, true)?;
+        arguments(&s, &p, &a, STEPS)?;
+        print_str("], [");
+        arguments(&s, &p, &a, OPERANDS)?;
+        helper(&s, &p, &a, true)?;
+    } else {
+        print_str("fn put(");
+        arguments(&s, &p, &a, FORMALS)?;
+        helper(&s, &p, &a, false)?;
+        params(&s, &p, &a, false)?;
+        arguments(&s, &p, &a, ACTUALS)?;
+        print_str(");\\n");
+    }
+    Some(true)
+}
+
+fn chain_call(s: &[u8], call: usize, index: usize, shape: bool) -> Option<bool>
+    uses io
+{
+    tuple(&s, call, 4)?;
+    let order = item(&s, call, 0);
+    if order >= s.len() || s.len() - order < 5 || end(&s, order) != order + 5 || s[order] != 34 {
+        return None;
+    }
+    if shape { print_str("⟨"); } else { grant(2); }
+    let mut seen = [false; 3];
+    for j in 0usize..3 {
+        let r = s[order + j + 1];
+        if r < 112 || r > 114 { return None; }
+        let k = (r - 112) as usize;
+        if k >= 3 || seen[k] { return None; }
+        seen[k] = true;
+        if shape {
+            if j != 0 { print_str(","); }
+            print_uint(k as u64);
+        } else {
+            if j != 0 { print_str(", "); }
+            if j == 1 { print_str("&"); } else { print_str("&mut "); }
+            print_bytes(&s[order + j + 1..order + j + 2]);
+            print_str("[");
+            index_name(CHAIN, index);
+            print_str("..");
+            print_uint(number(&s, call, j + 1)?);
+            print_str("]");
+        }
+    }
+    if shape {
+        for j in 1usize..4 {
+            print_str(",");
+            print_uint(number(&s, call, j)?);
+        }
+        print_str("⟩");
+    } else {
+        close_grant(2);
+    }
+    Some(true)
+}
+
+fn chain(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    let size_r = value(&s, key(&s, &p, b"size_r"))?;
+    if shape {
+        print_str("⟨4,5,6,");
+    } else {
+        put();
+        print_str("p: &mut [u8; 4], q: &mut [u8; 5], r: &mut [u8; 6], i: usize, x: u8)\\n    uses alloc\\n");
+        limit(&s, &p)?;
+        print_str("    ensures p.len() == 4\\n    ensures q.len() == 5\\n    ensures r.len() == ");
+        print_uint(size_r);
+        print_str("\\n");
+    }
+    let index = single(&s, &p, shape)?;
+    let calls = tuple(&s, key(&s, &p, b"calls"), 2)?;
+    if shape { print_str(",["); }
+    for i in 0usize..2 {
+        if shape && i != 0 { print_str(","); }
+        chain_call(&s, item(&s, calls, i), index, shape)?;
+    }
+    if shape {
+        print_str("],4,5,");
+        print_uint(size_r);
+        print_str("⟩");
+    } else {
+        if index == 2 { print_str("        fill(&mut p, &mut q, &mut r, j, x);\\n"); }
+        close(1);
+    }
+    Some(true)
+}
+
+// Interleave, Dispatch and Blend share a tree of nested loops, branches
+// and projected calls. The shape numbers loop variables in preorder.
+fn loop_start(level: usize, seed_j: bool, cap: u64, depth: usize)
+    uses io
+{
+    pad(depth);
+    print_str("let mut ");
+    ident(b"n", level);
+    if seed_j { print_str(" = j;\\n"); } else { print_str(" = i;\\n"); }
+    pad(depth);
+    print_str("while ");
+    ident(b"n", level);
+    print_str(" > 0\\n");
+    pad(depth);
+    print_str("    invariant ");
+    ident(b"n", level);
+    print_str(" <= ");
+    print_uint(cap);
+    print_str("\\n");
+    pad(depth);
+    print_str("    decreases ");
+    ident(b"n", level);
+    print_str(" as int\\n");
+    pad(depth);
+    print_str("{\\n");
+    pad(depth);
+    print_str("    ");
+    ident(b"n", level);
+    print_str(" = ");
+    ident(b"n", level);
+    print_str(" - 1;\\n");
+}
+
+fn assignment(depth: usize, symbol: &[u8], n: usize)
+    uses io
+{
+    pad(depth);
+    print_str("    let ");
+    ident(&symbol, n);
+    print_str(" = ");
+}
+
+fn signed_update(depth: usize, d: usize, index: usize, factor: usize)
+    uses io
+{
+    assignment(depth, b"a", d);
+    index_name(BLEND, index);
+    print_str(" as i64;\\n");
+    assignment(depth, b"d", d);
+    ident(b"n", d);
+    print_str(" as i64;\\n");
+    assignment(depth, b"w", d);
+    ident(b"d", d);
+    print_str(" * ");
+    ident(b"c", factor);
+    print_str(";\\n");
+    assignment(depth, b"h", d);
+    ident(b"a", d);
+    print_str(" + ");
+    ident(b"w", d);
+    print_str(";\\n");
+    assignment(depth, b"k", d);
+    ident(b"h", d);
+    print_str(" as usize;\\n");
+}
+
+fn seed(s: &[u8], pos: usize) -> Option<bool> {
+    if is_value(&s, pos, b"\"i\"") { return Some(false); }
+    if is_value(&s, pos, b"\"j\"") { return Some(true); }
+    None
+}
+
+fn tree_loop(s: &[u8], p: &Program, step: usize, d: usize, index: usize, depth: usize, shape: bool) -> Option<bool>
+    uses io
+{
+    let first = item(&s, step, 0);
+    let cap = number(&s, step, 1)?;
+    let mut factor = 0usize;
+    let mut var = first;
+    let mut accumulate = false;
+    if p.family == BLEND {
+        tuple(&s, first, 3)?;
+        if !is_value(&s, item(&s, first, 0), b"\"loop\"") { return None; }
+        var = item(&s, first, 1);
+        factor = number(&s, first, 2)? as usize;
+        if factor >= length(&s, key(&s, &p, b"factors"))? { return None; }
+    } else if p.family == INTERLEAVE {
+        let modes = key(&s, &p, b"accumulate");
+        let count = length(&s, modes)?;
+        for i in 0usize..count {
+            if number(&s, modes, i)? == d as u64 { accumulate = true; }
+        }
+    } else if p.family != DISPATCH {
+        return None;
+    }
+    let seed_j = seed(&s, var)?;
+    if shape {
+        print_str(".loop ");
+        bit(seed_j);
+        print_str(" ");
+        print_uint(cap);
+        print_str(" ");
+        if p.family == BLEND {
+            print_uint(factor as u64);
+            print_str(" ");
+        } else if p.family == INTERLEAVE {
+            bit(accumulate);
+            print_str(" ");
+        }
+    } else {
+        loop_start(d, seed_j, cap, depth);
+        if p.family == BLEND {
+            signed_update(depth, d, index, factor);
+        } else if p.family == INTERLEAVE {
+            if accumulate { assignment(depth, b"w", d); } else { assignment(depth, b"k", d); }
+            ident(b"n", d);
+            print_str(" * scale;\\n");
+            if accumulate {
+                assignment(depth, b"k", d);
+                index_name(p.family, index);
+                print_str(" + ");
+                ident(b"w", d);
+                print_str(";\\n");
+            }
+        }
+    }
+    Some(true)
+}
+
+fn branch(s: &[u8], p: &Program, first: usize, index: usize, depth: usize, shape: bool) -> Option<bool>
+    uses io
+{
+    if shape { print_str(".branch "); } else { pad(depth); print_str("if "); }
+    if p.family == FOREST {
+        if !shape { index_name(p.family, index); print_str(" < "); }
+        print_uint(value(&s, first)?);
+    } else if p.family == BLEND || p.family == DISPATCH {
+        tuple(&s, first, 4)?;
+        let r = root(&s, &p, first, 1)?;
+        let off = number(&s, first, 2)?;
+        if shape {
+            print_uint(r);
+            print_str(" ");
+            print_uint(off);
+            print_str(" ");
+        } else {
+            print_str("p");
+            print_uint(r);
+            print_str("[");
+            index_name(p.family, index);
+            print_str(" + ");
+            print_uint(off);
+            print_str("] < ");
+        }
+        print_uint(number(&s, first, 3)?);
+    } else {
+        return None;
+    }
+    if shape { print_str(" "); } else { print_str(" {\\n"); }
+    Some(true)
+}
+
+// A mixed slice has a mutable, shared and mutable argument, in order. Grid,
+// Nest and Weighted can independently choose the base of each endpoint.
+fn endpoint(s: &[u8], p: &Program, pos: usize, index: usize, shape: bool) -> Option<bool>
+    uses io
+{
+    if p.family != GRID && p.family != NEST && p.family != WEIGHTED {
+        if !shape {
+            index_name(p.family, index);
+            print_str(" + ");
+        }
+        print_uint(value(&s, pos)?);
+        return Some(true);
+    }
+    tuple(&s, pos, 2)?;
+    let base = item(&s, pos, 0);
+    let n = is_value(&s, base, b"\"n\"");
+    let k = is_value(&s, base, b"\"k\"");
+    let h = is_value(&s, base, b"\"h\"");
+    if (p.family == GRID && !n && !k) || (p.family == NEST && !n && !h)
+        || (p.family == WEIGHTED && !k && !h) {
+        return None;
+    }
+    if shape {
+        print_str("⟨");
+        bit(if p.family == GRID { k } else { h });
+        print_str(",");
+    } else {
+        if p.family == GRID {
+            if k { print_str("k"); } else { print_str("n"); }
+        } else if h {
+            ident(b"h", index);
+        } else if index == 0 {
+            return None;
+        } else if k {
+            ident(b"k", index - 1);
+        } else {
+            ident(b"n", index - 1);
+        }
+        print_str(" + ");
+    }
+    print_uint(number(&s, pos, 1)?);
+    if shape { print_str("⟩"); }
+    Some(true)
+}
+
+fn site(s: &[u8], p: &Program, args: usize, index: usize, depth: usize, shape: bool) -> Option<bool>
+    uses io
+{
+    tuple(&s, args, 3)?;
+    if shape { print_str("⟨"); } else { grant(depth); }
+    for j in 0usize..3 {
+        let span = tuple(&s, item(&s, args, j), 3)?;
+        let r = root(&s, &p, span, 0)?;
+        if shape {
+            if j != 0 { print_str(","); }
+            print_str("⟨");
+            print_uint(r);
+            print_str(",");
+        } else {
+            if j != 0 { print_str(", "); }
+            if j == 1 { print_str("&p"); } else { print_str("&mut p"); }
+            print_uint(r);
+            print_str("[");
+        }
+        endpoint(&s, &p, item(&s, span, 1), index, shape)?;
+        if shape { print_str(","); } else { print_str(".."); }
+        endpoint(&s, &p, item(&s, span, 2), index, shape)?;
+        if shape { print_str("⟩"); } else { print_str("]"); }
+    }
+    if shape { print_str("⟩"); } else { close_grant(depth); }
+    Some(true)
+}
+
+// Visit both arms in source order, returning the next unused loop ordinal.
+// Lean represents a sequence as nested continuations ending in .done.
+fn sequence(s: &[u8], p: &Program, body: usize, index: usize, level: usize, depth: usize,
+            shape: bool, fuel: usize) -> Option<usize>
+    uses io
+    decreases fuel
+{
+    if fuel == 0 || depth > 32 { return None; }
+    let count = length(&s, body)?;
+    let mut loops = level;
+    for i in 0usize..count {
+        let step = tuple(&s, item(&s, body, i), 3)?;
+        let first = item(&s, step, 0);
+        let second = item(&s, step, 1);
+        let third = item(&s, step, 2);
+        if first >= s.len() { return None; }
+        let tag = item(&s, first, 0);
+        if shape { print_str("("); }
+        if (p.family == FOREST && s[first] != 91) || is_value(&s, tag, b"\"if\"") {
+            branch(&s, &p, first, index, depth, shape)?;
+            loops = sequence(&s, &p, second, index, loops, depth + 1, shape, fuel - 1)?;
+            if shape { print_str(" "); } else { pad(depth); print_str("} else {\\n"); }
+            loops = sequence(&s, &p, third, index, loops, depth + 1, shape, fuel - 1)?;
+            if !shape { close(depth); }
+        } else if s[first] == 34 || is_value(&s, tag, b"\"loop\"") {
+            if loops >= 256 { return None; }
+            tree_loop(&s, &p, step, loops, index, depth, shape)?;
+            loops = sequence(&s, &p, third, loops + 3, loops + 1, depth + 1, shape, fuel - 1)?;
+            if !shape { close(depth); }
+        } else {
+            if shape { print_str(".call "); }
+            site(&s, &p, step, index, depth, shape)?;
+        }
+        if shape { print_str(" "); }
+    }
+    if shape {
+        print_str(".done");
+        for i in 0usize..count { print_str(")"); }
+    }
+    Some(loops)
+}
+
+fn tree(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    if p.family == FOREST {
+        let index = single(&s, &p, shape)?;
+        if shape { print_str(", "); }
+        let depth = if index == 0 { 1usize } else { 2usize };
+        sequence(&s, &p, key(&s, &p, b"body"), index, 0, depth, shape, 32)?;
+        if shape {
+            print_str(", ");
+        } else {
+            if index == 2 {
+                print_str("        fill(");
+                for i in 0usize..p.roots {
+                    print_str("&mut ");
+                    ident(b"p", i);
+                    print_str(", ");
+                }
+                print_str("j, x);\\n");
+            }
+            if index != 0 { close(1); }
+        }
+    } else {
+        sequence(&s, &p, key(&s, &p, b"code"), 0, 0, 1, shape, 32)?;
+        if shape { print_str(","); }
+    }
+    if shape { posts(&s, &p, true)?; }
+    Some(true)
+}
+
+fn grid(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    let inv = tuple(&s, key(&s, &p, b"invariants"), 2)?;
+    let outer = number(&s, inv, 0)?;
+    let inner = number(&s, inv, 1)?;
+    let condition = tuple(&s, key(&s, &p, b"guard"), 3)?;
+    let r = root(&s, &p, condition, 0)?;
+    let at = item(&s, condition, 1);
+    let threshold = number(&s, condition, 2)?;
+    if shape {
+        print_uint(outer);
+        print_str(", ");
+        print_uint(inner);
+        print_str(", ");
+        print_uint(r);
+        print_str(", ");
+        endpoint(&s, &p, at, 0, true)?;
+        print_str(", ");
+        print_uint(threshold);
+        print_str(", ");
+    } else {
+        print_str("    let mut n = i;\\n    while n > 0\\n        invariant n <= ");
+        print_uint(outer);
+        print_str("\\n        decreases n as int\\n    {\\n        n = n - 1;\\n");
+        print_str("        let mut k = j;\\n        while k > 0\\n            invariant k <= ");
+        print_uint(inner);
+        print_str("\\n            decreases k as int\\n        {\\n            k = k - 1;\\n");
+        print_str("            if p");
+        print_uint(r);
+        print_str("[");
+        endpoint(&s, &p, at, 0, false)?;
+        print_str("] < ");
+        print_uint(threshold);
+        print_str(" {\\n");
+    }
+    site(&s, &p, key(&s, &p, b"yes"), 0, 4, shape)?;
+    if shape { print_str(", "); } else { print_str("            } else {\\n"); }
+    site(&s, &p, key(&s, &p, b"no"), 0, 4, shape)?;
+    if shape {
+        print_str(", ");
+        posts(&s, &p, true)?;
+    } else {
+        close(3);
+        close(2);
+        close(1);
+    }
+    Some(true)
+}
+
+fn load(s: &[u8], p: &Program, expr: usize, depth: usize, shape: bool) -> Option<bool>
+    uses io
+{
+    tuple(&s, expr, 2)?;
+    if shape { print_str("⟨"); } else { print_str("p"); }
+    print_uint(root(&s, &p, expr, 0)?);
+    if shape { print_str(","); } else { print_str("["); }
+    endpoint(&s, &p, item(&s, expr, 1), depth, shape)?;
+    if shape { print_str("⟩"); } else { print_str("]"); }
+    Some(true)
+}
+
+fn compare(s: &[u8], op: usize, shape: bool) -> Option<bool>
+    uses io
+{
+    if is_value(&s, op, b"\"<\"") {
+        if shape { print_str(".lt"); } else { print_str(" < "); }
+    } else if is_value(&s, op, b"\">\"") {
+        if shape { print_str(".gt"); } else { print_str(" > "); }
+    } else if is_value(&s, op, b"\"<=\"") {
+        if shape { print_str(".le"); } else { print_str(" <= "); }
+    } else if is_value(&s, op, b"\">=\"") {
+        if shape { print_str(".ge"); } else { print_str(" >= "); }
+    } else if is_value(&s, op, b"\"==\"") {
+        if shape { print_str(".eq"); } else { print_str(" == "); }
+    } else if is_value(&s, op, b"\"!=\"") {
+        if shape { print_str(".ne"); } else { print_str(" != "); }
+    } else {
+        return None;
+    }
+    Some(true)
+}
+
+fn join(s: &[u8], pos: usize, shape: bool) -> Option<bool>
+    uses io
+{
+    let any = is_value(&s, pos, b"\"||\"");
+    if !any && !is_value(&s, pos, b"\"&&\"") { return None; }
+    if shape { bit(any); }
+    else if any { print_str(" || "); }
+    else { print_str(" && "); }
+    Some(true)
+}
+
+fn comparison(s: &[u8], p: &Program, left: usize, op: usize, right: usize,
+              depth: usize, shape: bool) -> Option<bool>
+    uses io
+{
+    let gt = is_value(&s, op, b"\">\"");
+    if !gt && !is_value(&s, op, b"\"<\"") { return None; }
+    load(&s, &p, left, depth, shape)?;
+    if shape { print_str(", "); } else { compare(&s, op, false)?; }
+    load(&s, &p, right, depth, shape)?;
+    if shape { print_str(", "); bit(gt); }
+    Some(true)
+}
+
+fn extra(s: &[u8], p: &Program, depth: usize, shape: bool) -> Option<bool>
+    uses io
+{
+    let more = key(&s, &p, b"extra");
+    if is_value(&s, more, b"null") {
+        if shape { print_str("none"); }
+        return Some(true);
+    }
+    tuple(&s, more, 4)?;
+    if shape { print_str("some ⟨"); }
+    join(&s, item(&s, more, 0), shape)?;
+    if shape { print_str(", "); }
+    comparison(&s, &p, item(&s, more, 1), item(&s, more, 2), item(&s, more, 3), depth, shape)?;
+    if shape { print_str("⟩"); }
+    Some(true)
+}
+
+// Negation, short-circuit joins and all six comparisons are separate
+// constructors. Never use a Boolean evaluation to drop a skipped subtree.
+fn predicate(s: &[u8], p: &Program, expr: usize, depth: usize, shape: bool, fuel: usize) -> Option<bool>
+    uses io
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let op = item(&s, expr, 0);
+    let left = item(&s, expr, 1);
+    if is_value(&s, op, b"\"!\"") {
+        tuple(&s, expr, 2)?;
+        if shape { print_str("(.neg "); } else { print_str("!("); }
+        predicate(&s, &p, left, depth, shape, fuel - 1)?;
+        print_str(")");
+        return Some(true);
+    }
+    tuple(&s, expr, 3)?;
+    let right = item(&s, expr, 2);
+    if is_value(&s, op, b"\"&&\"") || is_value(&s, op, b"\"||\"") {
+        if shape {
+            print_str("(.join ");
+            join(&s, op, true)?;
+            print_str(" ");
+        } else {
+            print_str("(");
+        }
+        predicate(&s, &p, left, depth, shape, fuel - 1)?;
+        if shape {
+            print_str(" ");
+        } else {
+            print_str(")");
+            join(&s, op, false)?;
+            print_str("(");
+        }
+        predicate(&s, &p, right, depth, shape, fuel - 1)?;
+        print_str(")");
+    } else {
+        if shape { print_str("(.cmp "); }
+        load(&s, &p, left, depth, shape)?;
+        if shape { print_str(" "); } else { compare(&s, op, false)?; }
+        load(&s, &p, right, depth, shape)?;
+        if shape {
+            print_str(" ");
+            compare(&s, op, true)?;
+            print_str(")");
+        }
+    }
+    Some(true)
+}
+
+fn layer(s: &[u8], list: usize, d: usize, weighted: bool, shape: bool) -> Option<bool>
+    uses io
+{
+    if d >= 32 { return None; }
+    let row = tuple(&s, item(&s, list, d), if weighted { 4usize } else { 2usize })?;
+    let seed_j = seed(&s, item(&s, row, 0))?;
+    let cap = number(&s, row, 1)?;
+    if shape {
+        if d != 0 { print_str(","); }
+        print_str("⟨");
+        bit(seed_j);
+        print_str(",");
+        print_uint(cap);
+        if weighted {
+            print_str(",");
+            print_uint(number(&s, row, 2)?);
+            print_str(",");
+            print_uint(number(&s, row, 3)?);
+        }
+        print_str("⟩");
+    } else {
+        loop_start(d, seed_j, cap, d + 1);
+        if weighted {
+            assignment(d + 1, b"k", d);
+            ident(b"n", d);
+            print_str(";\\n");
+            assignment(d + 1, b"w", d);
+            ident(b"k", d);
+            print_str(" * ");
+            print_uint(number(&s, row, 2)?);
+            print_str(";\\n");
+            assignment(d + 1, b"b", d);
+            ident(b"h", d);
+            print_str(" + ");
+            print_uint(number(&s, row, 3)?);
+            print_str(";\\n");
+            assignment(d + 1, b"h", d + 1);
+            ident(b"b", d);
+            print_str(" + ");
+            ident(b"w", d);
+        } else {
+            assignment(d + 1, b"h", d + 1);
+            ident(b"h", d);
+            print_str(" + ");
+            ident(b"n", d);
+        }
+        print_str(";\\n");
+    }
+    Some(true)
+}
+
+fn nested(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    let weighted = p.family == WEIGHTED;
+    let layers = key(&s, &p, b"layers");
+    let depth = length(&s, layers)?;
+    if depth == 0 || depth > 32 { return None; }
+    if shape { print_str("["); } else { print_str("    let h0: usize = 0;\\n"); }
+    for d in 0usize..depth { layer(&s, layers, d, weighted, shape)?; }
+    if shape { print_str("], "); } else { pad(depth + 1); print_str("if "); }
+    if weighted {
+        predicate(&s, &p, key(&s, &p, b"guard"), depth, shape, 32)?;
+    } else {
+        comparison(&s, &p, key(&s, &p, b"left"), key(&s, &p, b"op"), key(&s, &p, b"right"), depth, shape)?;
+        if !shape { extra(&s, &p, depth, false)?; }
+    }
+    if shape { print_str(", "); } else { print_str(" {\\n"); }
+    site(&s, &p, key(&s, &p, b"yes"), depth, depth + 2, shape)?;
+    if shape { print_str(", "); } else { pad(depth + 1); print_str("} else {\\n"); }
+    site(&s, &p, key(&s, &p, b"no"), depth, depth + 2, shape)?;
+    if shape {
+        print_str(", ");
+        posts(&s, &p, true)?;
+        if !weighted {
+            print_str(", ");
+            extra(&s, &p, depth, true)?;
+        }
+    } else {
+        for n in 0usize..depth + 1 { close(depth + 1 - n); }
+    }
+    Some(true)
+}
+
+// The WideMix, ScatterMix and Woven helpers borrow a shared donor in
+// position zero and mutable recipients in all later positions.
+fn list_numbers(s: &[u8], list: usize, spaced: bool) -> Option<bool>
+    uses io
+{
+    let n = length(&s, list)?;
+    for i in 0usize..n {
+        if i > 0 { if spaced { print_str(", "); } else { print_str(","); } }
+        print_uint(number(&s, list, i)?);
+    }
+    Some(true)
+}
+
+fn arrays(s: &[u8], list: usize) -> Option<bool>
+    uses io
+{
+    let n = length(&s, list)?;
+    for i in 0usize..n {
+        if i > 0 { print_str(", "); }
+        ident(b"p", i);
+        print_str(": &mut [u8; ");
+        print_uint(number(&s, list, i)?);
+        print_str("]");
+    }
+    Some(true)
+}
+
+fn borrow(i: usize)
+    uses io
+{
+    if i == 0 { print_str("&"); } else { print_str("&mut "); }
+}
+
+fn wide_put(count: usize)
+    uses io
+{
+    print_str("fn put(");
+    for j in 0usize..count {
+        if j > 0 { print_str(", "); }
+        ident(b"d", j); print_str(": "); borrow(j); print_str("[u8]");
+    }
+    print_str(", z: Box<u8>)\\n");
+    for j in 0usize..count {
+        print_str("    requires "); ident(b"d", j); print_str(".len() > 0\\n");
+    }
+    print_str("{\\n    let y = d0[0];\\n    d1[0] = *z;\\n");
+    for j in 0usize..count {
+        if j >= 2 {
+            pad(1);
+            ident(b"d", j);
+            print_str("[0] = y;\\n");
+        }
+    }
+    print_str("}\\n\\nfn fill(");
+}
+
+fn wide_call(s: &[u8], p: &Program, n: usize, depth: usize, index: &[u8]) -> Option<bool>
+    uses io
+{
+    pad(depth); print_str("match box_try_new(x) {\\n");
+    pad(depth); print_str("    Some(z) => { put(");
+    let ends = key(&s, &p, b"ends");
+    let loans = key(&s, &p, b"loans");
+    for j in 0usize..n {
+        if j > 0 { print_str(", "); }
+        borrow(j);
+        if p.family == SCATTER {
+            let entry = item(&s, loans, j);
+            print_str("p"); print_uint(number(&s, entry, 0)?);
+            print_str("["); ident(b"i", j); print_str("..");
+            print_uint(number(&s, entry, 3)?);
+        } else {
+            ident(b"p", j); print_str("["); print_bytes(&index); print_str("..");
+            print_uint(number(&s, ends, j)?);
+        }
+        print_str("]");
+    }
+    print_str(", z); }\\n");
+    pad(depth); print_str("    None => {}\\n");
+    close(depth);
+    Some(true)
+}
+
+fn counters(u: u64, v: u64)
+    uses io
+{
+    print_str(")\\n    uses alloc\\n    requires i <= "); print_uint(u);
+    print_str("\\n    requires j <= "); print_uint(v); print_str("\\n");
+}
+
+fn woven(s: &[u8], p: &Program, n: usize, shape: bool) -> Option<bool>
+    uses io
+{
+    let u = value(&s, key(&s, &p, b"u"))?;
+    let v = value(&s, key(&s, &p, b"v"))?;
+    let low = value(&s, key(&s, &p, b"low"))?;
+    let high = value(&s, key(&s, &p, b"high"))?;
+    let threshold = value(&s, key(&s, &p, b"threshold"))?;
+    if shape {
+        for i in 0usize..5 { print_str(","); print_uint([u,v,low,high,threshold][i]); }
+        return Some(true);
+    }
+    print_str(", i: usize, x: u8, j: usize, c: i64");
+    counters(u, v);
+    print_str("    requires "); print_uint(low); print_str(" <= c\\n    requires c <= ");
+    print_uint(high); print_str("\\n{\\n");
+    loop_start(0, false, u, 1);
+    loop_start(1, true, v, 2);
+    print_str("            let a = n0 as i64;\\n            let b = n1 as i64;\\n");
+    print_str("            let d = a - b;\\n            let h = d + c;\\n");
+    print_str("            let k = h as usize;\\n            let m = c as usize;\\n");
+    wide_call(&s, &p, n, 3, b"k")?;
+    print_str("            if p1[k] < "); print_uint(threshold); print_str(" {\\n");
+    wide_call(&s, &p, n, 4, b"m")?;
+    close(3); close(2); close(1);
+    Some(true)
+}
+
+fn wide(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    let sizes = key(&s, &p, b"sizes");
+    let roots = length(&s, sizes)?;
+    let scatter = p.family == SCATTER;
+    let loans = key(&s, &p, b"loans");
+    let n = if scatter { length(&s, loans)? } else { roots };
+    if n < 2 || roots == 0 || roots > p.roots { return None; }
+    for i in 0usize..roots {
+        if number(&s, sizes, i)? != number(&s, p.sizes, i)? { return None; }
+    }
+    if shape {
+        print_str("⟨["); list_numbers(&s, sizes, true)?; print_str("],[");
+    } else {
+        wide_put(n);
+        arrays(&s, sizes)?;
+    }
+    if scatter {
+        if !shape {
+            for i in 0usize..n { print_str(", "); ident(b"i", i); print_str(": usize"); }
+            print_str(", x: u8)\\n    uses alloc\\n");
+        }
+        for i in 0usize..n {
+            let loan = tuple(&s, item(&s, loans, i), 4)?;
+            if number(&s, loan, 0)? >= roots as u64 { return None; }
+            if shape {
+                if i != 0 { print_str(","); }
+                print_str("⟨"); list_numbers(&s, loan, false)?; print_str("⟩");
+            } else {
+                print_str("    requires "); print_uint(number(&s, loan, 1)?);
+                print_str(" <= "); ident(b"i", i); print_str("\\n    requires ");
+                ident(b"i", i); print_str(" <= "); print_uint(number(&s, loan, 2)?); print_str("\\n");
+            }
+        }
+        if shape { print_str("]"); }
+    } else {
+        let ends = tuple(&s, key(&s, &p, b"ends"), n)?;
+        if shape { list_numbers(&s, ends, true)?; print_str("]"); }
+        if p.family == WOVEN {
+            return woven(&s, &p, n, shape);
+        }
+        let cap = value(&s, key(&s, &p, b"limit"))?;
+        if shape { print_str(","); print_uint(cap); }
+        else {
+            print_str(", i: usize, x: u8)\\n    uses alloc\\n    requires i <= ");
+            print_uint(cap); print_str("\\n");
+        }
+    }
+    if !shape {
+        print_str("{\\n"); wide_call(&s, &p, n, 1, b"i")?;
+    }
+    Some(true)
+}
+
+fn watch(root: u64, offset: u64, snapshot: bool)
+    uses io
+{
+    if snapshot { print_str("old("); }
+    print_str("p"); print_uint(root);
+    if snapshot { print_str(")"); }
+    print_str("[i + "); print_uint(offset); print_str("]");
+}
+
+fn frames(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    let two = p.family == MULTI_FRAME;
+    let r = if two { 0u64 } else { value(&s, key(&s, &p, b"root"))? };
+    if r != 0 && r != 2 { return None; }
+    let left = if two { value(&s, key(&s, &p, b"left"))? } else { value(&s, key(&s, &p, b"offset"))? };
+    let right = if two { value(&s, key(&s, &p, b"right"))? } else { 0u64 };
+    let first = if two { value(&s, key(&s, &p, b"first"))? } else { value(&s, key(&s, &p, b"threshold"))? };
+    let second = if two { value(&s, key(&s, &p, b"second"))? } else { 0u64 };
+    if shape {
+        print_str("⟨"); list_numbers(&s, p.sizes, false)?;
+        if two {
+            print_str(",3,4,4,4,1,3,0,2,2,5,"); print_uint(left); print_str(",");
+            print_uint(right); print_str(",20,30,"); print_uint(first); print_str(","); print_uint(second);
+        } else {
+            print_str(",3,4,4,1,3,0,2,2,5,"); bit(r == 2); print_str(",");
+            print_uint(left); print_str(",20,"); print_uint(first);
+        }
+        return Some(true);
+    }
+    put(); arrays(&s, p.sizes)?;
+    print_str(", i: usize, x: u8, j: usize"); counters(3, 4);
+    print_str("    requires "); watch(r, left, false); print_str(" < 20\\n");
+    if two { print_str("    requires "); watch(2, right, false); print_str(" < 30\\n"); }
+    print_str("    ensures "); watch(r, left, false); print_str(" < "); print_uint(first); print_str("\\n");
+    if two { print_str("    ensures "); watch(2, right, false); print_str(" < "); print_uint(second); print_str("\\n"); }
+    print_str("{\\n");
+    let count = if two { 2usize } else { 1usize };
+    for i in 0usize..count {
+        if i >= 2 { return None; }
+        pad(i + 1); print_str("let mut "); ident(b"n", i); print_str(" = j;\\n");
+        pad(i + 1); print_str("while "); ident(b"n", i); print_str(" > 0\\n");
+        pad(i + 2); print_str("invariant "); ident(b"n", i); print_str(" <= 4\\n");
+        pad(i + 2); print_str("invariant "); watch(r,left,false); print_str(" == "); watch(r,left,true); print_str("\\n");
+        if two {
+            pad(i + 2); print_str("invariant "); watch(2,right,false); print_str(" == ");
+            watch(2,right,true); print_str("\\n");
+        }
+        pad(i + 2); print_str("decreases "); ident(b"n", i); print_str(" as int\\n");
+        pad(i + 1); print_str("{\\n");
+        pad(i + 2); ident(b"n", i); print_str(" = "); ident(b"n", i); print_str(" - 1;\\n");
+    }
+    if two {
+        print_str("            let offset = i + n0;\\n            let idx = offset + n1;\\n");
+        grant(3);
+        print_str("&mut p0[idx + 1..idx + 3], &p1[idx + 0..idx + 2], &mut p2[idx + 2..idx + 5]");
+        close_grant(3); close(2);
+    } else {
+        grant(2);
+        print_str("&mut p0[i + 1..i + 3], &p1[i + 0..i + 2], &mut p2[i + 2..i + 5]");
+        close_grant(2);
+    }
+    close(1);
+    Some(true)
+}
+
+fn parameter(i: usize, dual: bool)
+    uses io
+{
+    if dual {
+        if i == 0 { print_str("start"); }
+        else if i == 1 { print_str("step"); }
+        else if i == 2 { print_str("delta"); }
+        else if i == 3 { print_str("finish"); }
+        else if i == 4 { print_str("stride"); }
+        else { print_str("shift"); }
+    } else if i < 6 {
+        let names = b"abdefg";
+        print_bytes(&names[i..i + 1]);
+    }
+}
+
+fn intervals(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    let dual = p.family == DUAL;
+    let domains = tuple(&s, key(&s, &p, b"domains"), 6)?;
+    let u = if dual { 0u64 } else { value(&s, key(&s, &p, b"u"))? };
+    let v = if dual { 0u64 } else { value(&s, key(&s, &p, b"v"))? };
+    if shape {
+        print_str("⟨");
+        if dual { print_uint(number(&s, p.sizes, 0)?); }
+        else {
+            list_numbers(&s, p.sizes, false)?;
+            print_str(","); print_uint(u); print_str(","); print_uint(v);
+        }
+        print_str(",");
+    } else {
+        put(); arrays(&s, p.sizes)?;
+        if !dual { print_str(", i: usize, x: u8, j: usize"); }
+        for i in 0usize..6 {
+            print_str(", "); parameter(i,dual); print_str(": i64");
+            if dual && i == 0 { print_str(", x: u8"); }
+        }
+        if dual { print_str(")\\n    uses alloc\\n"); } else { counters(u,v); }
+    }
+    for i in 0usize..6 {
+        let domain = tuple(&s, item(&s, domains, i), 2)?;
+        if shape {
+            if i > 0 { print_str(", "); }
+            print_str("⟨"); coefficient(&s, domain, 0)?; print_str(",");
+            coefficient(&s, domain, 1)?; print_str("⟩");
+        } else {
+            print_str("    requires "); coefficient(&s, domain, 0)?;
+            print_str(" <= "); parameter(i,dual); print_str("\\n    requires ");
+            parameter(i,dual); print_str(" <= "); coefficient(&s, domain, 1)?; print_str("\\n");
+        }
+    }
+    if shape { return Some(true); }
+    print_str("{\\n");
+    if dual {
+        print_str("    let offset = step * delta;\\n    let lo = start + offset;\\n");
+        print_str("    let span = stride * shift;\\n    let hi = finish + span;\\n");
+        print_str("    let a = lo as usize;\\n    let b = hi as usize;\\n");
+        grant(1);
+        print_str("&mut p0[a + 0..b + 0], &p1[a + 0..b + 0], &mut p2[a + 0..b + 0]");
+        close_grant(1);
+    } else {
+        for i in 0usize..6 {
+            print_str("    let "); parameter(i,false); parameter(i,false);
+            print_str(" = "); parameter(i,false); print_str(" as usize;\\n");
+        }
+        print_str("    let mut n = i;\\n    while n > 0\\n        invariant n <= "); print_uint(u);
+        print_str("\\n        decreases n as int\\n    {\\n        n = n - 1;\\n");
+        print_str("        let mut m = j;\\n        while m > 0\\n            invariant m <= "); print_uint(v);
+        print_str("\\n            decreases m as int\\n        {\\n            m = m - 1;\\n            let k = n + m;\\n");
+        grant(3);
+        print_str("&mut p0[k + aa..k + bb], &p1[k + dd..k + ee], &mut p2[k + ff..k + gg]");
+        close_grant(3); close(2); close(1);
+    }
+    Some(true)
+}
+
+fn operand_ref(x: u64, params: usize, done: usize) -> Option<bool>
+    uses io
+{
+    if x < params as u64 { ident(b"c", x as usize); }
+    else {
+        let i = x - params as u64;
+        if i >= done as u64 { return None; }
+        ident(b"a", i as usize);
+    }
+    Some(true)
+}
+
+fn arith(s: &[u8], op: usize, shape: bool) -> Option<bool>
+    uses io
+{
+    if is_value(&s, op, b"\"add\"") { if shape { print_str(".add "); } else { print_str(" + "); } }
+    else if is_value(&s, op, b"\"sub\"") { if shape { print_str(".sub "); } else { print_str(" - "); } }
+    else if is_value(&s, op, b"\"mul\"") { if shape { print_str(".mul "); } else { print_str(" * "); } }
+    else if is_value(&s, op, b"\"div\"") { if shape { print_str(".div "); } else { print_str(" / "); } }
+    else if is_value(&s, op, b"\"rem\"") { if shape { print_str(".rem "); } else { print_str(" % "); } }
+    else { return None; }
+    Some(true)
+}
+
+fn signed_tree(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    let u = value(&s, key(&s, &p, b"u"))?;
+    let v = value(&s, key(&s, &p, b"v"))?;
+    let params = length(&s, key(&s, &p, b"factors"))?;
+    let loops = key(&s, &p, b"loops");
+    let depth = length(&s, loops)?;
+    if depth > 256 || params == 0 { return None; }
+    if shape {
+        print_str("⟨"); list_numbers(&s, p.sizes, false)?;
+        print_str(","); print_uint(u); print_str(","); print_uint(v); print_str(",");
+        raw(&s, loops)?; print_str(","); factors(&s, &p, true)?; print_str("[");
+    } else {
+        put(); arrays(&s, p.sizes)?;
+        print_str(", i: usize, x: u8, j: usize");
+        for i in 0usize..params { print_str(", "); ident(b"c", i); print_str(": i64"); }
+        counters(u,v); factors(&s, &p, false)?; print_str("{\\n");
+        for i in 0usize..depth {
+            let flag = item(&s, loops, i);
+            let second = is_value(&s, flag, b"true");
+            if i >= 256 || (!second && !is_value(&s, flag, b"false")) { return None; }
+            loop_start(i, second, if second { v } else { u }, i + 1);
+        }
+    }
+    let ops = key(&s, &p, b"ops");
+    let n = length(&s, ops)?;
+    for i in 0usize..n {
+        let step = item(&s, ops, i);
+        let op = item(&s, step, 0);
+        let a = number(&s, step, 1)?;
+        let count = is_value(&s, op, b"\"count\"");
+        if shape { if i > 0 { print_str(","); } }
+        else { pad(depth + 1); print_str("let "); ident(b"a",i); print_str(" = "); }
+        if count {
+            if a >= depth as u64 || length(&s, step)? != 2 { return None; }
+            if shape { print_str(".count "); print_uint(a); }
+            else { ident(b"n", a as usize); print_str(" as i64"); }
+        } else {
+            tuple(&s, step, 3)?;
+            let b = number(&s, step, 2)?;
+            if shape {
+                arith(&s, op, true)?; print_uint(a); print_str(" "); print_uint(b);
+            } else {
+                operand_ref(a,params,i)?; arith(&s,op,false)?; operand_ref(b,params,i)?;
+            }
+        }
+        if !shape { print_str(";\\n"); }
+    }
+    let ends = tuple(&s, key(&s, &p, b"ends"), 6)?;
+    if shape {
+        print_str("],⟨"); list_numbers(&s, ends, false)?; print_str("⟩");
+    } else {
+        for i in 0usize..6 {
+            pad(depth + 1); print_str("let "); ident(b"k",i); print_str(" = ");
+            operand_ref(number(&s, ends, i)?, params, n)?; print_str(" as usize;\\n");
+        }
+        grant(depth + 1);
+        print_str("&mut p0[k0..k1], &p1[k2..k3], &mut p2[k4..k5]");
+        close_grant(depth + 1);
+        for i in 0usize..depth { close(depth - i); }
+    }
+    Some(true)
+}
+
+// Patches replace a field of the original parameters. A mistyped field
+// cannot silently be ignored or accidentally create another positive case.
+fn patch(s: &[u8], base: usize, edit: usize) -> Option<bool> {
+    if base >= s.len() || s[base] != 123 || edit >= s.len() || s[edit] != 123 {
+        return None;
+    }
+    let mut pos = edit + 1;
+    while pos < s.len()
+        decreases s.len() - pos
+    {
+        let colon = end(&s, pos);
+        if colon <= pos + 1 || colon >= s.len() || s[colon] != 58 { return None; }
+        let original = field(&s, base, &s[pos + 1..colon - 1]);
+        let original_end = end(&s, original);
+        let next = end(&s, colon + 1);
+        if original >= original_end || original_end > s.len() || next <= colon + 1 || next >= s.len()
+            || equal(&s[original..original_end], &s[colon + 1..next]) {
+            return None;
+        }
+        if s[next] == 125 { return Some(true); }
+        if s[next] != 44 { return None; }
+        pos = next + 1;
+    }
+    None
+}
+
+fn emit(s: &[u8], p: &Program, shape: bool) -> Option<bool>
+    uses io
+{
+    print_str("\"");
+    if p.family == CHAIN {
+        chain(&s, &p, shape)?;
+    } else if p.family == ARRAY {
+        array_call(&s, &p, shape)?;
+    } else if p.family == CROSS {
+        cross(&s, &p, shape)?;
+    } else if p.family == MULTI {
+        multi(&s, &p, shape)?;
+    } else {
+        if p.family == FRAME || p.family == MULTI_FRAME { frames(&s, &p, shape)?; }
+        else if p.family == DUAL || p.family == SPLIT { intervals(&s, &p, shape)?; }
+        else if p.family == SIGNED_TREE { signed_tree(&s, &p, shape)?; }
+        else if p.family == WIDE || p.family == SCATTER || p.family == WOVEN { wide(&s, &p, shape)?; }
+        else {
+            header(&s, &p, shape)?;
+            if p.family == GRID { grid(&s, &p, shape)?; }
+            else if p.family == NEST || p.family == WEIGHTED { nested(&s, &p, shape)?; }
+            else { tree(&s, &p, shape)?; }
+        }
+        if shape { print_str("⟩"); }
+    }
+    if !shape { print_str("}\\n\\nfn main() {}\\n"); }
+    if !shape && (p.family == FRAME || p.family == MULTI_FRAME) { print_str("\\n"); }
+    print_str("\"");
+    Some(true)
+}
+
+fn pair(s: &[u8], family: usize, base: usize, edit: usize) -> Option<bool>
+    uses io
+{
+    let sizes = field(&s, 0, b"sizes");
+    let n = length(&s, sizes)?;
+    let mut p = Program {family: family, sizes: sizes, roots: n, base: base, edit: edit};
+    if family >= DUAL {
+        if n < 3 { return None; }
+    } else if family == CHAIN {
+        if n != 3 || number(&s, sizes, 0)? != 4 || number(&s, sizes, 1)? != 5 || number(&s, sizes, 2)? != 6 {
+            return None;
+        }
+    } else if family == CROSS || family == ARRAY {
+        let size = if family == ARRAY { 8u64 } else { 4u64 };
+        if n != 1 || number(&s, sizes, 0)? != size { return None; }
+    } else if family == MULTI {
+        if n != 2 || number(&s, sizes, 0)? != 4 || number(&s, sizes, 1)? != 5 { return None; }
+    } else {
+        let count = value(&s, key(&s, &p, b"count"))?;
+        if count < 3 || count > n as u64 { return None; }
+        p.roots = count as usize;
+    }
+    emit(&s, &p, false)?;
+    print_str(",");
+    emit(&s, &p, true)?;
+    Some(true)
+}
+
+fn identifier(s: &[u8], obj: usize, key_name: &[u8]) -> Option<bool>
+    uses io
+{
+    let pos = field(&s, obj, &key_name);
+    let stop = end(&s, pos);
+    if pos >= stop || stop > s.len() || stop - pos < 3 || s[pos] != 34 { return None; }
+    for i in pos + 1..stop - 1 {
+        let c = s[i];
+        if !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122)
+            && !(i > pos + 1 && c >= 48 && c <= 57) && c != 95 { return None; }
+    }
+    raw(&s, pos)
+}
+
+fn digest(s: &[u8], row: usize) -> Option<bool>
+    uses io
+{
+    let pos = field(&s, row, b"core");
+    let stop = end(&s, pos);
+    if pos >= stop || stop > s.len() || stop - pos != 66 || s[pos] != 34 { return None; }
+    for i in pos + 1..stop - 1 {
+        if !(s[i] >= 48 && s[i] <= 57) && !(s[i] >= 97 && s[i] <= 102) { return None; }
+    }
+    raw(&s, pos)
+}
+
+fn goal_name(s: &[u8], pos: usize) -> bool {
+    let stop = end(&s, pos);
+    pos < stop && stop <= s.len() && stop - pos > 8
+        && equal(&s[pos..pos + 7], b"\"main::")
+}
+
+// The observer checks the asserted rows against each changed program. Keep
+// the assignments in goal order, including multiple probes for one edit.
+fn control(s: &[u8], family: usize, base: usize, change: usize, count: u64) -> Option<bool>
+    uses io
+{
+    let edit = field(&s, change, b"edit");
+    patch(&s, base, edit)?;
+    print_str("[");
+    identifier(&s, change, b"label")?;
+    print_str(",");
+    pair(&s, family, base, edit)?;
+    let rows = field(&s, change, b"rows");
+    let n = length(&s, rows)?;
+    if n == 0 { return None; }
+    let mut previous = 0u64;
+    for i in 0usize..n {
+        let current = number(&s, rows, i)?;
+        if current <= previous || current > count { return None; }
+        previous = current;
+    }
+    let goal = field(&s, change, b"goal");
+    let values = field(&s, change, b"values");
+    if goal >= s.len() || values >= s.len() { return None; }
+    if family == ARRAY || family == CROSS {
+        if !goal_name(&s, goal) || length(&s, values)? != length(&s, field(&s, change, b"lengths"))? {
+            return None;
+        }
+    } else if s[goal] == 91 {
+        let amount = length(&s, goal)?;
+        if family == MULTI || amount == 0 || length(&s, values)? != amount { return None; }
+        for j in 0usize..amount {
+            let probe = item(&s, values, j);
+            if !goal_name(&s, item(&s, goal, j)) || probe >= s.len() || s[probe] != 123 {
+                return None;
+            }
+        }
+    } else if !goal_name(&s, goal) || s[values] != 123 {
+        return None;
+    }
+    print_str(",");
+    raw(&s, rows)?;
+    print_str(",");
+    raw(&s, goal)?;
+    print_str(",");
+    raw(&s, values)?;
+    print_str(",");
+    if family == MULTI {
+        let p = Program {family: family, sizes: field(&s, 0, b"sizes"), roots: 2, base: base, edit: edit};
+        print_str("[");
+        print_uint(value(&s, key(&s, &p, b"n"))?);
+        print_str(",");
+        print_uint(value(&s, key(&s, &p, b"m"))?);
+        print_str("],");
+        raw(&s, field(&s, change, b"flags"))?;
+    } else {
+        raw(&s, field(&s, change, b"lengths"))?;
+        print_str(",");
+        if family == ARRAY || family == CROSS {
+            raw(&s, field(&s, change, b"old"))?;
+            print_str(",");
+            raw(&s, field(&s, change, b"new"))?;
+            if family == CROSS {
+                let slots = length(&s, values)?;
+                print_str(",");
+                raw(&s, tuple(&s, field(&s, change, b"flags"), slots)?)?;
+                print_str(",");
+                raw(&s, tuple(&s, field(&s, change, b"grants"), slots)?)?;
+            }
+        } else {
+            raw(&s, field(&s, change, b"grants"))?;
+            print_str(",");
+            raw(&s, field(&s, change, b"flags"))?;
+        }
+    }
+    print_str("]");
+    Some(true)
+}
+
+fn fixture(s: &[u8], family: usize, row: usize) -> Option<bool>
+    uses io
+{
+    let base = field(&s, row, b"input");
+    let count = value(&s, field(&s, row, b"count"))?;
+    if count == 0 { return None; }
+    print_str("[");
+    identifier(&s, row, b"name")?;
+    print_str(",[");
+    pair(&s, family, base, s.len())?;
+    print_str("],");
+    print_uint(count);
+    print_str(",");
+    digest(&s, row)?;
+    print_str(",[");
+    let edits = field(&s, row, b"edits");
+    let m = length(&s, edits)?;
+    for j in 0usize..m {
+        if j != 0 { print_str(","); }
+        control(&s, family, base, item(&s, edits, j), count)?;
+    }
+    print_str("]]");
+    Some(true)
+}
+
+fn option(s: &[u8], key_name: &[u8]) -> Option<bool>
+    uses io
+{
+    let pos = field(&s, 0, &key_name);
+    if pos < s.len() {
+        print_str(",\"");
+        print_bytes(&key_name);
+        print_str("\":");
+        raw(&s, pos)?;
+    }
+    Some(true)
+}
+
+fn generate(s: &[u8]) -> Option<bool>
+    uses io
+{
+    let family = family_id(&s)?;
+    let cases = field(&s, 0, b"cases");
+    let n = length(&s, cases)?;
+    if n == 0 { return None; }
+    print_str("{\"family\":");
+    raw(&s, field(&s, 0, b"family"))?;
+    print_str(",\"sizes\":");
+    raw(&s, field(&s, 0, b"sizes"))?;
+    option(&s, b"byte")?;
+    option(&s, b"byte_roots")?;
+    option(&s, b"guarded")?;
+    option(&s, b"arrays")?;
+    option(&s, b"controls")?;
+    print_str(",\"cases\":[");
+    for i in 0usize..n {
+        if i != 0 { print_str(","); }
+        fixture(&s, family, item(&s, cases, i))?;
+    }
+    print_str("]}\n");
+    Some(true)
+}
+
+fn run() -> Option<bool>
+    uses env, fs, alloc, io
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(1, &mut path);
+    if n <= 0 { return None; }
+    let data = match read(&path[0..n as usize], 1048576) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    let s = compact(&data)?;
+    generate(&s)
+}
+
+fn main() -> u8
+    uses io, env, fs, alloc
+{
+    match run() {
+        Some(true) => 0,
+        _ => {
+            eprint_bytes(b"invalid S1 fixture description or inconsistent edit\n");
+            1
+        },
+    }
+}

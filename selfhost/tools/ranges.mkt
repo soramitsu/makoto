@@ -60,7 +60,9 @@ fn range_keys(a: &[u64], b: &mut [u64; 65535]) -> bool {
                 y = b[y as usize];
                 z = b[z as usize];
             }
-            if op > 51 || y > 65529 || z > 65529 { return false; }
+            // The unsigned 32-bit OR (53) is an opaque integer term.
+            // Give it its own key, without inferring bounds on its value.
+            if (op > 51 && op != 53) || y > 65529 || z > 65529 { return false; }
             let mut index: usize = ((((op * 257 + x % 16381) * 257 + y) * 257 + z) % 16381) as usize;
             let mut tries: usize = 128;
             let mut found: bool = false;
@@ -100,8 +102,10 @@ fn range_keys(a: &[u64], b: &mut [u64; 65535]) -> bool {
                 let x: usize = a[i + 1] as usize;
                 let y: usize = a[i + 2] as usize;
                 if x >= i || y >= i || b[x] > 65529 || b[y] > 65529 { return false; }
-                b[b[x] as usize + 5] = 1;
-                b[b[y] as usize + 5] = 1;
+                let left = b[x] as usize;
+                let right = b[y] as usize;
+                b[left + 5] = 1;
+                b[right + 5] = 1;
             }
         }
     }
@@ -124,8 +128,13 @@ fn range_operation(b: &mut [u64; 65535], k: usize, op: u64, x: usize, y: usize) 
         if b[x + 3] == 1 && b[y + 1] == 1 && h >= c { range_upper(&mut b, k, h - c); }
     } else if op == 29 && low {
         range_lower(&mut b, k, 0);
-        if c > 0 && a <= 18446744073709551615u64 / c { range_lower(&mut b, k, a * c); }
-        if high && (j == 0 || h <= 18446744073709551615u64 / j) { range_upper(&mut b, k, h * j); }
+        if c > 0 {
+            if a <= 18446744073709551615u64 / c { range_lower(&mut b, k, a * c); }
+        }
+        if high {
+            if j == 0 { range_upper(&mut b, k, 0); }
+            else if h <= 18446744073709551615u64 / j { range_upper(&mut b, k, h * j); }
+        }
     } else if op == 44 && b[y + 1] == 1 && c > 0 {
         range_lower(&mut b, k, 0);
         if b[y + 3] == 1 && j > 0 { range_upper(&mut b, k, j - 1); }
@@ -215,8 +224,9 @@ fn cover_reads(table: &[u64], xs: usize, length: u64) -> u64 {
     if table.len() != 49143 || xs == 0 || xs > 65529 || length == 0 || length > 65 { return 0; }
     let mut upper: u64 = 1;
     let mut i: usize = 0;
-    while i < length as usize - 1
-        decreases length as usize - 1 - i
+    let size = length as usize - 1;
+    while i < size
+        decreases size - i
     {
         let p: usize = 3 * ((xs * 67 + i) % 16381);
         if table[p] != xs as u64 || table[p + 1] != i as u64 || table[p + 2] == 0 { return 0; }
@@ -285,6 +295,7 @@ fn list_bounds(a: &[u64], b: &mut [u64; 65535], limits: &mut [u64; 10926]) {
 }
 
 pub fn bounds_only(s: &[u8]) -> bool {
+    if s.len() == 0 || s.len() > 262143 { return false; }
     let mut a: [u64; 65535] = [0; 65535];
     let claim: usize = statement_tree(&s, &mut a);
     if claim == 0 || claim > 65529 || a[0] > 65535 { return false; }
@@ -320,7 +331,9 @@ pub fn bounds_only(s: &[u8]) -> bool {
             i += 6;
         }
         if rounds > 1 { list_bounds(&a, &mut b, &mut limits); }
-        if b[b[claim] as usize + 5] != 0 { return true; }
+        let key = b[claim] as usize;
+        if key == 0 || key > 65529 { return false; }
+        if b[key + 5] != 0 { return true; }
         rounds -= 1;
     }
     return false;

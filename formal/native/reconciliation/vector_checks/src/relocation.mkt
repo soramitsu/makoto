@@ -1,0 +1,36 @@
+use std::bit_fields::relative;
+use std::bit_fields::displacement;
+
+pub fn pointer(pc: u64, page: u32, add: u32, reg: u32) -> Option<u64> {
+    if reg >= 32 || (page & 0x9f00001f) != (0x90000000 | reg) ||
+       (add & 0xffc003ff) != (0x91000000 | (reg << 5) | reg) { return None; }
+    let bits = (((page >> 5) & 0x7ffff) << 2) | ((page >> 29) & 3);
+    let base = relative(pc - pc%4096,bits as u64,21,12)?;
+    let offset = ((add >> 10) & 4095) as u64;
+    if offset > u64::MAX-base { return None; }
+    Some(base+offset)
+}
+
+pub fn call(pc: u64, word: u32, target: u64) -> bool {
+    word >= 0x94000000 && word < 0x98000000 &&
+    relative(pc,(word & 0x3ffffff) as u64,26,2) == Some(target)
+}
+
+pub fn pair(pc: u64, reg: u32, target: u64) -> Option<(u32,u32)> {
+    if reg >= 32 { return None; }
+    let encoded = displacement(pc >> 12,target >> 12,21,0)?;
+    if encoded > 0x1fffff { return None; }
+    let bits = encoded as u32;
+    let page = 0x90000000u32 | ((bits & 3) << 29) | (((bits >> 2) & 0x7ffff) << 5) | reg;
+    let add = 0x91000000u32 | (((target & 4095) as u32) << 10) | (reg << 5) | reg;
+    Some((page,add))
+}
+
+pub fn branch(pc: u64, link: bool, target: u64) -> Option<u32> {
+    if pc % 4 != target % 4 { return None; }
+    let encoded = displacement(pc,target,26,2)?;
+    if encoded > 0x3ffffff { return None; }
+    let field = encoded as u32;
+    let op = if link { 0x94000000u32 } else { 0x14000000u32 };
+    Some(op | field)
+}

@@ -1,0 +1,56 @@
+import Matched
+import audit.NativeProof.BoundsReceipt
+import audit.NativeProof.EvidenceRoundtrip
+open NativeProof NativeProof.EvidenceReplay
+set_option maxRecDepth 65536
+set_option maxHeartbeats 4000000
+private def ds : List MixedDeclarations.Decl := [(@WORDS@,.list 0),(@INDEX@,.int)]
+private def claim : RawGround.Raw := @ACTUAL_LEAN@
+private def changed : RawGround.Raw := @CHANGED_LEAN@
+private def k : DirectAffineGoal.Kernel := @KERNEL@
+private def expected : Expected := ⟨EvidenceSource.profile,@BASE@,@ID@,@DIGEST@⟩
+private def bytes : Bytes := @BYTES@
+private def cert : Cert := ⟨expected,.bounds,[],[],[],[[1]],false⟩
+private def replay (t : RawGround.Raw) (b : Bytes) := BoundsReceipt.replay ds 2 t 16 k 2048 EvidenceRead.read expected b
+private theorem decoded : EvidenceRead.read bytes = some cert :=
+  EvidenceRoundtrip.read_canonical cert bytes (by decide) (by decide) (by decide +kernel)
+theorem replayed : replay claim bytes = some () := by
+  unfold replay BoundsReceipt.replay
+  rw [EvidenceRead.replay_eq cert _ _ _ _ _ decoded]
+  decide +kernel
+theorem source_claim (rho : Nat → BinderRead.Source α) (typed : MixedDeclarations.Typed ds rho) :
+    DirectFormula.original 17 claim (MixedGoal.sourceEnv ds rho) = some (.p true) :=
+  BoundsReceipt.checked_bytes _ _ _ _ _ _ _ _ _ replayed rho typed
+private def assignment (words : List Int) (i : Int) : Nat → BinderRead.Source Int
+  | 0 => .seq 0 words | _ => .num i
+private theorem typed (words : List Int) (i : Int) : MixedDeclarations.Typed ds (assignment words i) := by
+  intro p id t atPos _
+  match p with
+  | 0 => cases atPos; rfl
+  | 1 => cases atPos; rfl
+  | n+2 => simp [ds] at atPos
+theorem printed_claim : @STATEMENT@ := by
+  intro x0_words x0_i _ _
+  have result := source_claim (assignment x0_words x0_i) (typed x0_words x0_i)
+@BRIDGE@theorem edited_claim : replay changed bytes = none := by decide +kernel
+theorem altered_bytes : replay claim (bytes ++ [32]) = none := by decide +kernel
+private theorem zero_get (i : Int) : Makoto.Seq.get (List.replicate 8 (0 : Int)) i = 0 := by
+  unfold Makoto.Seq.get
+  split
+  · simp only [List.getD,List.getElem?_replicate]
+    split <;> rfl
+  · rfl
+theorem false_edit : ¬ (@MUTATED@) := by
+  intro accepted
+  have impossible := accepted (List.replicate 8 0) @WITNESS@ (by
+    constructor
+    · decide
+    · intro i _ _
+      rw [zero_get]; decide) (by decide)
+  revert impossible
+  decide
+run_cmd checkNativeProofAxioms `replayed
+run_cmd checkNativeProofAxioms `printed_claim
+run_cmd checkNativeProofAxioms `edited_claim
+run_cmd checkNativeProofAxioms `altered_bytes
+run_cmd checkNativeProofAxioms `false_edit

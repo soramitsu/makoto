@@ -1,0 +1,122 @@
+use edits::record;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::find;
+use std::decimal::digits;
+use std::source_text::replace_all;
+
+fn flip(raw: &[u8], pos: usize, mask: u8) -> Option<Vec<u8>> uses alloc {
+    if pos >= raw.len() { return None; }
+    let mut changed = copy(&raw)?;
+    if pos >= changed.len() { return None; }
+    changed[pos] = raw[pos]^mask;
+    Some(changed)
+}
+
+fn span(out: &mut Vec<u8>, raw: &[u8], module: &[u8], start: usize, stop: usize)
+    -> Option<()> uses alloc
+{
+    if raw.len() != 308 || start >= stop || stop > 77 { return None; }
+    let prefix = concat(&module,b" word ")?;
+    let reason = concat(&module,b" linked words")?;
+    let mut reversed = copy(&raw)?;
+    for i in start..stop {
+        if i >= 77 || reversed.len() != 308 { return None; }
+        let id = digits(i as u64)?;
+        let label = concat(&prefix,&id)?;
+        let edited = flip(&raw,4*i,1)?;
+        record(&mut out,b"adapter",&label,&reason,&edited)?;
+        for j in 0usize..4usize {
+            if 4*i+j >= reversed.len() { return None; }
+            reversed[4*i+j] = raw[4*i+3-j];
+        }
+    }
+    let label = concat(&module,b" endian")?;
+    record(&mut out,b"adapter",&label,&reason,&reversed)
+}
+
+pub fn adapter(out: &mut Vec<u8>, code: &[u8]) -> Option<()> {
+    if code.len() != 308 { return None; }
+    span(&mut out,&code,b"AdapterGuard",0,34)?;
+    span(&mut out,&code,b"DescriptorMemory",34,71)?;
+    span(&mut out,&code,b"AdapterExit",72,77)
+}
+
+pub fn listing(out: &mut Vec<u8>, words: &[u8], text: &[u8]) -> Option<()> {
+    if words.len() != 1196 { return None; }
+    for i in 0usize..299usize {
+        let id = digits(i as u64)?;
+        let label = concat(b"word ",&id)?;
+        let reason = concat(b"LLVM byte mismatch at ",&id)?;
+        let edited = flip(&words,4*i,1)?;
+        record(&mut out,b"word",&label,&reason,&edited)?;
+    }
+    let altered = replace_all(&text,b"x14, x27, #0x0, hs",b"x14, x28, #0x0, hs")?;
+    if equal(&text,&altered) { return None; }
+    record(&mut out,b"listing",b"LLVM operand",b"mnemonic",&altered)
+}
+
+fn location(image: &[u8], body: &[u8]) -> Option<usize> {
+    if body.len() == 0 { return None; }
+    let at = find(&image,&body,0);
+    if at >= image.len() || body.len() > image.len()-at { return None; }
+    if find(&image,&body,at+body.len()) < image.len() { return None; }
+    Some(at)
+}
+
+fn inputs(out: &mut Vec<u8>, image: &[u8], body: &[u8], source: &[u8], object: &[u8],
+          carry: bool) -> Option<()> uses alloc {
+    if body.len() == 0 { return None; }
+    let at = location(&image,&body)?;
+    let code = concat(&source,b" ")?;
+    let obj = concat(&object,b" ")?;
+    let changed = flip(&image,at,1)?;
+    if carry {
+        record(&mut out,b"kernel.c",b"carry kernel.c",b"input kernel.c",&code)?;
+        record(&mut out,b"kernel.o",b"carry kernel.o",b"input kernel.o",&obj)?;
+        return record(&mut out,b"measure",b"carry measure",b"baseline body changed",&changed);
+    }
+    record(&mut out,b"kernel.c",b"kernel.c",b"wrong 7f2d9dfc input kernel.c",&code)?;
+    record(&mut out,b"kernel.o",b"kernel.o",b"wrong 7f2d9dfc input kernel.o",&obj)?;
+    record(&mut out,b"measure",b"measure",b"baseline body changed",&changed)?;
+    Some(())
+}
+
+pub fn carry(out: &mut Vec<u8>, image: &[u8], body: &[u8], source: &[u8], object: &[u8]) -> Option<()> {
+    if body.len() == 0 { return None; }
+    inputs(&mut out,&image,&body,&source,&object,true)
+}
+
+pub fn room(out: &mut Vec<u8>, image: &[u8], body: &[u8], source: &[u8], object: &[u8],
+            alternate: &[u8]) -> Option<()> {
+    if body.len() == 0 { return None; }
+    inputs(&mut out,&image,&body,&source,&object,false)?;
+    record(&mut out,b"selfcheck.rs",b"selfcheck.rs",b"wrong 7f2d9dfc input selfcheck.rs",&alternate)
+}
+
+pub fn grouped(out: &mut Vec<u8>, image: &[u8], body: &[u8], name: &[u8], witness: &[u8],
+               alternate: &[u8], object: &[u8]) -> Option<()> {
+    if body.len() != 1120 { return None; }
+    let at = location(&image,&body)?;
+    let damaged = concat(&witness,b" ")?;
+    let first = concat(b"rehash 0 ",&name)?;
+    record(&mut out,&name,&first,b"evidence digest",&damaged)?;
+    record(&mut out,b"selfcheck.rs",b"rehash 1 selfcheck.rs",b"wrong 7f2d9dfc input selfcheck.rs",&alternate)?;
+    record(&mut out,b"kernel.o",b"rehash 2 kernel.o",b"wrong 7f2d9dfc input kernel.o",&object)?;
+    // Preserve register order across the seven capacity tests. Tail
+    // checks cover both spills, unsigned branches and the fallback path.
+    let positions = [42usize,44,49,52,51,54,56,58,60,62,64,53,55,68,77,78,86,120,129,130];
+    let bits = [0usize,0,21,0,5,5,5,5,5,5,5,0,5,16,16,0,13,5,5,5];
+    for i in 0usize..20usize {
+        let pc = positions[i];
+        let bit = bits[i];
+        if pc >= 280 || bit >= 32 || at > usize::MAX-1120 { return None; }
+        let changed = flip(&image,at+4*pc+bit/8,1u8 <<% ((bit%8) as u32))?;
+        let id = digits(3+i as u64)?;
+        let prefix = concat(b"rehash ",&id)?;
+        let label = concat(&prefix,b" measure")?;
+        record(&mut out,b"measure",&label,b"baseline body changed",&changed)?;
+    }
+    Some(())
+}

@@ -1,0 +1,195 @@
+use std::bit_fields::extract;
+use std::bit_fields::insert;
+use std::bytes::append;
+use std::bytes::equal;
+use std::integer::isqrt;
+use std::little_endian::load64;
+use std::little_endian::store32;
+
+fn prepare(mode: &[u8], a: &[u64;8], j: usize, bank: &mut [u8]) -> Option<()> {
+    let vl = a[0] as usize;
+    let w = a[2] as usize;
+    if bank.len() != 1056 || j >= 16 || vl > 2048 || w < 8 || w > 64 || w > vl { return None; }
+    let reversed = equal(&mode, b"divideR");
+    let divide = (reversed || equal(&mode, b"divide")) && j >= 4 && j < 8;
+    let estimate = (equal(&mode, b"rsqrt") || equal(&mode, b"recip")) && vl == 2048 && j >= 8;
+    if j < 5 || divide || estimate {
+        let fill = if j == 1 || divide || estimate { 255u8 } else if j == 4 { 85u8 } else { 0u8 };
+        for i in 1024usize..1056 { bank[i] = fill; }
+        if j == 2 || j == 3 {
+            let pos = if j == 2 { 0usize } else { (vl-w)/8 };
+            if pos > 255 { return None; }
+            let ok = insert(&mut bank, 8192+pos, 1, 1);
+            if !ok { return None; }
+        }
+    }
+    if divide {
+        let numerator = if reversed { a[4] } else { a[1] };
+        let denominator = if reversed { a[1] } else { a[4] };
+        let lhs = (numerator%4) as usize * 256;
+        let rhs = (denominator%4) as usize * 256;
+        // Signed minimum divided by -1, followed by zero denominators.
+        if j == 4 {
+            let bytes = w/8;
+            if bytes == 0 { return None; }
+            for i in 0usize..256 {
+                bank[lhs+i] = if (i+1)%bytes == 0 { 128u8 } else { 0u8 };
+            }
+        }
+        for i in 0usize..256 {
+            bank[rhs+i] = if j == 4 { 255u8 } else { 0u8 };
+        }
+    }
+    if estimate {
+        let start = (a[4]%4) as usize * 256;
+        for i in 0usize..64 {
+            let prefix = ((j-8)*64+i) as u32;
+            let ok = store32(&mut bank, start+4*i, prefix <<% 23);
+            if !ok { return None; }
+        }
+    }
+    Some(())
+}
+
+fn estimate(root: bool, x: u64) -> Option<u64> {
+    let a = x >> 23;
+    if a > 511 { return None; }
+    if a < (if root { 128u64 } else { 256u64 }) { return Some(4294967295); }
+    let mut b = 524288 / (2*a+1);
+    if root {
+        let factor = if a < 256 { 2*a+1 } else { 2*(a|1) };
+        if factor == 0 { return None; }
+        b = isqrt(268435455 / factor);
+    }
+    if b > 1023 { return None; }
+    Some(((b+1)/2) <<% 23)
+}
+
+fn extend(x: u64, size: u64, positive: bool) -> Option<u64> {
+    if size == 0 || size > 64 { return None; }
+    let mask = u64::MAX >> ((64-size) as u32);
+    let low = x & mask;
+    if positive || (low >> ((size-1) as u32)) == 0 { return Some(low); }
+    Some(low | (u64::MAX ^ mask))
+}
+
+// Use unsigned magnitudes so MIN / -1 never overflows a signed type.
+// The caller writes only the low lane bits.
+fn quotient(num: u64, den: u64, width: u64, positive: bool) -> Option<u64> {
+    if den == 0 { return Some(0); }
+    if positive { return Some(num / den); }
+    let x = extend(num, width, false)?;
+    let y = extend(den, width, false)?;
+    let neg_x = (x >> 63) != 0;
+    let neg_y = (y >> 63) != 0;
+    let abs_x = if neg_x { 0u64 -% x } else { x };
+    let abs_y = if neg_y { 0u64 -% y } else { y };
+    if abs_y == 0 { return None; }
+    let q = abs_x / abs_y;
+    Some(if neg_x == neg_y { q } else { 0u64 -% q })
+}
+
+fn lane(bank: &[u8], reg: u64, pos: usize, w: usize) -> Option<u64> {
+    if pos >= 2048 { return None; }
+    extract(&bank, (reg%4) as usize * 2048 + pos, w)
+}
+
+fn scalar(bank: &[u8], reg: u64) -> u64 {
+    if reg == 31 { return 0xa91521470c39ffda; }
+    load64(&bank, (reg%4) as usize * 256) +% reg
+}
+
+fn transfer(mode: &[u8], a: &[u64;8], bank: &[u8], pos: usize, last: usize) -> Option<u64> {
+    let vl = a[0] as usize;
+    let w = a[2] as usize;
+    if vl > 2048 || pos >= vl || w < 8 || w > 64 { return None; }
+    let x = lane(&bank, a[1], pos, w)?;
+    let k = a[3];
+    if equal(&mode, b"duplicateX") { return Some(scalar(&bank, k)); }
+    if equal(&mode, b"duplicateQ") {
+        if k >= 128 / a[2] { return None; }
+        let offset = k as usize *% w;
+        if offset >= 128 { return None; }
+        let source = pos/128*128 + offset;
+        if source >= vl { return None; }
+        return lane(&bank, a[4], source, w);
+    }
+    if equal(&mode, b"rotate") {
+        let y = lane(&bank, k, pos, w)?;
+        let r = a[4] as usize % w;
+        if r == 0 { return Some(x ^ y); }
+        if r >= w { return None; }
+        return Some(((x ^ y) >> (r as u32)) | ((x ^ y) <<% ((w-r) as u32)));
+    }
+    if equal(&mode, b"chooseLast") {
+        if last >= vl { return Some(x); }
+        let next = if a[4] == 0 { (last+w)%vl } else { last };
+        return lane(&bank, a[5], next, w);
+    }
+    let enabled = extract(&bank, 8192+pos/8, 1)?;
+    if enabled == 0 { return Some(x); }
+    if equal(&mode, b"copyV") { return lane(&bank, a[4], 0, w); }
+    if equal(&mode, b"copyX") { return Some(scalar(&bank, a[4])); }
+    let y = lane(&bank, a[4], pos, w)?;
+    if equal(&mode, b"recip") || equal(&mode, b"rsqrt") {
+        return estimate(equal(&mode, b"rsqrt"), y);
+    }
+    if equal(&mode, b"extend") {
+        if a[5] > a[2] { return None; }
+        return extend(y, a[5], a[6] != 0);
+    }
+    if equal(&mode, b"divide") { return quotient(x, y, a[2], a[5] != 0); }
+    if equal(&mode, b"divideR") { return quotient(y, x, a[2], a[5] != 0); }
+    None
+}
+
+pub fn simulate(mode: &[u8], args: &[u64;8], variant: usize, bank: &mut [u8]) -> Option<Vec<u8>> {
+    if bank.len() != 1056 { return None; }
+    let vl = args[0] as usize;
+    let w = args[2] as usize;
+    if vl > 2048 || vl < 128 || vl%128 != 0 { return None; }
+    if w != 8 && w != 16 && w != 32 && w != 64 { return None; }
+    prepare(&mode, &args, variant, &mut bank)?;
+    let mut result_bytes = [0u8;256];
+    let dest = (args[1]%4) as usize * 256;
+    let packed = equal(&mode, b"moveP");
+    for i in 0usize..256 {
+        if i >= vl/8 || (packed && args[3] != 0) { result_bytes[i] = bank[dest+i]; }
+    }
+    let mut last = vl;
+    let mut pos = 0usize;
+    if w < 8 || w > 64 { return None; }
+    if equal(&mode, b"chooseLast") {
+        while pos < vl
+            decreases vl-pos
+        {
+            let bit = extract(&bank, 8192+pos/8, 1)?;
+            if bit != 0 { last = pos; }
+            pos += w;
+        }
+    }
+    pos = 0;
+    while pos < vl
+        decreases vl-pos
+    {
+        if packed {
+            // PMOV packs one predicate bit per lane into slice imm.
+            let part = args[3] as usize;
+            if part >= w { return None; }
+            let start = part *% (vl/w);
+            if start >= vl { return None; }
+            let bit = extract(&bank, 8192+pos/8, 1)?;
+            let ok = insert(&mut result_bytes, start+pos/w, 1, bit);
+            if !ok { return None; }
+        } else {
+            let x = transfer(&mode, &args, &bank, pos, last)?;
+            let ok = insert(&mut result_bytes, pos, w, x);
+            if !ok { return None; }
+        }
+        pos += w;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let ok = append(&mut out, &result_bytes);
+    if !ok { return None; }
+    Some(out)
+}

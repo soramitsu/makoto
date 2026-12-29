@@ -1,0 +1,737 @@
+mod archive;
+mod controls;
+use std::file_args::path_argument;
+use archive::coverage;
+use std::source_text::replace_unique;
+use std::source_text::replace_first;
+use std::source_text::replace_exact;
+use std::source_text::replace_all;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_writer::hexadecimal;
+use std::byte_index::Key;
+use std::byte_index::lookup;
+use std::byte_index::sort_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::member;
+use std::json::element;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+use std::json_value::member_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::object;
+use std::json_text::compact;
+use std::json_string::decode;
+use std::json_string::encode;
+use std::decimal::parse_u64;
+use std::fs::read;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 16 * 1024 * 1024) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn json_input(i: usize) -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    let data = input(i)?;
+    compact(&data)
+}
+
+fn num(data: &[u8], i: usize) -> Option<u64> {
+    let stop = end(&data, i);
+    if i >= stop || stop > data.len() { return None; }
+    parse_u64(&data[i..stop])
+}
+
+fn string(data: &[u8], i: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let stop = end(&data, i);
+    if i >= stop || stop > data.len() { return None; }
+    decode(&data[i..stop])
+}
+
+fn join(a: &[u8], b: &[u8], c: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    put(&mut out, &a);
+    put(&mut out, &b);
+    put(&mut out, &c);
+    finish(out)
+}
+
+fn values(data: &[u8], array: usize, wide: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    if array >= data.len() || data[array] != 91 { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    let mut pos = array + 1;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        if data[pos] == 93 { break; }
+        let entry = element(&data, pos)?;
+        let value = num(&data, pos)?;
+        if !wide && value > 4294967295 { return None; }
+        put(&mut out, b"0x");
+        hexadecimal(&mut out, value, 1);
+        if entry.next == entry.limit { break; }
+        put(&mut out, b", ");
+        pos = entry.next;
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn address(data: &[u8], pos: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let n = num(&data, pos)?;
+    let mut out = writer();
+    put(&mut out, b"0x");
+    hexadecimal(&mut out, n, 1);
+    finish(out)
+}
+
+// Addresses and constants are 64-bit values. Instructions stay 32-bit
+// even when their containing image has 64-bit pointers.
+fn capture(d: &[u8], template: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let growth = field(&d, 0, b"growth");
+    let driver = field(&d, 0, b"main");
+    let tables = field(&d, 0, b"vtables");
+    let entries = field(&d, tables, b"entries");
+    let body = values(&d, field(&d, 0, b"words"), false)?;
+    let byte = values(&d, field(&d, field(&d, growth, b"byte"), b"words"), false)?;
+    let wide = values(&d, field(&d, field(&d, growth, b"word"), b"words"), false)?;
+    let setup = values(&d, field(&d, driver, b"setup"), false)?;
+    let dispatch = values(&d, field(&d, driver, b"dispatch"), false)?;
+    let table = values(&d, item(&d, entries, 0), true)?;
+    let base = address(&d, field(&d, driver, b"vtable"))?;
+    let resume = address(&d, field(&d, driver, b"return"))?;
+    let mut src = replace_unique(&template, b"@BODY@", &body)?;
+    src = replace_unique(&src, b"@GROW_BYTE@", &byte)?;
+    src = replace_unique(&src, b"@GROW_WORD@", &wide)?;
+    src = replace_unique(&src, b"@SETUP@", &setup)?;
+    src = replace_unique(&src, b"@DISPATCH@", &dispatch)?;
+    src = replace_unique(&src, b"@VTABLE@", &table)?;
+    src = replace_unique(&src, b"@ADDRESS@", &base)?;
+    replace_unique(&src, b"@NEXT@", &resume)
+}
+
+fn seed(d: &[u8], template: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let body = values(&d, field(&d, 0, b"words"), false)?;
+    let table = values(&d, field(&d, 0, b"table"), true)?;
+    let src = replace_unique(&template, b"@WORDS@", &body)?;
+    replace_unique(&src, b"@TABLE@", &table)
+}
+
+// Only the local template contributes Lean syntax. Each field must have
+// one insertion point and every code word is an unsigned ARM64 instruction.
+fn render(plan: &[u8], template: Vec<u8>) -> Option<Vec<u8>>
+    uses alloc
+{
+    if plan.len() < 3 || plan[0] != 123 { return None; }
+    let mut source = template;
+    let mut p = 1usize;
+    while p < plan.len()
+        decreases plan.len() - p
+    {
+        if plan[p] == 125 { return Some(source); }
+        let m = member(&plan, p)?;
+        let name = string(&plan, p)?;
+        let key = join(b"@", &name, b"@")?;
+        let body = values(&plan, m.value, false)?;
+        source = replace_unique(&source, &key, &body)?;
+        p = m.next;
+    }
+    None
+}
+
+fn has_word(names: &[u8], wanted: &[u8]) -> bool {
+    let mut p = 0usize;
+    while p < names.len()
+        decreases names.len() - p
+    {
+        match word(&names, p) {
+            Some(s) => {
+                if equal(&names[s.start..s.end], &wanted) { return true; }
+                p = s.next;
+            },
+            None => { break; },
+        }
+    }
+    false
+}
+
+fn lines(source: &[u8]) -> u64 {
+    let mut n = 0u64;
+    for i in 0usize..source.len()
+        invariant n <= i as u64
+    {
+        if source[i] == 10 { n += 1; }
+    }
+    n
+}
+
+// Stop at the paragraph containing the target. Later errors must not
+// discharge a negative control. Some edits introduce additional lines.
+fn mutate(stage: &[u8], plan: &[u8], source: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let edit = field(&plan, 0, b"edit");
+    let theorem = string(&plan, item(&plan, edit, 1))?;
+    let before = string(&plan, item(&plan, edit, 3))?;
+    let after = string(&plan, item(&plan, edit, 4))?;
+    let ns = string(&plan, field(&plan, 0, b"namespace"))?;
+    let printed = string(&plan, field(&plan, 0, b"printed"))?;
+    // Capture runs the complete local source. Its failure check uses the
+    // named theorem's own axiom print in the combined text stream.
+    if equal(&stage, b"capture") {
+        return replace_first(&source, &before, &after);
+    }
+    // SeedLoop.succSeed is private and has no exported axiom print.
+    let private_target = equal(&stage, b"boundary") || equal(&stage, b"seed");
+    if !private_target && !has_word(&printed, &theorem) { return None; }
+    let needle = join(b"theorem ", &theorem, b" ")?;
+    let marker = join(b"\n", &needle, b"")?;
+    let mut start = find(&source, &needle, 0);
+    if !private_target {
+        let offset = find(&source, &marker, 0);
+        if offset >= source.len() { return None; }
+        start = offset + 1;
+    }
+    let stop = find(&source, b"\n\n", start);
+    if start >= stop || stop >= source.len() { return None; }
+    let changed = if equal(&stage, b"seed") {
+        replace_first(&source[0..stop], &before, &after)?
+    } else {
+        replace_exact(&source[0..stop], &before, &after, 1)?
+    };
+    let mut first = lines(&source[0..start]);
+    let mut last = lines(&source[0..stop]);
+    if equal(&stage, b"bridge") || equal(&stage, b"lifetime") || equal(&stage, b"acquire") {
+        let offset = find(&changed, &marker, 0);
+        if offset >= changed.len() { return None; }
+        first = lines(&changed[0..offset + 1]);
+        last = lines(&changed);
+    }
+    if first > 16777216 || last > 16777216 { return None; }
+    let mut out = writer();
+    number(&mut out, first + 1);
+    put(&mut out, b"\n");
+    number(&mut out, last + 1);
+    put(&mut out, b"\n");
+    put(&mut out, &changed);
+    if equal(&stage, b"projection") || equal(&stage, b"seed") {
+        put(&mut out, b"\n#print axioms ");
+        put(&mut out, &theorem);
+    }
+    put(&mut out, b"\nend NiuePay.");
+    put(&mut out, &ns);
+    put(&mut out, b"\n");
+    finish(out)
+}
+
+fn location(d: &[u8], p: usize, name: &[u8]) -> Option<u64> {
+    let s = field(&d, p, &name);
+    num(&d, field(&d, s, b"line"))
+}
+
+fn capture_failure(plan: &[u8], edit: usize, d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !is_value(&d, field(&d, 0, b"exit"), b"1") { return None; }
+    let output = string(&d, field(&d, 0, b"output"))?;
+    let theorem = string(&plan, item(&plan, edit, 1))?;
+    let ns = string(&plan, field(&plan, 0, b"namespace"))?;
+    let prefix = join(b"'NiuePay.", &ns, b".")?;
+    let header = join(&prefix, &theorem, b"' depends on axioms: [")?;
+    let start = find(&output, &header, 0);
+    if start >= output.len() || header.len() > output.len() - start { return None; }
+    let first = start + header.len();
+    let stop = find(&output, b"]", first);
+    let failure = find(&output, b"sorryAx", first);
+    if stop >= output.len() || failure >= stop { return None; }
+    string(&plan, item(&plan, edit, 2))
+}
+
+// Boundary permits multiple errors. Refill permits non-error messages.
+// Seed and projection also require the failed theorem's axiom report.
+// Subsequent stages require one diagnostic with no stderr output.
+fn diagnose(stage: &[u8], plan: &[u8], d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let edit = field(&plan, 0, b"edit");
+    if equal(&stage, b"capture") { return capture_failure(&plan, edit, &d); }
+    let module = string(&plan, item(&plan, edit, 0))?;
+    let path = join(&module, b".lean", b"")?;
+    let expected = string(&plan, item(&plan, edit, 5))?;
+    let boundary = equal(&stage, b"boundary");
+    let seed = equal(&stage, b"seed");
+    let axioms = seed || equal(&stage, b"projection");
+    let strict = !boundary && !axioms && !equal(&stage, b"refill");
+    let mut failed = false;
+    if !is_value(&d, field(&d, 0, b"exit"), b"1") { return None; }
+    if strict && !is_value(&d, field(&d, 0, b"stderr"), b"false") { return None; }
+    let first = num(&d, field(&d, 0, b"first"))?;
+    let last = num(&d, field(&d, 0, b"last"))?;
+    let messages = field(&d, 0, b"messages");
+    if messages >= d.len() || d[messages] != 91 { return None; }
+    let mut p = messages + 1;
+    let mut seen = false;
+    while p < d.len()
+        decreases d.len() - p
+    {
+        if d[p] == 93 { break; }
+        let severity = field(&d, p, b"severity");
+        if severity == d.len() { return None; }
+        let error = is_value(&d, severity, b"\"error\"");
+        if error {
+            let file = string(&d, field(&d, p, b"fileName"))?;
+            let at = location(&d, p, b"pos")?;
+            if !equal(&file, &path) || at < first || at > last { return None; }
+            if !seen {
+                let msg = string(&d, field(&d, p, b"data"))?;
+                let offset = find(&msg, &expected, 0);
+                if seed {
+                    // Some Lean errors include a tactic prefix before the cause.
+                    if expected.len() == 0 || offset >= msg.len() { return None; }
+                } else if offset != 0 || expected.len() > msg.len() { return None; }
+                if !boundary && !axioms {
+                    let limit = location(&d, p, b"endPos")?;
+                    let target = string(&plan, item(&plan, edit, 6))?;
+                    if limit < at || limit > last || find(&msg, &target, 0) >= msg.len() { return None; }
+                }
+            } else if !boundary { return None; }
+            seen = true;
+        } else if axioms && is_value(&d, severity, b"\"information\"") {
+            // The named theorem must itself have failed. A later unrelated
+            // diagnostic does not establish that this edit was effective.
+            let msg = string(&d, field(&d, p, b"data"))?;
+            let theorem = string(&plan, item(&plan, edit, 1))?;
+            let ns = string(&plan, field(&plan, 0, b"namespace"))?;
+            let prefix = if seed {
+                join(b"NiuePay.", &ns, b".")?
+            } else {
+                join(b"'NiuePay.", &ns, b".")?
+            };
+            let target = join(&prefix, &theorem, b"' depends on axioms:")?;
+            let found = find(&msg, &target, 0);
+            if (found == 0 || (seed && found < msg.len())) && find(&msg, b"sorryAx", 0) < msg.len() {
+                failed = true;
+            }
+        } else if strict { return None; }
+        let q = end(&d, p);
+        if q <= p || q >= d.len() { return None; }
+        if d[q] == 93 { break; }
+        p = q + 1;
+    }
+    if !seen || (axioms && !failed) { return None; }
+    string(&plan, item(&plan, edit, 2))
+}
+
+fn allowed(text: &[u8]) -> bool {
+    equal(&text, b"does not depend on any axioms")
+        || equal(&text, b"depends on axioms: [propext]")
+        || equal(&text, b"depends on axioms: [propext, Quot.sound]")
+        || equal(&text, b"depends on axioms: [propext, Classical.choice, Quot.sound]")
+}
+
+// Require one dependency line per requested theorem in declaration order.
+// The log digest still binds the original line breaks.
+fn dependencies(d: &[u8], row: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let ns = string(&d, field(&d, row, b"namespace"))?;
+    let names = string(&d, field(&d, row, b"printed"))?;
+    let log = string(&d, field(&d, row, b"log"))?;
+    let data = replace_all(&log, b"depends on axioms: [propext,\n Classical.choice,\n Quot.sound]",
+        b"depends on axioms: [propext, Classical.choice, Quot.sound]")?;
+    let prefix = join(b"'NiuePay.", &ns, b".")?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    let mut pos = 0usize;
+    let mut p = 0usize;
+    while p < names.len()
+        decreases names.len() - p
+    {
+        let t = word(&names, p)?;
+        let full = join(&prefix, &names[t.start..t.end], b"' ")?;
+        let s = line(&data, pos)?;
+        if full.len() > s.end - s.start || find(&data[s.start..s.end], &full, 0) != 0 { return None; }
+        if !allowed(&data[s.start + full.len()..s.end]) { return None; }
+        let text = encode(&data[s.start..s.end])?;
+        if pos != 0 { put(&mut out, b","); }
+        put(&mut out, &text);
+        pos = s.next;
+        p = t.next;
+    }
+    if pos != data.len() { return None; }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn inventory(d: &[u8], label: &[u8]) -> Option<Vec<Key>>
+    uses alloc
+{
+    let start = field(&d, 0, &label);
+    if start >= d.len() || d[start] != 123 { return None; }
+    let mut keys: Vec<Key> = vec_new();
+    let mut p = start + 1;
+    while p < d.len()
+        decreases d.len() - p
+    {
+        if d[p] == 125 { break; }
+        let m = member(&d, p)?;
+        if m.value < 2 || m.value >= d.len() || d[m.value] != 34 { return None; }
+        let ok = vec_try_reserve(&mut keys, 1);
+        if !ok { return None; }
+        vec_push(&mut keys, Key { start: p + 1, end: m.value - 2, value: m.value });
+        p = m.next;
+    }
+    let ok = sort_unique(&d, &mut keys);
+    if !ok { return None; }
+    Some(keys)
+}
+
+fn inherited(d: &[u8], prior: &[Key], files: &[Key]) -> bool {
+    for i in 0usize..prior.len() {
+        let a = prior[i].start;
+        let b = prior[i].end;
+        if a > b || b > d.len() { return false; }
+        let p = prior[i].value;
+        let q = end(&d, p);
+        if p >= q || q > d.len() { return false; }
+        match lookup(&d, &files, &d[a..b]) {
+            Some(v) => { if !is_value(&d, v, &d[p..q]) { return false; } },
+            None => { return false; },
+        }
+    }
+    true
+}
+
+fn local_file(d: &[u8], prior: &[Key], files: &[Key], name: &[u8], ext: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let path = join(&name, b".", &ext)?;
+    if lookup(&d, &prior, &path) != None { return None; }
+    let p = lookup(&d, &files, &path)?;
+    let hash = string(&d, p)?;
+    encode(&hash)
+}
+
+fn module_entry(d: &[u8], row: usize, name: &[u8], prior: &[Key], files: &[Key]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let lean = local_file(&d, &prior, &files, &name, b"lean")?;
+    let binary = local_file(&d, &prior, &files, &name, b"olean")?;
+    let log = local_file(&d, &prior, &files, &name, b"log")?;
+    if !is_value(&d, field(&d, row, b"source"), &lean) { return None; }
+    let theorems = dependencies(&d, row)?;
+    let key = encode(&name)?;
+    let mut out = writer();
+    put(&mut out, &key);
+    put(&mut out, b":{\"sha256\":{\"lean\":");
+    put(&mut out, &lean);
+    put(&mut out, b",\"olean\":");
+    put(&mut out, &binary);
+    put(&mut out, b",\"log\":");
+    put(&mut out, &log);
+    put(&mut out, b"},\"theorems\":");
+    put(&mut out, &theorems);
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn report(stage: &[u8], d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let prior = inventory(&d, b"previous")?;
+    let files = inventory(&d, b"files")?;
+    if !inherited(&d, &prior, &files) { return None; }
+    let parent = string(&d, field(&d, 0, b"parent"))?;
+    let filename = join(&parent, b"-report.json", b"")?;
+    let hash = string(&d, lookup(&d, &prior, &filename)?)?;
+    let title = if equal(&stage, b"capture") || equal(&stage, b"seed") {
+        join(&parent, b"_sha256", b"")?
+    } else {
+        join(&parent, b"_report_sha256", b"")?
+    };
+    let own = join(&stage, b"-report.json", b"")?;
+    let mut expected = prior.len() as u128;
+    if lookup(&d, &files, &own) != None { expected += 1; }
+    let start = field(&d, 0, b"modules");
+    if start >= d.len() || d[start] != 123 { return None; }
+    let mut out = writer();
+    put(&mut out, b"{");
+    let key = encode(&title)?;
+    let sha = encode(&hash)?;
+    put(&mut out, &key);
+    put(&mut out, b":");
+    put(&mut out, &sha);
+    put(&mut out, b",\"modules\":{");
+    let mut p = start + 1;
+    while p < d.len()
+        decreases d.len() - p
+    {
+        if d[p] == 125 { break; }
+        let m = member(&d, p)?;
+        let name = string(&d, p)?;
+        let entry = module_entry(&d, m.value, &name, &prior, &files)?;
+        if p != start + 1 { put(&mut out, b","); }
+        put(&mut out, &entry);
+        if expected > files.len() as u128 { return None; }
+        expected += 3;
+        p = m.next;
+    }
+    if p == start + 1 || expected != files.len() as u128 { return None; }
+    put(&mut out, b"}");
+    if !equal(&stage, b"projection") {
+        let a = field(&d, 0, b"machine");
+        let b = end(&d, a);
+        if a >= b || b > d.len() { return None; }
+        put(&mut out, b",\"machine\":");
+        put(&mut out, &d[a..b]);
+    }
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn check_logs(plan: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let table = field(&plan,field(&plan,0,b"lifetime"),b"modules");
+    let row = field(&plan,table,b"LifetimeStack");
+    let ns = string(&plan,item(&plan,row,0))?;
+    let names = string(&plan,item(&plan,row,1))?;
+    let original = std::byte_fields::normalize_newlines(&log)?;
+    let flat = controls::checked(&ns,&names,&original)?;
+    let lines = std::json_lines::strings(&flat)?;
+    if equal(&original,&flat) { return None; }
+    for i in 0usize..9usize {
+        let text = if i == 0 { std::bytes::copy(&original)? } else if i == 1 {
+            std::bytes::copy(&flat)?
+        } else {
+            if i < 2 { return None; }
+            controls::altered(&original,&flat,i-2)?
+        };
+        let request = controls::observation(&plan,&text)?;
+        let parsed = controls::checked(&ns,&names,&text);
+        let result_data = report(b"lifetime",&request);
+        if i < 2 {
+            let actual = parsed?;
+            if !equal(&actual,&flat) { return None; }
+            let doc = result_data?;
+            let modules = field(&doc,0,b"modules");
+            let module = field(&doc,modules,b"LifetimeStack");
+            if !is_value(&doc,field(&doc,module,b"theorems"),&lines) { return None; }
+        } else {
+            if equal(&text,&original) { return None; }
+            match parsed { Some(_) => { return None; }, None => (), }
+            match result_data { Some(_) => { return None; }, None => (), }
+        }
+    }
+    Some(lines)
+}
+
+// Each extension introduces at most one image-derived module. Obtain
+// every other source directly from the local checkout.
+fn generated(stage: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if equal(&stage,b"capture") { return std::bytes::copy(b"CaptureCode"); }
+    if equal(&stage,b"seed") { return std::bytes::copy(b"SeedImage"); }
+    if equal(&stage,b"boundary") { return std::bytes::copy(b"BoundaryImage"); }
+    if equal(&stage,b"refill") { return std::bytes::copy(b"RefillImage"); }
+    if equal(&stage,b"push") { return std::bytes::copy(b"PushImage"); }
+    std::bytes::copy(b"")
+}
+
+fn local_file_bytes(dir: &[u8], name: &[u8], ext: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let file = join(&name,b".",&ext)?;
+    let path = match std::path::join(&dir,&file) {
+        Ok(p) => p,
+        Err(_) => { return None; },
+    };
+    match std::file_snapshot::read(&path,16777216) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn sources(stage: &[u8], plan: &[u8], root: &[u8], replacement: &[u8]) -> Option<Vec<u8>>
+    uses alloc,fs
+{
+    let emitted = generated(&stage)?;
+    let modules = field(&plan,field(&plan,0,&stage),b"modules");
+    let rows = member_offsets(&plan,modules)?;
+    let mut fields: Vec<u8> = vec_new();
+    let mut found = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&plan,rows[i].key)?;
+        if !std::lean_tokens::identifier(&name,false) { return None; }
+        if equal(&name,&emitted) {
+            if found || replacement.len() == 0 { return None; }
+            add(&mut fields,&name,&replacement,true)?;
+            found = true;
+        } else {
+            let data = local_file_bytes(&root,&name,b"lean")?;
+            add(&mut fields,&name,&data,true)?;
+        }
+    }
+    if rows.len() == 0 || found != (emitted.len() != 0) || found != (replacement.len() != 0) { return None; }
+    object(&fields)
+}
+
+fn observed_module(name: &[u8], plan: &[u8], row: usize, root: &[u8]) -> Option<Vec<u8>>
+    uses alloc,fs
+{
+    if !std::lean_tokens::identifier(&name,false) { return None; }
+    let raw = local_file_bytes(&root,&name,b"log")?;
+    let log = std::byte_fields::normalize_newlines(&raw)?;
+    let mut entry: Vec<u8> = vec_new();
+    add_value(&mut entry,b"namespace",&plan,item(&plan,row,0))?;
+    add_value(&mut entry,b"printed",&plan,item(&plan,row,1))?;
+    add(&mut entry,b"log",&log,true)?;
+    let hash = std::sha256::hex(&raw);
+    add(&mut entry,b"log_sha256",&hash,true)?;
+    Some(entry)
+}
+
+fn collect(stage: &[u8], plan: &[u8], src: &[u8], prior: &[u8], files: &[u8], root: &[u8],
+    machine: &[u8]) -> Option<Vec<u8>> uses alloc,fs
+{
+    let extension = field(&plan,0,&stage);
+    let modules = field(&plan,extension,b"modules");
+    let rows = member_offsets(&plan,modules)?;
+    let supplied = member_offsets(&src,0)?;
+    if supplied.len() != rows.len() { return None; }
+    let mut all: Vec<u8> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = string(&plan,rows[i].key)?;
+        let source = string(&src,field(&src,0,&name))?;
+        let hash = std::sha256::hex(&source);
+        let mut entry = observed_module(&name,&plan,rows[i].value,&root)?;
+        add(&mut entry,b"source",&hash,true)?;
+        let data = object(&entry)?;
+        let file = join(&name,b".",b"log")?;
+        let expected = string(&files,field(&files,0,&file))?;
+        let actual = string(&data,field(&data,0,b"log_sha256"))?;
+        if !equal(&actual,&expected) { return None; }
+        add(&mut all,&name,&data,false)?;
+    }
+    let included = object(&all)?;
+    let mut request: Vec<u8> = vec_new();
+    add_value(&mut request,b"parent",&plan,field(&plan,extension,b"parent"))?;
+    add(&mut request,b"previous",&prior,false)?;
+    add(&mut request,b"files",&files,false)?;
+    add(&mut request,b"machine",&machine,false)?;
+    add(&mut request,b"modules",&included,false)?;
+    let data = object(&request)?;
+    report(&stage,&data)
+}
+
+fn run(mode: &[u8], stage: &[u8]) -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    if equal(&mode,b"inventory") {
+        let path = path_argument(3)?;
+        let tree = std::file_manifest::tree(&path,65536,48,1073741824)?;
+        return std::json_file::ordered(&tree,false);
+    }
+    if equal(&mode,b"observation") {
+        let stdout = input(3)?;
+        let stderr = input(4)?;
+        let start = std::decimal::argument(5,16777216)?;
+        let last = std::decimal::argument(6,16777216)?;
+        let status = std::decimal::argument(7,255)?;
+        return controls::diagnostic(&stage,&stdout,&stderr,start,last,status);
+    }
+    let plan = json_input(3)?;
+    if equal(&mode,b"sources") {
+        let local = path_argument(4)?;
+        let replacement = input(5)?;
+        return sources(&stage,&plan,&local,&replacement);
+    }
+    if equal(&mode,b"log") {
+        let root = path_argument(4)?;
+        let name = path_argument(5)?;
+        let table = field(&plan,field(&plan,0,&stage),b"modules");
+        let entry = observed_module(&name,&plan,field(&plan,table,&name),&root)?;
+        let data = object(&entry)?;
+        return dependencies(&data,0);
+    }
+    if equal(&mode,b"collect") {
+        let src = json_input(4)?;
+        let prior = json_input(5)?;
+        let files = json_input(6)?;
+        let root = path_argument(7)?;
+        let machine = json_input(8)?;
+        return collect(&stage,&plan,&src,&prior,&files,&root,&machine);
+    }
+    if equal(&mode,b"prepare") {
+        let edits = json_input(4)?;
+        let local = path_argument(5)?;
+        let built = path_argument(6)?;
+        let out = path_argument(7)?;
+        return controls::prepare(&stage,&plan,&edits,&local,&built,&out);
+    }
+    if equal(&mode,b"log-controls") {
+        let text = input(4)?;
+        return check_logs(&plan,&text);
+    }
+    if equal(&mode,b"results") {
+        let labels = input(4)?;
+        return controls::result_json(&stage,&plan,&labels);
+    }
+    if equal(&mode, b"coverage") { return coverage(&stage, &plan); }
+    if equal(&mode, b"report") { return report(&stage, &plan); }
+    if equal(&mode, b"render") {
+        let template = input(4)?;
+        if equal(&stage, b"capture") { return capture(&plan, &template); }
+        if equal(&stage, b"seed") { return seed(&plan, &template); }
+        return render(&plan, template);
+    }
+    if equal(&mode, b"mutate") {
+        let source = input(4)?;
+        return mutate(&stage, &plan, &source);
+    }
+    if equal(&mode, b"diagnose") {
+        let data = json_input(4)?;
+        return diagnose(&stage, &plan, &data);
+    }
+    None
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    let mut mode = [0u8; 32];
+    let mut stage = [0u8; 32];
+    let m = os_arg(1, &mut mode);
+    let n = os_arg(2, &mut stage);
+    if m <= 0 || n <= 0 { return 2; }
+    match run(&mode[0..m as usize], &stage[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid proof extension or Lean control\n"); 1 },
+    }
+}

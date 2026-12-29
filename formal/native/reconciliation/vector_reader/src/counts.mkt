@@ -1,0 +1,214 @@
+// Pattern-count operations. Keep the source declarations and the
+// reference transfers independent of the code interpreted by machine.
+use machine::count_run;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+
+fn name(k: usize) -> Option<Vec<u8>> uses alloc {
+    if k == 0 { return copy(b"count"); }
+    if k == 1 { return copy(b"add"); }
+    if k == 2 { return copy(b"sub"); }
+    if k == 3 { return copy(b"qadd"); }
+    if k == 4 { return copy(b"qsub"); }
+    if k == 5 { return copy(b"zadd"); }
+    if k == 6 { return copy(b"zsub"); }
+    if k == 7 { return copy(b"zqadd"); }
+    if k == 8 { return copy(b"zqsub"); }
+    if k == 9 { return copy(b"pred"); }
+    None
+}
+
+fn operation(out: &mut Writer, k: usize) uses alloc {
+    if k%2 == 1 { put(&mut out,b" + "); }
+    else { put(&mut out,b" - "); }
+}
+
+fn source(k: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"CheckSVEEnabled(); ");
+    if k >= 5 {
+        put(&mut out,b"let 'VL = VL; ");
+        if k == 9 { put(&mut out,b"let 'PL = DIV(VL, 8); "); }
+        put(&mut out,b"let 'elements = DIV(VL, esize); ");
+    }
+    put(&mut out,b"let 'count = DecodePredCount(pat, esize); ");
+    if k == 0 {
+        put(&mut out,b"X_set(d, 64) = (count * imm)[63 .. 0]");
+    } else if k < 3 {
+        put(&mut out,b"let 'VL = VL; let operand1 : bits(64) = X_read(dn, 64); ");
+        put(&mut out,b"X_set(dn, 64) = operand1");
+        operation(&mut out,k);
+        put(&mut out,b"count * imm");
+    } else if k < 5 {
+        put(&mut out,b"let operand1 : bits('ssize) = X_read(dn, ssize); ");
+        put(&mut out,b"result : bits('ssize) = undefined; let 'element1 = asl_Int(operand1, is_unsigned); ");
+        put(&mut out,b"let (__tup_0 : bits('ssize), _) = SatQ(element1");
+        operation(&mut out,k);
+        put(&mut out,b"count * imm, ssize, is_unsigned) in { result = __tup_0 }; ");
+        put(&mut out,b"X_set(dn, 64) = Extend(result, 64, is_unsigned)");
+    } else if k < 9 {
+        put(&mut out,b"let operand1 : bits('VL) = Z_read(dn, VL); result : bits('VL) = undefined; ");
+        put(&mut out,b"foreach (e from 0 to (elements - 1) by 1 in inc) { ");
+        if k < 7 {
+            put(&mut out,b"result = Elem_set(result, e, esize, Elem_read(operand1, e, esize)");
+            operation(&mut out,k);
+            put(&mut out,b"count * imm)");
+        } else {
+            put(&mut out,b"let 'element1 = asl_Int(Elem_read(operand1, e, esize), is_unsigned); ");
+            put(&mut out,b"let (__tup_0 : bits('esize), _) = SatQ(element1");
+            operation(&mut out,k);
+            put(&mut out,b"count * imm, esize, is_unsigned); result = Elem_set(result, e, esize, __tup_0)");
+        }
+        put(&mut out,b" }; Z_set(dn, VL) = result");
+    } else {
+        put(&mut out,b"result : bits('PL) = undefined; let 'psize = DIV(esize, 8); ");
+        put(&mut out,b"foreach (e from 0 to (elements - 1) by 1 in inc) { ");
+        put(&mut out,b"let pbit : bits(1) = if e < count then 0b1 else 0b0; ");
+        put(&mut out,b"result = Elem_set(result, e, psize, ZeroExtend(pbit, psize)) }; ");
+        put(&mut out,b"if setflags then { (PSTATE.N @ PSTATE.Z @ PSTATE.C @ PSTATE.V) = ");
+        put(&mut out,b"PredTest(result, result, esize) }; P_set(d, PL) = result");
+    }
+    finish(out)
+}
+
+pub fn count_sail(text: &[u8]) -> Option<Vec<u8>> {
+    if text.len() == 0 { return None; }
+    for i in 0usize..10usize {
+        let expected = source(i)?;
+        if equal(&text,&expected) { return name(i); }
+    }
+    None
+}
+
+fn scaled_count(out: &mut Writer) uses alloc {
+    put(&mut out,b"[\"mult_int\",[\"zDecodePredCount\",\"zpat\",\"zesizze\"],\"zimm\"]");
+}
+
+fn arithmetic(out: &mut Writer, k: usize) uses alloc {
+    let vector = k >= 5;
+    let saturate = k == 3 || k == 4 || k == 7 || k == 8;
+    if vector {
+        put(&mut out,b"[\"zZ_set\",\"zdn\",\"zVL\",[\"fold\",[\"UNDEFINED:lbits\",\"zVL\"],");
+        put(&mut out,b"[\"ediv_int\",\"zVL\",\"zesizze\"],[\"zElem_set\",\"previous\",\"index\",\"zesizze\",");
+    } else {
+        put(&mut out,b"[\"zX_set\",\"zdn\",64,[\"width\",64,");
+        if saturate { put(&mut out,b"[\"zExtend\","); }
+    }
+    if saturate { put(&mut out,b"[\"zSatQ\","); }
+    if k%2 == 1 { put(&mut out,b"[\"add"); }
+    else { put(&mut out,b"[\"sub"); }
+    if saturate { put(&mut out,b"_int\",[\"zasl_Int\","); }
+    else { put(&mut out,b"_bits_int\","); }
+    if vector {
+        put(&mut out,b"[\"zElem_read\",[\"zZ_read\",\"zdn\",\"zVL\"],\"index\",\"zesizze\"]");
+    } else if saturate {
+        put(&mut out,b"[\"zX_read\",\"zdn\",\"zssizze\"]");
+    } else {
+        put(&mut out,b"[\"width\",64,[\"zX_read\",\"zdn\",64]]");
+    }
+    if saturate { put(&mut out,b",\"zis_unsigned\"]"); }
+    put(&mut out,b",");
+    scaled_count(&mut out);
+    put(&mut out,b"]");
+    if saturate {
+        if vector { put(&mut out,b",\"zesizze\",\"zis_unsigned\"]"); }
+        else { put(&mut out,b",\"zssizze\",\"zis_unsigned\"],64,\"zis_unsigned\"]"); }
+    }
+    if vector { put(&mut out,b"]]]"); }
+    else { put(&mut out,b"]]"); }
+}
+
+fn predicate(out: &mut Writer, less: u8, flags: u8) -> Option<()> uses alloc {
+    let mut fold = writer();
+    put(&mut fold,b"[\"fold\",[\"UNDEFINED:lbits\",[\"ediv_int\",\"zVL\",8]],");
+    put(&mut fold,b"[\"ediv_int\",\"zVL\",\"zesizze\"],[\"zElem_set\",\"previous\",\"index\",");
+    put(&mut fold,b"[\"ediv_int\",\"zesizze\",8],[\"zero_extend\",[\"width\",1,");
+    number(&mut fold,less as u64);
+    put(&mut fold,b"],[\"ediv_int\",\"zesizze\",8]]]]");
+    let value = finish(fold)?;
+    put(&mut out,b"[\"test\",[\"lt\",\"index\",[\"zDecodePredCount\",\"zpat\",\"zesizze\"]]],");
+    put(&mut out,b"[\"test\",\"zsetflags\"],");
+    if flags == 1 {
+        let letters = b"NZCV";
+        for i in 0usize..4usize {
+            put(&mut out,b"[\"zPSTATE.z");
+            put(&mut out,&letters[i..i+1]);
+            put(&mut out,b"\",[\"&\",[\"safe_rshift\",\"UINT64_MAX\",[\"-\",64,1]],");
+            put(&mut out,b"[\">>\",[\"zPredTest\",");
+            put(&mut out,&value);
+            put(&mut out,b",");
+            put(&mut out,&value);
+            put(&mut out,b",\"zesizze\"],");
+            number(&mut out,(3usize-i) as u64);
+            put(&mut out,b"]]],");
+        }
+    }
+    put(&mut out,b"[\"zP_set\",\"zd\",[\"ediv_int\",\"zVL\",8],");
+    put(&mut out,&value);
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn expected(k: usize, failed: u8, less: u8, flags: u8) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[[\"zCheckSVEEnabled\",\"UNIT\"],[\"test\",\"have_exception\"]");
+    if failed == 0 {
+        put(&mut out,b",");
+        if k == 0 {
+            put(&mut out,b"[\"zX_set\",\"zd\",64,[\"width\",64,[\"zinteger_subrange\",");
+            scaled_count(&mut out);
+            put(&mut out,b",63,0]]]");
+        } else if k == 9 {
+            predicate(&mut out,less,flags)?;
+        } else { arithmetic(&mut out,k); }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn count_transfer(doc: &[u8], args: &[usize], ins: &[usize]) -> Option<Vec<u8>> {
+    if ins.len() == 0 { return None; }
+    let mut possible = [true;10];
+    let mut visits = 0usize;
+    for path in 0usize..5usize {
+        let failed = if path == 0 { 1u8 } else { 0u8 };
+        let i = if path == 0 { 0usize } else { path-1 };
+        let less = (i/2) as u8;
+        let flags = (i%2) as u8;
+        let answers = [failed,less,flags];
+        let transfer = count_run(&doc,&args,&ins,&answers)?;
+        if visits > usize::MAX-transfer.visits { return None; }
+        visits += transfer.visits;
+        let mut found = false;
+        for k in 0usize..10usize {
+            if possible[k] {
+                let goal = expected(k,failed,less,flags)?;
+                possible[k] = equal(&goal,&transfer.events);
+                if possible[k] { found = true; }
+            }
+        }
+        if !found { return None; }
+    }
+    let mut selected = 10usize;
+    for k in 0usize..10usize {
+        if possible[k] {
+            if selected != 10 { return None; }
+            selected = k;
+        }
+    }
+    let id = name(selected)?;
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&id);
+    put(&mut out,b"\",");
+    number(&mut out,ins.len() as u64);
+    put(&mut out,b",");
+    number(&mut out,visits as u64);
+    put(&mut out,b"]");
+    finish(out)
+}

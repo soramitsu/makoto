@@ -1,0 +1,254 @@
+use std::lean_reports::axiom_line;
+use std::byte_fields::column;
+use std::byte_fields::contains_word;
+use std::byte_fields::identifier;
+use std::byte_fields::text_line;
+use std::byte_fields::word;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn order() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"MemoryCalls MemoryCallsObserved MemoryCallsBound MemoryCallsOffsets ");
+    put(&mut out,b"MemoryCallsUXTX MemoryCallsBytes MemoryCallsProof MemoryCallsParts ");
+    put(&mut out,b"MemoryCallsPartRows MemoryCallsLower MemoryCallsAlignment ");
+    put(&mut out,b"MemoryCallsSites MemoryCallsRun MemoryCallsControls");
+    finish(out)
+}
+
+fn required(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 2 { return copy(b"tables bound"); }
+    if i == 4 { return copy(b"table agrees reached"); }
+    if i == 6 { return copy(b"committed"); }
+    if i == 7 { return copy(b"collectEq replies scatterEq confined"); }
+    if i == 9 { return copy(b"equivalent complete covered details installEq drove"); }
+    if i == 10 { return copy(b"aligned lowBits sameBlock schedule scheduleAt"); }
+    if i == 11 { return copy(b"destinationOrder exactCalls sites"); }
+    if i == 12 { return copy(b"localStep simulation trajectory everyStep retail"); }
+    if i == 13 {
+        return copy(b"reject_repeatAddress reject_reverseLittle reject_reverseBig reject_badWriteback reject_swappedDest reject_lostOffset unitBoundary");
+    }
+    copy(b"")
+}
+
+fn complete(required_names: &[u8], names: &[u8]) -> bool {
+    let mut p = 0usize;
+    while p < required_names.len()
+        decreases required_names.len()-p
+    {
+        let item = match word(&required_names,p) {
+            Some(span) => span, None => { return false; },
+        };
+        if !contains_word(&names,&required_names[item.start..item.end]) { return false; }
+        p = item.next;
+    }
+    true
+}
+
+// The archive allows three nested namespaces. A declaration from an
+// unrelated module must not satisfy a required theorem of the same name.
+fn local_name(decl: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let root = b"NiuePay.MemoryCalls.";
+    if !starts_with(&decl,&root) || decl.len() <= root.len() { return None; }
+    let mut first = root.len();
+    if starts_with(&decl[first..decl.len()],b"Parts.") { first += 6; }
+    else if starts_with(&decl[first..decl.len()],b"Controls.") { first += 9; }
+    else if starts_with(&decl[first..decl.len()],b"UXTX.") { first += 5; }
+    if first >= decl.len() { return None; }
+    let field = identifier(&decl,first)?;
+    if field.start != first || field.end != decl.len() { return None; }
+    copy(&decl[first..decl.len()])
+}
+
+// The original diagnostics report at most 120 Unicode scalars. Count
+// the leading bytes of scalars in the decoded UTF-8 line.
+fn unexpected(key: &[u8], line: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(b"unexpected Lean output ");
+    eprint_bytes(&key);
+    eprint_bytes(b": ");
+    let mut n = 0usize;
+    for i in 0usize..line.len() {
+        if (line[i] & 0xc0) != 0x80 {
+            if n >= 120 { return fail(&line[0..i]); }
+            n += 1;
+        }
+    }
+    fail(&line)
+}
+
+fn theorem(key: &[u8], line: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let report = match axiom_line(&line) {
+        Some(row) => row, None => { return unexpected(&key,&line); },
+    };
+    let start = report.declaration.start;
+    let end = report.declaration.end;
+    if start > end || end > line.len() { return None; }
+    let name = match local_name(&line[start..end]) {
+        Some(v) => v, None => { return unexpected(&key,&line); },
+    };
+    for i in 0usize..report.dependencies.len() {
+        if i >= report.dependencies.len() { return None; }
+        let p = report.dependencies[i].start;
+        let q = report.dependencies[i].end;
+        if p > q || q > line.len() { return None; }
+        if !contains_word(b"propext Quot.sound Classical.choice",&line[p..q]) {
+            eprint_bytes(b"unexpected dependency for ");
+            return fail(&name);
+        }
+    }
+    Some(name)
+}
+
+fn verify(data: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = compact(&data)?;
+    let table = match index(&doc,0) {
+        Some(obj) => obj, None => { return fail(b"incomplete extension reports"); },
+    };
+    if table.keys.len() != 14 { return fail(b"incomplete extension reports"); }
+    let modules = order()?;
+    for i in 0usize..14 {
+        let key = column(&modules,i,32)?;
+        if get(&table,&modules[key.start..key.end]) == None { return fail(b"incomplete extension reports"); }
+    }
+    let mut count = 0u64;
+    for i in 0usize..14 {
+        let key = column(&modules,i,32)?;
+        let name = copy(&modules[key.start..key.end])?;
+        let log = string(&doc,get(&table,&name)?)?;
+        let mut names = writer();
+        let mut p = 0usize;
+        while p < log.len()
+            decreases log.len()-p
+        {
+            let line = text_line(&log,p)?;
+            if line.start > line.end || line.end > log.len() { return None; }
+            let declaration = theorem(&name,&log[line.start..line.end])?;
+            put(&mut names,&declaration);
+            put(&mut names,b" ");
+            if count == u64::MAX { return None; }
+            count += 1;
+            p = line.next;
+        }
+        let actual = finish(names)?;
+        let expected = required(i)?;
+        if !complete(&expected,&actual) {
+            if name.len() < 11 { return None; }
+            eprint_bytes(b"missing theorem in ");
+            return fail(&name[11..name.len()]);
+        }
+    }
+    let mut out = writer();
+    number(&mut out,count);
+    finish(out)
+}
+
+// First three edits target authenticated sources, the last two target
+// the Run report. The observer applies one replacement in each case.
+fn plan() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[[\"MemoryCallsObserved\",\"(.plus\",\"(.add\"],");
+    put(&mut out,b"[\"MemoryCallsPartRows\",\"\\u27e80,1,true,false\\u27e9\",\"\\u27e80,8,true,false\\u27e9\"],");
+    put(&mut out,b"[\"MemoryCallsOffsets\",\"(0,61,3)\",\"(0,60,3)\"],");
+    put(&mut out,b"[\"MemoryCallsRun\",\".retail'\",\".changed'\"],");
+    put(&mut out,b"[\"MemoryCallsRun\",\"Quot.sound\",\"sorryAx\"]]");
+    finish(out)
+}
+
+fn label(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i == 0 { return copy(b"trailing byte"); }
+    if i == 1 { return copy(b"outer address"); }
+    if i == 2 { return copy(b"inner width"); }
+    if i == 3 { return copy(b"offset slice"); }
+    if i == 4 { return copy(b"module overlap"); }
+    if i == 5 { return copy(b"missing import"); }
+    if i == 6 { return copy(b"stale cached source"); }
+    if i == 7 { return copy(b"missing object"); }
+    if i == 8 { return copy(b"missing report"); }
+    if i == 9 { return copy(b"missing statement"); }
+    if i == 10 { return copy(b"added axiom"); }
+    copy(b"warning")
+}
+
+fn rejection(i: usize) -> Option<Vec<u8>> uses alloc {
+    if i < 4 { return copy(b"different memory extension"); }
+    if i == 4 { return copy(b"shadowed prior proof"); }
+    if i == 5 { return copy(b"missing trajectory module"); }
+    if i == 6 { return copy(b"different cached source"); }
+    if i == 7 { return copy(b"missing object"); }
+    if i == 8 { return copy(b"incomplete extension reports"); }
+    if i == 9 { return copy(b"missing theorem"); }
+    if i == 10 { return copy(b"unexpected dependency"); }
+    copy(b"unexpected Lean output")
+}
+
+fn controls(data: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let doc = compact(&data)?;
+    let items = array_offsets(&doc,0)?;
+    if items.len() != 14 { return fail(b"incomplete memory controls"); }
+    let mut out = writer();
+    put(&mut out,b"Authenticated ");
+    number(&mut out,unsigned(&doc,items[0])?);
+    put(&mut out,b" source modules and ");
+    number(&mut out,unsigned(&doc,items[1])?);
+    put(&mut out,b" extension axiom reports.\n");
+    for i in 0usize..12 {
+        if i+2 >= items.len() { return None; }
+        let reason = string(&doc,items[i+2])?;
+        let name = label(i)?;
+        if reason.len() == 0 {
+            eprint_bytes(b"accepted changed input ");
+            return fail(&name);
+        }
+        let expected = rejection(i)?;
+        if find(&reason,&expected,0) == reason.len() {
+            eprint_bytes(b"wrong rejection for ");
+            eprint_bytes(&name);
+            eprint_bytes(b": ");
+            return fail(&reason);
+        }
+        put(&mut out,b"Rejected ");
+        put(&mut out,&name);
+        put(&mut out,b" (");
+        put(&mut out,&reason);
+        put(&mut out,b")\n");
+    }
+    put(&mut out,b"All 12 evidence controls passed. No Lean invocation.\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs,io {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"plan") { return plan(); }
+    let data = read_argument(2,2097152)?;
+    if equal(&mode,b"verify") { return verify(&data); }
+    if equal(&mode,b"controls") { return controls(&data); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(data) => { print_bytes(&data); 0 }, None => 1, }
+}

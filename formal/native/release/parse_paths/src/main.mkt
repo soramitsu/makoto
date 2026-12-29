@@ -1,0 +1,336 @@
+// The interpreter reports the successors at every instruction. Collapse
+// the tag or padding loop covered by ByteScan and replay the remaining
+// acyclic control flow in the original readiness order.
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::find;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::graph::batches;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::little_endian::load32;
+use std::template::render;
+
+struct Scan {
+    frame: bool, width: u64, start: u64, head: u64, mismatch: u64, frozen: u64, index: usize, words: Vec<u8>,
+}
+
+fn scan(code: &[u8], start: u64, frame: bool) -> Option<Scan> uses alloc {
+    let mut words = 6usize;
+    if frame { words = 4; }
+    if code.len() < 16 || code.len()%4 != 0 || code.len() > 67108864 { return None; }
+    if start%4 != 0 || start > 0xffffffff { return None; }
+    let n = code.len()/4;
+    let mut index = n;
+    let mut counter = 0u64;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..n {
+        if i >= 16777216 { return None; }
+        let word = load32(&code,i*4);
+        if i != 0 { put(&mut out,b", "); }
+        number(&mut out,word as u64);
+        let tag = word == 0x3840154c || word == 0x3840156c;
+        let padding = word == 0x3840150a || word == 0x3840152a;
+        if (frame && padding) || (!frame && tag) {
+            if index != n { return None; }
+            index = i;
+            if frame {
+                if word == 0x3840150a { counter = 9; } else { counter = 8; }
+            } else if word == 0x3840156c { counter = 10; } else { counter = 11; }
+        }
+    }
+    put(&mut out,b"]");
+    if words < 4 || words > 6 || n < words || index > n-words || index >= 16777216 || counter > 11 { return None; }
+    let head = start + 4*(index as u64);
+    let jump = words-3;
+    let branch = load32(&code,(index+jump)*4);
+    let displacement = (branch >> 5) & 0x7ffff;
+    let mismatch = relative(head+4*(jump as u64),displacement as u64,19,2)?;
+    Some(Scan {frame:frame,width:4*(words as u64),start:start,head:head,
+               mismatch:mismatch,index:index+words-2,
+               frozen:0xf1000000+33*counter,words:finish(out)?})
+}
+
+struct Graph {
+    // First mention assigns the order, even for a forward reference.
+    ids: Vec<usize>, order: Vec<usize>, edges: Vec<[usize;2]>,
+}
+
+fn register(g: &mut Graph, scan: &Scan, pc: u64) -> Option<usize> uses alloc {
+    if pc < scan.start || pc > 0xffffffff || pc%4 != 0 || scan.head > 0xffffffff || scan.width > 24 { return None; }
+    if pc > scan.head && pc < scan.head+scan.width { return None; }
+    let i = ((pc-scan.start)/4) as usize;
+    if i >= g.ids.len() { return None; }
+    if g.ids[i] != 0 { return Some(g.ids[i]-1); }
+    let room = vec_try_reserve(&mut g.order,1);
+    if !room { return None; }
+    let id = g.order.len();
+    if id >= 16777216 || i >= g.ids.len() { return None; }
+    g.ids[i] = id+1;
+    vec_push(&mut g.order,i);
+    Some(id)
+}
+
+fn link(g: &mut Graph, scan: &Scan, id: usize, pc: u64) -> Option<()> uses alloc {
+    let dependency = register(&mut g,&scan,pc)?;
+    let room = vec_try_reserve(&mut g.edges,1);
+    if !room { return None; }
+    vec_push(&mut g.edges,[dependency,id]);
+    Some(())
+}
+
+struct Calls { first_target: u64, second_target: u64, first: Option<u64>, second: Option<u64> }
+
+fn destination(c: &mut Calls, pc: u64, target: u64) -> Option<()> {
+    if target == c.first_target {
+        match c.first {
+            None => { c.first = Some(pc); },
+            Some(_) => { return None; },
+        }
+    } else if target == c.second_target {
+        match c.second {
+            None => { c.second = Some(pc); },
+            Some(_) => { return None; },
+        }
+    } else { return None; }
+    Some(())
+}
+
+fn connect(g: &mut Graph, c: &mut Calls, scan: &Scan, d: &[u8], at: usize, pc: u64) -> Option<()> uses alloc {
+    if scan.head > 0xffffffff || scan.width > 24 { return None; }
+    if scan.head < pc && pc < scan.head+scan.width { return Some(()); }
+    let id = register(&mut g,&scan,pc)?;
+    if pc == scan.head {
+        link(&mut g,&scan,id,scan.head+scan.width)?;
+        return link(&mut g,&scan,id,scan.mismatch);
+    }
+    let kind = item(&d,at,0);
+    let kids = array_offsets(&d,item(&d,at,1))?;
+    if is_value(&d,kind,b"\"return\"") {
+        if kids.len() != 0 { return None; }
+    } else if is_value(&d,kind,b"\"next\"") {
+        if kids.len() != 1 { return None; }
+        link(&mut g,&scan,id,unsigned(&d,kids[0])?)?;
+    } else if is_value(&d,kind,b"\"choose\"") {
+        if kids.len() != 2 { return None; }
+        link(&mut g,&scan,id,unsigned(&d,kids[0])?)?;
+        link(&mut g,&scan,id,unsigned(&d,kids[1])?)?;
+    } else if is_value(&d,kind,b"\"call\"") {
+        if kids.len() != 2 { return None; }
+        destination(&mut c,pc,unsigned(&d,kids[0])?)?;
+        link(&mut g,&scan,id,unsigned(&d,kids[1])?)?;
+    } else { return None; }
+    Some(())
+}
+
+fn n(out: &mut Writer, prefix: &[u8], v: u64) uses alloc {
+    put(&mut out,&prefix);
+    number(&mut out,v);
+}
+
+fn node(out: &mut Writer, scan: &Scan, d: &[u8], at: usize, pc: u64, first: u64) -> Option<()> uses alloc {
+    n(&mut out,b"theorem p",pc);
+    n(&mut out,b" : Done ",pc);
+    let kind = item(&d,at,0);
+    let compare = pc == scan.head;
+    let call = !compare && is_value(&d,kind,b"\"call\"");
+    let mut children = 1usize;
+    if compare {
+        if scan.frame { put(&mut out,b" := .padding "); }
+        else { put(&mut out,b" := .compare "); }
+        children = 2;
+    } else if call { put(&mut out,b" := .call "); }
+    else if is_value(&d,kind,b"\"choose\"") {
+        put(&mut out,b" := .choose ");
+        children = 2;
+    } else if is_value(&d,kind,b"\"return\"") {
+        put(&mut out,b" := .ret ");
+        children = 0;
+    } else { put(&mut out,b" := .go "); }
+    number(&mut out,pc);
+    let kids = item(&d,at,1);
+    if call { n(&mut out,b" ",unsigned(&d,item(&d,kids,0))?); }
+    let mut targets = [0u64;2];
+    if compare {
+        if pc > 0xffffffff || scan.width > 24 { return None; }
+        targets[0] = pc+scan.width;
+        targets[1] = scan.mismatch;
+    } else if call { targets[0] = unsigned(&d,item(&d,kids,1))?; }
+    else {
+        for i in 0usize..children {
+            if i >= 2 { return None; }
+            targets[i] = unsigned(&d,item(&d,kids,i))?;
+        }
+    }
+    for i in 0usize..children {
+        if i >= 2 { return None; }
+        n(&mut out,b" ",targets[i]);
+    }
+    put(&mut out,b" (by decide +kernel)");
+    if call {
+        put(&mut out,b" \xE2\x9F\xA8Or.");
+        if pc == first { put(&mut out,b"inl \xE2\x9F\xA8rfl,rfl,"); }
+        else { put(&mut out,b"inr \xE2\x9F\xA8rfl,rfl,"); }
+        if scan.frame {
+            if pc == first { put(&mut out,b"headerReturns"); }
+            else { put(&mut out,b"Norito.Release.Crc64Progress.helperReturns"); }
+            put(&mut out,b"\xE2\x9F\xA9,openReaderLoans\xE2\x9F\xA9");
+        } else {
+            if pc == first { put(&mut out,b"Norito.Release.Utf8Progress.validatorTerminates"); }
+            else { put(&mut out,b"Norito.Release.Crc16.prefixReturns"); }
+            put(&mut out,b"\xE2\x9F\xA9,ParseArguments.literalCase\xE2\x9F\xA9");
+        }
+    }
+    if compare {
+        if scan.frame { put(&mut out,b" (ByteScan.scanned 2 4 (by decide)) openReaderLoans"); }
+        else { put(&mut out,b" compared ParseArguments.literalCase"); }
+    }
+    for i in 0usize..children {
+        if i >= 2 { return None; }
+        n(&mut out,b" p",targets[i]);
+    }
+    Some(())
+}
+
+fn argument(args: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut args,1);
+    if !room { return None; }
+    vec_push(&mut args,value);
+    Some(())
+}
+
+fn steps(d: &[u8], rows: &[usize], g: &Graph, s: &Scan, first: u64) -> Option<Vec<u8>> uses alloc {
+    let schedule = batches(g.order.len(),&g.edges)?;
+    if s.start > 0xffffffff { return None; }
+    let mut out = writer();
+    for i in 0usize..schedule.len() {
+        if i >= schedule.len() { return None; }
+        let id = schedule[i][1];
+        if id >= g.order.len() { return None; }
+        let j = g.order[id];
+        if j >= rows.len() || j >= 16777216 { return None; }
+        if i > 0 { put(&mut out,b"\n"); }
+        node(&mut out,&s,&d,rows[j],s.start+4*(j as u64),first)?;
+    }
+    finish(out)
+}
+
+fn sites(d: &[u8], rows: &[usize], g: &mut Graph, s: &Scan) -> Option<Calls> uses alloc {
+    let mut a = field(&d,0,b"utf");
+    let mut b = field(&d,0,b"prefix");
+    if s.frame {
+        a = field(&d,0,b"header");
+        b = field(&d,0,b"helper");
+    }
+    let mut c = Calls {first_target:unsigned(&d,a)?,second_target:unsigned(&d,b)?,
+                       first:None,second:None};
+    for i in 0usize..rows.len() {
+        let room = vec_try_reserve(&mut g.ids,1);
+        if !room { return None; }
+        vec_push(&mut g.ids,0usize);
+    }
+    if s.start > 0xffffffff { return None; }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= 16777216 { return None; }
+        connect(&mut g,&mut c,&s,&d,rows[i],s.start+4*(i as u64))?;
+    }
+    let mut hidden = 5usize;
+    if s.frame { hidden = 3; }
+    if rows.len() < hidden || g.order.len() != rows.len()-hidden { return None; }
+    Some(c)
+}
+
+fn loans() -> Option<Vec<u8>> uses alloc, env, fs {
+    let mut args: Vec<Vec<u8>> = vec_new();
+    argument(&mut args,read_argument(3,67108864)?)?;
+    argument(&mut args,read_argument(4,1048576)?)?;
+    let model = read_argument(5,1048576)?;
+    render(&model,&args)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, env, fs {
+    let mut extra = [0u8;1];
+    let last = os_arg(9,&mut extra);
+    if last != -2 { return None; }
+    let input = read_argument(1,67108864)?;
+    let d = compact(&input)?;
+    let code = read_argument(2,67108864)?;
+    let base = unsigned(&d,field(&d,0,b"start"))?;
+    let mode = field(&d,0,b"mode");
+    let frame = is_value(&d,mode,b"\"frame\"");
+    if mode < d.len() && !frame { return None; }
+    let s = scan(&code,base,frame)?;
+    let rows = array_offsets(&d,field(&d,0,b"graph"))?;
+    if rows.len() != code.len()/4 { return None; }
+    let mut g = Graph {ids:vec_new(),order:vec_new(),edges:vec_new()};
+    let c = sites(&d,&rows,&mut g,&s)?;
+    let first = c.first?;
+    let second = c.second?;
+    if frame {
+        if first != unsigned(&d,field(&d,0,b"header_site"))? ||
+           second != unsigned(&d,field(&d,0,b"helper_site"))? { return None; }
+    }
+    let trace = steps(&d,&rows,&g,&s,first)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    argument(&mut args,digits(first)?)?;
+    argument(&mut args,digits(c.first_target)?)?;
+    argument(&mut args,digits(second)?)?;
+    argument(&mut args,digits(c.second_target)?)?;
+    argument(&mut args,copy(&s.words)?)?;
+    argument(&mut args,digits(s.start)?)?;
+    argument(&mut args,digits(s.head)?)?;
+    argument(&mut args,read_argument(6,1048576)?)?;
+    let theorems = read_argument(7,1048576)?;
+    let mut cut = theorems.len();
+    if frame {
+        cut = find(&theorems,b"inductive Event where",0);
+        if cut >= theorems.len() { return None; }
+    }
+    if cut > theorems.len() { return None; }
+    argument(&mut args,copy(&theorems[0..cut])?)?;
+    argument(&mut args,trace)?;
+    argument(&mut args,digits(s.index as u64)?)?;
+    argument(&mut args,digits(s.frozen)?)?;
+    if frame {
+        argument(&mut args,copy(&theorems[cut..theorems.len()])?)?;
+        argument(&mut args,digits(unsigned(&d,field(&d,0,b"bound"))?)?)?;
+    }
+    let model = read_argument(8,1048576)?;
+    let plan = render(&model,&args)?;
+    let src = loans()?;
+    let arg_source = encode(&src)?;
+    let source = encode(&plan)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&arg_source);
+    put(&mut out,b",");
+    put(&mut out,&source);
+    n(&mut out,b",",s.head);
+    n(&mut out,b",[[",first);
+    n(&mut out,b",",c.first_target);
+    n(&mut out,b"],[",second);
+    n(&mut out,b",",c.second_target);
+    put(&mut out,b"]]");
+    if frame { n(&mut out,b",",s.mismatch); }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid parser observations\n"); 1 },
+    }
+}

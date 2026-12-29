@@ -47,6 +47,10 @@ python3 -OBS top_variant.py --arm "$arm" --model "$fixed" --runtime "$lib" \
 The checker reconstructs both programs from source, runs the native controls, compiles the complete proof closure, runs leanchecker for each module, audits theorem dependencies, and requires the mutated controls to fail. The 27 source edits include the live register test, signed division, PC and branch guards, return tuples, origin assertions, class selectors, EL adjustments, and restored rethrow. Three negative Lean proofs change the divisor operands, restore the unmatched fallthrough, and change the observed SError argument.
 
 For an archive-only comparison, set packet to the unpacked original Sail qualification, fixed to the separate compiler output and receipt to the variant directory. Run from formal/native/reconciliation.
+The reader checks the archived depth driver and the current depth declarations
+against separate SHA-256 pins. It compares their module and theorem lists
+as data, without running the archived driver. All other prepared inputs
+still require identical bytes.
 
 ~~~bash
 python3 -OBS top_variant_archive.py --packet "$packet" \
@@ -57,15 +61,15 @@ This second check rebuilds the extracted trees, arithmetic, classifier tables, c
 
 ## Decoder entry parameters
 
-The separate [formal parameter audit](dispatch_formals.py) uses the same complete C model and authenticated source. It compares all 2,812 A64, 529 A32, 85 T16 and 513 T32 decoder entries across 19 groups. The two unallocated A64 groups contain no entries. In each nonempty group it reads the actual Sail call, value signature, definition pattern, C call operands, prototype and definition header.
+The separate [formal parameter audit](dispatch_formals/README.md) uses the same complete C model and authenticated source. It compares all 2,812 A64, 529 A32, 85 T16 and 513 T32 decoder entries across 19 groups. The two unallocated A64 groups contain no entries. In each nonempty group it reads the actual Sail call, value signature, definition pattern, C call operands, prototype and definition header.
 
 There are 33 handlers with zero decoded fields. Each accepts a Sail unit and an unused generated C unit parameter. Another 54 handlers have one field and 3,852 have multiple fields. The 21,597 decoded fields are 1 to 26 bits wide. Each maps to a uint64_t formal at the same position. The C encoding prefixes a source identifier with z and doubles each lowercase z. This escaping affects 2,198 formal names. For 21,039 fields the C caller uses a different local name from the formal. The reader resolves the actual variable back to its shifted, masked instruction slice and checks it against the source argument.
 
 The file formals.json maps the generated target symbol to ordered triples of source name, generated formal name and bit width. The vector is empty for the unit case. The companion bindings.json records the group, SEE tag, source file, source declaration name, C argument names, low-bit offsets, widths and any unit placeholder. These records establish signature and argument alignment. The handler implementation remains a separate proof obligation.
 
 ~~~bash
-python3 -OBS dispatch_formals.py --packet "$packet" --model "$fixed" --out "$work/formals"
-python3 -OBS dispatch_formals.py --packet "$packet" --model "$fixed" --archive "$work/formals"
+python3 -OBS dispatch_audit.py --signatures --packet "$packet" --model "$fixed" --out "$work/formals"
+python3 -OBS dispatch_audit.py --signatures --packet "$packet" --model "$fixed" --archive "$work/formals"
 ~~~
 
 Both commands re-read the model and run 22 negative controls, including equal-width permutations. The archived formal vectors have SHA-256 `abd527e3a207b3ec5f12d48bada309f4259748971247875646b60fc309156c7d`.

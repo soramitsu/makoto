@@ -1,0 +1,321 @@
+use std::byte_fields::column;
+use std::byte_fields::contains_word;
+use std::byte_fields::unique_line;
+use std::byte_writer::finish;
+use std::byte_writer::length;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::decimal::is_canonical_integer;
+use std::decimal::parse_u64;
+use std::file_args::read_argument;
+use std::json::end;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::lean_tokens::identifier;
+
+// Each row contains a source spelling and its Lean constructor or ordinal.
+// A missing entry must leave the projection open.
+fn lookup(table: &[u8], name: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let row = unique_line(&table,&name,32)?;
+    let value = column(&table[row.start..row.end],1,32)?;
+    put(&mut out,&table[row.start+value.start..row.start+value.end]);
+    Some(())
+}
+
+fn constant(name: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let booleans = b"true 1\nfalse 0";
+    let shifts = b"zSRType_LSL 0\nzSRType_LSR 1\nzSRType_ASR 2\nzSRType_ROR 3\nzSRType_RRX 4";
+    let kinds = b"zShiftType_LSL 0\nzShiftType_LSR 1\nzShiftType_ASR 2\nzShiftType_ROR 3";
+    let logical = b"zLogicalOp_AND 0\nzLogicalOp_EOR 1\nzLogicalOp_ORR 2";
+    let moves = b"zMoveWideOp_N 0\nzMoveWideOp_Z 1\nzMoveWideOp_K 2";
+    let counts = b"zCountOp_CLZ 0\nzCountOp_CLS 1\nzCountOp_CNT 2";
+    let signed = b"zExtendType_SXTB 0\nzExtendType_SXTH 1\nzExtendType_SXTW 2\nzExtendType_SXTX 3";
+    let unsigneds = b"zExtendType_UXTB 4\nzExtendType_UXTH 5\nzExtendType_UXTW 6\nzExtendType_UXTX 7";
+    if starts_with(&name,b"zSRType_") { return lookup(&shifts,&name,&mut out); }
+    if starts_with(&name,b"zShiftType_") { return lookup(&kinds,&name,&mut out); }
+    if starts_with(&name,b"zLogicalOp_") { return lookup(&logical,&name,&mut out); }
+    if starts_with(&name,b"zMoveWideOp_") { return lookup(&moves,&name,&mut out); }
+    if starts_with(&name,b"zCountOp_") { return lookup(&counts,&name,&mut out); }
+    if starts_with(&name,b"zExtendType_S") { return lookup(&signed,&name,&mut out); }
+    if starts_with(&name,b"zExtendType_U") { return lookup(&unsigneds,&name,&mut out); }
+    lookup(&booleans,&name,&mut out)
+}
+
+fn operator(name: &[u8], arity: usize, out: &mut Writer) -> Option<()> uses alloc {
+    if arity == 1 {
+        let unary = b"SInt sign\nUInt unsign\nReal unsign\nBit bit\nnot_vec invert\nnot negateBool\nAbs abs\nZeros zeros\nundef zeros";
+        put(&mut out,b"(unary _a .");
+        return lookup(&unary,&name,&mut out);
+    }
+    if arity != 2 { return None; }
+    put(&mut out,b"(binary _a .");
+    let numeric = b"+ plus\n- sub\n* mul\nDIV div\nMOD mod\nwireDiv quot\n<< shl\n>> shr\nMin smaller\nMax larger";
+    let logical = b"== eq\n!= ne\n< lt\n<= le\n>= ge\nandThen conj\norElse disj";
+    let word = b"@ cat\n& band\n| bor\nEOR bxor\nSignExtend sx\nZeroExtend zx\nReplicate repeatBit";
+    if contains_word(b"+ - * DIV MOD wireDiv << >> Min Max",&name) { return lookup(&numeric,&name,&mut out); }
+    if contains_word(b"== != < <= >= andThen orElse",&name) { return lookup(&logical,&name,&mut out); }
+    lookup(&word,&name,&mut out)
+}
+
+fn expr(doc: &[u8], p: usize, out: &mut Writer, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 || p >= doc.len() || length(&out)? > 67108864 { return None; }
+    if doc[p] == 34 {
+        put(&mut out,b"(num ");
+        let name = string(&doc,p)?;
+        constant(&name,&mut out)?;
+        put(&mut out,b")");
+        return Some(());
+    }
+    if doc[p] != 91 {
+        let stop = end(&doc,p);
+        if stop < p || stop > doc.len() || !is_canonical_integer(&doc[p..stop]) { return None; }
+        put(&mut out,b"(num (");
+        put(&mut out,&doc[p..stop]);
+        put(&mut out,b"))");
+        return Some(());
+    }
+    let args = array_offsets(&doc,p)?;
+    if args.len() < 2 { return None; }
+    let op = string(&doc,args[0])?;
+    if equal(&op,b"arg") || equal(&op,b"reply") {
+        if args.len() != 2 { return None; }
+        put(&mut out,b"(_c.");
+        put(&mut out,&op);
+        put(&mut out,b" ");
+        number(&mut out,unsigned(&doc,args[1])?);
+    } else if equal(&op,b"index") {
+        if args.len() != 2 { return None; }
+        put(&mut out,b"(num (_c.idx ");
+        number(&mut out,unsigned(&doc,args[1])?);
+        put(&mut out,b")");
+    } else if equal(&op,b"carry") || equal(&op,b"exit") {
+        if args.len() != 3 { return None; }
+        put(&mut out,b"(_c.cell ");
+        number(&mut out,unsigned(&doc,args[1])?);
+        put(&mut out,b" ");
+        number(&mut out,unsigned(&doc,args[2])?);
+    } else if equal(&op,b"field") {
+        if args.len() != 3 { return None; }
+        put(&mut out,b"(Value.field ");
+        expr(&doc,args[1],&mut out,fuel-1)?;
+        put(&mut out,b" ");
+        number(&mut out,unsigned(&doc,args[2])?);
+    } else if equal(&op,b"ite") {
+        if args.len() != 4 { return None; }
+        put(&mut out,b"(if Value.truth ");
+        expr(&doc,args[1],&mut out,fuel-1)?;
+        put(&mut out,b" then ");
+        expr(&doc,args[2],&mut out,fuel-1)?;
+        put(&mut out,b" else ");
+        expr(&doc,args[3],&mut out,fuel-1)?;
+    } else {
+        let update = equal(&op,b"update");
+        if equal(&op,b"slice") && args.len() == 4 {
+            put(&mut out,b"(slice _a");
+        } else if (update && args.len() == 4) || (equal(&op,b"with") && args.len() == 5) {
+            put(&mut out,b"(insert _a");
+        } else {
+            operator(&op,args.len()-1,&mut out)?;
+        }
+        for i in 1usize..args.len() {
+            if i >= args.len() { return None; }
+            put(&mut out,b" ");
+            expr(&doc,args[i],&mut out,fuel-1)?;
+            // Single-bit updates use the same index for the high and low bounds.
+            if update && i == 2 {
+                put(&mut out,b" ");
+                expr(&doc,args[i],&mut out,fuel-1)?;
+            }
+        }
+    }
+    put(&mut out,b")");
+    Some(())
+}
+
+fn flag(name: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    let flags = b"zPSTATE.zN .n\nzPSTATE.zZ .z\nzPSTATE.zC .c\nzPSTATE.zV .v\nzPSTATE.zGE .ge\nzPSTATE.zQ .q";
+    lookup(&flags,&name,&mut out)
+}
+
+fn values(doc: &[u8], p: usize, out: &mut Writer) -> Option<()> uses alloc {
+    let args = array_offsets(&doc,p)?;
+    put(&mut out,b"[");
+    for j in 0usize..args.len() {
+        if j >= args.len() { return None; }
+        if j > 0 { put(&mut out,b", "); }
+        expr(&doc,args[j],&mut out,256)?;
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn helper(name: &[u8], out: &mut Writer) -> Option<()> uses alloc {
+    if equal(&name,b"assert") {
+        put(&mut out,b"require");
+        return Some(());
+    }
+    let registers = b"zR_read zX_read zSP_read zPC_read zR_set zX_set zSP_set";
+    let arithmetic = b"zShift zShiftReg zROR zExtendReg zAddWithCarry zConditionHolds";
+    let counts = b"zIsZero zIsZeroBit zCountLeadingZeroBits zCountLeadingSignBits zBitCount zBitReverse";
+    let others = b"zasl_Int zRoundTowardsZero zSignedSat zUnsignedSat zSignedSatQ zZeroUnsignedSatQ zSPESampleAddOpOther";
+    if !contains_word(&registers,&name) && !contains_word(&arithmetic,&name) &&
+       !contains_word(&counts,&name) && !contains_word(&others,&name) { return None; }
+    put(&mut out,&name);
+    Some(())
+}
+
+fn action(doc: &[u8], op: &[u8], row: &[usize], out: &mut Writer) -> Option<()> uses alloc {
+    if row.len() < 3 { return None; }
+    if equal(&op,b"write") && row.len() == 3 {
+        put(&mut out,b"(.action none (fun _a _c _b => store (.flag ");
+        let key = string(&doc,row[1])?;
+        flag(&key,&mut out)?;
+        put(&mut out,b") ");
+        expr(&doc,row[2],&mut out,256)?;
+    } else {
+        put(&mut out,b"(.action (some ");
+        number(&mut out,unsigned(&doc,row[1])?);
+        put(&mut out,b") (fun _a _c _b => ");
+        let name = string(&doc,row[2])?;
+        if equal(&op,b"read") && row.len() == 3 {
+            if equal(&name,b"zSPESampleInFlight") { put(&mut out,b"ret (num 0)"); }
+            else {
+                put(&mut out,b"loadFlag _a _b ");
+                flag(&name,&mut out)?;
+            }
+        } else if equal(&op,b"call") && row.len() == 4 {
+            put(&mut out,b"invoke _a _b .");
+            helper(&name,&mut out)?;
+            put(&mut out,b" ");
+            values(&doc,row[3],&mut out)?;
+        } else { return None; }
+    }
+    put(&mut out,b"))");
+    Some(())
+}
+
+fn block(doc: &[u8], p: usize, out: &mut Writer, fuel: usize) -> Option<()> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let rows = array_offsets(&doc,p)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || length(&out)? > 67108864 { return None; }
+        if i > 0 { put(&mut out,b"\n    "); }
+        put(&mut out,b"(.seq ");
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() < 2 { return None; }
+        let op = string(&doc,row[0])?;
+        if equal(&op,b"branch") {
+            if row.len() != 4 { return None; }
+            put(&mut out,b"(.branch (fun _a _c => ");
+            expr(&doc,row[1],&mut out,256)?;
+            put(&mut out,b") ");
+            block(&doc,row[2],&mut out,fuel-1)?;
+            put(&mut out,b" ");
+            block(&doc,row[3],&mut out,fuel-1)?;
+            put(&mut out,b")");
+        } else if equal(&op,b"loop") {
+            if row.len() != 8 { return None; }
+            if unsigned(&doc,row[2])? != 0 || unsigned(&doc,row[4])? != 1 { return None; }
+            put(&mut out,b"(.loop ");
+            number(&mut out,unsigned(&doc,row[1])?);
+            put(&mut out,b" (fun _a _c => ");
+            expr(&doc,row[2],&mut out,256)?;
+            put(&mut out,b") (fun _a _c => ");
+            expr(&doc,row[3],&mut out,256)?;
+            put(&mut out,b") (fun _a _c => #");
+            values(&doc,row[5],&mut out)?;
+            put(&mut out,b") ");
+            block(&doc,row[6],&mut out,fuel-1)?;
+            put(&mut out,b" (fun _a _c => #");
+            values(&doc,row[7],&mut out)?;
+            put(&mut out,b"))");
+        } else { action(&doc,&op,&row,&mut out)?; }
+    }
+    if rows.len() > 0 { put(&mut out,b" "); }
+    put(&mut out,b".skip");
+    for i in 0usize..rows.len() { put(&mut out,b")"); }
+    Some(())
+}
+
+fn parameters(doc: &[u8], p: usize, out: &mut Writer) -> Option<()> uses alloc {
+    let fields = array_offsets(&doc,p)?;
+    let mut size = fields.len();
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        let param = array_offsets(&doc,fields[i])?;
+        if param.len() != 4 { return None; }
+        let name = string(&doc,param[0])?;
+        if equal(&name,b"datasize") && size == fields.len() { size = i; }
+    }
+    put(&mut out,b"#[");
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        let param = array_offsets(&doc,fields[i])?;
+        if param.len() != 4 { return None; }
+        let ty = string(&doc,param[3])?;
+        if equal(&ty,b"sbits") {
+            if size == fields.len() { return None; }
+            put(&mut out,b".dynamic ");
+            number(&mut out,size as u64);
+        } else if equal(&ty,b"uint64_t") {
+            let bits = string(&doc,param[2])?;
+            if bits.len() < 7 || !starts_with(&bits,b"bits(") || bits[bits.len()-1] != 41 { return None; }
+            put(&mut out,b".bits ");
+            number(&mut out,parse_u64(&bits[5..bits.len()-1])?);
+        } else if equal(&ty,b"sail_int") || equal(&ty,b"int64_t") {
+            put(&mut out,b".signed64");
+        } else { put(&mut out,b".plain"); }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn render(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let stop = end(&doc,0);
+    if stop != doc.len() && (stop >= doc.len() || doc.len()-stop != 1 || doc[stop] != 10) { return None; }
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    let mut names = writer();
+    put(&mut out,b"import ConcreteScalarFrame\n\nnamespace NiuePay.ConcreteScalar\n\n");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || length(&out)? > 67108864 { return None; }
+        let row = array_offsets(&doc,rows[i])?;
+        if row.len() != 3 { return None; }
+        let name = string(&doc,row[0])?;
+        if !identifier(&name,false) { return None; }
+        if i != 0 { put(&mut names,b",\n"); }
+        put(&mut names,b"  ");
+        put(&mut names,&name);
+        put(&mut out,b"def ");
+        put(&mut out,&name);
+        put(&mut out,b" : Target := \xe2\x9f\xa8");
+        parameters(&doc,row[1],&mut out)?;
+        put(&mut out,b",\n    ");
+        block(&doc,row[2],&mut out,256)?;
+        put(&mut out,b"\xe2\x9f\xa9\n\n");
+    }
+    put(&mut out,b"def table : Array Target := #[\n");
+    let list = finish(names)?;
+    put(&mut out,&list);
+    put(&mut out,b"]\n\ntheorem tableSize : table.size = ");
+    number(&mut out,rows.len() as u64);
+    put(&mut out,b" := by rfl\n\ntheorem projected (i : Fin table.size) (r : Frame) :\n");
+    put(&mut out,b"    sourceOutcome table[i] r = targetOutcome table[i] r := postState _ _\n\n");
+    put(&mut out,b"#print axioms projected\n#print axioms tableSize\nend NiuePay.ConcreteScalar\n");
+    if length(&out)? > 67108864 { return None; }
+    finish(out)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let doc = match read_argument(1,16777216) { Some(d) => d, None => { return 1; }, };
+    match render(&doc) {
+        Some(source) => { print_bytes(&source); 0 },
+        None => { eprint_bytes(b"invalid scalar projection\n"); 1 },
+    }
+}

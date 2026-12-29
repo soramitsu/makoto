@@ -1,0 +1,53 @@
+
+#include <unistd.h>
+#include <sys/wait.h>
+extern uint64_t zSP_EL3;
+extern struct zexception *current_exception;
+extern sail_string *throw_location;
+
+static void traps(void) {
+    _Static_assert(sizeof zPSTATE==32*8,"unexpected PSTATE");
+    if(fflush(stdout)!=0 || have_exception) exit(30);
+    for(int target=-1;target<64;target++) {
+        pid_t child=fork();
+        if(child<0) exit(31);
+        if(child==0) {
+            zCPTR_EL3.zbits=0;
+            zZCR_EL3.zbits=0;
+            flags(5);
+            if(zCurrentVL_read(UNIT)!=128 || have_exception) _exit(32);
+            unit result;
+            switch(target) {
+               case -1: result=zCheckSVEEnabled(UNIT); break;
+               DISABLED
+               default: _exit(33);
+            }
+            if(result!=UNIT || !have_exception || !current_exception ||
+               current_exception->kind!=Kind_zError_ExceptionTaken ||
+               current_exception->variants.zError_ExceptionTaken!=UNIT ||
+               !throw_location || !*throw_location ||
+               strcmp(*throw_location,"src/builtins.sail:52.4-52.33")!=0) _exit(34);
+            if(z_Z.len!=32 || z_P.len!=16) _exit(35);
+            for(int j=0;j<31;j++) if(*gprs[j]!=(uint64_t)(101+j)) _exit(36);
+            for(int j=0;j<32;j++)
+                if(z_Z.data[j].len!=2048 || mpz_cmp_ui(*z_Z.data[j].bits,201+j)) _exit(37);
+            for(int j=0;j<16;j++)
+                if(z_P.data[j].len!=256 || mpz_cmp_ui(*z_P.data[j].bits,301+j)) _exit(38);
+            output(current_exception->kind);
+            output(zESR_EL3.zbits);
+            output(zELR_EL3);
+            output(zSPSR_EL3.zbits);
+            output(zFAR_EL3);
+            output(zSP_EL0);
+            output(zSP_EL3);
+            output(z_PC);
+            output(z__BranchTaken);
+            output(zBranchtypetaken);
+            if(fwrite(&zPSTATE,sizeof zPSTATE,1,stdout)!=1 || fflush(stdout)!=0) _exit(39);
+            _exit(0);
+        }
+        int status;
+        if(waitpid(child,&status,0)!=child || !WIFEXITED(status)) exit(40);
+        if(WEXITSTATUS(status)) exit(WEXITSTATUS(status));
+    }
+}

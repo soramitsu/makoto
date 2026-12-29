@@ -1,0 +1,412 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hex_bytes;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::store16;
+use std::little_endian::store32;
+use std::little_endian::store64;
+use std::hex::decode;
+
+// Fixed test data for the Windows Lean and Makoto readers. Only the first
+// RET lies inside the virtual text section. The second tests raw padding.
+const BASE: u64 = 0x140000000;
+const RO: usize = 1024;
+const LOOKUP: usize = 56;
+const IAT: usize = 128;
+const DLL: usize = 200;
+const NAMES: usize = 216;
+const RELOC: usize = 2048;
+
+fn bytes_at(d: &mut [u8], at: usize, value: &[u8]) -> Option<bool> {
+    if at > d.len() || value.len() > d.len()-at { return None; }
+    for i in 0usize..value.len() {
+        if i >= value.len() || at >= d.len() || i >= d.len()-at { return None; }
+        d[at+i] = value[i];
+    }
+    Some(true)
+}
+
+fn set16(d: &mut [u8], at: usize, value: u16) -> Option<bool> {
+    let ok = store16(&mut d, at, value);
+    if ok { Some(true) } else { None }
+}
+
+fn set32(d: &mut [u8], at: usize, value: u32) -> Option<bool> {
+    let ok = store32(&mut d, at, value);
+    if ok { Some(true) } else { None }
+}
+
+fn set64(d: &mut [u8], at: usize, value: u64) -> Option<bool> {
+    let ok = store64(&mut d, at, value);
+    if ok { Some(true) } else { None }
+}
+
+// The eleven import lists are the four accepted sets and seven incomplete,
+// duplicated or misspelled sets. Their labels double as Lean name suffixes.
+fn names(kind: usize) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"012");
+    if kind == 1 { put(&mut out, b"34"); }
+    else if kind == 2 { put(&mut out, b"567"); }
+    else if kind == 3 { put(&mut out, b"34567"); }
+    else if kind == 4 { put(&mut out, b"3"); }
+    else if kind == 5 { put(&mut out, b"56"); }
+    else if kind == 6 { put(&mut out, b"35"); }
+    else if kind == 7 { put(&mut out, b"33"); }
+    else if kind == 8 { put(&mut out, b"342"); }
+    else if kind == 9 { put(&mut out, b"3456"); }
+    else if kind == 10 { put(&mut out, b"34568"); }
+    else if kind != 0 { return None; }
+    finish(out)
+}
+
+fn api(index: u8) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if index == 48 { put(&mut out, b"ExitProcess"); }
+    else if index == 49 { put(&mut out, b"GetStdHandle"); }
+    else if index == 50 { put(&mut out, b"WriteFile"); }
+    else if index == 51 { put(&mut out, b"ReadFile"); }
+    else if index == 52 { put(&mut out, b"GetLastError"); }
+    else if index == 53 { put(&mut out, b"HeapAlloc"); }
+    else if index == 54 { put(&mut out, b"HeapFree"); }
+    else if index == 55 { put(&mut out, b"GetProcessHeap"); }
+    else if index == 56 { put(&mut out, b"OtherHeap"); }
+    else { return None; }
+    finish(out)
+}
+
+fn header(d: &mut [u8], arm: bool, input: bool, imports: usize) -> Option<bool> {
+    if imports < 3 || imports > 8 { return None; }
+    bytes_at(&mut d, 0, b"MZ")?;
+    set32(&mut d, 60, 64)?;
+    bytes_at(&mut d, 64, b"PE")?;
+    set16(&mut d, 68, if arm { 0xaa64 } else { 0x8664 })?;
+    set16(&mut d, 70, 4)?;
+    set16(&mut d, 84, 240)?;
+    set16(&mut d, 86, 0x22)?;
+    set16(&mut d, 88, 0x20b)?;
+    set32(&mut d, 104, 4096)?;
+    set64(&mut d, 112, BASE)?;
+    set32(&mut d, 120, 4096)?;
+    set32(&mut d, 124, 512)?;
+    set32(&mut d, 144, 20480)?;
+    set32(&mut d, 148, 512)?;
+    set16(&mut d, 156, 3)?;
+    set16(&mut d, 158, 0x8160)?;
+    set32(&mut d, 196, 16)?;
+    set32(&mut d, 208, 0x2010)?;
+    set32(&mut d, 212, 40)?;
+    set32(&mut d, 240, 0x4000)?;
+    set32(&mut d, 244, 12)?;
+    set32(&mut d, 296, 0x2080)?;
+    set32(&mut d, 300, 8*((imports as u32)+1))?;
+    bytes_at(&mut d, 328, b".text")?;
+    bytes_at(&mut d, 368, b".rdata")?;
+    bytes_at(&mut d, 408, b".data")?;
+    bytes_at(&mut d, 448, b".reloc")?;
+    let sizes = [4u32, 408, if input { 16u32 } else { 8u32 }, 12];
+    let flags = [0x60000020u32, 0x40000040, 0xc0000040, 0x42000040];
+    for i in 0usize..4 {
+        if i >= 4 { return None; }
+        let start = 328+40*i;
+        let group = (i as u32)+1;
+        set32(&mut d, start+8, sizes[i])?;
+        set32(&mut d, start+12, 4096*group)?;
+        set32(&mut d, start+16, 512)?;
+        set32(&mut d, start+20, 512*group)?;
+        set32(&mut d, start+36, flags[i])?;
+    }
+    let ret = if arm { 0xd65f03c0u32 } else { 0xc3u32 };
+    set32(&mut d, 512, ret)?;
+    set32(&mut d, 516, ret)?;
+    Some(true)
+}
+
+fn tables(d: &mut [u8], input: bool, imports: &[u8]) -> Option<bool> uses alloc {
+    set64(&mut d, RO, BASE+0x3000)?;
+    if input { set64(&mut d, RO+8, BASE+0x3008)?; }
+    set32(&mut d, RO+16, 0x2000+(LOOKUP as u32))?;
+    set32(&mut d, RO+28, 0x2000+(DLL as u32))?;
+    set32(&mut d, RO+32, 0x2000+(IAT as u32))?;
+    bytes_at(&mut d, RO+DLL, b"KERNEL32.dll")?;
+    for i in 0usize..imports.len() {
+        if i >= imports.len() || i >= 8 { return None; }
+        let offset = NAMES + i*24;
+        let label = api(imports[i])?;
+        bytes_at(&mut d, RO+offset+2, &label)?;
+        set64(&mut d, RO+LOOKUP+i*8, 0x2000+(offset as u64))?;
+        set64(&mut d, RO+IAT+i*8, 0x2000+(offset as u64))?;
+    }
+    set32(&mut d, RELOC, 0x2000)?;
+    set32(&mut d, RELOC+4, 12)?;
+    set16(&mut d, RELOC+8, 0xa000)?;
+    if input { set16(&mut d, RELOC+10, 0xa008)?; }
+    Some(true)
+}
+
+fn field_case(d: &mut [u8], name: &mut Writer, i: usize) -> Option<bool> uses alloc {
+    let offsets = [104usize,112,272,364,380,RO+IAT,RO+DLL,RO+NAMES+2,RO,RELOC,RELOC+4,RELOC+8,RELOC+8,RELOC+10];
+    let values = [0x1004u64, BASE+65536, 0x2000, 0xe0000020, 0x1000, 0x20f0, 88, 88, BASE+0x3008, 0x1000, 16, 0x3000, 0xa080, 0xa000];
+    if i >= 14 { return None; }
+    let p = offsets[i];
+    let n = values[i];
+    put(&mut name, b"field_");
+    number(&mut name, p as u64);
+    put(&mut name, b"_");
+    number(&mut name, n);
+    if i == 1 || i == 5 || i == 8 { set64(&mut d, p, n)?; }
+    else if i == 6 || i == 7 {
+        if p >= d.len() { return None; }
+        d[p] = n as u8;
+    } else if i >= 11 { set16(&mut d, p, n as u16)?; }
+    else { set32(&mut d, p, n as u32)?; }
+    Some(true)
+}
+
+struct Sample { name: Vec<u8>, image: Vec<u8> }
+
+fn sample(arm: bool, index: usize) -> Option<Sample> uses alloc {
+    if index >= 32 { return None; }
+    let kind = if index < 11 { index } else { 0usize };
+    let imports = names(kind)?;
+    let input = kind != 0 && kind != 2 && kind != 5;
+    let mut image = [0u8; 2560];
+    header(&mut image, arm != (index == 17), input, imports.len())?;
+    tables(&mut image, input, &imports)?;
+    let mut n = image.len();
+    let mut name = writer();
+    if index < 11 {
+        put(&mut name, b"imports");
+        if index < 4 {
+            if imports.len() < 3 { return None; }
+            put(&mut name, b"_");
+            number(&mut name, (imports.len()-3) as u64);
+        } else {
+            if imports.len() < 3 { return None; }
+            for i in 3usize..imports.len() {
+                if i >= imports.len() { return None; }
+                let label = api(imports[i])?;
+                put(&mut name, b"_");
+                put(&mut name, &label);
+            }
+        }
+    } else if index < 17 {
+        let sizes = [63usize, 88, 487, RO, RELOC, 2559];
+        if index < 11 { return None; }
+        n = sizes[index-11];
+        put(&mut name, b"truncated_");
+        number(&mut name, n as u64);
+    } else if index == 17 { put(&mut name, b"wrong_machine"); }
+    else {
+        if index < 18 { return None; }
+        field_case(&mut image, &mut name, index-18)?;
+    }
+    if n > image.len() { return None; }
+    let mut body = writer();
+    put(&mut body, &image[0..n]);
+    Some(Sample { name: finish(name)?, image: finish(body)? })
+}
+
+fn fixtures() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for a in 0usize..2 {
+        if a == 0 { put(&mut out, b"{\"x86_64\":{"); }
+        else { put(&mut out, b",\"aarch64\":{"); }
+        for i in 0usize..32 {
+            let f = sample(a != 0, i)?;
+            if i != 0 { put(&mut out, b","); }
+            put(&mut out, b"\"");
+            put(&mut out, &f.name);
+            put(&mut out, b"\":\"");
+            hex_bytes(&mut out, &f.image, false);
+            put(&mut out, b"\"");
+        }
+        put(&mut out, b"}");
+    }
+    put(&mut out, b"}");
+    finish(out)
+}
+
+// These expected section and pointer values come from the independent
+// PE reader. Lean reads the original file again from its literal.
+fn sections(out: &mut Writer, d: &[u8], row: usize) -> Option<bool> uses alloc {
+    let data = array_offsets(&d, field(&d, row, b"data"))?;
+    for i in 0usize..data.len() {
+        if i >= data.len() { return None; }
+        let va = unsigned(&d, item(&d, data[i], 0))?;
+        let raw = string(&d, item(&d, data[i], 1))?;
+        let bytes = decode(&raw)?;
+        if i > 0 { put(&mut out, b", "); }
+        put(&mut out, b"(");
+        number(&mut out, va);
+        put(&mut out, b", ");
+        number(&mut out, bytes.len() as u64);
+        put(&mut out, b", 0x");
+        hex_bytes(&mut out, &bytes, true);
+        put(&mut out, b")");
+    }
+    Some(true)
+}
+
+fn pointers(out: &mut Writer, d: &[u8], row: usize) -> Option<bool> uses alloc {
+    let slots = array_offsets(&d, field(&d, row, b"pointers"))?;
+    for i in 0usize..slots.len() {
+        if i >= slots.len() { return None; }
+        let slot = unsigned(&d, item(&d, slots[i], 0))?;
+        let target = item(&d, slots[i], 1);
+        if i > 0 { put(&mut out, b", "); }
+        put(&mut out, b"(");
+        number(&mut out, slot);
+        if target >= d.len() { return None; }
+        if d[target] == 34 {
+            let name = string(&d, target)?;
+            if name.len() == 0 || name[0] < 65 || name[0] > 90 { return None; }
+            let initial = [name[0]+32];
+            put(&mut out, b", .api .");
+            put(&mut out, &initial);
+            put(&mut out, &name[1..name.len()]);
+        } else {
+            let value = unsigned(&d, target)?;
+            put(&mut out, b", .image ");
+            number(&mut out, value);
+        }
+        put(&mut out, b")");
+    }
+    Some(true)
+}
+
+fn flag(out: &mut Writer, arm: bool) uses alloc {
+    if arm { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+}
+
+fn accepted(out: &mut Writer, d: &[u8], row: usize, name: &[u8], arm: bool) -> Option<bool> uses alloc {
+    let entry = unsigned(&d, field(&d, row, b"entry"))?;
+    let base = unsigned(&d, field(&d, row, b"code"))?;
+    put(&mut out, b"\ntheorem loads_");
+    put(&mut out, &name);
+    put(&mut out, b" : (");
+    put(&mut out, &name);
+    put(&mut out, b".any fun p =>\n    p.arm == ");
+    flag(&mut out, arm);
+    put(&mut out, b" && p.entry == ");
+    number(&mut out, entry);
+    put(&mut out, b" && p.base == ");
+    number(&mut out, base);
+    put(&mut out, b" &&\n    (p.code p.entry).map Insn.next == some (p.entry + ");
+    number(&mut out, if arm { 4 } else { 1 });
+    put(&mut out, b") &&\n    (p.code (p.entry + 4)).isNone &&\n    p.sections == [");
+    sections(&mut out, &d, row)?;
+    put(&mut out, b"] && p.pointers == [");
+    pointers(&mut out, &d, row)?;
+    put(&mut out, b"]) = true := by decide +kernel\n");
+    Some(true)
+}
+
+fn program(out: &mut Writer, name: &[u8], data: &[u8], arm: bool) uses alloc {
+    put(&mut out, b"def ");
+    put(&mut out, &name);
+    put(&mut out, b" := loadPE ");
+    flag(&mut out, arm);
+    put(&mut out, b" ");
+    number(&mut out, data.len() as u64);
+    put(&mut out, b" 0x");
+    hex_bytes(&mut out, &data, true);
+    put(&mut out, b"\n");
+}
+
+fn lean(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let loaded = array_offsets(&d, field(&d, 0, b"loaded"))?;
+    if loaded.len() != 8 { return None; }
+    let prelude = string(&d, field(&d, 0, b"prelude"))?;
+    let mut out = writer();
+    put(&mut out, b"import PE\n");
+    put(&mut out, &prelude);
+    for a in 0usize..2 {
+        for i in 0usize..32 {
+            let arm = a == 1;
+            let f = sample(arm, i)?;
+            let mut key = writer();
+            if arm { put(&mut key, b"aarch64_"); } else { put(&mut key, b"x86_64_"); }
+            put(&mut key, &f.name);
+            let name = finish(key)?;
+            program(&mut out, &name, &f.image, arm);
+            if i < 4 {
+                if a >= 2 || 4*a+i >= loaded.len() { return None; }
+                accepted(&mut out, &d, loaded[4*a+i], &name, arm)?;
+            } else {
+                put(&mut out, b"theorem rejects_");
+                put(&mut out, &name);
+                put(&mut out, b" : ");
+                put(&mut out, &name);
+                put(&mut out, b".isNone = true := by decide +kernel\n");
+            }
+        }
+    }
+    finish(out)
+}
+
+// Emit the Makoto reader's proposed image for symbolic execution. This
+// equality is checked by reducing Lean's loader on the complete file.
+fn parsed(d: &[u8], arch: usize) -> Option<Vec<u8>> uses alloc {
+    let arm = is_value(&d, arch, b"\"aarch64\"");
+    if !arm && !is_value(&d, arch, b"\"x86_64\"") { return None; }
+    let entry = unsigned(&d, field(&d, 0, b"entry"))?;
+    let base = unsigned(&d, field(&d, 0, b"code"))?;
+    let raw = string(&d, field(&d, 0, b"bytes"))?;
+    let bytes = decode(&raw)?;
+    let mut out = writer();
+    put(&mut out, b"\ndef parsed : Image where\n  arm := ");
+    flag(&mut out, arm);
+    put(&mut out, b"\n  entry := ");
+    number(&mut out, entry);
+    put(&mut out, b"\n  base := ");
+    number(&mut out, base);
+    put(&mut out, b"\n  code := fetch ");
+    flag(&mut out, arm);
+    put(&mut out, b" ");
+    number(&mut out, base);
+    put(&mut out, b" ");
+    number(&mut out, bytes.len() as u64);
+    put(&mut out, b" 0x");
+    hex_bytes(&mut out, &bytes, true);
+    put(&mut out, b"\n  sections := [");
+    sections(&mut out, &d, 0)?;
+    put(&mut out, b"]\n  pointers := [");
+    pointers(&mut out, &d, 0)?;
+    put(&mut out, b"]\n\n-- Give the kernel Eq.refl (some parsed). It must reduce the PE loader on\n");
+    put(&mut out, b"-- the original file and check that the result is definitionally equal.\n");
+    put(&mut out, b"theorem parsed_eq : program = some parsed := by\n");
+    put(&mut out, b"  run_tac do\n    let goal ← Lean.Elab.Tactic.getMainGoal\n");
+    put(&mut out, b"    let some (_, _, rhs) := (← goal.getType).eq? | failure\n");
+    put(&mut out, b"    goal.assign (← Lean.Meta.mkEqRefl rhs)\n");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut extra = [0u8; 1];
+    let last = os_arg(2, &mut extra);
+    if last != -2 { return None; }
+    let input = read_argument(1, 67108864)?;
+    let d = compact(&input)?;
+    if is_value(&d, 0, b"{}") { return fixtures(); }
+    let arch = field(&d, 0, b"arch");
+    if arch < d.len() { return parsed(&d, arch); }
+    lean(&d)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"unexpected PE test input\n"); 1 },
+    }
+}

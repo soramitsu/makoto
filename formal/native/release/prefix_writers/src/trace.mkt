@@ -1,0 +1,591 @@
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::intern;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json::end;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_string::encode;
+
+// Register values below VALUE are immediate constants. VALUE+i tracks
+// a right shift by i, CONT+i the corresponding byte with the high bit set.
+// Cursor expressions distinguish repeated ADD #1 from a single ADD #j.
+const VALUE: u64 = 1099511627776;
+const CONT: u64 = 1099511628032;
+const POS: u64 = 1099511628288;
+const DIRECT: u64 = 1099511628544;
+const LIMIT: u64 = 1099511632640;
+const ROOM: u64 = 1099511632641;
+const WRAPPED: u64 = 1099511632642;
+const BOUND: u64 = 1099511632643;
+const TAG: u64 = 1099511632644;
+const DATA: u64 = 1099511632645;
+const DESC: u64 = 1099511632646;
+const WRITER: u64 = 1099511632647;
+const SRC: u64 = 1099511632648;
+const DIVISOR: u64 = 1099511632649;
+const UNKNOWN: u64 = 1099511632650;
+
+struct Trace {
+    x: [u64;32],
+    fields: [u64;4],
+    lhs: u64,
+    rhs: u64,
+    compact: bool,
+    encoder: bool,
+    embedded: bool,
+    width: u64,
+    lo: u64,
+    limit: u64,
+    region: usize,
+    stores: u64,
+    guards: Pool,
+}
+
+// Kinds 0..3 cover payload put_prefix, write_length, write_count and
+// write_tag. Kinds 4..6 are the encoder wrappers. 7 and 8 trace embedded
+// put_span and Text.write from the first instruction after preflight.
+fn compact(kind: usize, layout: u64) -> bool {
+    if kind <= 1 || kind == 4 || kind >= 7 { layout != 0 } else { layout == 2 }
+}
+
+fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+fn initial(kind: usize, layout: u64, k: u64, region: usize, bits: u64) -> Option<Trace> uses alloc {
+    if kind > 8 || layout > 2 || k == 0 || k > 10 || region > 2 || bits > 3 { return None; }
+    let short = compact(kind, layout);
+    let tag = kind == 3 || kind == 6;
+    let encoder = kind >= 4 && kind <= 6;
+    let width = if short { k } else if tag { 4u64 } else { 8u64 };
+    let lo = if k == 1 { 0u64 } else { 1u64 <<% ((7*(k-1)) as u32) };
+    let limit = if region == 0 { 9u64 } else if region == 1 { 10u64 } else { 10+width };
+    let mut x = [UNKNOWN;32];
+    x[31] = 0;
+    // A Darwin u32 argument has unspecified high bits until a W operation.
+    let arg = if tag { TAG } else { VALUE };
+    if kind == 8 {
+        x[1] = POS; x[3] = SRC; x[8] = LIMIT; x[9] = DATA;
+        x[10] = layout; x[11] = ROOM; x[19] = VALUE;
+    } else if kind == 7 {
+        x[1] = SRC; x[2] = VALUE; x[8] = POS; x[9] = layout;
+        x[10] = LIMIT; x[11] = DATA; x[12] = ROOM; x[19] = VALUE;
+    } else if encoder {
+        x[0] = WRITER; x[1] = DESC; x[2] = arg;
+    } else {
+        x[0] = DESC; x[1] = POS; x[2] = layout; x[3] = arg;
+    }
+    Some(Trace { x: x, fields: [layout,POS,bits/2,bits%2], lhs: UNKNOWN, rhs: UNKNOWN,
+        compact: short, encoder: encoder, embedded: kind >= 7, width: width, lo: lo, limit: limit,
+        region: region, stores: 0, guards: pool() })
+}
+
+fn direct(j: u64) -> u64 {
+    if j < 2 { POS+j } else if j < 4096 { DIRECT+j } else { UNKNOWN }
+}
+
+fn eval(t: &Trace, x: u64) -> Option<i128> {
+    if x < VALUE { return Some(x as i128); }
+    if x < VALUE+64 { return Some((t.lo >> ((x-VALUE) as u32)) as i128); }
+    if x < VALUE+128 { return Some(0); }
+    if x >= POS && x < POS+16 { return Some((10+(x-POS)) as i128); }
+    if x >= DIRECT && x < LIMIT { return Some((10+(x-DIRECT)) as i128); }
+    if x == LIMIT { return Some(t.limit as i128); }
+    if x == ROOM { return Some((t.limit as i128)-10); }
+    if x == WRAPPED { return Some((t.limit as i128)-10+18446744073709551616i128); }
+    if x == BOUND { return Some(18446744073709551616i128); }
+    None
+}
+
+fn term(out: &mut Writer, x: u64) -> Option<bool> uses alloc {
+    if x < VALUE { number(&mut out, x); }
+    else if x == VALUE { put(&mut out, b"v"); }
+    else if x < VALUE+128 {
+        put(&mut out, b"(v / ");
+        number128(&mut out, 1u128 <<% ((x-VALUE) as u32));
+        put(&mut out, b")");
+    } else if x >= POS && x < POS+16 {
+        for j in POS..x { put(&mut out, b"("); }
+        put(&mut out, b"pos");
+        for j in POS..x { put(&mut out, b" + 1)"); }
+    } else if x >= DIRECT && x < LIMIT {
+        put(&mut out, b"(pos + ");
+        number(&mut out, x-DIRECT);
+        put(&mut out, b")");
+    } else if x == LIMIT { put(&mut out, b"lim"); }
+    else if x == ROOM { put(&mut out, b"(lim - pos)"); }
+    else if x == WRAPPED { put(&mut out, b"((lim - pos) + 18446744073709551616)"); }
+    else if x == BOUND { put(&mut out, b"18446744073709551616"); }
+    else { return None; }
+    Some(true)
+}
+
+// The concrete witness selects a path. Emit every nonconstant comparison
+// for Lean, including the decisions that justify nonwrapping arithmetic.
+fn compare(t: &mut Trace, a: u64, op: u8, b: u64) -> Option<bool> uses alloc {
+    let lhs = eval(&t, a)?;
+    let rhs = eval(&t, b)?;
+    let truth = if op == 0 { lhs == rhs } else if op == 1 { lhs < rhs } else { lhs <= rhs };
+    if a != b && (a >= VALUE || b >= VALUE) {
+        let mut out = writer();
+        if !truth { put(&mut out, b"¬ "); }
+        put(&mut out, b"(");
+        term(&mut out, a)?;
+        if op == 0 { put(&mut out, b" = "); }
+        else if op == 1 { put(&mut out, b" < "); }
+        else { put(&mut out, b" ≤ "); }
+        term(&mut out, b)?;
+        put(&mut out, b")");
+        let data = finish(out)?;
+        let id = intern(&mut t.guards, &data)?;
+    }
+    Some(truth)
+}
+
+fn expect(t: &mut Trace, a: u64, op: u8, b: u64) -> Option<bool> uses alloc {
+    let ok = compare(&mut t, a, op, b)?;
+    if !ok { return None; }
+    Some(true)
+}
+
+fn condition(t: &mut Trace, cc: u64) -> Option<bool> uses alloc {
+    let a = t.lhs;
+    let b = t.rhs;
+    let mut truth = false;
+    if cc <= 1 { truth = compare(&mut t, a, 0, b)?; }
+    else if cc <= 3 { truth = compare(&mut t, b, 2, a)?; }
+    else if cc == 8 || cc == 9 { truth = compare(&mut t, b, 1, a)?; }
+    else { return None; }
+    Some(truth != (cc%2 != 0))
+}
+
+fn narrow(t: &mut Trace, x: u64) -> Option<u64> uses alloc {
+    if x == TAG { return Some(VALUE); }
+    expect(&mut t, x, 1, 4294967296)?;
+    Some(x)
+}
+
+fn plus(x: u64, delta: u64) -> Option<u64> {
+    if delta >= 4096 { return None; }
+    if delta == 0 { return Some(x); }
+    if x < VALUE && x+delta < VALUE { return Some(x+delta); }
+    if x == POS { return Some(direct(delta)); }
+    if x > POS && x < POS+15 && delta == 1 { return Some(x+1); }
+    None
+}
+
+fn word(t: &mut Trace, raw: u64) -> Option<u64> uses alloc {
+    if raw < VALUE { return Some(raw); }
+    let negative = compare(&mut t, raw, 1, 0)?;
+    if negative {
+        if raw == ROOM { return Some(WRAPPED); }
+        return None;
+    }
+    expect(&mut t, raw, 1, BOUND)?;
+    Some(raw)
+}
+
+fn store(t: &mut Trace, out: &mut Writer, pc: usize, offset: u64, value: u64, n: u64) -> Option<bool> uses alloc {
+    let i = t.stores;
+    if i >= 10 || n == 0 || n > 8 || i+n > t.width { return None; }
+    let mut raw = value;
+    let continued = value >= CONT && value < CONT+128;
+    if continued {
+        if n != 1 { return None; }
+        raw = VALUE+(value-CONT);
+    }
+    if n == 4 { raw = narrow(&mut t, raw)?; }
+    expect(&mut t, offset, 0, direct(i))?;
+    let stop = plus(offset, n)?;
+    expect(&mut t, stop, 2, LIMIT)?;
+    if t.compact {
+        if n != 1 || raw != VALUE+7*i || continued != (i+1 < t.width) { return None; }
+        if !continued { expect(&mut t, raw, 1, 128)?; }
+    } else if i != 0 || n != t.width || raw != VALUE || continued { return None; }
+    if t.embedded {
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"[");
+        number(&mut out, pc as u64);
+        put(&mut out, b",\"");
+        term(&mut out, offset)?;
+        put(&mut out, b"\",\"");
+        number(&mut out, n);
+        put(&mut out, b"\"]");
+    }
+    t.stores = i+n;
+    Some(true)
+}
+
+// The encoder owns the Writer fields at offsets 0, 16, 24 and 25.
+// Only the cursor and two one-byte flags may change.
+fn field_access(t: &mut Trace, w: u64, dst: usize, base: u64) -> Option<bool> uses alloc {
+    if dst >= 32 || !t.encoder || base != WRITER { return None; }
+    let index = (w >> 10) & 4095;
+    let mut key = 0usize;
+    if w >> 30 == 2 && index == 0 { key = 0; }
+    else if w >> 30 == 3 && index == 2 { key = 1; }
+    else if w >> 30 == 0 && index == 24 { key = 2; }
+    else if w >> 30 == 0 && index == 25 { key = 3; }
+    else { return None; }
+    if key >= 4 { return None; }
+    if (w >> 22) & 1 == 1 {
+        t.x[dst] = t.fields[key];
+    } else {
+        let value = t.x[dst];
+        if key == 0 || value >= TAG || value >= CONT && value < POS { return None; }
+        if key >= 2 { expect(&mut t, value, 1, 256)?; }
+        t.fields[key] = value;
+    }
+    Some(true)
+}
+
+fn branch(pc: usize, delta: u64, span: u64) -> Option<usize> {
+    if pc >= 1024 || delta >= span || span > 0x4000000 { return None; }
+    let mut to = (pc as u64)+4*delta;
+    if delta >= span/2 {
+        if to < 4*span { return None; }
+        to -= 4*span;
+    }
+    Some(to as usize)
+}
+
+fn step(t: &mut Trace, out: &mut Writer, pc: usize, w: u64) -> Option<usize> uses alloc {
+    if pc >= 1024 || w > 0xffffffff { return None; }
+    let d = (w & 31) as usize;
+    let n = ((w >> 5) & 31) as usize;
+    let m = ((w >> 16) & 31) as usize;
+    if d >= 32 || n >= 32 || m >= 32 { return None; }
+    let a = t.x[n];
+    let b = t.x[m];
+    let val = t.x[d];
+    let imm = (w >> 10) & 4095;
+    let op = w & 0xffc00000;
+    if w == 0xa9402809 || w == 0xa9402828 {
+        if a != DESC { return None; }
+        let pair = ((w >> 10) & 31) as usize;
+        if pair >= 32 { return None; }
+        t.x[d] = DATA;
+        t.x[pair] = LIMIT;
+    } else if op == 0x39400000 || op == 0xb9400000 || op == 0xf9400000 ||
+              op == 0x39000000 || op == 0xf9000000 {
+        field_access(&mut t, w, d, a)?;
+    } else if w & 0x7e000000 == 0x34000000 {
+        let mut v = val;
+        if w >> 31 == 0 { v = narrow(&mut t, v)?; }
+        let zero = compare(&mut t, v, 0, 0)?;
+        if zero != ((w >> 24) & 1 != 0) { return branch(pc, (w >> 5) & 0x7ffff, 0x80000); }
+    } else if w & 0xff000010 == 0x54000000 {
+        let taken = condition(&mut t, w & 15)?;
+        if taken { return branch(pc, (w >> 5) & 0x7ffff, 0x80000); }
+    } else if w >> 26 == 5 {
+        return branch(pc, w & 0x3ffffff, 0x4000000);
+    } else if w & 0xffc0fc00 == 0xd340fc00 {
+        if a < VALUE || a >= VALUE+64 { return None; }
+        t.x[d] = a+((w >> 16) & 63);
+    } else if w & 0xffe00000 == 0x52800000 || w & 0xffe00000 == 0xd2800000 {
+        t.x[d] = (w >> 5) & 65535;
+    } else if w & 0xffe0ffe0 == 0xaa0003e0 || w & 0xffe0ffe0 == 0x2a0003e0 {
+        if b == UNKNOWN { return None; }
+        let mut v = b;
+        if w >> 31 == 0 { v = narrow(&mut t, v)?; }
+        t.x[d] = v;
+    } else if w & 0xfffffc00 == 0x32190000 {
+        if a < VALUE || a >= VALUE+128 { return None; }
+        t.x[d] = CONT+(a-VALUE);
+    } else if op == 0x91000000 {
+        let raw = plus(a, imm)?;
+        let result_word = word(&mut t, raw)?;
+        t.x[d] = result_word;
+    } else if w & 0xffc0001f == 0x7100001f || w & 0xffc0001f == 0xf100001f {
+        let mut v = a;
+        if w >> 31 == 0 { v = narrow(&mut t, v)?; }
+        t.lhs = v;
+        t.rhs = imm;
+    } else if w & 0xffe0fc00 == 0xeb000000 {
+        if a == UNKNOWN || b == UNKNOWN { return None; }
+        t.lhs = a;
+        t.rhs = b;
+        if d != 31 {
+            if a != LIMIT || b != POS { return None; }
+            let room = word(&mut t, ROOM)?;
+            t.x[d] = room;
+        }
+    } else if w & 0xffe0fc1f == 0xfa402800 {
+        // CCMP #0, HS selects the flags for 0 < 1 on the false arm.
+        let hs = condition(&mut t, 2)?;
+        if hs { t.lhs = a; t.rhs = m as u64; }
+        else { t.lhs = 0; t.rhs = 1; }
+    } else if w & 0xffffffe0 == 0x1a9f17e0 || w & 0xffffffe0 == 0x1a9f07e0 {
+        let test = condition(&mut t, (w >> 12) & 15)?;
+        t.x[d] = bit(!test);
+    } else if w & 0xffffffe0 == 0x9a9f8540 {
+        // A divisor needed only on the excluded remainder path stays opaque.
+        if a != LIMIT || t.lhs != LIMIT || t.rhs != 1 { return None; }
+        t.x[d] = DIVISOR;
+    } else if w & 0xffe0fc00 == 0x38206800 || w & 0xffe0fc00 == 0xb8206800 ||
+              w & 0xffe0fc00 == 0xf8206800 {
+        if a != DATA { return None; }
+        let bytes = 1u64 <<% ((w >> 30) as u32);
+        store(&mut t, &mut out, pc, b, val, bytes)?;
+    } else { return None; }
+    Some(pc+4)
+}
+
+fn complete(t: &mut Trace, kind: usize, layout: u64, bits: u64) -> Option<bool> uses alloc {
+    let width = t.width;
+    let ok = bits < 2 && t.region == 2;
+    let cursor = direct(width);
+    if t.embedded {
+        let after = t.x[20];
+        expect(&mut t, after, 0, cursor)?;
+    } else if t.encoder {
+        let zero = t.x[0];
+        let after = t.fields[1];
+        let failed = t.fields[2];
+        let marked = t.fields[3];
+        expect(&mut t, zero, 0, 0)?;
+        expect(&mut t, after, 0, if ok { cursor } else { POS })?;
+        expect(&mut t, failed, 0, bit(!ok))?;
+        expect(&mut t, marked, 0, bit(bits%2 != 0 || ok && kind == 4 && layout == 1))?;
+    } else {
+        let tag = t.x[0];
+        let after = t.x[1];
+        expect(&mut t, tag, 0, bit(ok))?;
+        expect(&mut t, after, 0, if ok { cursor } else { 0u64 })?;
+    }
+    if ok && t.stores != width || !ok && t.stores != 0 { return None; }
+    Some(true)
+}
+
+fn execute(code: &[u64], t: &mut Trace, kind: usize, layout: u64, bits: u64,
+           seen: &mut [bool;256], out: &mut Writer) -> Option<bool> uses alloc {
+    let mut pc = if t.embedded { 0x90usize } else { 0usize };
+    let end_pc = if kind == 8 { 0x150usize } else { 0x13cusize };
+    for i in 0usize..320 {
+        if t.embedded && pc == end_pc { return complete(&mut t, kind, layout, bits); }
+        if pc%4 != 0 || pc/4 >= code.len() || pc/4 >= 256 { return None; }
+        seen[pc/4] = true;
+        let w = code[pc/4];
+        if w == 0xd65f03c0 {
+            if t.embedded { return None; }
+            return complete(&mut t, kind, layout, bits);
+        }
+        pc = step(&mut t, &mut out, pc, w)?;
+        if t.x[31] != 0 || t.x[18] != UNKNOWN { return None; }
+        if t.embedded && t.x[19] != VALUE { return None; }
+        for j in 19usize..31 {
+            if (!t.embedded || j > 20) && t.x[j] != UNKNOWN { return None; }
+        }
+    }
+    None
+}
+
+fn path_text(t: &Trace, tag: bool) -> Option<Vec<u8>> uses alloc {
+    if t.width == 0 || t.width > 10 { return None; }
+    let mut out = writer();
+    put(&mut out, b" (v pos lim : Int) (_hv : ");
+    number(&mut out, t.lo);
+    put(&mut out, b" ≤ v ∧ v < ");
+    let mut bits = 64u32;
+    if t.compact && t.width < 10 { bits = (7*t.width) as u32; }
+    if tag && bits > 32 { bits = 32; }
+    number128(&mut out, 1u128 <<% bits);
+    put(&mut out, b") (_hp : 0 ≤ pos ∧ pos < 18446744073709551616)");
+    put(&mut out, b" (_hl : 0 ≤ lim ∧ lim < 18446744073709551616) (_space : ");
+    if t.region == 0 { put(&mut out, b"lim < pos"); }
+    else if t.region == 1 {
+        put(&mut out, b"pos ≤ lim ∧ lim < pos + ");
+        number(&mut out, t.width);
+    } else {
+        put(&mut out, b"pos + ");
+        number(&mut out, t.width);
+        put(&mut out, b" ≤ lim");
+    }
+    put(&mut out, b") :\n    ");
+    let n = size(&t.guards);
+    if n == 0 { put(&mut out, b"True"); }
+    for i in 0usize..n {
+        if i > 0 { put(&mut out, b" ∧\n      "); }
+        let guard = entry(&t.guards, i)?;
+        put(&mut out, &guard);
+    }
+    put(&mut out, b" := by\n  repeat' constructor\n  all_goals omega\n");
+    finish(out)
+}
+
+fn statements(out: &mut Writer, lemmas: &Pool) -> Option<bool> uses alloc {
+    put(&mut out, b"[");
+    let n = size(&lemmas);
+    for i in 0usize..n {
+        if i != 0 { put(&mut out, b","); }
+        let suffix = entry(&lemmas, i)?;
+        let mut text = writer();
+        put(&mut text, b"theorem release_writer_path_");
+        number(&mut text, i as u64);
+        put(&mut text, &suffix);
+        let source = finish(text)?;
+        let escaped = encode(&source)?;
+        put(&mut out, &escaped);
+    }
+    put(&mut out, b"]");
+    Some(true)
+}
+
+fn leaf(code: &[u64], kind: usize, lemmas: &mut Pool) -> Option<usize> uses alloc {
+    if kind > 6 { return None; }
+    let mut seen = [false;256];
+    let layouts = if kind == 0 { 2u64 } else { 3u64 };
+    let flags = if kind >= 4 { 4u64 } else { 1u64 };
+    let tag = kind == 3 || kind == 6;
+    let mut scratch = writer();
+    for layout in 0u64..layouts {
+        let widths = if !compact(kind, layout) { 1u64 } else if tag { 5u64 } else { 10u64 };
+        for j in 0u64..widths {
+            if j >= 10 { return None; }
+            for r in 0usize..3 {
+                for bits in 0u64..flags {
+                    let mut t = initial(kind, layout, j+1, r, bits)?;
+                    execute(&code, &mut t, kind, layout, bits, &mut seen, &mut scratch)?;
+                    let data = path_text(&t, tag)?;
+                    let id = intern(&mut lemmas, &data)?;
+                }
+            }
+        }
+    }
+    let mut n = 0usize;
+    for i in 0usize..256 {
+        if seen[i] {
+            if n >= 256 { return None; }
+            n += 1;
+        }
+    }
+    Some(n)
+}
+
+fn offsets(out: &mut Writer, seen: &[bool;256]) uses alloc {
+    put(&mut out, b"[");
+    let mut first = true;
+    for i in 0usize..256 {
+        if seen[i] {
+            if !first { put(&mut out, b","); }
+            number(&mut out, (4*i) as u64);
+            first = false;
+        }
+    }
+    put(&mut out, b"]");
+}
+
+fn embedded(code: &[u64], text: bool) -> Option<Vec<u8>> uses alloc {
+    let kind = if text { 8usize } else { 7usize };
+    let mut seen = [false;256];
+    let mut body = writer();
+    for i in 0u64..11 {
+        // Fixed Text uses its own immediate stores, outside this segment.
+        if text && (i == 0 || i > 3) { continue; }
+        let mut writes = writer();
+        let layout = bit(i != 0);
+        let k = if i == 0 { 1u64 } else { i };
+        let mut t = initial(kind, layout, k, 2, 0)?;
+        execute(&code, &mut t, kind, layout, 0, &mut seen, &mut writes)?;
+        let stores = finish(writes)?;
+        if i > 1 || i == 1 && !text { put(&mut body, b","); }
+        put(&mut body, b"[[");
+        let n = size(&t.guards);
+        for j in 0usize..n {
+            if j != 0 { put(&mut body, b","); }
+            let pred = entry(&t.guards, j)?;
+            let guard = encode(&pred)?;
+            put(&mut body, &guard);
+        }
+        put(&mut body, b"],[");
+        put(&mut body, &stores);
+        put(&mut body, b"]]");
+    }
+    let paths = finish(body)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    offsets(&mut out, &seen);
+    put(&mut out, b",[");
+    put(&mut out, &paths);
+    put(&mut out, b"]]");
+    finish(out)
+}
+
+fn words(d: &[u8], p: usize) -> Option<Vec<u64>> uses alloc {
+    let rows = array_offsets(&d, p)?;
+    if rows.len() == 0 || rows.len() > 256 { return None; }
+    let mut code: Vec<u64> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let w = unsigned(&d, rows[i])?;
+        if w > 0xffffffff { return None; }
+        let ok = vec_try_reserve(&mut code, 1);
+        if !ok { return None; }
+        vec_push(&mut code, w);
+    }
+    Some(code)
+}
+
+fn identify(d: &[u8], p: usize) -> Option<usize> {
+    if is_value(&d, p, b"\"payload::put_prefix\"") { return Some(0); }
+    if is_value(&d, p, b"\"payload::write_length\"") { return Some(1); }
+    if is_value(&d, p, b"\"payload::write_count\"") { return Some(2); }
+    if is_value(&d, p, b"\"payload::write_tag\"") { return Some(3); }
+    if is_value(&d, p, b"\"encoder::write_length\"") { return Some(4); }
+    if is_value(&d, p, b"\"encoder::write_count\"") { return Some(5); }
+    if is_value(&d, p, b"\"encoder::write_tag\"") { return Some(6); }
+    None
+}
+
+fn writers(d: &[u8], single: bool) -> Option<Vec<u8>> uses alloc {
+    let blocks = array_offsets(&d, 0)?;
+    if blocks.len() != (if single { 1usize } else { 7usize }) { return None; }
+    let mut found = [false;7];
+    let mut lemmas = pool();
+    let mut out = writer();
+    put(&mut out, b"[{");
+    for i in 0usize..blocks.len() {
+        if i >= blocks.len() { return None; }
+        let block = blocks[i];
+        if count(&d, block)? != 2 { return None; }
+        let name = item(&d, block, 0);
+        let kind = identify(&d, name)?;
+        if kind >= 7 || found[kind] { return None; }
+        found[kind] = true;
+        let code = words(&d, item(&d, block, 1))?;
+        let n = leaf(&code, kind, &mut lemmas)?;
+        if i != 0 { put(&mut out, b","); }
+        let stop = end(&d, name);
+        if stop > d.len() || stop <= name { return None; }
+        put(&mut out, &d[name..stop]);
+        put(&mut out, b":");
+        number(&mut out, n as u64);
+    }
+    put(&mut out, b"},");
+    statements(&mut out, &lemmas)?;
+    put(&mut out, b"]");
+    finish(out)
+}
+
+pub fn projection(d: &[u8], mode: usize) -> Option<Vec<u8>> {
+    if mode > 4 || d.len() == 0 { return None; }
+    if mode <= 1 { return writers(&d, mode == 1); }
+    let code = words(&d, 0)?;
+    if mode >= 3 { return embedded(&code, mode == 4); }
+    // The put_prefix control follows the two-byte Compact success path.
+    let mut t = initial(0, 1, 2, 2, 0)?;
+    let mut seen = [false;256];
+    let mut out = writer();
+    execute(&code, &mut t, 0, 1, 0, &mut seen, &mut out)?;
+    offsets(&mut out, &seen);
+    finish(out)
+}

@@ -1,0 +1,77 @@
+import Matched
+import audit.NativeProof.FieldSliceReceipt
+import audit.NativeProof.EvidenceRoundtrip
+import Makoto.V2
+@DEFS@
+
+namespace Observed
+open NativeProof NativeProof.EvidenceReplay NativeProof.FieldSlice NativeProof.FieldSlice.Receipt
+set_option maxRecDepth 131072
+set_option maxHeartbeats 16000000
+private def kernel : DirectAffineGoal.Kernel := @PROGRAM@
+private def actualPremises : List Hyp := @HYPOTHESES@
+theorem ordered : actualPremises = Bounds.hypotheses := rfl
+private def observed : List Matrix := @BRANCHES@
+theorem signedRows : MixedReceipt.pack 5 (Bounds.branches @SIDE@ 6) = some observed := by
+  decide +kernel
+private def identity : Expected := ⟨EvidenceSource.fieldSlice,@BASE@,
+  @ID@,@GOAL@⟩
+private def bytes : Bytes := @BYTES@
+private def cert : Cert :=
+  ⟨identity,.direct,[],[],[],@WEIGHTS@,true⟩
+theorem canonical : EvidenceWire.canonical cert = some bytes := by decide +kernel
+theorem decoded : EvidenceRead.read bytes = some cert :=
+  EvidenceRoundtrip.read_canonical cert bytes rfl rfl canonical
+theorem routed : prepared bytes = some cert := by
+  unfold prepared
+  rw [decoded]
+  rfl
+theorem profileChecked : cert.profile = EvidenceSource.fieldSlice ∧ cert.prepared = true :=
+  Receipt.profile routed
+theorem accepted : replay @SIDE@ kernel identity bytes = some () := by
+  unfold replay MixedReceipt.replayPrepared accept
+  rw [routed,chosen]
+  decide +kernel
+theorem wrongId :
+    replay @SIDE@ kernel {identity with id := "@OPPOSITE@"} bytes = none := by
+  unfold replay MixedReceipt.replayPrepared accept
+  rw [routed]
+  decide +kernel
+theorem trailing : replay @SIDE@ kernel identity (bytes ++ [32]) = none :=
+  EvidenceRoundtrip.extended_rejected cert bytes [32] (by decide) canonical _ _ _ _ _
+theorem wrongSide : replay @OTHER@ kernel identity bytes = none := by
+  unfold replay MixedReceipt.replayPrepared accept
+  rw [routed,chosen]
+  decide +kernel
+
+private def values (p : MakotoPkg.m_main.T_Pair) (a b c d e : Int) : Values where
+  field k := if k = Bounds.left then p.f_left.f_bytes
+    else if k = Bounds.right then p.f_right.f_bytes else []
+  binder
+    | 1 => a
+    | 2 => b
+    | 3 => c
+    | 4 => d
+    | 5 => e
+    | _ => 0
+
+theorem originalClaim : @STATEMENT@ := by
+  intro x0_p t0_0 t1_0 t2_0 t3_0 t4_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16
+  let v := values x0_p t0_0 t1_0 t2_0 t3_0 t4_0
+  have original : Holds v actualPremises :=
+    ⟨⟨⟨⟨h1.1.1.1,trivial⟩,trivial⟩,⟨⟨h1.2.1.1,trivial⟩,trivial⟩⟩,
+      h2,h3,h4,h5,h6,h7,h8,h9,h10,h11,h12,h13,h14,h15,h16,trivial⟩
+  rw [ordered] at original
+  exact Receipt.checked accepted v original
+run_cmd checkNativeProofAxioms `Observed.ordered
+run_cmd checkNativeProofAxioms `Observed.signedRows
+run_cmd checkNativeProofAxioms `Observed.canonical
+run_cmd checkNativeProofAxioms `Observed.decoded
+run_cmd checkNativeProofAxioms `Observed.routed
+run_cmd checkNativeProofAxioms `Observed.profileChecked
+run_cmd checkNativeProofAxioms `Observed.accepted
+run_cmd checkNativeProofAxioms `Observed.wrongId
+run_cmd checkNativeProofAxioms `Observed.trailing
+run_cmd checkNativeProofAxioms `Observed.wrongSide
+run_cmd checkNativeProofAxioms `Observed.originalClaim
+end Observed

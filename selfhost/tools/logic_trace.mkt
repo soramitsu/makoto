@@ -1,0 +1,98 @@
+
+// Local grouped receipts only. A proof lists nodes in preorder. Each
+// node specifies the exact number of inference rounds and either 1
+// for a contradiction or the term to split on. No term, equality or
+// bound can be supplied by the receipt. Every child starts from its
+// parent's partition and the total work budget spans both children.
+fn trace_root(s: &[u8], a: &mut [u64; 65535], parents: &mut [u64; 10926]) -> usize {
+    if s.len() == 0 || s.len() > 262143 { return 0; }
+    let root = statement_tree(&s, &mut a);
+    if root < 6 || root > 65529 || a[3] != root as u64 || a[0] > 65535 || a[3] >= a[0] { return 0; }
+    reduce_constants(&s, &mut a);
+    parents[1] = 1;
+    parents[2] = 2;
+    parents[3] = 3;
+    parents[4] = 4;
+    let end = a[0] as usize;
+    let mut i: usize = 6;
+    while i < end
+        decreases end - i
+    {
+        if i > 65529 { return 0; }
+        let slot = class_slot(i);
+        if slot >= 10926 { return 0; }
+        parents[slot] = i as u64;
+        if a[i] == 2 { require_value(&mut parents, i, 4, a[i + 1] == 1); }
+        if a[i] == 3 || a[i] == 4 { require_value(&mut parents, i, 2, a[i] == 4); }
+        if a[i + 5] == 1 { equate(&mut parents, i, 2); }
+        i += 6;
+    }
+    return root;
+}
+
+// Saturate just one branch. The checker limits this computation to
+// the advertised number of rounds. It cannot try an alternative split.
+fn trace_step(s: &[u8], a: &[u64], initial: &[u64], assumption: usize, bit: usize,
+    limit: usize, parents: &mut [u64; 10926], work: &mut [u64; 1], rounds: &mut [u64; 1]) -> usize {
+    if a.len() != 65535 || a[0] > 65535 || initial.len() != 10926 || assumption < 6
+        || assumption >= a[0] as usize || assumption % 6 != 0 || limit == 0 || limit > 128 { return 0; }
+    let end = a[0] as usize;
+    let mut j: usize = 1;
+    while j < 5
+        decreases 5 - j
+    {
+        parents[j] = initial[j];
+        j += 1;
+    }
+    let mut i: usize = 6;
+    while i < end
+        decreases end - i
+    {
+        let slot = class_slot(i);
+        if slot >= 10926 { return 0; }
+        parents[slot] = initial[slot];
+        i += 6;
+    }
+    equate(&mut parents, assumption, bit);
+    let mut r: usize = 0;
+    while r < limit
+        decreases limit - r
+    {
+        if work[0] < a[0] { return 0; }
+        work[0] -= a[0];
+        r += 1;
+        parents[0] = 0;
+        let status = logic_round(&s, &a, 0, &mut parents, &mut work);
+        if status == 1 || parents[0] == 0 {
+            rounds[0] = r as u64;
+            return status;
+        }
+    }
+    return 0;
+}
+
+fn trace_check(s: &[u8], a: &[u64], initial: &[u64], assumption: usize, bit: usize,
+    depth: usize, work: &mut [u64; 1], plan: &[u64], p: usize) -> usize {
+    if plan.len() > 65534 || p >= plan.len() || plan.len() - p < 2
+        || plan[p] == 0 || plan[p] > 128 || plan[p+1] == 0 || plan[p+1] > 65529 { return 0; }
+    let mut parents: [u64; 10926] = [0; 10926];
+    let mut rounds: [u64; 1] = [0; 1];
+    let status = trace_step(&s, &a, &initial, assumption, bit, plan[p] as usize, &mut parents, &mut work, &mut rounds);
+    if status == 0 || status as u64 != plan[p+1] || rounds[0] != plan[p] { return 0; }
+    if status == 1 { return p + 2; }
+    if depth == 0 { return 0; }
+    let right = trace_check(&s, &a, &parents, status, 2, depth - 1, &mut work, &plan, p + 2);
+    if right <= p + 2 || right >= plan.len() { return 0; }
+    return trace_check(&s, &a, &parents, status, 1, depth - 1, &mut work, &plan, right);
+}
+
+pub fn replay_refutation(s: &[u8], plan: &[u64]) -> bool {
+    if s.len() == 0 || s.len() > 262143 || plan.len() < 2 || plan.len() > 65534 { return false; }
+    let mut a: [u64; 65535] = [0; 65535];
+    let mut parents: [u64; 10926] = [0; 10926];
+    let root = trace_root(&s, &mut a, &mut parents);
+    if root == 0 { return false; }
+    let mut work: [u64; 1] = [12000000; 1];
+    let end = trace_check(&s, &a, &parents, root, 1, 16, &mut work, &plan, 0);
+    return end == plan.len();
+}

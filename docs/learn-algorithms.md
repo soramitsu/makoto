@@ -230,6 +230,23 @@ counterexample rounds and proof replay.
 The [equal-budget comparison](learn-ranking.md) found that learned ranking
 reduced work on eight of twelve compositions. Size ordering cost less on
 all four guarded expressions, including the cases with untaken failing arms.
+The [adaptive follow-up](learn-adaptive.md) compares short trials of
+both orders. Inverse lookups recover sums of two compound expressions
+such as `xor_half`. Related inputs and small-value grids expose more
+exceptions on wide records, at a higher cost in teacher calls.
+When the checked teacher is available, `--counterexamples guided`
+can use its comparison values to test rare branches directly. The
+wide-input benchmark reports this separately from black-box sampling.
+For a callback alone, [opaque probes](learn-adaptive.md#black-box-probes-for-opaque-teachers)
+trade some small-pair coverage for shifts, sampling across the word
+range and bisection around disagreements.
+When the teacher can also expose [comparison orderings](learn-adaptive.md#runtime-comparison-feedback),
+`--counterexamples feedback` uses bisection to find equality guards
+even before a label differs. This can reveal hidden constants.
+With `--counterexamples bit`, the teacher reduces those orderings to
+[one parity bit on selected queries](learn-adaptive.md#one-bit-of-comparison-feedback).
+Both modes recovered all 24 multiple-exception cases missed by label-only
+search. Two changes between probes can cancel in the parity bit.
 The paper's enumeration guarantee does not cover Makoto's evaluation and
 verification time.
 

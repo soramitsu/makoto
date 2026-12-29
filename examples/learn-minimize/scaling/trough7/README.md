@@ -226,7 +226,7 @@ Makoto builds. We did not retime third-party optimizers.
 ## Reproduce
 
 From `examples/learn-minimize/scaling`, the first command checks the
-[archive](../trough7.py) using the Python standard library. The
+[archive](../study.sh) using Kamotsu, gzip and shell utilities. The
 remaining commands use Python 3.12, [pinned dependencies](../requirements.txt)
 and Rust 1.95.0. The replay checks the incumbent at every call on
 the seven changes and reconstructs the first changed batch, including
@@ -234,12 +234,12 @@ its origin, step radius and balanced signs. The separate integer
 control matched all 869,120 proposals.
 
 ```sh
-python3 -S trough7.py
+./study.sh trough7
 work=$(mktemp -d)
 python3.12 -m venv "$work/venv"
 . "$work/venv/bin/activate"
 python -m pip install -r requirements.txt
-python -m unittest -v test_scaling
+./test_scaling.sh --live
 unset PYTHONPATH
 src="$work/tree/crates/makoto-learn/src"
 runner="$work/tree/examples/learn-minimize/scaling"
@@ -252,11 +252,12 @@ patch -d "$src" -F0 -p1 < ridge6/previous.patch
 patch -d "$src" -F0 -p1 < bend8/previous.patch
 cp -R "$src" "$old"
 patch -d "$old" -F0 -p1 < trough7/previous.patch
-cp *.py *.rs "$runner/"
+cp *.rs "$runner/"
+./stage-results.sh "$runner"
 cp -R trough7 horizon5 range14 reconsider crossing "$runner/"
 cp plateau/target.rs "$runner/plateau/"
-python "$runner/trough7.py" --replay "$old"
-python "$runner/overhead.py" --previous "$old" --check-inputs
+"$runner/study.sh" trough7 --replay "$old"
+"$runner/overhead.sh" --previous "$old" --check-inputs
 ```
 
 Run `bash trough7/reproduce.sh` to regenerate all 64 CSVs. The

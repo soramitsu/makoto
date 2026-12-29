@@ -1,0 +1,160 @@
+// Historical prepared-encoder controls. The release word writer is
+// identified by the symbols reached by the independent frame trace.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::argument;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::little_endian::store32;
+
+fn traced(d: &[u8], prefix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let seen = array_offsets(&d, field(&d, 0, b"seen"))?;
+    let mut name: Vec<u8> = vec_new();
+    for i in 0usize..seen.len() {
+        if i >= seen.len() { return None; }
+        let key = string(&d, seen[i])?;
+        if find(&key, &prefix, 0) == 0 {
+            if name.len() != 0 && !equal(&name, &key) { return None; }
+            name = key;
+        }
+    }
+    if name.len() == 0 { return None; }
+    Some(name)
+}
+
+struct Change {
+    symbol: Vec<u8>,
+    index: usize,
+    original: u32,
+    replacement: u32,
+    label: Vec<u8>,
+}
+
+fn guard(i: usize, release: bool) -> Option<Change> uses alloc {
+    let entry = copy(b"_makoto_encode_prepared")?;
+    let delta = if release { 1usize } else { 0usize };
+    if i == 0 {
+        let label = if release { copy(b"incorrect alignment-eight header")? }
+                    else { copy(b"alignment 8 gets the wrong header size")? };
+        return Some(Change { symbol: entry, index: 19 - delta,
+            original: 0xf100249f, replacement: 0xf100209f, label: label });
+    }
+    if i == 1 {
+        let label = if release { copy(b"incorrect length-128 prefix")? }
+                    else { copy(b"length 128 gets a one-byte prefix")? };
+        return Some(Change { symbol: entry, index: 38 - delta,
+            original: 0xf102027f, replacement: 0xf102067f, label: label });
+    }
+    if i == 2 {
+        return Some(Change { symbol: entry, index: 50 - delta,
+            original: if release { 0x540007a3 } else { 0x54000543 },
+            replacement: if release { 0x540007a9 } else { 0x54000549 },
+            label: copy(b"reject an exactly fitting empty frame")? });
+    }
+    None
+}
+
+fn frame(d: &[u8], i: usize, release: bool) -> Option<Change> uses alloc {
+    let callee = if release { traced(&d, b"_mk_pending_read_")? }
+                 else { copy(b"_mk_pending_read_29_1")? };
+    let word = if release { traced(&d, b"_mk_fn")? } else { copy(b"_mk_fn40")? };
+    if i == 0 {
+        return Some(Change { symbol: callee, index: if release { 113 } else { 111 },
+            original: 0x528009c8, replacement: 0x528009e8, label: copy(b"wire magic")? });
+    }
+    if !release && i == 1 {
+        return Some(Change { symbol: callee, index: 192, original: 0x52800048,
+            replacement: 0x52800068, label: copy(b"compact layout flag")? });
+    }
+    if (release && i == 1) || (!release && i == 2) {
+        return Some(Change { symbol: callee, index: if release { 81 } else { 78 },
+            original: 0x92800000, replacement: 0x92800020, label: copy(b"checksum seed")? });
+    }
+    if release && i == 2 {
+        return Some(Change { symbol: word, index: 4, original: 0xf8226803,
+            replacement: 0xf8226801, label: copy(b"word store data")? });
+    }
+    if i == 3 && !release {
+        return Some(Change { symbol: word, index: 5, original: 0x39000103,
+            replacement: 0x39000503, label: copy(b"little-endian word destination")? });
+    }
+    if i == 3 {
+        return Some(Change { symbol: copy(b"_makoto_encode_prepared")?, index: 64,
+            original: 0x3219014b, replacement: 0x3218014b, label: copy(b"prefix continuation bit")? });
+    }
+    None
+}
+
+// Reject a missing or ambiguous text symbol and never edit beyond the
+// selected function, even if there are more bytes in the image.
+fn position(d: &[u8], change: &Change, length: usize) -> Option<usize> uses alloc {
+    let rows = array_offsets(&d, field(&d, 0, b"symbols"))?;
+    let mut row = d.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let sym = string(&d, item(&d, rows[i], 0))?;
+        if equal(&sym, &change.symbol) {
+            if row != d.len() { return None; }
+            row = rows[i];
+        }
+    }
+    let start = unsigned(&d, item(&d, row, 1))? as usize;
+    let size = unsigned(&d, item(&d, row, 2))? as usize;
+    if start > length || size > length - start || change.index >= size / 4 { return None; }
+    if change.index > 192 { return None; }
+    let offset = change.index * 4;
+    if offset > size || size - offset < 4 { return None; }
+    Some(start + offset)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses fs, env, io, alloc {
+    let raw = read_argument(2, 67108864)?;
+    let d = compact(&raw)?;
+    let mut image = read_argument(3, 67108864)?;
+    let i = argument(4, 3)? as usize;
+    let release = equal(&mode, b"guards-release") || equal(&mode, b"frame-release");
+    let guards = equal(&mode, b"guards") || equal(&mode, b"guards-release");
+    if !guards && !equal(&mode, b"frame") && !equal(&mode, b"frame-release") { return None; }
+    let c = if guards { guard(i, release)? } else { frame(&d, i, release)? };
+    let pos = position(&d, &c, image.len())?;
+    if load32(&image, pos) != c.original {
+        if guards { eprint_bytes(b"unexpected guard instruction\n"); }
+        else { eprint_bytes(b"mutation anchor changed\n"); }
+        return None;
+    }
+    let saved = store32(&mut image, pos, c.replacement);
+    if !saved { return None; }
+    let mut out = writer();
+    put(&mut out, b"{\"label\":\"");
+    put(&mut out, &c.label);
+    put(&mut out, b"\",\"last\":");
+    if (guards && i == 2) || i == 3 { put(&mut out, b"true"); }
+    else { put(&mut out, b"false"); }
+    if !guards {
+        if release { put(&mut out, b",\"case\":[\"medium\",300,2,false,null]"); }
+        else { put(&mut out, b",\"case\":[\"small\",23,1,false,null]"); }
+    }
+    put(&mut out, b"}\n");
+    put(&mut out, &image);
+    finish(out)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    let mut mode = [0u8; 32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(out) => { print_bytes(&out); 0 },
+        None => 1,
+    }
+}

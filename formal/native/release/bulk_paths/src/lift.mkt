@@ -1,0 +1,397 @@
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::graph::batches;
+use std::little_endian::load32;
+use std::template::render;
+
+fn n(out: &mut Writer, prefix: &[u8], x: u64) uses alloc {
+    put(&mut out, &prefix);
+    number(&mut out, x);
+}
+
+fn decimal(x: u128) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    number128(&mut out, x);
+    finish(out)
+}
+
+const RET: u64 = 0;
+const NEXT: u64 = 1;
+const CHOOSE: u64 = 2;
+const CALL: u64 = 3;
+const REGION: u64 = 4;
+
+struct Step {
+    kind: u64,
+    dst: u64,
+}
+
+fn next(pc: u64, w: u64) -> Option<Step> {
+    if pc > u64::MAX-4 { return None; }
+    if w == 0xd65f03c0 { return Some(Step { kind: RET, dst: 0 }); }
+    if (w & 0x7c000000) == 0x14000000 {
+        let target = relative(pc, w & 0x03ffffff, 26, 2)?;
+        let kind = if w >> 31 == 1 { CALL } else { NEXT };
+        return Some(Step { kind: kind, dst: target });
+    }
+    if (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000 {
+        let target = relative(pc, (w >> 5) & 0x7ffff, 19, 2)?;
+        return Some(Step { kind: CHOOSE, dst: target });
+    }
+    if (w & 0x7e000000) == 0x36000000 {
+        let target = relative(pc, (w >> 5) & 0x3fff, 14, 2)?;
+        return Some(Step { kind: CHOOSE, dst: target });
+    }
+    Some(Step { kind: NEXT, dst: pc+4 })
+}
+
+// This is an untrusted proposal. The Lean decoder checks every tree
+// instruction, including whether a proposed havoc is admissible.
+fn operation(out: &mut Writer, w: u64, step: &Step) -> Option<()> uses alloc {
+    let d = w & 31;
+    let src = (w >> 5) & 31;
+    let rhs = (w >> 16) & 31;
+    if w >> 26 == 5 { n(&mut out, b".jump ", step.dst); }
+    else if (w & 0xfe000000) == 0xb4000000 {
+        n(&mut out, b".cb ", d);
+        if (w & 0x01000000) == 0 { n(&mut out, b" true ", step.dst); }
+        else { n(&mut out, b" false ", step.dst); }
+    } else if (w & 0xff000010) == 0x54000000 {
+        n(&mut out, b".cond ", w & 15);
+        n(&mut out, b" ", step.dst);
+    } else if (w & 0xffc0fc00) == 0xd340fc00 {
+        n(&mut out, b".lsr ", d);
+        n(&mut out, b" ", src);
+        n(&mut out, b" ", (w >> 16) & 63);
+    } else if (w & 0xffe0ffe0) == 0xaa0003e0 {
+        n(&mut out, b".mov ", d);
+        n(&mut out, b" ", rhs);
+    } else if (w & 0xfffffc00) == 0x91000400 || (w & 0xfffffc00) == 0xf1000400 {
+        if w >> 28 == 9 { n(&mut out, b".inc ", d); }
+        else { n(&mut out, b".subsOne ", d); }
+        n(&mut out, b" ", src);
+    } else if (w & 0xffe0fc1f) == 0xeb00001f {
+        n(&mut out, b".cmp ", src);
+        n(&mut out, b" ", rhs);
+    } else if (w & 0xffe0fc00) == 0x38206800 {
+        put(&mut out, b".noop");
+    } else if (w & 0xfffffc00) == 0x38401400 {
+        if d == src || d == 31 || src == 31 { return None; }
+        n(&mut out, b".postLoad ", d);
+        n(&mut out, b" ", src);
+    } else { n(&mut out, b".havoc ", d); }
+    Some(())
+}
+
+const SHIFT: u64 = 0;
+const DOWN: u64 = 1;
+const UP: u64 = 2;
+
+struct Phase {
+    head: u64,
+    start: u64,
+    stop: u64,
+    dest: u64,
+    rank: u64,
+    reg: u64,
+}
+
+// Byte offsets relative to the observed entry. For each phase track
+// its unique head and exit separately from the interval it occupies.
+fn phase(text: bool, i: usize) -> Phase {
+    if i == 0 {
+        if text { return Phase { head: 0x30, start: 0x30, stop: 0x40, dest: 0x40, rank: SHIFT, reg: 11 }; }
+        return Phase { head: 0x34, start: 0x34, stop: 0x44, dest: 0x44, rank: SHIFT, reg: 12 };
+    }
+    if i == 1 {
+        let reg = if text { 12u64 } else { 13u64 };
+        return Phase { head: 0xa4, start: 0xa4, stop: 0xb4, dest: 0xb4, rank: SHIFT, reg: reg };
+    }
+    if i == 2 {
+        let dest = if text { 0x12cu64 } else { 0x118u64 };
+        let reg = if text { 11u64 } else { 12u64 };
+        return Phase { head: 0xe0, start: 0xc4, stop: 0xf8, dest: dest, rank: SHIFT, reg: reg };
+    }
+    if text { return Phase { head: 0x1c8, start: 0x1c8, stop: 0x208, dest: 0x208, rank: UP, reg: 10 }; }
+    Phase { head: 0x1b8, start: 0x1a4, stop: 0x1d0, dest: 0x1d4, rank: DOWN, reg: 2 }
+}
+
+// Unroll one trip. A second visit on one trail must be the backedge.
+// Seen includes both arms, while the depth takes the longer one.
+fn tree(out: &mut Writer, raw: &[u8], base: u64, phase: &Phase, pc: u64,
+        trail: u64, seen: &mut [u64;2], fuel: usize) -> Option<u64> uses alloc decreases fuel {
+    if pc < base || pc % 4 != 0 { return None; }
+    let at = pc-base;
+    if trail != 0 && (at == phase.head || at == phase.dest) {
+        n(&mut out, b"(.leaf ", pc);
+        put(&mut out, b")");
+        return Some(0);
+    }
+    if fuel == 0 || at < phase.start || at >= phase.stop || at >= raw.len() as u64
+        || at-phase.start >= 256 || seen[1] >= 4096 { return None; }
+    let bit = 1u64 <<% (((at-phase.start)/4) as u32);
+    if (trail & bit) != 0 { return None; }
+    seen[0] = seen[0] | bit;
+    seen[1] += 1;
+    let w = load32(&raw, at as usize) as u64;
+    let step = next(pc, w)?;
+    if step.kind == NEXT { n(&mut out, b"(.linear ", pc); }
+    else if step.kind == CHOOSE { n(&mut out, b"(.branch ", pc); }
+    else { return None; }
+    put(&mut out, b" (");
+    operation(&mut out, w, &step)?;
+    put(&mut out, b") ");
+    let mut depth = 0u64;
+    if step.kind == CHOOSE {
+        if pc > u64::MAX-4 { return None; }
+        depth = tree(&mut out, &raw, base, &phase, pc+4, trail | bit, &mut seen, fuel-1)?;
+        put(&mut out, b" ");
+    }
+    let other = tree(&mut out, &raw, base, &phase, step.dst, trail | bit, &mut seen, fuel-1)?;
+    put(&mut out, b")");
+    if other > depth { depth = other; }
+    if depth >= 64 { return None; }
+    Some(depth+1)
+}
+
+fn arg(args: &mut Vec<Vec<u8>>, s: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut args, 1);
+    if !ok { return None; }
+    vec_push(&mut args, s);
+    Some(())
+}
+
+fn region(out: &mut Writer, raw: &[u8], base: u64, p: &Phase, template: &[u8]) -> Option<u128> uses alloc {
+    if p.head > 1024 || p.dest > 1024 || base > u64::MAX-1024 || p.stop <= p.start
+        || p.stop-p.start >= 256 { return None; }
+    let mut path = writer();
+    let mut seen = [0u64;2];
+    let depth = tree(&mut path, &raw, base, &p, base+p.head, 0, &mut seen, 64)?;
+    let upper = 1u64 <<% (((p.stop-p.start)/4) as u32);
+    if upper == 0 || seen[0] != upper-1 || depth == 0 || depth > 64 { return None; }
+    let budget = 18446744073709551617u128 * (depth as u128);
+    let mut rank = writer();
+    let mut stop = writer();
+    let mut defs = writer();
+    put(&mut defs, b"rank");
+    if p.rank == SHIFT {
+        n(&mut rank, b"(s.x ", p.reg);
+        put(&mut rank, b").toNat");
+        n(&mut stop, b"s.x ", p.reg);
+        put(&mut stop, b" >>> 14 = 0");
+    } else {
+        put(&mut defs, b",positiveDistance");
+        if p.rank == DOWN {
+            n(&mut rank, b"positiveDistance (s.x ", p.reg);
+            n(&mut stop, b"s.x ", p.reg);
+            put(&mut stop, b"-1#64 = 0#64");
+        } else {
+            n(&mut rank, b"positiveDistance (s.x 19 - s.x ", p.reg);
+            n(&mut stop, b"s.x 19 = s.x ", p.reg);
+            put(&mut stop, b"+1#64");
+        }
+        put(&mut rank, b")");
+    }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args, decimal((base+p.head) as u128)?)?;
+    arg(&mut args, decimal((base+p.dest) as u128)?)?;
+    arg(&mut args, finish(path)?)?;
+    arg(&mut args, finish(rank)?)?;
+    arg(&mut args, finish(stop)?)?;
+    arg(&mut args, decimal(budget)?)?;
+    arg(&mut args, finish(defs)?)?;
+    let source = render(&template, &args)?;
+    put(&mut out, &source);
+    Some(budget)
+}
+
+// Index outer nodes in discovery order. The first reference to a
+// successor can precede the visit to its instruction. Stable FIFO batches
+// then reproduce the declaration order of the original proof producer.
+const SKIP: u64 = 5;
+const NONE: usize = 256;
+
+struct Graph {
+    kind: [u64;256],
+    first: [usize;256],
+    second: [usize;256],
+    index: [usize;256],
+    slots: [usize;256],
+    costs: [u128;256],
+    count: usize,
+    edges: Vec<[usize;2]>,
+}
+
+fn vertex(g: &mut Graph, word: usize) -> Option<usize> {
+    if word >= 256 || g.kind[word] == SKIP { return None; }
+    if g.index[word] != NONE { return Some(g.index[word]); }
+    let id = g.count;
+    if id >= 256 { return None; }
+    g.index[word] = id;
+    g.slots[id] = word;
+    g.count = id+1;
+    Some(id)
+}
+
+fn edge(g: &mut Graph, id: usize, base: u64, end: u64, pc: u64) -> Option<usize> uses alloc {
+    if pc < base || pc >= end || pc % 4 != 0 { return None; }
+    let word = ((pc-base)/4) as usize;
+    let dst = vertex(&mut g, word)?;
+    let ok = vec_try_reserve(&mut g.edges, 1);
+    if !ok { return None; }
+    vec_push(&mut g.edges, [dst,id]);
+    Some(word)
+}
+
+fn connect(g: &mut Graph, raw: &[u8], base: u64, libc: &[u64;2]) -> Option<()> uses alloc {
+    if base > u64::MAX-1024 || raw.len() > 1024 { return None; }
+    let end = base + raw.len() as u64;
+    for i in 0usize..raw.len()/4 {
+        if i >= 256 { return None; }
+        if g.kind[i] == SKIP { continue; }
+        let id = vertex(&mut g, i)?;
+        let pc = base + 4*(i as u64);
+        let mut target = 0u64;
+        if g.kind[i] == REGION {
+            let dest = g.first[i];
+            if dest >= 256 { return None; }
+            target = base+4*(dest as u64);
+        } else {
+            let step = next(pc, load32(&raw, i*4) as u64)?;
+            if step.kind == CALL {
+                if step.dst != libc[0] && step.dst != libc[1] { return None; }
+                g.kind[i] = NEXT;
+                target = pc + 4;
+            } else {
+                g.kind[i] = step.kind;
+                target = step.dst;
+            }
+        }
+        if g.kind[i] == RET { continue; }
+        if g.kind[i] == CHOOSE {
+            let a = edge(&mut g, id, base, end, pc+4)?;
+            let b = edge(&mut g, id, base, end, target)?;
+            g.first[i] = a;
+            g.second[i] = b;
+        } else {
+            let a = edge(&mut g, id, base, end, target)?;
+            g.first[i] = a;
+        }
+    }
+    Some(())
+}
+
+fn theorem(out: &mut Writer, g: &mut Graph, i: usize, base: u64) -> Option<()> uses alloc {
+    if i >= 256 || base > u64::MAX-1024 { return None; }
+    let pc = base + 4*(i as u64);
+    let kind = g.kind[i];
+    let a = g.first[i];
+    let b = g.second[i];
+    let mut high = 0u128;
+    if a != NONE {
+        if a >= 256 || g.costs[a] == 0 { return None; }
+        high = g.costs[a];
+    }
+    if b != NONE {
+        if b >= 256 || g.costs[b] == 0 { return None; }
+        if g.costs[b] > high { high = g.costs[b]; }
+    }
+    // Every phase traverses at most 64 instructions in one trip.
+    // Even 256 such phases fit in 80 bits.
+    let unit = g.costs[i];
+    if high >= 1208925819614629174706176u128 || unit >= 1208925819614629174706176u128 {
+        return None;
+    }
+    g.costs[i] = unit + high;
+    n(&mut out, b"theorem p", pc);
+    n(&mut out, b" : Ends event read ", pc);
+    put(&mut out, b" ");
+    number128(&mut out, g.costs[i]);
+    put(&mut out, b" := .");
+    if kind == RET { put(&mut out, b"ret"); }
+    else if kind == NEXT { put(&mut out, b"go"); }
+    else if kind == CHOOSE { put(&mut out, b"choose"); }
+    else if kind == REGION { put(&mut out, b"region"); }
+    else { return None; }
+    put(&mut out, b" (by decide +kernel)");
+    if kind == REGION {
+        n(&mut out, b" L", pc);
+        put(&mut out, b".regionBound");
+    }
+    if a < 256 { n(&mut out, b" p", base + 4*(a as u64)); }
+    if b < 256 { n(&mut out, b" p", base + 4*(b as u64)); }
+    put(&mut out, b"\n");
+    Some(())
+}
+
+pub fn lift(raw: &[u8], base: u64, text: bool, libc: &[u64;2], template: &[u8]) -> Option<Entry> {
+    if raw.len() == 0 || raw.len() % 4 != 0 || raw.len() > 1024
+        || base > u64::MAX-1024 || base % 4 != 0 { return None; }
+    let mut out = writer();
+    n(&mut out, b"namespace E", base);
+    put(&mut out, b"\ndef raw : Array Nat := #[");
+    for i in 0usize..raw.len()/4 {
+        if i >= 256 { return None; }
+        if i > 0 { put(&mut out, b","); }
+        number(&mut out, load32(&raw, 4*i) as u64);
+    }
+    put(&mut out, b"]\ndef word (pc : Nat) : Option Nat := do\n");
+    n(&mut out, b"  guard (pc ≥ ", base);
+    n(&mut out, b" && (pc-", base);
+    n(&mut out, b")%4 == 0); raw[(pc-", base);
+    put(&mut out, b")/4]?\ndef read (pc : Nat) : Option Insn := do decodeLoop pc (← word pc)\n");
+    let mut graph = Graph { kind: [0u64;256], first: [256usize;256], second: [256usize;256],
+        index: [256usize;256], slots: [256usize;256], costs: [1u128;256], count: 0, edges: vec_new() };
+    let mut events = writer();
+    put(&mut events, b"def event (p : Nat) : Option Norito.Release.BulkProgress.Event := do\n");
+    for k in 0usize..4 {
+        let p = phase(text,k);
+        if p.head < p.start || p.head >= p.stop || p.stop > 1024 || p.dest >= 1024 { return None; }
+        let begin = (p.start/4) as usize;
+        let stop = (p.stop/4) as usize;
+        let head = (p.head/4) as usize;
+        for i in begin..stop {
+            if i >= 256 || graph.kind[i] != 0 { return None; }
+            graph.kind[i] = SKIP;
+        }
+        if head >= 256 { return None; }
+        graph.kind[head] = REGION;
+        graph.first[head] = (p.dest/4) as usize;
+        let cost = region(&mut out, &raw, base, &p, &template)?;
+        graph.costs[head] = cost;
+        n(&mut events, b"  if p = ", base+p.head);
+        n(&mut events, b" then return .region ", base+p.dest);
+        put(&mut events, b"\n");
+    }
+    let phases = finish(events)?;
+    put(&mut out, &phases);
+    n(&mut out, b"  return .op (← decode env false ", base);
+    n(&mut out, b" ", base + raw.len() as u64);
+    put(&mut out, b" p (← word p))\n");
+    connect(&mut graph, &raw, base, &libc)?;
+    let order = batches(graph.count, &graph.edges)?;
+    for j in 0usize..order.len() {
+        if j >= order.len() { return None; }
+        let id = order[j][1];
+        if id >= 256 { return None; }
+        let i = graph.slots[id];
+        theorem(&mut out, &mut graph, i, base)?;
+    }
+    let p = phase(text, 0);
+    if p.head > 1024 || p.dest > 1024 { return None; }
+    let first = base+p.head;
+    n(&mut out, b"example : L", first);
+    n(&mut out, b".tree.valid (fun p => if p = ", first);
+    n(&mut out, b" then decodeLoop p 0x14000000 else read p) ", first);
+    n(&mut out, b" ", base+p.dest);
+    n(&mut out, b" = false := by decide +kernel\nend E", base);
+    put(&mut out, b"\n");
+    let cost = decimal(graph.costs[0])?;
+    if cost.len() == 0 { return None; }
+    Some(Entry { source: finish(out)?, cost: cost, control: first })
+}

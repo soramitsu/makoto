@@ -1,97 +1,85 @@
 #!/usr/bin/env python3
-"""Replay the 839-goal carry variant against the original NiuePay benchmark."""
+"""Replay a NiuePay release with a frozen tool pair and the native goal checker."""
 import argparse
-from collections import Counter
 import json
 from pathlib import Path
 import shutil
 import tempfile
 
 if __package__:
-    from . import source, timing, verify
+    from . import source, verify
 else:
     import source
-    import timing
     import verify
 
-# verify adds the local reconciliation benchmark directory to the module path.
+# verify adds the trusted checkout's reconciliation benchmark directory.
 import carry
+import count_first
+import delta
+import grouped
+import mixes
+import pay
+import room
 
-CORE = "sha256:53d645955744ecac975d7ab0641cce9f2a4411fb7b6cfd6ee1923a685984f688"
-TREE = "sha256:a2e4c535b78291e3aaf95ffcd387be9f1f52626a1a6fa75e85dbeff34f84aac6"
-BUILD = "sha256:7f2d9dfcac9bb5dd8e75f2a4e1e129a19a0c62d6056d9d947ac3ebba24417d4a"
-BASE = "0f04084d4511a3f8b3e2a174f913d31bfe2f5ba7ecafb735d7304d7ac31accbf"
-RECEIPT = "d132b9c0c4df439ee90d5fc3a844b6164685f82442970a5c0fd4a8002ccfae51"
-TOTAL = 839
-GOALS = {"add_wide": 14, "record_one": 279, "record_batch": 276}
-expect = source.expect
+CHECKER = "reconciliation/goal_transitions"
+CATALOG = Path(__file__).resolve().parent / "goal_transitions/releases.json"
+RELEASES = json.loads(CATALOG.read_bytes())
+TOTAL = RELEASES["carry"]["total"]
+PREPARE = {"carry": carry.prepare, "payment": pay.prepare, "room": room.prepare,
+           "grouped": grouped.prepare, "count": count_first.prepare, "delta": delta.prepare}
+FIXTURES = {"payment": mixes.pay_fixture, "room": mixes.room_fixture,
+            "grouped": mixes.grouped_fixture, "count": mixes.count_fixture, "delta": delta.fixture}
 require = verify.require
 
 
-def compare_goals(before, after):
-    """Witness bytes are tied to a release. Compare the statements by ID."""
-    def index(receipt):
-        return {p["id"]: [p["class"], p["goal"], p["depends_on"]] for p in receipt["obligations"]}
+def compare_goals(before, after, family="carry"):
+    return json.loads(verify.run_checker(CHECKER, ["compare", family, CATALOG],
+                                         [source.canonical(before), source.canonical(after)]))
 
-    old, new = index(before), index(after)
-    shared = old.keys() & new.keys()
-    changed = old.keys() ^ new.keys()
-    require(all(k.startswith("reconciliation::add_wide#") for k in changed),
-            "changed obligation outside add_wide")
-    for key in shared:
-        expect(key, new[key], old[key])
-    outside = sum(not k.startswith("reconciliation::add_wide#") for k in shared)
-    expect("shared obligations", [outside, len(shared)], [825, 826])
-    # Include the retired and added statements and the order and evidence
-    # of all goals, which the shared-ID comparison alone cannot establish.
-    expect("baseline receipt", verify.digest(source.canonical(before)), BASE)
-    expect("carry receipt", verify.digest(source.canonical(after)), RECEIPT)
-    return {"unchanged_outside_helper": outside, "unchanged": len(shared),
-            "removed": sorted(old.keys() - shared), "added": sorted(new.keys() - shared)}
+
+def _project(family, package, base, expected, previous):
+    PREPARE[family](base, expected)
+    return json.loads(verify.run_checker(
+        CHECKER, ["project", family, CATALOG, package, expected, previous / "package"], ()))
+
+
+def project(family, package, base, expected, previous):
+    if family == "room":
+        _project("payment", previous / "package", base, expected.with_name("expected-payment"), base)
+    return _project(family, package, base, expected, previous)
 
 
 def check_source(package, base, expected):
-    return project(package, base, expected, carry.prepare, "carry", CORE, TREE, TOTAL,
-                   GOALS, compare_goals)
+    return project("carry", package, base, expected, base)
 
 
-def project(package, base, expected, prepare, label, core, tree, total, goals, compare):
-    # Reproduce the complete variant, including contracts, from pinned inputs.
-    prepare(base, expected)
-    files = []
-    for name, role in source.SOURCES.items():
-        data = (package / name).read_bytes()
-        require(data == (expected / name).read_bytes(), f"changed {label} source " + name)
-        files.append({"path": name, "role": role, "digest": source.digest("source", data)})
-    expect("source tree", source.digest("source-tree", source.canonical(files)), tree)
-    relative = Path("target/release") / source.PACKAGE
-    release = package / relative
-    raw = release.read_bytes()
-    receipt = release.with_suffix(".ofuda").read_bytes()
-    ofuda = json.loads(receipt)
-    require(source.canonical(ofuda) == receipt, f"noncanonical {label} Ofuda")
-    expect("source inventory", ofuda["sources"], {"files": files, "tree": tree})
-    expect("artifact", ofuda["artifact"],
-           {"name": source.PACKAGE, "size": len(raw), "digest": source.digest("artifact", raw)})
-    expect("Core", [source.digest("core", raw), ofuda["core"]], [core, core])
-    expect("release", [ofuda["stage"], ofuda["package"], ofuda["toolchain"]["saniwa_profile"],
-                       ofuda["toolchain"]["build"]],
-           ["S0", {"kind": "lib", "name": source.PACKAGE, "version": "0.1.0"}, "makoto-linear/4", BUILD])
-    expect("assumptions", [ofuda["assumptions"], ofuda["partial"], ofuda["intrinsics"]], [[], [], []])
-    expect("proof summary", ofuda["summary"], {"assumed": 0, "open": 0, "proved": total, "total": total})
-    proofs = ofuda["obligations"]
-    expect("unique goals", [len(proofs), len({p["id"] for p in proofs})], [total, total])
-    for proof in proofs:
-        expect(proof["id"], [proof["status"], proof["axioms"]], ["proved", []])
-    require({p["evidence"] for p in proofs} ==
-            {"sha256:" + p.name for p in release.with_suffix(".evidence").iterdir()},
-            f"{label} evidence inventory mismatch")
-    counts = Counter(p["id"].split("#")[0] for p in proofs)
-    expect("function goals", {key: counts["reconciliation::" + key] for key in goals}, goals)
-    before = json.loads((base / "package" / relative.with_suffix(".ofuda")).read_bytes())
-    return {"source_tree": tree, "core": core, "artifact": ofuda["artifact"]["digest"],
-            "ofuda_sha256": verify.digest(receipt), "proved": total, "function_obligations": goals,
-            "summary": ofuda["summary"], "comparison": compare(before, ofuda)}
+def variant(family, archive, tools, work, *, base=None, payment=None):
+    """Freeze tools, snapshots and the predecessor before native projection."""
+    work = work.absolute()
+    parent = RELEASES[family]["previous"]
+    label = RELEASES[parent]["name"]
+    if family == "room":
+        current, prior = archive, payment
+    else:
+        current, prior, base = archive / (family + "-run"), archive / (parent + "-run"), archive / "run"
+    previous = work / ("previous" if family == "delta" else label)
+    body = None
+
+    def prepare(package, original, expected):
+        nonlocal body
+        shutil.copytree(prior, previous, symlinks=True)
+        verify.inputs(previous, work / "tools", expected_obligations=RELEASES[parent]["total"])
+        mixes.check_inputs(previous, FIXTURES[parent](previous))
+        fixture = FIXTURES[family](package.parent)
+        mixes.check_inputs(package.parent, fixture)
+        body = fixture.body
+        return project(family, package, original, expected, previous)
+
+    report = check(current, base, tools, work, expected_obligations=RELEASES[family]["total"],
+                   project_source=prepare)
+    source.expect("rebuilt linked body", report["rebuild"]["function_sha256"], body)
+    report[("capacity" if parent == "room" else parent) + "_manifest_sha256"] = mixes.digest(previous / "manifest.json")
+    return report
 
 
 def check(root: Path, base: Path, tools: Path, work: Path, *,
@@ -111,7 +99,7 @@ def check(root: Path, base: Path, tools: Path, work: Path, *,
     projection = project_source(root / "package", base, work / "expected")
     report = {"manifest_sha256": verify.digest((root / "manifest.json").read_bytes()),
               "baseline_manifest_sha256": verify.digest((base / "manifest.json").read_bytes()),
-              "timing": timing.check(root, info),
+              "timing": verify.check_timing(root, info),
               "source": verify.replay(root, frozen, work, projection),
               "rebuild": verify.rebuild(root, info, work)}
     require(verify.inputs(root, frozen, expected_obligations=expected_obligations) == info,
@@ -119,22 +107,85 @@ def check(root: Path, base: Path, tools: Path, work: Path, *,
     return report
 
 
+def controls(root: Path, base: Path, payment=False):
+    """Bypass the run manifest and test each projection on a disposable copy."""
+    project_source = check_source
+    if payment:
+        if __package__:
+            from . import pay_verify
+        else:
+            import pay_verify
+        project_source = pay_verify.check_source
+    label = "payment" if payment else "carry"
+    rejected = []
+    with tempfile.TemporaryDirectory(prefix="carry-controls-") as tmp:
+        work = Path(tmp)
+        package = shutil.copytree(root / "package", work / "package", symlinks=True)
+        baseline = shutil.copytree(base, work / "base", symlinks=True)
+        verify.inventory(package)
+        verify.inventory(baseline)
+
+        def project():
+            with tempfile.TemporaryDirectory(dir=work) as staging:
+                return project_source(package, baseline, Path(staging) / "expected")
+
+        pristine = project()
+        verify.project_controls(label, package, project, rejected)
+        require(project() == pristine, f"{label} projection changed across controls")
+    return {"core": pristine["core"], "ofuda_sha256": pristine["ofuda_sha256"],
+            "rejected": rejected, "count": len(rejected)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=Path, required=True, help="archived 839-goal run")
-    parser.add_argument("--base", type=Path, required=True, help="original 844-goal run")
-    parser.add_argument("--tools", type=Path, required=True, help="trusted kamotsu and makotoc directory")
+    parser.add_argument("--archive", type=Path, required=True, help="archived run or variant bundle")
+    parser.add_argument("--variant", choices=("room", "grouped", "count", "delta"))
+    parser.add_argument("--payment", type=Path, help="payment run for capacity comparison")
+    parser.add_argument("--base", type=Path, help="original 844-goal run")
+    parser.add_argument("--tools", type=Path, help="trusted kamotsu and makotoc directory")
     parser.add_argument("--output", type=Path, help="new JSON report file")
+    parser.add_argument("--controls", action="store_true", help="only exercise source and Ofuda mutations")
+    parser.add_argument("--pay", action="store_true", help="run controls for the payment contract")
     args = parser.parse_args()
+    family = args.variant
+    if family:
+        if not args.tools or not args.output or args.pay or args.controls:
+            parser.error("variant replay requires --tools and --output without controls")
+        if family == "room":
+            if not args.base or not args.payment:
+                parser.error("room replay requires --base and --payment")
+        elif args.base or args.payment:
+            parser.error("this variant reads its predecessors from --archive")
+    elif not args.base or args.payment:
+        parser.error("carry replay requires --base and does not take --payment")
+    if args.controls and args.tools:
+        parser.error("--controls does not take --tools")
+    if not args.controls and (args.pay or not args.tools):
+        parser.error("replay requires --tools and --pay requires --controls")
     if args.output and args.output.exists():
         parser.error("--output must be a new file")
-    with tempfile.TemporaryDirectory(prefix="carry-replay-") as tmp:
-        report = check(args.archive, args.base, args.tools, Path(tmp))
+    if args.controls:
+        report = controls(args.archive, args.base, args.pay)
+    else:
+        with tempfile.TemporaryDirectory(prefix="carry-replay-") as tmp:
+            if family:
+                report = variant(family, args.archive, args.tools, Path(tmp), base=args.base, payment=args.payment)
+            else:
+                report = check(args.archive, args.base, args.tools, Path(tmp))
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.output:
         with args.output.open("x", encoding="utf-8") as f:
             f.write(text + "\n")
-    print(text)
+    if family:
+        proof = report["source"]
+        body = report["rebuild"]["function_sha256"]
+        if family in ("room", "grouped"):
+            print("Verified", proof["summary"], "and", proof["locked_files"], "locked files. Linked batch SHA-256", body)
+        else:
+            print("Verified", proof["summary"], proof["locked_files"], "locked files")
+            print("Linked batch SHA-256", body)
+    else:
+        print(text)
 
 
 if __name__ == "__main__":

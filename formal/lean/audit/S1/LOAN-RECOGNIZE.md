@@ -108,7 +108,13 @@ The general theorem also excludes the two concrete recognition proofs.
 
 ## Reproduction
 
-Use Python 3.12 from the repository root, with `prior` set to the
+Run `sh formal/lean/audit/S1/loan_cases/check.sh` from the repository
+root to check the three assumption audits and the dependency walks against
+their original digests. This fixture uses simulated reports for the
+archive and refusal checks. It requires `jq`, `shasum` and Kamotsu built
+from this checkout.
+
+Run the driver from the repository root, with `prior` set to the
 extracted Sail qualification, `s` to the dispatch qualification's
 `s1` directory and `work` to an existing scratch directory. First compare
 the archived report, regenerated proof inputs and both actual Core files.
@@ -117,7 +123,7 @@ This command runs without Lean.
 ```sh
 x=formal/lean/audit/S1
 run_recognition() {
-  python3.12 -OBS "$x/loan_recognize.py" --bundle "$prior/s1" --dispatch "$s" "$@"
+  bash "$x/loan_recognize.sh" --bundle "$prior/s1" --dispatch "$s" "$@"
 }
 run_recognition --archive "$s/recognize"
 ```

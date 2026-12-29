@@ -1,0 +1,179 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::decimal::is_canonical_positive;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::render_one;
+use std::template::render_three;
+
+pub fn operator(name: &[u8]) -> Option<u64> {
+    if equal(&name,b"add") { return Some(0); }
+    if equal(&name,b"mul") { return Some(1); }
+    if equal(&name,b"div") { return Some(2); }
+    if equal(&name,b"mod") { return Some(3); }
+    if equal(&name,b"lt") { return Some(4); }
+    if equal(&name,b"le") { return Some(5); }
+    if equal(&name,b"and") { return Some(6); }
+    if equal(&name,b"sub") { return Some(7); }
+    if equal(&name,b"eq") { return Some(8); }
+    None
+}
+
+fn functions(doc: &[u8], guarded: bool) -> Option<Vec<Function>> uses alloc {
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != (if guarded { 1usize } else { 2usize }) { return None; }
+    let mut items: Vec<Function> = vec_new();
+    let mut round = false;
+    let mut word = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pos = rows[i];
+        let namespace = string(&doc,field(&doc,pos,b"module"))?;
+        let name = string(&doc,field(&doc,pos,b"name"))?;
+        let arity = unsigned(&doc,field(&doc,pos,b"arity"))?;
+        if !equal(&namespace,b"main") { return None; }
+        if guarded {
+            if !equal(&name,b"guarded") || arity != 2 { return None; }
+        } else if equal(&name,b"mix_word") {
+            if word || arity != 2 { return None; }
+            word = true;
+        } else {
+            if round || !equal(&name,b"mix_round") || arity != 1 { return None; }
+            round = true;
+        }
+        let position = field(&doc,pos,b"body");
+        let room = vec_try_reserve(&mut items,1);
+        if !room || arity > 2 { return None; }
+        vec_push(&mut items,Function { namespace:namespace, name:name, arity:arity as usize, position:position });
+    }
+    Some(items)
+}
+
+fn reference(items: &[Function], namespace: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..items.len() {
+        if i >= items.len() || i > usize::MAX-2 { return None; }
+        if equal(&items[i].namespace,&namespace) && equal(&items[i].name,&name) {
+            let id = digits((i+2) as u64)?;
+            return render_one(b".fn @0@",&id);
+        }
+    }
+    None
+}
+
+fn atom(atoms: &mut Vec<Vec<u8>>, term: Vec<u8>) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..atoms.len() {
+        if i >= atoms.len() { return None; }
+        if equal(&atoms[i],&term) {
+            let id = digits(i as u64)?;
+            return render_one(b"(.atom @0@)",&id);
+        }
+    }
+    let id = digits(atoms.len() as u64)?;
+    let room = vec_try_reserve(&mut atoms,1);
+    if !room { return None; }
+    vec_push(&mut atoms,term);
+    render_one(b"(.atom @0@)",&id)
+}
+
+fn numeral(value: &[u8], natural: bool) -> Option<Vec<u8>> uses alloc {
+    if !equal(&value,b"0") && !is_canonical_positive(&value) {
+        if natural || value.len() < 2 || value[0] != 45 || !is_canonical_positive(&value[1..value.len()]) {
+            return None;
+        }
+    }
+    if natural { return render_one(b".width (@0@)",&value); }
+    render_one(b".number (@0@)",&value)
+}
+
+fn leaf(doc: &[u8], args: &[usize], tag: &[u8], items: &[Function]) -> Option<Vec<u8>> uses alloc {
+    if equal(&tag,b"function") && args.len() == 3 {
+        let namespace = string(&doc,args[1])?;
+        let name = string(&doc,args[2])?;
+        return reference(&items,&namespace,&name);
+    }
+    if equal(&tag,b"bxor") && args.len() == 1 { return copy(b".fn 0"); }
+    if args.len() != 2 { return None; }
+    if equal(&tag,b"int") || equal(&tag,b"nat") {
+        let value = string(&doc,args[1])?;
+        return numeral(&value,equal(&tag,b"nat"));
+    }
+    if !equal(&tag,b"bool") && !equal(&tag,b"prop") { return None; }
+    let value = if boolean(&doc,args[1])? { copy(b"true")? } else { copy(b"false")? };
+    if equal(&tag,b"bool") { return render_one(b".flag @0@",&value); }
+    render_one(b".truth @0@",&value)
+}
+
+fn tree(doc: &[u8], pos: usize, items: &[Function], arity: usize,
+        atoms: &mut Vec<Vec<u8>>, fuel: usize) -> Option<Vec<u8>> uses alloc decreases fuel {
+    if fuel == 0 { return None; }
+    let args = array_offsets(&doc,pos)?;
+    if args.len() == 0 { return None; }
+    let tag = string(&doc,args[0])?;
+    if equal(&tag,b"var") {
+        if args.len() != 2 { return None; }
+        let index = unsigned(&doc,args[1])?;
+        if index >= arity as u64 { return None; }
+        let id = digits(index)?;
+        return render_one(b"(.var @0@)",&id);
+    }
+    if equal(&tag,b"op") {
+        if args.len() != 4 { return None; }
+        let symbol = string(&doc,args[1])?;
+        let op = digits(operator(&symbol)?)?;
+        let left = tree(&doc,args[2],&items,arity,&mut atoms,fuel-1)?;
+        let right = tree(&doc,args[3],&items,arity,&mut atoms,fuel-1)?;
+        return render_three(b"(.op @0@ @1@ @2@)",&op,&left,&right);
+    }
+    let ite = equal(&tag,b"ite");
+    if !ite && !equal(&tag,b"app") {
+        let term = leaf(&doc,&args,&tag,&items)?;
+        return atom(&mut atoms,term);
+    }
+    if args.len() < 3 || (ite && args.len() != 4) || (!ite && args.len() != 3) { return None; }
+    let head = if ite {
+        let test = copy(b".fn 1")?;
+        atom(&mut atoms,test)?
+    } else {
+        tree(&doc,args[1],&items,arity,&mut atoms,fuel-1)?
+    };
+    let values = if ite { args } else { array_offsets(&doc,args[2])? };
+    let first = if ite { 1usize } else { 0usize };
+    let mut out = writer();
+    put(&mut out,b"(.app ");
+    put(&mut out,&head);
+    put(&mut out,b" ");
+    for i in first..values.len() {
+        if i >= values.len() { return None; }
+        let arg = tree(&doc,values[i],&items,arity,&mut atoms,fuel-1)?;
+        put(&mut out,b"(.cons ");
+        put(&mut out,&arg);
+        put(&mut out,b" ");
+    }
+    put(&mut out,b".nil");
+    for i in 0usize..values.len() { if i >= first { put(&mut out,b")"); } }
+    put(&mut out,b")");
+    finish(out)
+}
+
+pub fn read(doc: &[u8], guarded: bool) -> Option<Model> {
+    if doc.len() == 0 || !std::json_object::unique_names(&doc) { return None; }
+    let items = functions(&doc,guarded)?;
+    let mut atoms: Vec<Vec<u8>> = vec_new();
+    let mut bodies: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let body = tree(&doc,items[i].position,&items,items[i].arity,&mut atoms,1024)?;
+        let room = vec_try_reserve(&mut bodies,1);
+        if !room { return None; }
+        vec_push(&mut bodies,body);
+    }
+    if bodies.len() != items.len() { return None; }
+    Some(Model { functions:items, atoms:atoms, bodies:bodies })
+}

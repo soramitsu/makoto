@@ -1,0 +1,197 @@
+// Cache policy for direct Core VC replay. The supplied object cache is a
+// previously checked local tree. It cannot supply the fresh source graph.
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json_members::add;
+use std::json_members::object;
+use std::json_lines::strings;
+use std::lean_tokens::module_path;
+
+fn join(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&file) { Ok(path) => Some(path), Err(_) => None, }
+}
+
+fn load(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = join(&dir,&file)?;
+    match std::file_snapshot::read(&path,67108864) { Ok(v) => Some(v), Err(_) => None, }
+}
+
+fn write(dir: &[u8], file: &[u8], bytes: &[u8]) -> Option<()> uses alloc,fs {
+    let path = join(&dir,&file)?;
+    match std::fs::write_new(&path,&bytes) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn option(dir: &[u8], file: &[u8]) -> Option<Option<Vec<u8>>> uses alloc,fs {
+    let path = join(&dir,&file)?;
+    match std::file_snapshot::read(&path,268435456) {
+        Ok(bytes) => Some(Some(bytes)),
+        Err(e) => { if e == -2 { return Some(None); } None },
+    }
+}
+
+fn reuse(mode: &[u8], prior: &[u8], tree: &[u8], source: &[u8], file: &[u8], obj: &[u8])
+    -> Option<bool> uses alloc,fs
+{
+    if equal(&prior,b"-") { return Some(false); }
+    let optional = !equal(&mode,b"long");
+    let prior_object = option(&prior,&obj)?;
+    match prior_object {
+        Some(bytes) => {
+            let cached = load(&prior,&file)?;
+            if !equal(&source,&cached) { return None; }
+            write(&tree,&obj,&bytes)?;
+            Some(true)
+        },
+        None => {
+            if !optional { return None; }
+            if equal(&mode,b"short") {
+                // A short run can reuse an incomplete import set, never
+                // half of a source and object pair.
+                let prior_source = option(&prior,&file)?;
+                match prior_source { Some(_) => { return None; }, None => {}, }
+            }
+            Some(false)
+        },
+    }
+}
+
+pub fn roots(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 { return None; }
+    if equal(&mode,b"long") { return copy(b"CoreVCNativeExample\n"); }
+    if equal(&mode,b"short") { return copy(b"CoreVCNativeShortControls\nCoreVCNativeExample\n"); }
+    if equal(&mode,b"inventory") { return copy(b"CoreVCNativeInventory\nCoreVCNativeOrdered\n"); }
+    if equal(&mode,b"checked") { return copy(b"CoreVCNativeInventoryExample\nCoreVCNativeOrdered\n"); }
+    if equal(&mode,b"distance") {
+        return copy(b"CoreVCNativeInventoryExample\nCoreVCNativeOrdered\nCoreVCNativeDistance\n");
+    }
+    None
+}
+
+fn live(mode: &[u8]) -> bool {
+    equal(&mode,b"long") || equal(&mode,b"short")
+}
+
+// Return only jobs needing a local invocation. Keep a private record
+// of source hashes and reuse decisions for the inventory report.
+pub fn plan(mode: &[u8], prior: &[u8], tree: &[u8], job: &[u8], expected: &[u8]) -> Option<Vec<u8>> {
+    if tree.len() == 0 || job.len() == 0 || prior.len() == 0 { return None; }
+    let wanted = roots(&mode)?;
+    let audited = std::json_array::index_by_string(&expected,0,b"module")?;
+    let order = load(&job,b"order")?;
+    let mut hashes: Vec<u8> = vec_new();
+    let mut jobs = writer();
+    let mut reused = writer();
+    let mut reports = writer();
+    let mut pos = 0usize;
+    while pos < order.len() decreases order.len()-pos {
+        let row = line(&order,pos)?;
+        let m = word(&order,row.start)?;
+        if m.start != row.start || m.end >= row.end { return None; }
+        let name = copy(&order[m.start..m.end])?;
+        let file = module_path(&name)?;
+        if !equal(&file,&order[m.end+1..row.end]) { return None; }
+        let src = load(&tree,&file)?;
+        let hash = std::sha256::hex(&src);
+        add(&mut hashes,&file,&hash,true)?;
+        let obj = std::source_text::replace_unique(&file,b".lean",b".olean")?;
+        let audit = match std::json_object::get(&audited,&name) { Some(_) => true, None => false, };
+        let force = if live(&mode) { starts_with(&name,b"CoreVCNative") }
+                    else { audit || std::byte_fields::contains_word(&wanted,&name) };
+        let taken = if force { false } else { reuse(&mode,&prior,&tree,&src,&file,&obj)? };
+        if taken {
+            put(&mut reused,&name); put(&mut reused,b"\n");
+        } else {
+            put(&mut jobs,&name); put(&mut jobs,b" ");
+            put(&mut jobs,&file); put(&mut jobs,b" ");
+            put(&mut jobs,&obj); put(&mut jobs,b"\n");
+            if audit {
+                put(&mut reports,&name);
+                put(&mut reports,b"\n");
+            }
+        }
+        pos = row.next;
+    }
+    let sources = object(&hashes)?;
+    let reused_list = finish(reused)?;
+    let targets = finish(reports)?;
+    write(&job,b"sources",&sources)?;
+    write(&job,b"reused",&reused_list)?;
+    write(&job,b"audited",&targets)?;
+    let pending = finish(jobs)?;
+    if pending.len() == 0 { return None; }
+    Some(pending)
+}
+
+struct Count {
+    value: usize,
+}
+
+fn logs(job: &[u8], total: &mut Count) -> Option<Vec<u8>> uses fs,alloc {
+    let targets = load(&job,b"audited")?;
+    let mut data: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < targets.len() decreases targets.len()-pos {
+        let row = line(&targets,pos)?;
+        let name = copy(&targets[row.start..row.end])?;
+        let file = concat(&name,b".log")?;
+        let text = load(&job,&file)?;
+        let rows = strings(&text)?;
+        let n = std::json::count(&rows,0)?;
+        if n > usize::MAX-total.value { return None; }
+        total.value += n;
+        add(&mut data,&name,&rows,false)?;
+        pos = row.next;
+    }
+    object(&data)
+}
+
+pub fn finish_report(mode: &[u8], job: &[u8], expected: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() == 0 || job.len() == 0 { return None; }
+    let valid = roots(&mode)?;
+    let pending = load(&job,b"jobs")?;
+    let reused = load(&job,b"reused")?;
+    let saved = strings(&reused)?;
+    let reused_count = std::json::count(&saved,0)?;
+    let mut log = writer();
+    if live(&mode) {
+        let rebuilt = strings(&pending)?;
+        let count = std::json::count(&rebuilt,0)?;
+        put(&mut log,b"Kernel-rechecked "); number(&mut log,count as u64);
+        put(&mut log,b" modules, reused "); number(&mut log,reused_count as u64);
+        put(&mut log,b" prerequisite modules.\n");
+        return finish(log);
+    }
+    let mut total = Count { value:0 };
+    let reports = logs(&job,&mut total)?;
+    let sources = load(&job,b"sources")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"reports",&reports,false)?;
+    add(&mut fields,b"sources",&sources,false)?;
+    add(&mut fields,b"reused",&saved,false)?;
+    let doc = object(&fields)?;
+    let formatted = std::json_text::indented(&doc,2)?;
+    let bytes = concat(&formatted,b"\n")?;
+    write(&job,b"report",&bytes)?;
+    let mut request: Vec<u8> = vec_new();
+    add(&mut request,b"mode",b"inventory",true)?;
+    add(&mut request,b"reports",&reports,false)?;
+    add(&mut request,b"expected",&expected,false)?;
+    if equal(&mode,b"inventory") { add(&mut request,b"checked",b"false",false)?; }
+    else { add(&mut request,b"checked",b"true",false)?; }
+    if equal(&mode,b"distance") { add(&mut request,b"distance",b"true",false)?; }
+    else { add(&mut request,b"distance",b"false",false)?; }
+    let packet = object(&request)?;
+    write(&job,b"inventory-request",&packet)?;
+    put(&mut log,b"Checked "); number(&mut log,total.value as u64);
+    put(&mut log,b" conclusions with "); number(&mut log,reused_count as u64);
+    put(&mut log,b" trusted local imports.\n");
+    finish(log)
+}

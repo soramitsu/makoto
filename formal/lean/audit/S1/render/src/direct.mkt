@@ -1,0 +1,487 @@
+use direct_link::derive;
+use terms::core_goal;
+use std::hex::decode;
+use std::decimal::canonical_i128;
+use std::json::end;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::decimal::digits;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::source_text::replace_unique;
+use std::source_text::unique;
+use std::template::render;
+
+fn arg(values: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let ok = vec_try_reserve(&mut values,1);
+    if !ok { return None; }
+    vec_push(&mut values,value);
+    Some(())
+}
+
+fn code(doc: &[u8], name: &[u8], values: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let src = string(&doc,field(&doc,field(&doc,0,b"templates"),&name))?;
+    render(&src,&values)
+}
+
+struct Limits {
+    fuel: u64,
+    budget: u64,
+    width: usize,
+    branches: usize,
+}
+
+// Use the same conservative sufficient budget as the receipt audits.
+// Lean checks the regenerated rows and execution on the proposed bounds.
+fn limits(doc: &[u8]) -> Option<Limits> uses alloc {
+    let matrices = field(&doc,0,b"branches");
+    let branches = array_offsets(&doc,matrices)?;
+    let first = item(&doc,matrices,0);
+    let columns = count(&doc,item(&doc,first,0))?;
+    if columns < 1 { return None; }
+    let joins = boolean(&doc,field(&doc,0,b"joins"))?;
+    let mut rows = 0usize;
+    for i in 0usize..branches.len() {
+        if i >= branches.len() { return None; }
+        let n = count(&doc,branches[i])?;
+        if n > usize::MAX-rows { return None; }
+        rows += n;
+    }
+    let fuel = if rows > 128 || (joins && branches.len() > 2) { 1024u64 } else { 256u64 };
+    let weights = array_offsets(&doc,field(&doc,0,b"weights"))?;
+    if weights.len() == 0 { return None; }
+    let mut selected = 0usize;
+    for i in 0usize..weights.len() {
+        if i >= weights.len() { return None; }
+        let ws = array_offsets(&doc,weights[i])?;
+        let mut used = 0usize;
+        for j in 0usize..ws.len() {
+            if j >= ws.len() { return None; }
+            if !is_value(&doc,ws[j],b"0") {
+                if used >= ws.len() { return None; }
+                used += 1;
+            }
+        }
+        if used > selected { selected = used; }
+    }
+    // columns * (43 * selected + 27) + 27 <= 4096, avoiding overflow.
+    let mut budget = 8192u64;
+    if selected <= 94 && columns <= 4069usize / (43usize*selected + 27usize) { budget = 4096; }
+    Some(Limits { fuel: fuel, budget: budget, width: columns-1, branches: branches.len() })
+}
+
+fn limit_pair(bounds: Limits) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    number(&mut out,bounds.fuel);
+    put(&mut out,b",");
+    number(&mut out,bounds.budget);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Replace only the proof arguments of the original receipt theorem.
+// Requiring one occurrence of each guards both the success and wrong-id paths.
+fn accelerate(source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let first = replace_unique(&source,
+        b"theorem decoded : EvidenceRead.read receipt.bytes = some (direct e ws) :=\n  EvidenceRoundtrip.read_canonical _ _ rfl rfl (by decide +kernel)",
+        b"theorem bytes_exact : EvidenceWire.canonical (direct e ws) = some receipt.bytes :=\n  ShortWire.canonical (by decide +kernel) (by decide +kernel) (by decide +kernel)\ntheorem decoded : EvidenceRead.read receipt.bytes = some (direct e ws) :=\n  EvidenceRoundtrip.read_canonical _ _ rfl rfl bytes_exact")?;
+    let routed = replace_unique(&first,
+        b"  rw [replay_rows routed regenerated]\n  unfold MixedReceipt.replayPrepared accept\n  rw [routed]\n  decide +kernel",
+        b"  rw [replay_rows routed regenerated]\n  exact ShortWire.replay routed bytes_exact (by decide +kernel) (by decide +kernel)")?;
+    replace_unique(&routed,
+        b"  unfold MixedReceipt.replayPrepared accept\n  rw [routed]\n  decide +kernel",
+        b"  exact ShortWire.reject routed (by decide +kernel)")
+}
+
+// Separating each matrix reduction into its own theorem bounds the
+// peak kernel allocation. Every index is covered by the final case split.
+fn indexed(doc: &[u8], source: &[u8], bounds: &Limits) -> Option<Vec<u8>> uses alloc {
+    let mut checks = writer();
+    let mut choices = writer();
+    let mut cases = writer();
+    let mut steps = writer();
+    for i in 0usize..bounds.branches {
+        if i > 0 {
+            put(&mut choices,b" ∨ ");
+            put(&mut cases,b"|");
+            put(&mut steps,b"\n");
+        }
+        let n = digits(i as u64)?;
+        put(&mut checks,b"private theorem rowSet"); put(&mut checks,&n);
+        put(&mut checks,b" : ShortWire.atIndex "); number(&mut checks,bounds.budget);
+        put(&mut checks,b" (some ("); number(&mut checks,bounds.width as u64);
+        put(&mut checks,b",rows)) ws "); put(&mut checks,&n);
+        put(&mut checks,b" = true := by decide +kernel\n");
+        put(&mut choices,b"i = "); put(&mut choices,&n);
+        put(&mut cases,b"rfl");
+        put(&mut steps,b"  · exact rowSet"); put(&mut steps,&n);
+    }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,digits(bounds.branches as u64)?)?;
+    arg(&mut args,finish(choices)?)?;
+    arg(&mut args,finish(cases)?)?;
+    arg(&mut args,finish(steps)?)?;
+    let body = code(&doc,b"Indexed",&args)?;
+    let final_text = replace_unique(&source,
+        b"  exact ShortWire.replay routed bytes_exact (by decide +kernel) (by decide +kernel)",&body)?;
+    put(&mut checks,&final_text);
+    finish(checks)
+}
+
+fn split(doc: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let row = unsigned(&doc,field(&doc,0,b"row"))?;
+    let changed = accelerate(&source)?;
+    let n = digits(row)?;
+    let name = concat(b"Makoto.S1.CoreVC.Native.Example.Goal",&n)?;
+    let ns = concat(&name,b"\n")?;
+    let header = concat(b"namespace ",&ns)?;
+    if !unique(&changed,&header) || !unique(&changed,b"theorem bytes_exact") { return None; }
+    let at = find(&changed,b"theorem bytes_exact",0);
+    if at >= changed.len() { return None; }
+    let end = concat(b"end ",&ns)?;
+    let input = concat(&changed[0..at],&end)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,n)?;
+    arg(&mut args,name)?;
+    let start = code(&doc,b"Goal",&args)?;
+    let bounds = limits(&doc)?;
+    let mut second = writer();
+    if bounds.fuel > 256 {
+        let large = replace_unique(&start,b"import CoreVCNativeShortWire",b"import CoreVCNativeBatch")?;
+        let checked = indexed(&doc,&changed[at..changed.len()],&bounds)?;
+        put(&mut second,&large);
+        put(&mut second,&checked);
+    } else {
+        put(&mut second,&start);
+        put(&mut second,&changed[at..changed.len()]);
+    }
+    let goal = finish(second)?;
+    let left = encode(&input)?;
+    let right = encode(&goal)?;
+    let mut out = writer();
+    put(&mut out,b"["); put(&mut out,&left);
+    put(&mut out,b","); put(&mut out,&right);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn example_body(source: &[u8], first: &[u8], omit_loop_import: bool) -> Option<Vec<u8>> uses alloc {
+    if first.len() > source.len() || !starts_with(&source,&first) { return None; }
+    let mut start = first.len();
+    let other = b"import CoreVCLoopOutcomes\n";
+    if omit_loop_import && starts_with(&source[start..source.len()],&other) {
+        if other.len() > source.len()-start { return None; }
+        start += other.len();
+    }
+    if start > source.len() { return None; }
+    copy(&source[start..source.len()])
+}
+
+fn distance(doc: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,example_body(&source,b"import CoreVCCallStatements\n",false)?)?;
+    code(&doc,b"Distance",&args)
+}
+
+fn audit_name(out: &mut Writer, scope: &[u8], item_name: &[u8]) uses alloc {
+    put(&mut out,b"run_cmd checkNativeProofAxioms `");
+    put(&mut out,&scope); put(&mut out,b"."); put(&mut out,&item_name);
+    put(&mut out,b"\n");
+}
+
+fn flow_audit(scope: &[u8], loops: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let prefix = b"Makoto.S1.CoreVC.Native.Example";
+    audit_name(&mut out,&prefix,b"checked_all");
+    audit_name(&mut out,&prefix,b"inventory");
+    audit_name(&mut out,&prefix,b"incomplete");
+    audit_name(&mut out,&prefix,b"swapped");
+    audit_name(&mut out,&prefix,b"changedBase");
+    audit_name(&mut out,&prefix,b"changedBytes");
+    audit_name(&mut out,&scope,b"checked");
+    if loops {
+        audit_name(&mut out,&scope,b"all_inputs");
+        audit_name(&mut out,&scope,b"unique_result");
+        audit_name(&mut out,&scope,b"boundaries");
+    } else {
+        audit_name(&mut out,&scope,b"components_checked");
+        audit_name(&mut out,&scope,b"all_inputs");
+        audit_name(&mut out,&scope,b"small_depths");
+    }
+    finish(out)
+}
+
+fn complete(doc: &[u8], source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let program = string(&doc,field(&doc,0,b"program"))?;
+    let loops = equal(&program,b"loop");
+    let recursion = equal(&program,b"rec");
+    let n = unsigned(&doc,field(&doc,0,b"count"))?;
+    if loops {
+        if n != 6 { return None; }
+    } else if recursion {
+        if n != 7 { return None; }
+    } else if equal(&program,b"calls") {
+        if n != 4 && n != 8 { return None; }
+    } else { return None; }
+    let mut imports = writer();
+    let mut receipts = writer();
+    let mut certificate = writer();
+    put(&mut receipts,b"[");
+    for i in 0usize..n as usize {
+        let label = digits(i as u64)?;
+        put(&mut imports,b"import CoreVCNativeGoal"); put(&mut imports,&label);
+        put(&mut imports,b"\n");
+        if i > 0 { put(&mut receipts,b", "); }
+        put(&mut receipts,b"Goal"); put(&mut receipts,&label);
+        put(&mut receipts,b".receipt");
+        put(&mut certificate,b"(.cons Goal"); put(&mut certificate,&label);
+        put(&mut certificate,b".certified ");
+    }
+    put(&mut receipts,b"]");
+    put(&mut certificate,b".nil");
+    for i in 0usize..n as usize { put(&mut certificate,b")"); }
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,copy(b"Makoto.S1.CoreVC.Native")?)?;
+    if loops || recursion {
+        let scope = if loops { copy(b"Makoto.S1.CoreVC.Loop")? }
+                    else { copy(b"Makoto.S1.CoreVC.Calls.Rec")? };
+        let ns = if loops { concat(&scope,b".Count")? } else { concat(&scope,b".Climb")? };
+        let claims = flow_audit(&ns,loops)?;
+        arg(&mut args,ns)?;
+        arg(&mut args,finish(receipts)?)?;
+        arg(&mut args,finish(certificate)?)?;
+        arg(&mut args,scope)?;
+        // Keep the mathematical example intact, with checked derived
+        // from the receipt ledger instead of an imported statement proof.
+        if loops { arg(&mut args,example_body(&source,b"import CoreVCLoopStatements\n",true)?)?; }
+        else { arg(&mut args,example_body(&source,b"import CoreVCRecStatements\n",true)?)?; }
+        arg(&mut args,claims)?;
+        let output = code(&doc,b"Flow",&args)?;
+        put(&mut imports,&output);
+    } else {
+        arg(&mut args,finish(receipts)?)?;
+        arg(&mut args,finish(certificate)?)?;
+        let output = code(&doc,b"Calls",&args)?;
+        put(&mut imports,&output);
+    }
+    finish(imports)
+}
+
+fn report(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let prior = boolean(&doc,field(&doc,0,b"checked"))?;
+    let full = boolean(&doc,field(&doc,0,b"distance"))?;
+    if full && !prior { return None; }
+    let reports = field(&doc,0,b"reports");
+    let expected = field(&doc,0,b"expected");
+    let groups = array_offsets(&doc,expected)?;
+    let mut required = 0usize;
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let g = groups[i];
+        let name = string(&doc,field(&doc,g,b"module"))?;
+        let call = equal(&name,b"CoreVCNativeDistance");
+        let extra = equal(&name,b"CoreVCNativeInventoryExample");
+        if (!full && call) || (!prior && extra) { continue; }
+        let conclusions = array_offsets(&doc,field(&doc,g,b"targets"))?;
+        let observed = array_offsets(&doc,field(&doc,reports,&name))?;
+        if conclusions.len() == 0 || conclusions.len() != observed.len() { return None; }
+        for j in 0usize..conclusions.len() {
+            if j >= conclusions.len() || j >= observed.len() { return None; }
+            let key = string(&doc,conclusions[j])?;
+            let mut line = writer();
+            put(&mut line,b"'Makoto.S1.CoreVC.");
+            if !call { put(&mut line,b"Native."); }
+            put(&mut line,&key);
+            put(&mut line,b"' depends on axioms: [propext, Classical.choice, Quot.sound]");
+            let expected_line = finish(line)?;
+            let got = string(&doc,observed[j])?;
+            if !equal(&got,&expected_line) { return None; }
+        }
+        if required >= groups.len() { return None; }
+        required += 1;
+    }
+    let n = if full { 4usize } else if prior { 3usize } else { 2usize };
+    if groups.len() != 4 || required != n || count(&doc,reports)? != n { return None; }
+    copy(b"ok")
+}
+
+fn byte_array(data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..data.len() {
+        if i != 0 { put(&mut out,b", "); }
+        number(&mut out,data[i] as u64);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn digest(doc: &[u8], at: usize) -> Option<Vec<u8>> uses alloc {
+    let text = string(&doc,at)?;
+    if text.len() != 71 || !starts_with(&text,b"sha256:") { return None; }
+    let bytes = decode(&text[7..text.len()])?;
+    for i in 7usize..text.len() {
+        if i >= text.len() || text[i] >= 65 && text[i] <= 70 { return None; }
+    }
+    byte_array(&bytes)
+}
+
+fn kernel(doc: &[u8], checked: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let ids = field(&doc,0,b"ids");
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,copy(&checked)?)?;
+    arg(&mut args,digits(unsigned(&doc,field(&doc,ids,b"contradiction"))?)?)?;
+    arg(&mut args,digits(unsigned(&doc,field(&doc,ids,b"add_at"))?)?)?;
+    arg(&mut args,digits(unsigned(&doc,field(&doc,ids,b"add_product"))?)?)?;
+    arg(&mut args,digits(unsigned(&doc,field(&doc,ids,b"greater"))?)?)?;
+    arg(&mut args,digest(&doc,field(&doc,0,b"base"))?)?;
+    code(&doc,b"Kernel",&args)
+}
+
+fn declarations(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,0,b"binders"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let b = rows[i];
+        if count(&doc,b)? != 2 { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        put(&mut out,b"(");
+        number(&mut out,unsigned(&doc,item(&doc,b,0))?);
+        let k = item(&doc,b,1);
+        if is_value(&doc,k,b"\"Int\"") { put(&mut out,b",.int)"); }
+        else if is_value(&doc,k,b"\"Bool\"") { put(&mut out,b",.bool)"); }
+        else if is_value(&doc,k,b"\"Prop\"") { put(&mut out,b",.prop)"); }
+        else { return None; }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn premises(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&doc,field(&doc,0,b"premises"))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i != 0 { put(&mut out,b", "); }
+        let premise = string(&doc,rows[i])?;
+        put(&mut out,&premise);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn numbers(out: &mut Writer, doc: &[u8], at: usize, signed: bool) -> Option<()> uses alloc {
+    let values = array_offsets(&doc,at)?;
+    put(&mut out,b"[");
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        let p = values[i];
+        if signed {
+            let stop = end(&doc,p);
+            if p >= stop || stop > doc.len() { return None; }
+            let value = canonical_i128(&doc[p..stop])?;
+            put(&mut out,&doc[p..stop]);
+        } else {
+            number(&mut out,unsigned(&doc,p)?);
+        }
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn branches(doc: &[u8], matrices: bool) -> Option<Vec<u8>> uses alloc {
+    let pos = if matrices { field(&doc,0,b"branches") } else { field(&doc,0,b"weights") };
+    let all = array_offsets(&doc,pos)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..all.len() {
+        if i >= all.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        if matrices {
+            let rows = array_offsets(&doc,all[i])?;
+            put(&mut out,b"[");
+            for j in 0usize..rows.len() {
+                if j >= rows.len() { return None; }
+                if j > 0 { put(&mut out,b", "); }
+                put(&mut out,b"Prefix.rowOf ");
+                numbers(&mut out,&doc,rows[j],true)?;
+            }
+            put(&mut out,b"]");
+        } else {
+            numbers(&mut out,&doc,all[i],false)?;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// An observed prefix proposes a stopping length. The generated Lean
+// proof must regenerate every row and show all prefixes refute.
+fn stop_hint(doc: &[u8], index: u64, claim: usize, bounds: &Limits) -> Option<Vec<u8>> uses alloc {
+    let stop = boolean(&doc,field(&doc,0,b"stop_first"))?;
+    let disjunction = is_value(&doc,item(&doc,claim,0),b"\"or\"");
+    if bounds.branches == 1 && (stop && index == 0 || disjunction) {
+        let first = item(&doc,field(&doc,0,b"branches"),0);
+        let n = digits(count(&doc,first)? as u64)?;
+        return concat(b"fun ms => ms.length == ",&n);
+    }
+    copy(b"fun _ => false")
+}
+
+fn unit_proof(doc: &[u8], data: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let i = unsigned(&doc,field(&doc,0,b"index"))?;
+    let goal = field(&doc,0,b"goal");
+    let types = field(&doc,goal,b"carriers");
+    let claim = field(&doc,goal,b"claim");
+    let bounds = limits(&doc)?;
+    let mut args: Vec<Vec<u8>> = vec_new();
+    arg(&mut args,digits(i)?)?;
+    arg(&mut args,core_goal(&doc,goal)?)?;
+    arg(&mut args,declarations(&doc)?)?;
+    arg(&mut args,premises(&doc)?)?;
+    arg(&mut args,string(&doc,field(&doc,0,b"conclusion"))?)?;
+    arg(&mut args,branches(&doc,true)?)?;
+    arg(&mut args,stop_hint(&doc,i,claim,&bounds)?)?;
+    arg(&mut args,digits(bounds.fuel)?)?;
+    arg(&mut args,digits(bounds.budget)?)?;
+    arg(&mut args,digest(&doc,field(&doc,goal,b"digest"))?)?;
+    arg(&mut args,byte_array(&data)?)?;
+    arg(&mut args,branches(&doc,false)?)?;
+    arg(&mut args,derive(&doc,claim,types,false)?)?;
+    arg(&mut args,derive(&doc,field(&doc,goal,b"hyps"),types,true)?)?;
+    arg(&mut args,digits(bounds.width as u64)?)?;
+    code(&doc,b"Unit",&args)
+}
+
+pub fn direct_proof(doc: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 { return None; }
+    let mode = string(&doc,field(&doc,0,b"mode"))?;
+    if equal(&mode,b"kernel") { return kernel(&doc,&source); }
+    if equal(&mode,b"unit") { return unit_proof(&doc,&source); }
+    if equal(&mode,b"limits") { return limit_pair(limits(&doc)?); }
+    if equal(&mode,b"split") { return split(&doc,&source); }
+    if equal(&mode,b"distance") { return distance(&doc,&source); }
+    if equal(&mode,b"complete") { return complete(&doc,&source); }
+    if equal(&mode,b"inventory") { return report(&doc); }
+    None
+}

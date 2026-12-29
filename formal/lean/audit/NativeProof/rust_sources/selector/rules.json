@@ -1,0 +1,130 @@
+{
+  "imports": [
+    "use closed_test::ClosedTests;",
+    "use crate::commands::{write_atomic, Ctx, FAILURE, SUCCESS};",
+    "use crate::prove::{self, Generated, Outcome};",
+    "use makoto_base::{digest, to_canonical, Diagnostic, Digest, DigestKind, Span};",
+    "use serde::{Deserialize, Serialize};",
+    "use serde_json::json;",
+    "use std::collections::BTreeMap;",
+    "use std::path::Path;",
+    "use ukehi::OpenReason;"
+  ],
+  "protected": "Box Err None Ok Option Result Some String Vec matches vec",
+  "attributes": "cfg derive serde",
+  "macros": "",
+  "forbidden": "",
+  "matrices": "fn matrices(translation: Translation, definitions: &ukehi::DefinitionBodies, goal: &ukehi::Goal,)\n    -> Result<(Branches, Option<String>), String>",
+  "component_goals": "fn component_goals(rule: Translation, goal: &ukehi::Goal, definitions: &ukehi::DefinitionBodies,)\n    -> Result<Vec<ukehi::Goal>, String>",
+  "single_scope": "fn single_scope(goal: &ukehi::Goal) -> Result<(), String>",
+  "scope": "{ if goal.repeats_identity() { return Err($STR.into()); } Ok(()) }",
+  "arg_forms": [
+    "definitions, goal",
+    "goal",
+    "goal, definitions",
+    "goal, definitions, Translation::Abstract",
+    "goal, definitions, Translation::Focused"
+  ],
+  "leaf": [
+    [
+      "call",
+      "$PATH($ARGS)"
+    ],
+    [
+      "call",
+      "Ok(($PATH($ARGS)?, None))"
+    ],
+    [
+      "establish",
+      "{ if $PATH($ARGS) { Ok((vec![vec![vec![-1]]], None)) } else { Err($STR.into()) } }"
+    ],
+    [
+      "establish",
+      "{ if !$PATH($ARGS) { return Err($STR.into()); } Ok((vec![vec![vec![-1]]], None)) }"
+    ],
+    [
+      "refuse",
+      "Err($STR.into())"
+    ],
+    [
+      "refuse",
+      "{ Err($STR.into()) }"
+    ]
+  ],
+  "refines": [
+    [
+      "{ let mut smaller = goal.clone(); premises::slice(&mut smaller)?;\n        if smaller.hyps.len() == goal.hyps.len() { return Err($STR.into()); }\n        let mut expanded = predicates::expose(&smaller, definitions)?;\n        definitions.evaluate_context(&mut expanded);\n        if expanded.claim == ukehi::term::Term::True || congruence::ordered(&expanded) { return Ok((vec![vec![vec![-1]]], None)); }\n        matrices(Translation::Focused, definitions, &expanded) }",
+      [
+        "premises::slice",
+        "fewer premises",
+        "predicates::expose",
+        "definitions.evaluate_context"
+      ],
+      [
+        "claim = True",
+        "congruence::ordered"
+      ],
+      "trivial"
+    ],
+    [
+      "{ let g = predicates::ground(goal, definitions)?;\n        if g.claim == ukehi::term::Term::True || congruence::establish(&g) { return Ok((vec![vec![vec![-1]]], None)); }\n        matrices(Translation::Focused, definitions, &g) }",
+      [
+        "predicates::ground"
+      ],
+      [
+        "claim = True",
+        "congruence::establish"
+      ],
+      "trivial"
+    ],
+    [
+      "{ let mut reduced = goal.clone();\n        if !definitions.evaluate_encodings(&mut reduced) { return Err($STR.into()); }\n        if reduced.claim == ukehi::term::Term::True { return Ok((vec![vec![vec![-1]]], None)); }\n        matrices(Translation::Focused, definitions, &reduced) }",
+      [
+        "definitions.evaluate_encodings"
+      ],
+      [
+        "claim = True"
+      ],
+      "trivial"
+    ],
+    [
+      "{ let mut reduced = goal.clone();\n        if !definitions.evaluate_context(&mut reduced) { return Err($STR.into()); }\n        if reduced.claim == ukehi::term::Term::True { return Ok((vec![vec![vec![-1]]], None)); }\n        matrices(Translation::Focused, definitions, &reduced) }",
+      [
+        "definitions.evaluate_context"
+      ],
+      [
+        "claim = True"
+      ],
+      "trivial"
+    ],
+    [
+      "{ let relation = records::relational(goal, definitions)?;\n        if congruence::establish(&relation) { return Ok((vec![vec![vec![-1]]], None)); }\n        matrices(Translation::Focused, definitions, &relation) }",
+      [
+        "records::relational"
+      ],
+      [
+        "congruence::establish"
+      ],
+      "trivial"
+    ],
+    [
+      "{ let mut reduced = goal.clone(); definitions.compute(&mut reduced);\n        if reduced.claim == ukehi::term::Term::True { reduced.hyps.clear(); return lower::lower_with_notes(&reduced); }\n        matrices(Translation::Focused, definitions, &reduced) }",
+      [
+        "definitions.compute"
+      ],
+      [
+        "claim = True"
+      ],
+      "lower::lower_with_notes without premises"
+    ]
+  ],
+  "trim": "{ let mut reduced = goal.clone(); context::simplify(&mut reduced)?;\n    let keep = if matches!(translation, Translation::$SEL) { $N } else { $N };\n    premises::select(&mut reduced, keep, keep)?;\n    matrices(Translation::Focused, definitions, &reduced) }",
+  "pipeline": "{\nlet focus = |g: &mut ukehi::Goal| { if matches!(translation, Translation::Focused) { premises::focus(g)?; }\nOk::<_, String>(()) };\nlet selected;\nlet goal = if matches!(translation, Translation::Focused) && goal.hyps.len() > 128 {\nlet mut g = goal.clone(); focus(&mut g)?; selected = g; &selected } else { goal };\nlet mut expanded = definitions.unfold(goal)?;\nif matches!(translation, Translation::Contextual | Translation::Focused) {\ncontext::ground_list_claim(&mut expanded)?; closed::simplify(&mut expanded)?;\nrecords::normalize(&mut expanded, definitions)?; }\nlet mut opened = quantifiers::open(&expanded)?;\nif matches!(translation, Translation::Contextual | Translation::Focused) {\nif matches!(translation, Translation::Focused) { context::simplify(&mut opened)?; focus(&mut opened)?; }\ninstantiate::extend(&mut opened)?; context::simplify(&mut opened)?; options::simplify(&mut opened)?;\ncontext::simplify(&mut opened)?; closed::simplify(&mut opened)?; focus(&mut opened)?;\nlet opens_index = matches!(opened.claim, ukehi::term::Term::Forall(..));\nopened = quantifiers::open(&opened)?;\nif opens_index { instantiate::extend(&mut opened)?; }\nif ranges::establish(&opened) { return Ok((vec![vec![vec![-1]]], None)); }\ndivision::normalize(&mut opened)?; context::apply_implications(&mut opened);\nsums::normalize(&mut opened, definitions.guarded_sums())?; prefixes::normalize(&mut opened)?;\nlist_equality::normalize(&mut opened)?; reads::normalize(&mut opened)?; packed::normalize(&mut opened)?;\ntruncation::normalize(&mut opened)?; conditionals::normalize(&mut opened)?; }\ndivision::normalize(&mut opened)?; words::normalize(&mut opened)?; focus(&mut opened)?;\nlower::lower_with_notes(&opened) }",
+  "pipeline_selectors": [
+    "Expanded",
+    "Contextual",
+    "Focused"
+  ],
+  "induction": "{ let obligations = definitions.recursive_induction_goals(goal)?;\n    if obligations.len() < $N || obligations.len() > $N { return Err($STR.into()); }\n    let mut results = Vec::new();\n    for obligation in obligations { results.extend(sequent::components(&obligation, definitions)?);\n    if results.len() > $N { return Err($STR.into()); } }\n    results }",
+  "component_tail": "} ; if goals.is_empty() { return Err($STR.into()); } Ok(goals) }"
+}

@@ -1,0 +1,129 @@
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_members::add;
+use std::json_members::add_value;
+
+fn final_flag(fields: &mut Vec<u8>, last: bool) -> Option<()> uses alloc {
+    if last { add(&mut fields,b"last",b"true",false)?; }
+    else { add(&mut fields,b"last",b"false",false)?; }
+    Some(())
+}
+
+fn sample(common: &[u8], d: &[u8], failure: usize, action: &[u8], last: bool)
+    -> Option<Vec<u8>> uses alloc
+{
+    if count(&d,failure)? != 3 { return None; }
+    let mut fields = std::bytes::copy(&common)?;
+    add_value(&mut fields,b"row",&d,item(&d,failure,0))?;
+    add_value(&mut fields,b"failed",&d,item(&d,failure,1))?;
+    add_value(&mut fields,b"ints",&d,item(&d,failure,2))?;
+    if action.len() > 0 { add(&mut fields,b"action",&action,true)?; }
+    if !std::bytes::equal(&action,b"probe") { final_flag(&mut fields,last)?; }
+    files::packet(&fields)
+}
+
+fn candidate(source: &[u8], d: &[u8], at: usize, folder: &[u8], accumulator: bool, last: bool)
+    -> Option<()> uses alloc,fs
+{
+    if count(&d,at)? != 5 { return None; }
+    let steps = item(&d,at,1);
+    let changed = programs::edited(&source,&d,steps,0)?;
+    let changes = files::value(&d,item(&d,at,3))?;
+    let failures = array_offsets(&d,item(&d,at,4))?;
+    let mut common: Vec<u8> = vec_new();
+    let mut requests = writer();
+    let mut ids = writer();
+    put(&mut requests,b"[");
+    put(&mut ids,b"[");
+    if accumulator {
+        if failures.len() != 1 || count(&d,steps)? != 1 { return None; }
+        add(&mut common,b"family",b"Accumulator",true)?;
+        add_value(&mut common,b"edit",&d,item(&d,at,0))?;
+        let request = sample(&common,&d,failures[0],b"",true)?;
+        put(&mut requests,&request);
+    } else {
+        add(&mut common,b"family",b"Flow",true)?;
+        add_value(&mut common,b"edit",&d,item(&d,at,0))?;
+        let mut base = std::bytes::copy(&common)?;
+        add(&mut base,b"action",b"observation",true)?;
+        add_value(&mut base,b"cfg",&d,item(&d,at,2))?;
+        let request = files::packet(&base)?;
+        put(&mut requests,&request);
+    }
+    for i in 0usize..failures.len() {
+        if i >= failures.len() { return None; }
+        let failure = failures[i];
+        if i > 0 { put(&mut ids,b","); }
+        put_json(&mut ids,&d,item(&d,failure,1))?;
+        if !accumulator {
+            let probe = sample(&common,&d,failure,b"probe",false)?;
+            put(&mut requests,b",");
+            put(&mut requests,&probe);
+        }
+    }
+    if !accumulator && failures.len() > 0 {
+        let reject = sample(&common,&d,failures[0],b"reject",last)?;
+        put(&mut requests,b",");
+        put(&mut requests,&reject);
+    }
+    put(&mut ids,b"]");
+    put(&mut requests,b"]");
+    let opens = finish(ids)?;
+    let jobs = finish(requests)?;
+    files::save(&folder,b"opens",&opens)?;
+    files::save(&folder,b"requests",&jobs)?;
+    files::save(&folder,b"shape",b"")?;
+    files::save(&folder,b"changes",&changes)?;
+    files::save(&folder,b"main.mkt",&changed)
+}
+
+pub fn prepare(source: &[u8], data: &[u8], folder: &[u8], accumulator: bool,
+               controls: bool) -> Option<Vec<u8>>
+{
+    if folder.len() == 0 { return None; }
+    let mut plan = writer();
+    if accumulator {
+        if !is_value(&data,field(&data,0,b"source"),b"\"accumulate/main.mkt\"") ||
+            !is_value(&data,field(&data,0,b"goals"),b"9") { return None; }
+        let pin = string(&data,field(&data,0,b"core"))?;
+        let primary = batch::create(&folder,b"0")?;
+        files::save(&folder,b"pin",&pin)?;
+        files::save(&primary,b"main.mkt",&source)?;
+        files::save(&primary,b"shape",b"")?;
+        files::save(&primary,b"opens",b"[]")?;
+        let mut fields: Vec<u8> = vec_new();
+        add(&mut fields,b"family",b"Accumulator",true)?;
+        final_flag(&mut fields,!controls)?;
+        let request = files::packet(&fields)?;
+        let all = std::template::render_one(b"[@0@]",&request)?;
+        files::save(&primary,b"requests",&all)?;
+        put(&mut plan,b"0 9\n");
+        if controls {
+            let change = batch::create(&folder,b"1")?;
+            candidate(&source,&data,field(&data,0,b"edit"),&change,true,true)?;
+            put(&mut plan,b"1 9\n");
+        }
+    } else {
+        if !controls { return None; }
+        let edits = array_offsets(&data,0)?;
+        for i in 0usize..edits.len() {
+            if i >= edits.len() { return None; }
+            let index = std::decimal::digits((i+1) as u64)?;
+            let path = batch::create(&folder,&index)?;
+            candidate(&source,&data,edits[i],&path,false,i+1 == edits.len())?;
+            put(&mut plan,&index);
+            put(&mut plan,b" 7\n");
+        }
+    }
+    let jobs = finish(plan)?;
+    if jobs.len() == 0 { return None; }
+    Some(jobs)
+}

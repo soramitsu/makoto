@@ -1,0 +1,83 @@
+
+theorem exactComparator : actual @2@ = some Comparison.compiled := by rfl
+theorem comparatorAll (x y : Comparison.Digits) (extra : Nat) :
+    observe actual (extra+107) @2@ [.words x.words, .words y.words] none =
+      some (.flag (greater x.words.reverse y.words.reverse), none) :=
+  Comparison.all_digits actual @2@ exactComparator x y extra
+theorem comparatorOrder (x y : Comparison.Digits) (extra : Nat) (nx : Normal x.words) (ny : Normal y.words) :
+    observe actual (extra+107) @2@ [.words x.words, .words y.words] none =
+      some (.flag (eval y.words < eval x.words), none) :=
+  Comparison.word_order actual @2@ exactComparator x y extra nx ny
+run_cmd checkNativeProofAxioms `exactComparator
+run_cmd checkNativeProofAxioms `comparatorAll
+run_cmd checkNativeProofAxioms `comparatorOrder
+
+theorem exactAdder : actual @0@ = some Addition.compiled := by rfl
+theorem adderAll (x : Comparison.Digits) (k v extra : Nat) (fit : v < 2^64) :
+    observe actual (extra+24*(7-k)+10) @0@ [.words (Addition.normalized x), .word k, .word v] (some 0) =
+      some (.flag ((Addition.model (7-k) x k v).1 = 0),
+        some (.words (Addition.normalized (Addition.model (7-k) x k v).2))) :=
+  Addition.all_digits actual @0@ exactAdder x k v extra fit
+theorem adderValue (x : Comparison.Digits) (k v extra : Nat) (nx : Normal x.words) (fit : v < 2^64) (within : k ≤ 7) :
+    let total := eval x.words + base^k*v
+    ∃ out, observe actual (extra+24*(7-k)+10) @0@ [.words x.words, .word k, .word v] (some 0) =
+      some (.flag (total < base^7), some (.words out)) ∧ Normal out ∧ eval out = total % base^7 :=
+  Addition.observed_value actual @0@ exactAdder x k v extra nx fit within
+run_cmd checkNativeProofAxioms `exactAdder
+run_cmd checkNativeProofAxioms `adderAll
+run_cmd checkNativeProofAxioms `adderValue
+
+theorem exactProduct : actual @1@ = some (Product.compiled @0@) := by rfl
+theorem productAll (x : Comparison.Digits) (lo hi w extra : Nat)
+    (lowWord : lo < 2^64) (highWord : hi < 2^64) (weight : w < 2^64) :
+    observe actual (extra+298) @1@ [.words (Addition.normalized x), .word lo, .word hi, .word w] (some 0) =
+      ProductLoop.observation (ProductLoop.expected x lo hi w) :=
+  ProductLoop.all_words actual @1@ @0@ exactProduct exactAdder x lo hi w extra lowWord highWord weight
+theorem productArithmetic (x : Comparison.Digits) (lo hi w extra : Nat)
+    (lowWord : lo < 2^64) (highWord : hi < 2^64) (weight : w < 2^64) (out : List Nat)
+    (ok : observe actual (extra+298) @1@ [.words (Addition.normalized x), .word lo, .word hi, .word w] (some 0) =
+      some (.flag true,some (.words out))) :
+    Normal out ∧ eval out = eval (Addition.normalized x) + (lo + 2^64 * hi) * w :=
+  ProductLoop.arithmetic actual @1@ @0@ exactProduct exactAdder x lo hi w extra lowWord highWord weight out ok
+run_cmd checkNativeProofAxioms `exactProduct
+run_cmd checkNativeProofAxioms `productAll
+run_cmd checkNativeProofAxioms `productArithmetic
+
+theorem exactMatrix : actual @3@ =
+    some (Matrix.compiled @0@ @1@ @2@) := by rfl
+theorem matrixArithmetic (m : MatrixWire.Input) (xs : List Int) (width : xs.length+1=MatrixWire.columns m) (fuel : Nat)
+    (ok : observe actual fuel @3@ [.words (MatrixWire.cells m), .words (MatrixWire.multipliers m),
+      .word (MatrixWire.columns m)] none = some (.flag true,none)) :
+    ¬ (∀ r ∈ decoded (MatrixWire.full m), 0 ≤ value r.2 xs) :=
+  MatrixDriver.sound actual @3@ @0@ @1@ @2@
+    exactMatrix exactAdder exactProduct exactComparator m xs width fuel ok
+run_cmd checkNativeProofAxioms `exactMatrix
+run_cmd checkNativeProofAxioms `matrixArithmetic
+
+theorem fromTypedExecution (m : MatrixWire.Input) (xs : List Int) (width : xs.length+1=MatrixWire.columns m)
+    (out : RuntimeFrame.Slots)
+    (path : RuntimeTrace.Block actualTyped typed@3@.body (RuntimeFrame.setup typed@3@.locals.length
+      [TypeErasure.Value.words (MatrixWire.cells m), .words (MatrixWire.multipliers m), .number .size (MatrixWire.columns m)])
+      (.returned (.flag true) out)) : ¬ (∀ r ∈ decoded (MatrixWire.full m), 0 ≤ value r.2 xs) := by
+  obtain ⟨fuel, ok⟩ := RuntimeTrace.acceptance actualTyped @3@ typed@3@
+    [TypeErasure.Value.words (MatrixWire.cells m), .words (MatrixWire.multipliers m), .number .size (MatrixWire.columns m)]
+    out rfl (by change 3 ≤ typed@3@.locals.length; decide) path
+  rw [programErasure] at ok
+  exact matrixArithmetic m xs width fuel ok
+run_cmd checkNativeProofAxioms `fromTypedExecution
+
+theorem fromRustArguments (rows : List (List HostMatrixSource.Coeff)) (weights : List HostMatrixSource.Weight)
+    (xs : List Int) (height depth gas : Nat) (width : ∀ r ∈ rows, r.length=xs.length+1)
+    (accepted : RuntimeVerdict.check actualTyped height depth gas @3@ rows weights = some true) :
+    ¬ (∀ r ∈ rows, 0 ≤ value (HostMatrix.sourceRow r) xs) := by
+  apply RuntimeVerdict.sound actualTyped height depth gas @3@ @0@
+    @1@ @2@ (by rw [programErasure]; exact exactMatrix) (by rw [programErasure]; exact exactAdder)
+    (by rw [programErasure]; exact exactProduct) (by rw [programErasure]; exact exactComparator) rows weights xs width accepted
+run_cmd checkNativeProofAxioms `fromRustArguments
+
+theorem defaultInvocation (rows : List (List HostMatrixSource.Coeff)) (ws : List HostMatrixSource.Weight)
+    (xs : List Int) (width : ∀ r ∈ rows, r.length=xs.length+1)
+    (accepted : RuntimeVerdict.defaultCheck actualTyped @3@ rows ws = some true) :
+    ¬ (∀ r ∈ rows, 0 ≤ value (HostMatrix.sourceRow r) xs) :=
+  fromRustArguments rows ws xs _ _ _ width accepted
+run_cmd checkNativeProofAxioms `defaultInvocation

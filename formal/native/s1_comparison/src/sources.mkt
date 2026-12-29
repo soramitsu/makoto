@@ -1,0 +1,101 @@
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::ends_with;
+use std::byte_fields::word;
+use std::byte_fields::normalize_newlines;
+use std::json_members::add;
+use std::json_members::object;
+use std::source_text::unique;
+use std::source_text::replace_unique;
+
+pub fn fragment(raw: &[u8], first: &[u8], last: &[u8]) -> Option<Vec<u8>> {
+    let text = normalize_newlines(&raw)?;
+    if !unique(&text,&first) || !unique(&text,&last) { return None; }
+    std::source_text::section(&text,&first,&last)
+}
+
+pub fn manifest(raw: &[u8]) -> Option<Vec<u8>> {
+    let text = normalize_newlines(&raw)?;
+    let n = std::bytes::find(&text,b"[capabilities]",0);
+    if n >= text.len() { return None; }
+    let head = replace_unique(&text[0..n],b"name = \"gate\"",b"name = \"files\"")?;
+    concat(&head,b"[capabilities]\nio = true\nenv = true\nfs = true\ntime = true\nthread = true\n\n[runtime]\nworkers = 1\ntask_stack_kib = 256\nmax_handles = 128\n")
+}
+
+// The original Windows generator wrote this body in text mode. Its
+// CRLF byte offsets are part of the Core compared by the observers.
+pub fn files(raw: &[u8], entry: &[u8]) -> Option<Vec<u8>> {
+    let text = normalize_newlines(&raw)?;
+    if raw.len() == 0 { return None; }
+    let renamed = replace_unique(&text,b"fn main()",b"fn files()")?;
+    let checked = replace_unique(&renamed,b"b[1] == 37",b"expected(b[1])")?;
+    let body = std::template::render_two(b"pub fn expected(byte: u8) -> bool {\n    byte == 37\n}\n\n@0@\n@1@",&checked,&entry)?;
+    std::source_text::replace_all(&body,b"\n",b"\r\n")
+}
+
+pub fn core(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() > 0 && raw[raw.len()-1] == 10 { return copy(&raw[0..raw.len()-1]); }
+    copy(&raw)
+}
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn hash_file(members: &mut Vec<u8>, dir: &[u8], name: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&dir,&name)?;
+    let d = match std::file_snapshot::digest(&file,268435456) { Ok(d) => d, Err(_) => { return None; }, };
+    add(&mut members,&name,&d.hash,true)
+}
+
+fn crate_files(members: &mut Vec<u8>, dir: &[u8], name: &[u8]) -> Option<()> uses alloc, fs {
+    let base = concat(b"crates/",&name)?;
+    let manifest = concat(&base,b"/Cargo.toml")?;
+    hash_file(&mut members,&dir,&manifest)?;
+    let src = concat(&base,b"/src")?;
+    let folder = path(&dir,&src)?;
+    let files = std::file_tree::files(&folder,16384,32)?;
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        if ends_with(&files[i],b".rs") {
+            let file = path(&src,&files[i])?;
+            hash_file(&mut members,&dir,&file)?;
+        }
+    }
+    Some(())
+}
+
+pub fn rust(dir: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 { return None; }
+    let mut members: Vec<u8> = vec_new();
+    hash_file(&mut members,&dir,b"crates/ukehi/examples/real_goals.rs")?;
+    hash_file(&mut members,&dir,b"crates/ukehi/examples/real_goals_printer.inc")?;
+    hash_file(&mut members,&dir,b"Cargo.toml")?;
+    hash_file(&mut members,&dir,b"Cargo.lock")?;
+    hash_file(&mut members,&dir,b"formal/lean/Makoto/Prelude.lean")?;
+    hash_file(&mut members,&dir,b"formal/lean/Makoto/V2.lean")?;
+    let names = b"ukehi makoto-base makoto-core makoto-validate makoto-interp";
+    let mut pos = 0usize;
+    while pos < names.len() decreases names.len()-pos {
+        let s = word(&names,pos)?;
+        crate_files(&mut members,&dir,&names[s.start..s.end])?;
+        pos = s.next;
+    }
+    object(&members)
+}
+
+pub fn lean(raw: &[u8]) -> Option<Vec<u8>> {
+    let doc = std::json_text::compact(&raw)?;
+    let index = std::json_object::index(&doc,0)?;
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..index.keys.len() {
+        if i >= index.keys.len() { return None; }
+        let a = index.keys[i].start;
+        let b = index.keys[i].end;
+        if a >= b || b > index.names.len() { return None; }
+        let source = std::json_value::string(&doc,index.keys[i].value)?;
+        let digest = std::sha256::hex(&source);
+        add(&mut members,&index.names[a..b],&digest,true)?;
+    }
+    object(&members)
+}

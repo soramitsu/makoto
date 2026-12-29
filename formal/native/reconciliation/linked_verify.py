@@ -14,52 +14,60 @@ from pathlib import Path
 import struct
 
 if __package__:
-    from . import linked_flow, linked_macho, residual_publication, residual_driver
-    from . import residual_verify as projected, residual_physical, residual_stores, selector_isa
+    from . import adaptive_caller, residual_verify as projected
 else:
-    import linked_flow
-    import linked_macho
-    import residual_publication
-    import residual_driver
+    import adaptive_caller
     import residual_verify as projected
-    import residual_physical
-    import residual_stores
-    import selector_isa
 
 require = projected.require
 HERE = Path(__file__).resolve().parent
-TAIL = {
-    "ResidualArguments": ("A64.Residual.Arguments", "arguments stable"),
-    "ResidualLocations": ("A64.Residual.Arguments", "placement"),
-    "ResidualCarry": ("A64.Residual.Chain", "carry compose"),
-    "ResidualExecution": ("A64.Residual.Execution", "fromBytes batch"),
-    "ResidualCall": ("A64.Residual.Execution", "same linked"),
-    "ResidualChain": ("A64.Residual.Chain", "one linkedChunks"),
-}
-PRINTS = {**selector_isa.PRINTS, **selector_isa.CONTROLS, **residual_stores.PRINTS,
-          **residual_physical.PRINTS, **linked_macho.PRINTS, **TAIL,
-          **residual_publication.PRINTS, **residual_driver.PRINTS, **linked_flow.PRINTS}
+PARALLEL = ("selector", "stores", "physical", "mach")
+FINAL = ("tail", "publication", "driver", "flow")
+PRINTS = {name: spec for group in PARALLEL + FINAL
+          for name, spec in projected.CATALOG[group].items()}
 
 
 def groups(words, image):
     """Compile independent projections before the joint caller and store theorems."""
-    selector = {**selector_isa.modules(words), **selector_isa.controls(words)}
-    stores = residual_stores.modules(words)
-    physical = residual_physical.modules(words)
-    tail = {name: (HERE / (name + ".lean")).read_bytes() for name in TAIL}
-    parallel = (selector, stores, physical, linked_macho.modules(image, words))
-    final = (tail, residual_publication.modules(words), residual_driver.modules(words), linked_flow.modules(words, image))
-    names = [name for group in (*parallel, *final) for name in group]
+    raw = projected.batch_bytes(words)
+    templates = projected.TOOLS / "templates"
+    inputs = {key: (HERE / (key + ".lean")).read_text() for key in (
+        "ResidualMachine", "ResidualRegular", "ResidualEntry", "ResidualCheckedMachine",
+        "ResidualPhysicalStep")}
+    for key in ("ResidualPublicationJump", "ResidualStoresCuts"):
+        inputs[key] = (templates / (key + ".lean.in")).read_text()
+    result = projected.render("combined", raw, projected.BLOCKS,
+                              (projected.TOOLS / "stores.json").read_bytes(),
+                              json.dumps(inputs, ensure_ascii=False).encode())
+    generated = {k: v.encode() for k, v in json.loads(result).items()}
+    with image.open("rb") as stream:
+        data = stream.read(0x84001)
+    info, generated["LinkedMachImage"] = projected.image_source(data, words)
+
+    # Keep the independent caller decoder in its own namespace. Both readers
+    # receive literals from the exact same image snapshot.
+    def code(name, count):
+        start = info[name] - 0x100000000
+        return data[start:start + count*4]
+
+    current = adaptive_caller.Caller(info["first"], info["adapter"], info["batch"], info["panic"],
+                                     code("first", 281), code("adapter", 77))
+    generated["LinkedClosureReader"] = adaptive_caller.lean_source(
+        {adaptive_caller.AFTER: current}, reader_only=True)
+    modules = projected.sources(PRINTS, generated)
+    parallel = tuple({k: modules[k] for k in projected.CATALOG[group]} for group in PARALLEL)
+    tail = {k: modules[k] for group in FINAL for k in projected.CATALOG[group]}
+    names = [name for group in (*parallel, tail) for name in group]
     require(names == list(PRINTS) and not set(names).intersection(projected.PRINTS),
             "inconsistent call proof inventory")
-    return parallel, {k: v for group in final for k, v in group.items()}
+    return parallel, tail, info
 
 
 def report(out, prev, words, checks, image):
     """Require one exact linked symbol throughout all projections."""
     require(sha256(struct.pack("<989I", *words)).hexdigest() == prev["batch"],
             "batch changed during proof")
-    parallel, tail = groups(words, image)
+    parallel, tail, info = groups(words, image)
     sources = {k: v for group in (*parallel, tail) for k, v in group.items()}
     require(set(checks) == set(sources), "missing call proofs")
     for name, data in sources.items():
@@ -74,7 +82,7 @@ def report(out, prev, words, checks, image):
         total_modules=prev["total_modules"] + len(checks),
         total_reports=prev["total_reports"] + sum(len(c["theorems"]) for c in checks.values()),
         modules=checks,
-        linked_image=linked_macho.report(image, words),
+        linked_image=info,
         scope="timed closure through adapter, batch, publication and tuple or assertion handler entry",
         assumptions=["Core projection, file-to-literal conversion and specialized ISA semantics",
                      "Rust ABI and vector layout, separated initialized inputs and writable output",
@@ -90,7 +98,7 @@ def build(machine, archive, image, out, lean_bin, *, schedule="residual"):
     raw = projected.av.arm.linked(image)
     require(sha256(raw).hexdigest() == prev["batch"], "linked symbol changed")
     words = struct.unpack("<989I", raw)
-    parallel, tail = groups(words, image)
+    parallel, tail, _ = groups(words, image)
 
     def check(group):
         lean, proofs = projected.prove(group, out, lean_bin, prints=PRINTS)

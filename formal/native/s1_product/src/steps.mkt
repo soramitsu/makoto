@@ -1,0 +1,155 @@
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::boolean;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+
+// Emit the text consumed by the independent DataCertVM parser. In
+// particular the lower-case Boolean and upper-case proposition literals
+// are different sorts, even when they have the same value.
+fn term(out: &mut Writer, d: &[u8], at: usize, fuel: usize) -> Option<()> uses alloc
+    decreases fuel
+{
+    if fuel == 0 { return None; }
+    let k = string(&d,item(&d,at,0))?;
+    let a = item(&d,at,1);
+    let n = count(&d,at)?;
+    if n == 2 && equal(&k,b"Int") {
+        let value = string(&d,a)?;
+        let exact = std::decimal_field::canonical(&value,value.len())?;
+        if !equal(&exact,&value) { return None; }
+        put(&mut out,b"i");
+        put(&mut out,&value);
+    } else if n == 2 && equal(&k,b"Var") {
+        put(&mut out,b"v");
+        number(&mut out,unsigned(&d,a)?);
+    } else if n == 2 && equal(&k,b"Bool") {
+        if boolean(&d,a)? { put(&mut out,b"t"); } else { put(&mut out,b"f"); }
+    } else if n == 2 && equal(&k,b"Prop") {
+        if boolean(&d,a)? { put(&mut out,b"T"); } else { put(&mut out,b"F"); }
+    } else if n == 4 && equal(&k,b"Infix") {
+        let op = string(&d,a)?;
+        let name = std::bytes::ascii_lowercase(&op)?;
+        put(&mut out,b"(");
+        put(&mut out,&name);
+        put(&mut out,b" ");
+        term(&mut out,&d,item(&d,at,2),fuel-1)?;
+        put(&mut out,b" ");
+        term(&mut out,&d,item(&d,at,3),fuel-1)?;
+        put(&mut out,b")");
+    } else if n == 3 && equal(&k,b"App") {
+        if count(&d,a)? != 2 || !is_value(&d,item(&d,a,0),b"\"Const\"") { return None; }
+        let name = string(&d,item(&d,a,1))?;
+        let args = array_offsets(&d,item(&d,at,2))?;
+        put(&mut out,b"(");
+        put(&mut out,&name);
+        for i in 0usize..args.len() {
+            if i >= args.len() { return None; }
+            put(&mut out,b" ");
+            term(&mut out,&d,args[i],fuel-1)?;
+        }
+        put(&mut out,b")");
+    } else { return None; }
+    Some(())
+}
+
+fn question(out: &mut Writer, d: &[u8], at: usize) -> Option<()> uses alloc {
+    let source = field(&d,at,b"mixedSource");
+    let selector = string(&d,field(&d,at,b"selector"))?;
+    let binders = array_offsets(&d,field(&d,source,b"binders"))?;
+    let mut entries = writer();
+    for i in 0usize..binders.len() {
+        if i >= binders.len() || count(&d,binders[i])? != 2 { return None; }
+        let id = unsigned(&d,item(&d,binders[i],0))?;
+        let sort = string(&d,item(&d,binders[i],1))?;
+        if i > 0 { put(&mut out,b","); put(&mut entries,b" "); }
+        number(&mut out,id);
+        number(&mut entries,id);
+        put(&mut entries,b":");
+        put(&mut entries,&sort);
+    }
+    let names = finish(entries)?;
+    put(&mut out,b" ");
+    put(&mut out,&selector);
+    put(&mut out,b" [");
+    put(&mut out,&names);
+    put(&mut out,b"] [");
+    let hyps = array_offsets(&d,field(&d,source,b"hyps"))?;
+    for i in 0usize..hyps.len() {
+        if i >= hyps.len() { return None; }
+        if i > 0 { put(&mut out,b" "); }
+        term(&mut out,&d,hyps[i],512)?;
+    }
+    put(&mut out,b"] ");
+    term(&mut out,&d,field(&d,source,b"claim"),512)?;
+    put(&mut out,b"\n");
+    Some(())
+}
+
+pub fn questions(trace: &[u8]) -> Option<Vec<u8>> {
+    if trace.len() == 0 { return None; }
+    let doc = std::json_object::checked(&trace)?;
+    let rows = array_offsets(&doc,0)?;
+    let mut out = writer();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        question(&mut out,&doc,rows[i])?;
+    }
+    finish(out)
+}
+
+fn index(out: &mut Writer, i: usize, j: usize) uses alloc {
+    number(&mut out,i as u64);
+    put(&mut out,b"_");
+    number(&mut out,j as u64);
+}
+
+pub fn calls(trace: &[u8], template: &[u8], first: bool) -> Option<Vec<u8>> {
+    if trace.len() == 0 { return None; }
+    let doc = std::json_object::checked(&trace)?;
+    let rows = array_offsets(&doc,0)?;
+    if rows.len() != 10 { return None; }
+    let mut out = writer();
+    let start = if first { 0usize } else { 6usize };
+    let stop = if first { 6usize } else { 10usize };
+    for i in start..stop {
+        if i >= rows.len() { return None; }
+        let weights = array_offsets(&doc,field(&doc,rows[i],b"weights"))?;
+        put(&mut out,b"\n");
+        for j in 0usize..weights.len() {
+            if j >= weights.len() { return None; }
+            put(&mut out,b"theorem call");
+            index(&mut out,i,j);
+            put(&mut out,b" : MixedReceipt.invoke checker 16384 matrix");
+            index(&mut out,i,j);
+            put(&mut out,b" ");
+            put_json(&mut out,&doc,weights[j])?;
+            put(&mut out,b" = true := by decide +kernel\n");
+        }
+        put(&mut out,b"theorem good");
+        number(&mut out,i as u64);
+        put(&mut out,b" : item");
+        number(&mut out,i as u64);
+        put(&mut out,b".Good checker :=\n  ⟨by decide +kernel,by decide +kernel,by decide,rfl,");
+        for j in 0usize..weights.len() {
+            put(&mut out,b"List.forall_mem_cons.mpr ⟨call");
+            index(&mut out,i,j);
+            put(&mut out,b",");
+        }
+        put(&mut out,b"nofun");
+        for j in 0usize..weights.len() { put(&mut out,b"⟩"); }
+        put(&mut out,b"⟩\n");
+    }
+    let code = finish(out)?;
+    std::template::render_one(&template,&code)
+}

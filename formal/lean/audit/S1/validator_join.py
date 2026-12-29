@@ -1,4 +1,8 @@
-"""Check flow joins against the private Init methods in a disposable validator test build."""
+"""Compare Lean flow joins with the private Init methods in a disposable Rust build.
+
+Use the checked directory from host_call_audit.sh call-obligations.
+The native package and theorem drivers use the same setup as validator_bridge.py.
+"""
 
 import argparse
 import json
@@ -7,23 +11,32 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import host_reserve
-import validator_bridge
+from validator_bridge import HERE, ROOT, driver, execute, require, rust_source, sources
 
-machine, real = validator_bridge.machine, validator_bridge.real
-ROOT = "ValidatorBridgeJoin"
-PROBE = ROOT + "Probe"
+MODULES = ("ValidatorBridgeJoin", "ValidatorBridgeJoinCases")
+PROBE = "ValidatorBridgeJoinProbe"
 TESTS = Path("crates/makoto-validate/src/validate/tests.rs")
-HARNESS = real.HERE / "validator_join.rs"
+HARNESS = HERE / "validator_join.rs"
 RESULT = "Checked 4225 Rust joins on 65 optional states."
 
 
-def replay(tree, checked):
-    source = host_reserve.sources(ROOT + "Cases")
-    parents = machine.closure(source, ["ValidatorBridgePlaceStore"])
-    machine.load_dependencies(tree, [checked], parents)
-    modules = {k: v for k, v in source.items() if k not in parents}
-    machine.replay(tree, modules, 1)
+def check(tree, checked):
+    package = driver("s1_package", tree)
+    calls = driver("s1_calls", tree)
+    roots = tree / "roots"
+    roots.write_text(PROBE + "\n", encoding="utf-8")
+    original = sources(package, roots, tree)
+    local = {name + ".lean" for name in (*MODULES, PROBE)}
+    require(local <= original.keys(), "missing join module")
+    for rel, source in original.items():
+        if rel in local:
+            continue
+        parent = checked / rel
+        require(parent.read_bytes() == source, "changed checked parent " + rel)
+        obj = parent.with_suffix(".olean")
+        require(obj.is_file(), "missing parent object " + rel)
+        (tree / rel).with_suffix(".olean").symlink_to(obj.resolve())
+
     names = (
         "present",
         "definite",
@@ -44,31 +57,38 @@ def replay(tree, checked):
         "Cases.absent",
     )
     targets = ["Makoto.S1.ValidatorBridge.Flow." + name for name in names]
-    audit = machine.scalar.verified.theorem_audit(
-        list(modules), targets, [ROOT + "Cases"]
+    selected = tree / "layers"
+    conclusions = tree / "targets"
+    selected.write_text("\n".join(MODULES) + "\n", encoding="utf-8")
+    conclusions.write_text("\n".join(targets) + "\n", encoding="utf-8")
+    audit = tree / "check.lean"
+    audit.write_bytes(
+        subprocess.check_output([calls, "theorems", selected, selected, conclusions])
     )
-    print(*machine.execute(tree, ["--stdin"], audit), sep="\n")
-    probe = real.HERE / (PROBE + ".lean")
-    original = probe.read_bytes()
-    (tree / probe.name).write_bytes(original)
-    rows = machine.execute(tree, ["--run", probe.name])
-    real.require(len(rows) == 65 + 65**2, "incomplete join table")
-    real.require(
-        original == probe.read_bytes() == (tree / probe.name).read_bytes(),
-        "changed probe",
-    )
-    real.require(source == host_reserve.sources(ROOT + "Cases"), "changed join sources")
-    return rows
+    script = ROOT / "formal/native/s1_package/replay.sh"
+    subprocess.run(["sh", script, tree, tree, "1"], check=True)
+    print((tree / "audit").read_text(encoding="utf-8"), end="")
+    rows = execute(tree, ["--run", PROBE + ".lean"])
+    require(len(rows) == 65 + 65**2, "incomplete join table")
+
+    compare(tree, rows)
+    after = tree / "after"
+    after.mkdir()
+    require(original == sources(package, roots, after), "changed proof inputs")
+    for rel, source in original.items():
+        require(source == (tree / rel).read_bytes(), "changed source " + rel)
+        if rel not in local:
+            require(source == (checked / rel).read_bytes(), "changed dependency " + rel)
 
 
 def compare(tree, rows):
     src = tree / "source"
     src.mkdir()
-    before = validator_bridge.rust_source(real.ROOT)
+    before = rust_source(ROOT)
     for name in ("Cargo.toml", "Cargo.lock"):
-        shutil.copyfile(real.ROOT / name, src / name)
+        shutil.copyfile(ROOT / name, src / name)
     shutil.copytree(
-        real.ROOT / "crates",
+        ROOT / "crates",
         src / "crates",
         ignore=shutil.ignore_patterns(".git", "target"),
     )
@@ -77,9 +97,7 @@ def compare(tree, rows):
         stream.write(b"\n" + harness)
     frozen = dict(before)
     frozen[TESTS] += b"\n" + harness
-    real.require(
-        frozen == validator_bridge.rust_source(src), "unexpected validator edits"
-    )
+    require(frozen == rust_source(src), "unexpected validator edits")
     table = tree / "rows.jsonl"
     env = dict(
         os.environ, CARGO_TARGET_DIR=str(tree / "target"), MAKOTO_JOIN_ROWS=str(table)
@@ -112,12 +130,12 @@ def compare(tree, rows):
             text=True,
         )
         if mismatch is None:
-            real.require(
+            require(
                 run.returncode == 0 and RESULT in run.stdout.splitlines(),
                 run.stdout[-2500:],
             )
         else:
-            real.require(
+            require(
                 run.returncode != 0 and "join mismatch at " + mismatch in run.stdout,
                 run.stdout[-2500:],
             )
@@ -133,9 +151,9 @@ def compare(tree, rows):
     changed[2][0][1] = False
     check([*rows[:-1], json.dumps(changed)], "64/64")
     check(rows)
-    real.require(
-        frozen == validator_bridge.rust_source(src)
-        and before == validator_bridge.rust_source(real.ROOT)
+    require(
+        frozen == rust_source(src)
+        and before == rust_source(ROOT)
         and harness == HARNESS.read_bytes(),
         "changed validator or test",
     )
@@ -150,9 +168,15 @@ if __name__ == "__main__":
         "--work", type=Path, required=True, help="new disposable directory"
     )
     parser.add_argument(
-        "--checked", type=Path, required=True, help="trusted call_obligations.py output"
+        "--checked",
+        type=Path,
+        required=True,
+        help="trusted host_call_audit.sh call-obligations output",
     )
     args = parser.parse_args()
     tree = args.work.resolve()
+    require(
+        not tree.is_relative_to((ROOT / "crates").resolve()), "work inside Rust sources"
+    )
     tree.mkdir()
-    compare(tree, replay(tree, args.checked.resolve(strict=True)))
+    check(tree, args.checked.resolve(strict=True))

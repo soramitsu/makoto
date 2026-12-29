@@ -1,0 +1,119 @@
+use binding::statement_stop;
+use bundle::bundle_digest;
+use digest::digest_append;
+use digest::digest_matches;
+use files::append_bytes;
+use files::bytes_equal;
+use proof_stream::source_hex;
+use proof_stream::source_record;
+use witness::witness_unsigned;
+
+// The inventory pin commits to the input digest followed by one digest
+// per group, in order. The lock additionally commits to the resolver log.
+fn stream_count(pin: &[u8]) -> u64 {
+    if pin.len() < 100 || pin.len() > 119 { return 0; }
+    if !bytes_equal(&pin[0..26], b"makoto-inventory-stream/1 ")
+        || !bytes_equal(&pin[pin.len()-73..pin.len()-65], b" sha256:")
+        || !source_hex(&pin[pin.len()-65..pin.len()-1]) || pin[pin.len()-1] != 10 { return 0; }
+    let mut value: [u64; 1] = [0; 1];
+    let stop = witness_unsigned(&pin, 26, &mut value);
+    if stop != pin.len() - 73 { return 0; }
+    return value[0];
+}
+
+pub fn stream_start(lock: &[u8], pin: &[u8], input_hex: &[u8], base: &mut Vec<u8>, hashes: &mut Vec<u8>) -> u64 {
+    if base.len() != 0 || hashes.len() != 0 || !source_hex(&input_hex) { return 0; }
+    if lock.len() != 86 || lock[85] != 10 || !bytes_equal(&lock[0..21], b"makoto-seed/1 sha256:")
+        || !source_hex(&lock[21..85]) { return 0; }
+    let count = stream_count(&pin);
+    if count == 0 { return 0; }
+    let mut payload: Vec<u8> = vec_new();
+    let tag = append_bytes(&mut payload, b"makoto.source-stream.v1");
+    if !tag { return 0; }
+    let zero: [u8; 1] = [0; 1];
+    let separator = append_bytes(&mut payload, &zero);
+    if !separator { return 0; }
+    let logged = append_bytes(&mut payload, &lock);
+    if !logged { return 0; }
+    let pinned = append_bytes(&mut payload, &pin);
+    if !pinned { return 0; }
+    let prefix = append_bytes(&mut base, b"sha256:");
+    if !prefix { return 0; }
+    let digest = digest_append(&payload, &mut base);
+    if !digest || base.len() != 71 { return 0; }
+    let saved = append_bytes(&mut hashes, &input_hex);
+    if !saved || hashes.len() != 64 { return 0; }
+    return count;
+}
+
+// Hash each body as sent, including the first definitions delimiter.
+// The first group may consist only of definitions. Later groups must
+// contain at least one complete statement and its nonempty identity.
+pub fn stream_group(claims: &[u8], hashes: &mut Vec<u8>) -> usize {
+    if claims.len() > 67108864 { return 67108865; }
+    let bad = claims.len() + 1;
+    if claims.len() == 0 || hashes.len() < 64 || hashes.len() % 64 != 0 { return bad; }
+    let mut start: usize = 0;
+    if hashes.len() == 64 {
+        let defs = statement_stop(&claims, 0);
+        if defs >= claims.len() || !bundle_digest(b"makoto.definitions.v1", &claims[0..defs],
+            b"6ad32853a39239ba8faed87316232c3af2752e61b3981298d8bea8812167148f") { return bad; }
+        start = defs + 1;
+    }
+    let saved = digest_append(&claims, &mut hashes);
+    if !saved { return bad; }
+    return start;
+}
+
+pub fn stream_next(claims: &[u8], p: usize, bounds: &mut [u64; 2]) -> bool {
+    if p >= claims.len() || claims.len() > 67108864 { return false; }
+    let last = statement_stop(&claims, p);
+    if last <= p || last >= claims.len() { return false; }
+    let end = statement_stop(&claims, last + 1);
+    if end <= last + 1 || end >= claims.len() { return false; }
+    bounds[0] = last as u64;
+    bounds[1] = end as u64;
+    return true;
+}
+
+// Consume the whole matching proof frame here, including its final LF.
+// Use the same checked receipt path as the non-streaming verifier.
+pub fn stream_replay(claims: &[u8], p: usize, wire: &[u8], base: &[u8], count: &mut [u64; 1]) -> bool {
+    if claims.len() == 0 || claims.len() > 67108864 || p > claims.len()
+        || wire.len() > 16777216 || base.len() != 71 { return false; }
+    let mut at = p;
+    let mut pos: usize = 0;
+    let mut total = count[0];
+    while at < claims.len()
+        decreases claims.len() - at
+    {
+        let mut bounds: [u64; 2] = [0; 2];
+        let read = stream_next(&claims, at, &mut bounds);
+        if !read { return false; }
+        let last = bounds[0] as usize;
+        let end = bounds[1] as usize;
+        if last <= at || last >= end || end >= claims.len() { return false; }
+        let mut next = pos;
+        while next < wire.len() && wire[next] != 10
+            decreases wire.len() - next
+        {
+            next += 1;
+        }
+        if next <= pos || next >= wire.len() { return false; }
+        if !source_record(&claims[last+1..end], &claims[at..last], &base, &wire[pos..next]) { return false; }
+        if total == 18446744073709551615u64 { return false; }
+        total += 1;
+        pos = next + 1;
+        at = end + 1;
+    }
+    if pos != wire.len() { return false; }
+    count[0] = total;
+    return true;
+}
+
+// Call only after every group was replayed and both inputs reached EOF.
+pub fn stream_finish(pin: &[u8], hashes: &[u8], count: u64) -> bool {
+    if pin.len() < 100 || pin.len() > 119 || count == 0 || stream_count(&pin) != count { return false; }
+    if hashes.len() < 128 || hashes.len() > 16777216 || hashes.len() % 64 != 0 { return false; }
+    return digest_matches(&hashes, &pin[pin.len()-65..pin.len()-1]);
+}

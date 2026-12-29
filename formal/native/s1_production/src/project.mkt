@@ -1,0 +1,104 @@
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+
+pub fn terms(mode: &[u8], data: &[u8], projection: bool, signed: bool, labels: &[u8])
+    -> Option<Vec<u8>>
+{
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"mode",&mode,true)?;
+    add(&mut fields,b"data",&data,false)?;
+    if projection { add(&mut fields,b"projection",b"true",false)?; }
+    else { add(&mut fields,b"projection",b"false",false)?; }
+    if signed { add(&mut fields,b"signed",b"true",false)?; }
+    else { add(&mut fields,b"signed",b"false",false)?; }
+    if equal(&mode,b"chain") { add(&mut fields,b"labels",&labels,false)?; }
+    let packet = files::packet(&fields)?;
+    let out = std::json_order::sorted_utf8(&packet)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}
+
+pub fn match_goal(request: &[u8], info: &[u8]) -> Option<Vec<u8>> {
+    let failed = string(&request,field(&request,0,b"failed"))?;
+    let root = field(&info,0,b"goals");
+    let at = std::json_array::unique_by_string(&info,root,b"id",&failed)?;
+    let rows = array_offsets(&info,root)?;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if rows[i] != at { continue; }
+        let mut patch: Vec<u8> = vec_new();
+        let index = digits(i as u64)?;
+        add(&mut patch,b"index",&index,false)?;
+        add_value(&mut patch,b"observed",&info,field(&info,at,b"id"))?;
+        add_value(&mut patch,b"binders",&info,field(&info,at,b"binders"))?;
+        if field(&request,0,b"row") == request.len() {
+            let one = digits((i+1) as u64)?;
+            add(&mut patch,b"row",&one,false)?;
+        }
+        let extras = files::packet(&patch)?;
+        let out = std::json_edit::overlay(&request,&extras)?;
+        if out.len() == 0 { return None; }
+        return Some(out);
+    }
+    None
+}
+
+fn observation(folder: &[u8], index: usize, request: &[u8], info: &[u8],
+               projection: bool, plan: &mut Writer) -> Option<()> uses fs,alloc {
+    let n = digits(index as u64)?;
+    let label = concat(b"request-",&n)?;
+    put(&mut plan,&label);
+    let failed = field(&request,0,b"failed");
+    let full = if failed < request.len() { match_goal(&request,&info)? } else { copy(&request)? };
+    files::save(&folder,&label,&full)?;
+    if failed < request.len() {
+        let row = std::json_value::unsigned(&full,field(&full,0,b"index"))?;
+        if row > 65536 { return None; }
+        let goal = files::value(&info,item(&info,field(&info,0,b"goals"),row as usize))?;
+        let probe = terms(b"row",&goal,projection,false,b"")?;
+        let file = concat(&label,b".probe")?;
+        files::save(&folder,&file,&probe)?;
+        put(&mut plan,b" 1");
+    } else { put(&mut plan,b" 0"); }
+    if field(&full,0,b"selected") != full.len() {
+        let hyps = terms(b"hyps",&info,false,false,b"")?;
+        let path = concat(&label,b".hyps")?;
+        files::save(&folder,&path,&hyps)?;
+        put(&mut plan,b" 1\n");
+    } else { put(&mut plan,b" 0\n"); }
+    Some(())
+}
+
+pub fn emit(folder: &[u8], projection: bool) -> Option<Vec<u8>> {
+    if folder.len() == 0 { return None; }
+    let raw = files::load(&folder,b"core.json")?;
+    let tree = core_tree::tree(&raw)?;
+    files::save(&folder,b"tree",&tree)?;
+    let inventory = files::load(&folder,b"inventory.json")?;
+    let info = std::json_object::checked(&inventory)?;
+    let all = terms(b"inventory",&info,projection,false,b"")?;
+    files::save(&folder,b"inventory-terms",&all)?;
+    let data = files::load(&folder,b"requests")?;
+    let requests = array_offsets(&data,0)?;
+    let mut w = writer();
+    for i in 0usize..requests.len() {
+        if i >= requests.len() { return None; }
+        let request = files::value(&data,requests[i])?;
+        observation(&folder,i,&request,&info,projection,&mut w)?;
+    }
+    let plan = finish(w)?;
+    if plan.len() == 0 { return None; }
+    Some(plan)
+}

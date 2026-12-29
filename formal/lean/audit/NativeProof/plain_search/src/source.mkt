@@ -1,0 +1,130 @@
+// Only instrument direct insert and remove. The read-only lookup in
+// mk_fn23 shares an instruction with mk_fn24 and must stay untouched.
+use std::byte_fields::line;
+use std::byte_fields::column;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::source_text::replace_unique;
+
+fn emit(w: &mut Writer, data: &[u8]) uses alloc {
+    put(&mut w,&data);
+    put(&mut w,b" /* plain observation */\n");
+}
+
+fn anchor(w: &mut Writer, seen: &mut [bool], rules: &[u8], raw: &[u8], key: &[u8]) -> Option<()> uses alloc {
+    let mut at = 0usize;
+    for i in 0usize..10 {
+        let row = line(&rules,at)?;
+        if i >= seen.len() || row.start > row.end || row.end > rules.len() { return None; }
+        let a = column(&rules[row.start..row.end],0,9)?;
+        let b = column(&rules[row.start..row.end],1,9)?;
+        let c = column(&rules[row.start..row.end],2,9)?;
+        at = row.next;
+        if b.start > b.end || b.end > row.end-row.start { return None; }
+        if equal(&key,&rules[row.start+b.start..row.start+b.end]) {
+            if seen[i] || a.end > row.end-row.start || c.start > c.end || c.end > row.end-row.start {
+                return None;
+            }
+            let before = equal(&rules[row.start..row.start+a.end],b"before");
+            if !before && !equal(&rules[row.start..row.start+a.end],b"after") { return None; }
+            seen[i] = true;
+            if before { emit(&mut w,&rules[row.start+c.start..row.start+c.end]); }
+            put(&mut w,&raw);
+            if !before { emit(&mut w,&rules[row.start+c.start..row.start+c.end]); }
+            return Some(());
+        }
+    }
+    if at != rules.len() { return None; }
+    put(&mut w,&raw);
+    Some(())
+}
+
+fn recover(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    let mut at = 0usize;
+    while at < text.len()
+        invariant at <= text.len()
+        decreases text.len()-at
+    {
+        let row = line(&text,at)?;
+        if row.next <= at || row.next > text.len() { return None; }
+        if !ends_with(&text[at..row.next],b" /* plain observation */\n") { put(&mut w,&text[at..row.next]); }
+        at = row.next;
+    }
+    finish(w)
+}
+
+fn apply(code: &[u8], rules: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    let mut seen = [false;10];
+    let mut skip = false;
+    let mut at = 0usize;
+    while at < code.len()
+        invariant at <= code.len()
+        decreases code.len()-at
+    {
+        let row = line(&code,at)?;
+        if row.next <= at || at > row.end || row.end > row.next || row.next > code.len() { return None; }
+        if starts_with(&code[at..row.end],b"static ") {
+            skip = starts_with(&code[at..row.end],b"static mk_e8 mk_fn23(");
+        }
+        if skip { put(&mut w,&code[at..row.next]); }
+        else { anchor(&mut w,&mut seen,&rules,&code[at..row.next],&code[at..row.end])?; }
+        at = row.next;
+    }
+    for i in 0usize..10 { if !seen[i] { return None; } }
+    finish(w)
+}
+
+pub fn install(code: &[u8], rules: &[u8]) -> Result<Vec<u8>,u8> {
+    if find(&code,b" /* plain observation */",0) < code.len() {
+        return Err(1);
+    }
+    let text = match apply(&code,&rules) {
+        Some(v) => v,
+        None => { return Err(2); },
+    };
+    let bare = match recover(&text) { Some(data) => data, None => { return Err(3); }, };
+    if !equal(&bare,&code) || text.len() <= code.len() { return Err(3); }
+    Ok(text)
+}
+
+// Fresh allocation uses the input serial as the slab index. Omit the
+// lowest-free-slot banner and check the actual slot on every event.
+fn fresh(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let reform = replace_unique(&code,
+        b"    size_t i = 0;\n    while (i < LIMIT && slot_owner[i]) ++i;", b"    size_t i = owner - 1;")?;
+    replace_unique(&reform,b"    fprintf(stderr, \"B %\" PRIuPTR \" %d\\n\", (uintptr_t)arena, ARENA_BYTES);",b"")
+}
+
+fn controls(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let a = replace_unique(&code,b"    v3 = mk_fn25(&(v1));",
+        b"    v3 = mk_fn25(plain_test == 1 && row == 2 ? &(mk_s5){v1.f0} : &v1);")?;
+    let b = replace_unique(&a,b"    v5 = mk_fn27(&((*v0).f0.data[v4]), &((*v1)));\n    plain_result(v5);",
+        b"    v5 = mk_fn27(&v0->f0.data[plain_test == 2 && row == 1 ? 2 : v4], v1);\n    plain_result(v5);")?;
+    let c = replace_unique(&b,b"        v10 = mk_fn26(&((*v0).ptr[v9].f0), &((*v1)));",
+        b"        v10 = mk_fn26(&v0->ptr[plain_test == 3 && row == 11 && !v9 ? 1 : v9].f0, v1);")?;
+    let d = replace_unique(&c,b"        v12 = mk_fn33(&((*v0)), v10);",
+        b"        v12 = mk_fn33(plain_test == 4 && row == 16 ? v1 : v0, v10);")?;
+    replace_unique(&d,b"        v13 = mk_fn33(&((*v1)), v10);",
+        b"        v13 = mk_fn33(plain_test == 5 && row == 18 ? &(mk_s5){v1->f0} : v1, v10);")
+}
+
+fn dispatch(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let begin = replace_unique(&code,b"#define main store_entry",b"static size_t plain_test;\n#define main store_entry")?;
+    replace_unique(&begin,b"    for (row = 1; row <= count; ++row) {",
+        b"    plain_test = number();\n    for (row = 1; row <= count; ++row) {")
+}
+
+pub fn change(code: &[u8], which: u8) -> Option<Vec<u8>> {
+    if code.len() == 0 || which > 2 { return None; }
+    if which == 0 { return fresh(&code); }
+    if which == 1 { return controls(&code); }
+    dispatch(&code)
+}

@@ -1,0 +1,67 @@
+use std::byte_index::lookup;
+use std::byte_index::sort_unique;
+use std::bytes::append;
+use std::json::end;
+use std::json::member;
+use std::json_value::string;
+
+pub fn checked(data: &[u8]) -> Option<Vec<u8>> {
+    let doc = std::json_text::compact(&data)?;
+    if !unique_names(&doc) { return None; }
+    Some(doc)
+}
+
+pub fn index(doc: &[u8], pos: usize) -> Option<Index> {
+    if pos >= doc.len() || doc[pos] != 123 { return None; }
+    let mut keys: Vec<Key> = vec_new();
+    let mut names: Vec<u8> = vec_new();
+    let mut at = pos + 1;
+    while at < doc.len()
+        decreases doc.len() - at
+    {
+        if doc[at] == 125 {
+            let ok = sort_unique(&names, &mut keys);
+            if !ok || keys.len() >= doc.len() { return None; }
+            return Some(Index { names: names, keys: keys });
+        }
+        let m = member(&doc, at)?;
+        let key = string(&doc, m.key)?;
+        let start = names.len();
+        let saved = append(&mut names, &key);
+        if !saved { return None; }
+        let ready = vec_try_reserve(&mut keys, 1);
+        if !ready { return None; }
+        vec_push(&mut keys, Key { start: start, end: names.len(), value: m.value });
+        at = m.next;
+    }
+    None
+}
+
+pub fn get(table: &Index, name: &[u8]) -> Option<usize> {
+    lookup(&table.names, &table.keys, &name)
+}
+
+pub fn unique_names(doc: &[u8]) -> bool {
+    if doc.len() == 0 { return false; }
+    // An object index covers its direct members. Continue into their
+    // values to check nested objects, skipping each quoted token whole.
+    let mut at = 0usize;
+    while at < doc.len()
+        decreases doc.len() - at
+    {
+        if doc[at] == 34 {
+            let next = end(&doc, at);
+            if next <= at || next > doc.len() { return false; }
+            at = next;
+        } else {
+            if doc[at] == 123 {
+                match index(&doc, at) {
+                    None => { return false; },
+                    Some(_) => {},
+                }
+            }
+            at += 1;
+        }
+    }
+    true
+}

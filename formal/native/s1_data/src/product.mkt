@@ -1,0 +1,199 @@
+use storage::document;
+use storage::read;
+use storage::write;
+use storage::sorted;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_array::join_strings;
+use std::frequency::Entry;
+use std::frequency::record;
+
+fn text(doc: &[u8], at: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,at,&key))
+}
+
+// The theorem refers to these four function positions in the separately
+// pinned executable declaration. A renumbered kernel requires a new proof.
+pub fn matched(job: &[u8], templates: &[u8]) -> Option<Vec<u8>> {
+    if templates.len() == 0 { return None; }
+    let ids = document(&job,b"ids.json")?;
+    if !equal(&ids,b"{\"add_at\":5,\"add_product\":6,\"contradiction\":8,\"greater\":7}") { return None; }
+    let checker = read(&job,b"Matched.lean")?;
+    let model = read(&templates,b"matched.lean.in")?;
+    std::template::render_one(&model,&checker)
+}
+
+fn project(traces: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&traces,0)?;
+    if rows.len() != 18 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = rows[i];
+        let fields = b"[\"id\",\"digest\",\"selector\",\"branches\",\"weights\",\"calls\",\"mixedSource\"]";
+        let part = std::json_members::select_fields(&traces,row,&fields)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,&part);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn request(job: &[u8], templates: &[u8], stage: &[u8]) -> Option<Vec<u8>> {
+    if !std::byte_fields::contains_word(b"bounds replay package",&stage) { return None; }
+    let base = archive::checked(&job)?;
+    let traces = document(&job,b"traces")?;
+    let rows = project(&traces)?;
+    let receipts = document(&job,b"receipts")?;
+    let proof_file = concat(&stage,b".lean.in")?;
+    let item_file = concat(&stage,b".item.lean.in")?;
+    let template = read(&templates,&proof_file)?;
+    let part = read(&templates,&item_file)?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"mode",&stage,true)?;
+    add(&mut fields,b"base",&base,true)?;
+    add(&mut fields,b"traces",&rows,false)?;
+    add(&mut fields,b"receipts",&receipts,false)?;
+    add(&mut fields,b"proof",&template,true)?;
+    add(&mut fields,b"item",&part,true)?;
+    sorted(&fields)
+}
+
+fn selectors(traces: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&traces,0)?;
+    let mut seen: Vec<Entry> = vec_new();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let selector = text(&traces,rows[i],b"selector")?;
+        let frequency = record(&mut seen,&selector)?;
+    }
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..seen.len() {
+        if i >= seen.len() { return None; }
+        let n = std::decimal::digits(seen[i].count)?;
+        add(&mut fields,&seen[i].key,&n,false)?;
+    }
+    sorted(&fields)
+}
+
+fn sites(job: &[u8], plan: &[u8], stage: &[u8], at: usize) -> Option<Vec<u8>> uses alloc,fs {
+    let traces = document(&job,b"traces")?;
+    let certs = document(&job,b"receipts")?;
+    let indices = array_offsets(&plan,field(&plan,at,b"sites"))?;
+    let all = equal(&stage,b"package");
+    let mut receipts: Vec<u8> = vec_new();
+    let mut results = writer();
+    if all {
+        put(&mut results,b"7 function rows, 18 obligations and Ukehi questions, 9 controls refused\n");
+    }
+    for i in 0usize..indices.len() {
+        if i >= indices.len() { return None; }
+        let n = unsigned(&plan,indices[i])?;
+        if n >= 18 { return None; }
+        let id = text(&traces,item(&traces,0,n as usize),b"id")?;
+        let data = string(&certs,item(&certs,0,n as usize))?;
+        let hash = std::makoto_digest::v1(b"evidence",&data)?;
+        if all { add(&mut receipts,&id,&hash,true)?; }
+        else {
+            let ordinal = std::decimal::digits(n)?;
+            add(&mut receipts,&ordinal,&hash,true)?;
+            put(&mut results,&ordinal);
+            put(&mut results,b" ");
+            put(&mut results,&id);
+            if equal(&stage,b"bounds") { put(&mut results,b" accepted, 4 mutations refused\n"); }
+            else { put(&mut results,b" accepted, 8 mutations refused\n"); }
+        }
+    }
+    let expected = finish(results)?;
+    write(&job,b"expected",&expected)?;
+    let keys = sorted(&receipts)?;
+    let core = read(&job,b"core-id")?;
+    let base = read(&job,b"base")?;
+    let manifest = document(&job,b"manifest")?;
+    let mut info: Vec<u8> = vec_new();
+    add(&mut info,b"receipts",&keys,false)?;
+    add(&mut info,b"base",&base,true)?;
+    add(&mut info,b"core",&core,true)?;
+    if field(&manifest,0,b"locked") < manifest.len() { add(&mut info,b"source",b"prove",true)?; }
+    else { add(&mut info,b"source",b"ofuda",true)?; }
+    if all {
+        let counts = selectors(&traces)?;
+        add(&mut info,b"selectors",&counts,false)?;
+    }
+    sorted(&info)
+}
+
+pub fn schedule(job: &[u8], plan: &[u8], stage: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let at = field(&plan,0,&stage);
+    let root = text(&plan,at,b"output")?;
+    let entry = text(&plan,at,b"entry")?;
+    let names = join_strings(&plan,field(&plan,at,b"modules"),b" ")?;
+    let targets = join_strings(&plan,field(&plan,at,b"targets"),b" ")?;
+    let fresh = join_strings(&plan,field(&plan,at,b"fresh"),b"\n")?;
+    let force = concat(&fresh,b"\n")?;
+    let inputs = sites(&job,&plan,&stage,at)?;
+    write(&job,b"metadata",&inputs)?;
+    write(&job,b"roots",&root)?;
+    write(&job,b"names",&names)?;
+    write(&job,b"targets",&targets)?;
+    write(&job,b"fresh",&force)?;
+    let mut out = writer();
+    put(&mut out,&root);
+    put(&mut out,b" ");
+    put(&mut out,&entry);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+pub fn report(job: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let vm = read(&job,b"vm")?;
+    let expected = read(&job,b"expected")?;
+    if !equal(&vm,&expected) { return None; }
+    let audit = read(&job,b"audit")?;
+    let transcript = std::json_lines::strings(&audit)?;
+    if std::json::count(&transcript,0)? != 1 || !std::bytes::starts_with(&audit,b"Audited ") { return None; }
+    let results = std::json_lines::strings(&vm)?;
+    let logs = document(&job,b"replay")?;
+    let imports = document(&job,b"inputs")?;
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"inputs",&imports,false)?;
+    add(&mut fields,b"audit",&transcript,false)?;
+    add(&mut fields,b"replay",&logs,false)?;
+    add(&mut fields,b"results",&results,false)?;
+    let observations = sorted(&fields)?;
+    let metadata = document(&job,b"metadata")?;
+    let full = std::json_edit::overlay(&metadata,&observations)?;
+    std::json_order::sorted_utf8(&full)
+}
+
+// Keep the same selector histogram in both the product and the complete
+// release audits. The latter binds every obligation to the raw VM transcript.
+pub fn coverage(job: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let traces = document(&job,b"traces")?;
+    let rows = array_offsets(&traces,0)?;
+    let mut fields: Vec<u8> = vec_new();
+    let total = std::decimal::digits(rows.len() as u64)?;
+    let counts = selectors(&traces)?;
+    let base = read(&job,b"base")?;
+    let core = read(&job,b"core-id")?;
+    add(&mut fields,b"obligations",&total,false)?;
+    add(&mut fields,b"selectors",&counts,false)?;
+    add(&mut fields,b"base",&base,true)?;
+    add(&mut fields,b"core",&core,true)?;
+    sorted(&fields)
+}

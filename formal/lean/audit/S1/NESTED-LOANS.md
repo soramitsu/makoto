@@ -1,6 +1,6 @@
 # Nested mutable loans in the S1 execution model
 
-The [audit](nested_loans.py) connects the Core projection syntax, the
+The [audit](nested_loans.sh) connects the Core projection syntax, the
 existing reference argument semantics and the S1 call rule. It handles
 arbitrarily many shared and exclusive loans over arbitrarily many roots.
 Paths can contain any finite succession of struct fields and dynamic
@@ -11,7 +11,7 @@ A path may also designate the entire root. Ranges are terminal in
 ## Reproduction on Apple ARM64
 
 Use a frozen checkout, a private Cargo target directory, the locked
-offline Cargo dependencies, Python 3.12 and Lean 4.30.0 with `leanchecker`
+offline Cargo dependencies, Bash, jq and Lean 4.30.0 with `leanchecker`
 on the search path. Run from the repository root.
 
 ```sh
@@ -19,11 +19,22 @@ set -eu
 export RUSTUP_TOOLCHAIN=1.94.1
 export CARGO_BUILD_JOBS=2
 export CARGO_TARGET_DIR="$(mktemp -d)"
-cargo build --locked --offline --release -p kamotsu
+cargo build --locked --offline --release -p kamotsu -p makotoc
+export PATH="$CARGO_TARGET_DIR/release:$PATH"
+export ELAN_TOOLCHAIN="$(cat formal/lean/lean-toolchain)"
 tool="$CARGO_TARGET_DIR/release/kamotsu"
 shasum -a 256 "$tool"
-python3.12 -B formal/lean/audit/S1/nested_loans.py --release --jobs 2 --kamotsu "$tool"
+bash formal/lean/audit/S1/nested_loans.sh --release --jobs 2 --kamotsu "$tool"
 ```
+
+The [Makoto observer](nested_loan/observer/src/main.mkt) reconstructs
+each source and emits the Lean fixtures and claims. The
+[production driver](../../../native/s1_production/src/nested.mkt)
+assembles the modules, selects coverage records and expands the
+[reviewed proof inventory](nested_loan/observer/audit.json). The shell
+adapter builds both tools in temporary directories and runs the Rust
+observer, Lean and leanchecker. To reuse a prebuilt observer, set
+`S1_LOAN_OBSERVER` as in the [ranked calls audit](nested_loan/BORROW-CHAIN.md).
 
 The earlier standalone run used compiler SHA-256
 `a2b1a5f52095987a7cd8f4d83dce19043935ff35e9a21833552f280d31372b3f`.

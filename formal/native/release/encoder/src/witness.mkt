@@ -1,0 +1,380 @@
+// Generate proof text and concrete counterexamples from archived entries.
+// The ARM interpreter runs separately on the original and changed bytes.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::decimal_bytes;
+use std::byte_writer::decimal_words_le;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json::count;
+use std::json::end;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::at_path;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::little_endian::store32;
+use std::source_text::replace_span;
+use std::source_text::replace_unique;
+use std::source_text::section;
+
+fn source(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let data = read_argument(i, 67108864)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn named(d: &[u8], routine: usize, module_name: &[u8], name: &[u8]) -> bool {
+    let id = field(&d, routine, b"name");
+    is_value(&d, field(&d, id, b"module"), &module_name)
+        && is_value(&d, field(&d, id, b"name"), &name)
+}
+
+// Resolve both entries and edit only the exact signed minimum literal.
+// The ordinary signed clause translator then reads each copy independently.
+fn bindings(d: &[u8], seal: bool) -> Option<Vec<u8>> uses alloc {
+    let fns = array_offsets(&d, field(&d, 0, b"fns"))?;
+    let mut routine = d.len();
+    let mut fid = fns.len();
+    let mut linked = fns.len();
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        let next = fns[i];
+        let target = if seal { named(&d, next, b"\"encoder\"", b"\"seal\"") }
+            else { named(&d, next, b"\"encoder\"", b"\"start\"") };
+        let child = if seal { named(&d, next, b"\"frame\"", b"\"seal_frame\"") }
+            else { named(&d, next, b"\"encoder\"", b"\"write_text\"") };
+        if target || child {
+            if count(&d, field(&d, next, b"name"))? != 2 { return None; }
+            if target {
+                if fid != fns.len() { return None; }
+                fid = i;
+                routine = next;
+            } else {
+                if linked != fns.len() { return None; }
+                linked = i;
+            }
+        }
+    }
+    if fid == fns.len() || linked == fns.len() { return None; }
+    let literal = if seal {
+        at_path(&d, routine, b"[\"ensures\",1,\"prop\",\"kind\",\"Match\",1,0,\"body\",\"kind\",\"Binary\",2,\"kind\",\"Let\",1,\"kind\"]", 0)?
+    } else {
+        at_path(&d, routine, b"[\"ensures\",3,\"prop\",\"kind\",\"Binary\",2,\"kind\",\"Binary\",2,\"kind\"]", 0)?
+    };
+    if !is_value(&d, literal, b"{\"Int\":\"40\"}") { return None; }
+    let altered = replace_span(&d, literal, end(&d, literal), b"{\"Int\":\"41\"}")?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    number(&mut out, fid as u64);
+    put(&mut out, b",");
+    number(&mut out, linked as u64);
+    put(&mut out, b",");
+    put(&mut out, &altered);
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn quote(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let s = encode(&text)?;
+    put(&mut out, &s);
+    Some(())
+}
+
+fn change(code: &[u8], offset: usize, before: u32, after: u32) -> Option<Vec<u8>> uses alloc {
+    if offset >= code.len() || code.len() - offset < 4 || load32(&code, offset) != before {
+        return None;
+    }
+    let mut data = copy(&code)?;
+    let changed = store32(&mut data, offset, after);
+    if !changed { return None; }
+    Some(data)
+}
+
+struct Witness {
+    offset: usize,
+    before: u32,
+    after: u32,
+    layout: u64,
+    alignment: u64,
+    label: Vec<u8>,
+}
+
+fn mutation(offset: usize, before: u32, after: u32, layout: u64, alignment: u64, label: &[u8])
+    -> Option<Witness> uses alloc
+{
+    Some(Witness { offset: offset, before: before, after: after,
+                   layout: layout, alignment: alignment, label: copy(&label)? })
+}
+
+// Each witness is a concrete input where one changed instruction
+// refutes the claimed all-input equality of all forty returned bytes.
+fn initializer(i: usize) -> Option<Witness> uses alloc {
+    if i == 0 { return mutation(16,0x5280060d,0x528005ed,0,16,b"aligned offset"); }
+    if i == 1 { return mutation(56,0x79003d1f,0x79003d01,1,8,b"last two padding bytes"); }
+    if i == 2 { return mutation(60,0xb801a11f,0xb801a101,1,8,b"first four flag-padding bytes"); }
+    if i == 3 { return mutation(72,0xa9000509,0xa9000109,2,16,b"alignment pair source register"); }
+    if i == 4 { return mutation(84,0xf900090a,0xf9000901,0,3,b"returned cursor"); }
+    if i == 5 { return mutation(88,0x39006109,0x3900611f,0,0,b"failure flag"); }
+    if i == 6 { return mutation(92,0x3900651f,0x39006509,0,0,b"compact-length flag"); }
+    if i == 7 { return mutation(96,0x92800009,0x92800029,1,8,b"open-field sentinel"); }
+    None
+}
+
+fn detail(out: &mut Writer, w: &Witness, pc: u64) -> Option<()> uses alloc {
+    if w.offset as u64 > u64::MAX - pc { return None; }
+    number(&mut out, pc + w.offset as u64);
+    put(&mut out, b",\"old\":");
+    number(&mut out, w.before as u64);
+    put(&mut out, b",\"new\":");
+    number(&mut out, w.after as u64);
+    put(&mut out, b",\"property\":");
+    quote(&mut out, &w.label)?;
+    Some(())
+}
+
+fn start_cases(code: &[u8], pc: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..8 {
+        let w = initializer(i)?;
+        let bytes = change(&code, w.offset, w.before, w.after)?;
+        if i != 0 { put(&mut out, b","); }
+        put(&mut out, b"[{\"entry_pc\":");
+        detail(&mut out, &w, pc)?;
+        put(&mut out, b",\"theorem\":\"StartControls.mismatch");
+        number(&mut out, i as u64);
+        put(&mut out, b"\",\"layout\":");
+        number(&mut out, w.layout);
+        put(&mut out, b",\"alignment\":");
+        number(&mut out, w.alignment);
+        put(&mut out, b"},");
+        decimal_bytes(&mut out, &bytes, false);
+        put(&mut out, b"]");
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn coordinates(out: &mut Writer, w: &Witness) uses alloc {
+    put(&mut out, b" ");
+    number(&mut out, w.layout);
+    put(&mut out, b" ");
+    number(&mut out, w.alignment);
+}
+
+fn start_controls(d: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let models = array_offsets(&d, field(&d, 0, b"models"))?;
+    if models.len() != 8 { return None; }
+    let mut out = writer();
+    put(&mut out, b"import StartBits\nnamespace Norito.Release.StartControls\nopen StartOffset StartBits\n");
+    for i in 0usize..8 {
+        if i >= models.len() { return None; }
+        let model = string(&d, models[i])?;
+        let w = initializer(i)?;
+        let mut name = writer();
+        put(&mut name, b"def changed");
+        number(&mut name, i as u64);
+        put(&mut name, b" (");
+        let replacement = finish(name)?;
+        let function = replace_unique(&model, b"def native (", &replacement)?;
+        put(&mut out, &function);
+        put(&mut out, b"\ntheorem mismatch");
+        number(&mut out, i as u64);
+        put(&mut out, b" : (changed");
+        number(&mut out, i as u64);
+        coordinates(&mut out, &w);
+        put(&mut out, b").2 ≠ (native");
+        coordinates(&mut out, &w);
+        put(&mut out, b").2 := by decide +kernel\n");
+    }
+    put(&mut out, b"end Norito.Release.StartControls\n");
+    finish(out)
+}
+
+fn start_offset(template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let equation = section(&template, b"def offsetValue ", b"-- Keep concrete bitvector")?;
+    let body = section(&template, b"def layout ", b"theorem linkedPayloadStart")?;
+    let lemma_text = replace_unique(&body, b"private theorem offsetSource", b"theorem offsetSource")?;
+    let mut out = writer();
+    put(&mut out, b"import MakotoPkg.Defs\nnamespace Norito.Release.StartOffset\nopen MakotoPkg.m_frame MakotoPkg.m_payload\n");
+    put(&mut out, &equation);
+    put(&mut out, &lemma_text);
+    put(&mut out, b"end Norito.Release.StartOffset\n");
+    finish(out)
+}
+
+fn start(d: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
+    let primitives = source(3)?;
+    let bits = source(4)?;
+    let claim = source(5)?;
+    let altered = source(6)?;
+    let project = string(&d, field(&d, 0, b"projection"))?;
+    let signed = string(&d, field(&d, 0, b"signed"))?;
+    let changed = string(&d, field(&d, 0, b"changed"))?;
+    if equal(&changed, &signed) { return None; }
+    let offsets = start_offset(&primitives)?;
+    let native = replace_unique(&bits, b"PROJECT", &project)?;
+    let contract = replace_unique(&claim, b"SIGNED_START", &signed)?;
+    let control = replace_unique(&altered, b"CHANGED_START", &changed)?;
+    let tests = start_controls(&d)?;
+    let mut out = writer();
+    put(&mut out, b"{\"StartOffset\":");
+    quote(&mut out, &offsets)?;
+    put(&mut out, b",\"StartBits\":");
+    quote(&mut out, &native)?;
+    put(&mut out, b",\"EncoderStart\":");
+    quote(&mut out, &contract)?;
+    put(&mut out, b",\"StartSourceControl\":");
+    quote(&mut out, &control)?;
+    put(&mut out, b",\"StartControls\":");
+    quote(&mut out, &tests)?;
+    put(&mut out, b"}");
+    finish(out)
+}
+
+// Each site is unique in its entry. Branch immediates come from the
+// image, so the wrong-target control follows relocation.
+fn site(code: &[u8], call: bool) -> Option<usize> {
+    if code.len() % 4 != 0 { return None; }
+    let mut pos = code.len();
+    let mut offset = 0usize;
+    while offset < code.len()
+        invariant offset <= code.len()
+        decreases code.len() - offset
+    {
+        if code.len() - offset < 4 { return None; }
+        let word = load32(&code, offset);
+        let found = if call { word >> 26 == 37 } else { word == 0xd2800001 };
+        if found {
+            if pos < code.len() { return None; }
+            pos = offset;
+        }
+        offset += 4;
+    }
+    if pos >= code.len() { return None; }
+    Some(pos)
+}
+
+fn dispatcher(code: &[u8], template: &[u8], pc: u64, child: u64) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out, b"import Flow\nnamespace SealDispatch\ndef base := ");
+    number(&mut out, pc);
+    put(&mut out, b"\ndef targetPC := ");
+    number(&mut out, child);
+    put(&mut out, b"\ndef raw : Array Nat := #");
+    decimal_words_le(&mut out, &code, true);
+    put(&mut out, b"\n");
+    put(&mut out, &template);
+    put(&mut out, b"\nend SealDispatch\n");
+    finish(out)
+}
+
+fn dispatch_case(code: &[u8], i: usize) -> Option<Witness> uses alloc {
+    if i == 0 { return mutation(24,0x39406008,0x39406408,0,0,b"failedFlag"); }
+    if i == 1 { return mutation(36,0xb100051f,0xb100091f,0,0,b"sentinel"); }
+    if i == 2 {
+        let offset = site(&code, true)?;
+        let word = load32(&code, offset);
+        return mutation(offset,word,word ^ 1,0,0,b"wrongCallee");
+    }
+    if i == 3 { return mutation(44,0xd2800001,0xd2800021,0,0,b"earlyReturn"); }
+    None
+}
+
+fn execution(out: &mut Writer, failed: bool) uses alloc {
+    if failed { put(&mut out, b" ⟨0,true,false,true⟩ 30 base {}"); }
+    else { put(&mut out, b" ⟨0,false,false,true⟩ 30 base {}"); }
+}
+
+fn seal_controls(out: &mut Writer, code: &[u8], callee: &[u8], pc: u64, child: u64, prefix: &[u8])
+    -> Option<()> uses alloc
+{
+    let mut src = writer();
+    put(&mut src, &prefix);
+    put(&mut out, b"[");
+    for i in 0usize..4 {
+        let w = dispatch_case(&code, i)?;
+        if load32(&code, w.offset) != w.before { return None; }
+        let failed = i == 0 || i == 3;
+        put(&mut src, b"theorem ");
+        put(&mut src, &w.label);
+        put(&mut src, b" : execute (raw.set! ");
+        number(&mut src, (w.offset / 4) as u64);
+        put(&mut src, b" ");
+        number(&mut src, w.after as u64);
+        put(&mut src, b")");
+        execution(&mut src, failed);
+        put(&mut src, b" ≠\n    execute raw");
+        execution(&mut src, failed);
+        put(&mut src, b" := by decide +kernel\n");
+        put(&mut out, b"{\"pc\":");
+        detail(&mut out, &w, pc)?;
+        put(&mut out, b"},");
+    }
+    let cursor = mutation(site(&callee, false)?,0xd2800001,0xd2800021,0,0,b"refused frame cursor")?;
+    put(&mut out, b"{\"pc\":");
+    detail(&mut out, &cursor, child)?;
+    put(&mut out, b"}],\"SealControls\":");
+    put(&mut src, b"end Norito.Release.SealControls");
+    let controls = finish(src)?;
+    quote(&mut out, &controls)?;
+    Some(())
+}
+
+fn seal(d: &[u8]) -> Option<Vec<u8>> uses env, fs, alloc {
+    let code = source(3)?;
+    let callee = source(4)?;
+    let machine = source(5)?;
+    let template = source(6)?;
+    let tests = source(7)?;
+    let pc = unsigned(&d, field(&d, 0, b"pc"))?;
+    let child = unsigned(&d, field(&d, 0, b"child"))?;
+    let signed = string(&d, field(&d, 0, b"signed"))?;
+    let changed = string(&d, field(&d, 0, b"changed"))?;
+    if equal(&changed, &signed) { return None; }
+    let other = string(&d, field(&d, 0, b"refusal"))?;
+    let stop = find(&other, b"theorem outcome", 0);
+    if stop >= other.len() { return None; }
+    let altered = replace_unique(&other[0..stop], b"namespace SealWriterRefusal", b"namespace ChangedFrameSeal")?;
+    let renamed = replace_unique(&tests, b"CHANGED_CALLEE", &altered)?;
+    let prefix = replace_unique(&renamed, b"CHANGED_POST", &changed)?;
+    let dispatch = dispatcher(&code, &machine, pc, child)?;
+    let contract = replace_unique(&template, b"SIGNED_POST", &signed)?;
+    let mut out = writer();
+    put(&mut out, b"{\"SealDispatch\":");
+    quote(&mut out, &dispatch)?;
+    put(&mut out, b",\"EncoderSealResult\":");
+    quote(&mut out, &contract)?;
+    put(&mut out, b",\"controls\":");
+    seal_controls(&mut out, &code, &callee, pc, child, &prefix)?;
+    put(&mut out, b"}");
+    finish(out)
+}
+
+pub fn witness(mode: &[u8]) -> Option<Vec<u8>> {
+    if mode.len() < 4 { return None; }
+    let data = source(2)?;
+    if equal(&mode, b"child-code") {
+        return change(&data, site(&data, false)?,0xd2800001,0xd2800021);
+    }
+    if equal(&mode, b"start-code") {
+        let address = source(3)?;
+        return start_cases(&data, unsigned(&address, 0)?);
+    }
+    let d = compact(&data)?;
+    if equal(&mode, b"seal-ids") { return bindings(&d, true); }
+    if equal(&mode, b"start-ids") { return bindings(&d, false); }
+    if equal(&mode, b"start") { return start(&d); }
+    if equal(&mode, b"seal") { return seal(&d); }
+    None
+}

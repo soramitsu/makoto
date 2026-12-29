@@ -1,0 +1,275 @@
+// Proof reports and Ofuda releases carry the same ordered obligations in
+// different envelopes. Derive statements before reading any witness weights.
+use std::bytes::concat;
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::encoded;
+use std::json_value::same_encoded;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_order::sorted_utf8;
+use std::json_string::encode;
+use std::makoto_digest::v1;
+use storage::read;
+use storage::write;
+use storage::document;
+use storage::join;
+use storage::sorted;
+
+fn text(doc: &[u8], at: usize, key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&doc,field(&doc,at,&key))
+}
+
+fn require(doc: &[u8], at: usize, key: &[u8], expected: &[u8]) -> Option<()> uses alloc {
+    let actual = text(&doc,at,&key)?;
+    if !equal(&actual,&expected) { return None; }
+    Some(())
+}
+
+fn indexed(n: usize, suffix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let number = std::decimal::digits(n as u64)?;
+    concat(&number,&suffix)
+}
+
+fn matrix(trace: &[u8], at: usize, weights: usize) -> Option<Vec<u8>> uses alloc {
+    let rows = array_offsets(&trace,at)?;
+    let mut out = writer();
+    put(&mut out,b"{\"rows\":[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let cells = array_offsets(&trace,rows[i])?;
+        put(&mut out,b"[");
+        for j in 0usize..cells.len() {
+            if j >= cells.len() { return None; }
+            if j > 0 { put(&mut out,b","); }
+            let value = string(&trace,cells[j])?;
+            let token = std::decimal_field::canonical(&value,value.len())?;
+            if !equal(&value,&token) { return None; }
+            put(&mut out,&token);
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"],\"weights\":");
+    put_json(&mut out,&trace,weights)?;
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn calls(job: &[u8], trace: &[u8], total: usize) -> Option<usize> uses alloc,fs {
+    let rows = array_offsets(&trace,field(&trace,0,b"branches"))?;
+    let weights = array_offsets(&trace,field(&trace,0,b"weights"))?;
+    let observed = array_offsets(&trace,field(&trace,0,b"calls"))?;
+    if rows.len() != weights.len() || rows.len() != observed.len() || rows.len() > usize::MAX-total {
+        return None;
+    }
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= weights.len() || i >= observed.len() || i >= usize::MAX-total {
+            return None;
+        }
+        let code = matrix(&trace,rows[i],weights[i])?;
+        let name = indexed(total+i,b".matrix")?;
+        write(&job,&name,&code)?;
+        let expected = encoded(&trace,observed[i])?;
+        let file = indexed(total+i,b".expected")?;
+        write(&job,&file,&expected)?;
+    }
+    if rows.len() > usize::MAX-total { return None; }
+    Some(total+rows.len())
+}
+
+fn statements(pkg: &[u8], job: &[u8], n: usize, release: bool) -> Option<Vec<u8>> uses alloc,fs {
+    let first = document(&pkg,b"0.goal.json")?;
+    let definitions = field(&first,0,b"definitions");
+    let mut statements = writer();
+    let mut traces = writer();
+    let mut receipts = writer();
+    put(&mut statements,b"{\"definitions\":");
+    put_json(&mut statements,&first,definitions)?;
+    put(&mut statements,b",\"statements\":[");
+    put(&mut traces,b"[");
+    put(&mut receipts,b"[");
+    let mut total = 0usize;
+    for i in 0usize..n {
+        let file = indexed(i,b".goal.json")?;
+        let trace = document(&pkg,&file)?;
+        if !same_encoded(&first,definitions,&trace,field(&trace,0,b"definitions")) { return None; }
+        let key = text(&trace,0,b"id")?;
+        let id = encode(&key)?;
+        let goal = text(&trace,0,b"statement")?;
+        let question = encode(&goal)?;
+        let name = indexed(i,b".cert")?;
+        let raw = read(&pkg,&name)?;
+        let cert = sorted_utf8(&raw)?;
+        if !equal(&raw,&cert) { return None; }
+        let quoted = encode(&raw)?;
+        if release && std::json::is_value(&trace,field(&trace,0,b"selector"),b"\"direct\"") {
+            if count(&cert,0)? != 6 { return None; }
+            total = calls(&job,&trace,total)?;
+        }
+        if i > 0 {
+            put(&mut statements,b",");
+            put(&mut traces,b",");
+            put(&mut receipts,b",");
+        }
+        put(&mut statements,b"[");
+        put(&mut statements,&id);
+        put(&mut statements,b",");
+        put(&mut statements,&question);
+        put(&mut statements,b"]");
+        put(&mut traces,&trace);
+        put(&mut receipts,&quoted);
+        write(&job,&file,&trace)?;
+    }
+    put(&mut statements,b"]}");
+    put(&mut traces,b"]");
+    put(&mut receipts,b"]");
+    let data = finish(statements)?;
+    let rows = finish(traces)?;
+    let proofs = finish(receipts)?;
+    write(&job,b"statements",&data)?;
+    write(&job,b"traces",&rows)?;
+    write(&job,b"receipts",&proofs)?;
+    std::decimal::digits(total as u64)
+}
+
+pub fn prepare(root: &[u8], name: &[u8], job: &[u8], release: bool) -> Option<Vec<u8>> {
+    if job.len() == 0 || !std::byte_fields::contains_word(b"product chain steps",&name) { return None; }
+    let pkg = join(&root,&name)?;
+    let raw = read(&pkg,b"core.json")?;
+    let core = v1(b"core",&raw)?;
+    let manifest = if release {
+        let canonical = sorted_utf8(&raw)?;
+        if !equal(&raw,&canonical) { return None; }
+        let doc = document(&pkg,b"ofuda.json")?;
+        // Do not let an extra release field select the proof-lock checks.
+        if field(&doc,0,b"locked") < doc.len() { return None; }
+        require(&doc,0,b"core",&core)?;
+        doc
+    } else {
+        if !equal(&name,b"product") ||
+            !equal(&core,b"sha256:769fda75224d8abf2f94a0d1a484a509a546acdd524bc8535ffbf27dfbecc1b7") {
+            return None;
+        }
+        let lock = read(&pkg,b"Kamotsu.lock")?;
+        lockfile::manifest(&lock)?
+    };
+    let report = if release { std::bytes::copy(&manifest)? } else { document(&pkg,b"report.json")? };
+    let inventory = if release { document(&root,b"toolchain.json")? } else { read(&root,b"toolchain.json")? };
+    let tool = v1(b"tool",&inventory)?;
+    require(&manifest,field(&manifest,0,b"toolchain"),b"build",&tool)?;
+    let n = array_offsets(&report,field(&report,0,b"obligations"))?.len();
+    if n == 0 || n > 65536 || equal(&name,b"product") && n != 18 ||
+        !release && count(&manifest,field(&manifest,0,b"locked"))? != n ||
+        !std::json::is_value(&report,field(&report,0,b"assumptions"),b"[]") { return None; }
+    let checker = document(&root,b"kernel.json")?;
+    let frame = concat(&checker,b"\n")?;
+    write(&job,b"frame",&frame)?;
+    write(&job,b"core",&raw)?;
+    write(&job,b"core-id",&core)?;
+    write(&job,b"manifest",&manifest)?;
+    write(&job,b"report",&report)?;
+    let total = statements(&pkg,&job,n,release)?;
+    let num = std::decimal::digits(n as u64)?;
+    let prefix = concat(&num,b" ")?;
+    let body = concat(&prefix,&total)?;
+    concat(&body,b"\n")
+}
+
+fn claims(manifest: &[u8], report: &[u8], domain: &[u8], locked: bool) -> Option<Vec<u8>> uses alloc {
+    let prelude = text(&domain,0,b"prelude")?;
+    let defs = text(&domain,0,b"definitions")?;
+    let base = text(&domain,0,b"base")?;
+    let tc = field(&manifest,0,b"toolchain");
+    require(&manifest,tc,b"prelude",&prelude)?;
+    if locked {
+        let checkers = field(&report,0,b"checkers");
+        if count(&report,checkers)? != 1 { return None; }
+        let checker = item(&report,checkers,0);
+        require(&report,checker,b"prelude",&prelude)?;
+        require(&report,checker,b"definitions",&defs)?;
+    } else {
+        require(&manifest,0,b"definitions",&defs)?;
+        require(&manifest,0,b"base",&base)?;
+    }
+    Some(base)
+}
+
+fn status(report: &[u8], row: usize, locked: bool) -> Option<()> uses alloc {
+    require(&report,row,b"status",b"proved")?;
+    if !std::json::is_value(&report,field(&report,row,b"axioms"),b"[]") ||
+       locked && !std::json::is_value(&report,field(&report,row,b"assumptions"),b"[]") { return None; }
+    Some(())
+}
+
+fn witness(trace: &[u8], at: usize, cert: &[u8], base: &[u8], id: &[u8], goal: &[u8])
+    -> Option<()> uses alloc {
+    let expected = field(&trace,at,b"expected");
+    if count(&trace,expected)? != 4 { return None; }
+    require(&trace,at,b"id",&id)?;
+    require(&trace,at,b"digest",&goal)?;
+    require(&trace,expected,b"id",&id)?;
+    require(&trace,expected,b"goal",&goal)?;
+    require(&trace,expected,b"base",&base)?;
+    require(&trace,expected,b"profile",b"makoto-linear/3")?;
+    require(&cert,0,b"id",&id)?;
+    require(&cert,0,b"goal",&goal)?;
+    require(&cert,0,b"base",&base)?;
+    require(&cert,0,b"profile",b"makoto-linear/3")?;
+    let selector = text(&trace,at,b"selector")?;
+    require(&cert,0,b"translation",&selector)?;
+    if !same_encoded(&trace,field(&trace,at,b"weights"),&cert,field(&cert,0,b"weights")) { return None; }
+    Some(())
+}
+
+pub fn checked(job: &[u8]) -> Option<Vec<u8>> {
+    if job.len() == 0 { return None; }
+    let manifest = document(&job,b"manifest")?;
+    let report = document(&job,b"report")?;
+    let domain = document(&job,b"domain")?;
+    let traces = document(&job,b"traces")?;
+    let proofs = document(&job,b"receipts")?;
+    let lock = field(&manifest,0,b"locked");
+    let locked = lock < manifest.len();
+    let base = claims(&manifest,&report,&domain,locked)?;
+    let rows = array_offsets(&report,field(&report,0,b"obligations"))?;
+    let goals = array_offsets(&domain,field(&domain,0,b"goals"))?;
+    let data = array_offsets(&traces,0)?;
+    let certs = array_offsets(&proofs,0)?;
+    if rows.len() != goals.len() || rows.len() != certs.len() || rows.len() != data.len() ||
+        rows.len() == 0 || locked && rows.len() != count(&manifest,lock)? { return None; }
+    let mut seen = std::byte_pool::pool();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= goals.len() || i >= certs.len() || i >= data.len() { return None; }
+        let id = string(&domain,item(&domain,goals[i],0))?;
+        let goal = string(&domain,item(&domain,goals[i],1))?;
+        let index = std::byte_pool::intern(&mut seen,&id)?;
+        if index != i { return None; }
+        if locked { require(&manifest,lock,&id,&goal)?; }
+        status(&report,rows[i],locked)?;
+        require(&report,rows[i],b"id",&id)?;
+        require(&report,rows[i],b"goal",&goal)?;
+        let cert = string(&proofs,certs[i])?;
+        let identity = v1(b"evidence",&cert)?;
+        require(&report,rows[i],b"evidence",&identity)?;
+        witness(&traces,data[i],&cert,&base,&id,&goal)?;
+    }
+    Some(base)
+}
+
+pub fn observation(expected: &[u8], actual: &[u8]) -> Option<Vec<u8>> {
+    if expected.len() == 0 { return None; }
+    let line = std::byte_fields::line(&actual,0)?;
+    if line.start >= line.end || line.end > actual.len() || line.next >= actual.len() { return None; }
+    let canonical = sorted_utf8(&actual[line.start..line.end])?;
+    if !equal(&expected,&canonical) { return None; }
+    Some(vec_new())
+}

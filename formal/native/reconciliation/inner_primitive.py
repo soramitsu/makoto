@@ -7,7 +7,6 @@ import re
 
 import inner_replies as replies
 import operand_proofs as proof
-import register_modes
 import scalar_guards
 import scalar_trials
 import thumb_gate
@@ -137,8 +136,8 @@ def audit(a):
     _,raw = dims.pinned(a.replies,replies.REPORT)
     files = {k[:-5]:v.decode() for k,v in raw.items() if k.endswith(".lean")}
     parts = {"replies":json.loads(raw["covered.json"])}
-    parents = dict(replies=replies.REPORT,trials=scalar_trials.REPORT,paths=replies.guarded.paths.REPORT,
-                   guarded=replies.guarded.REPORT,builtin=replies.builtin.REPORT)
+    parents = dict(replies=replies.REPORT,trials=scalar_trials.REPORT,paths=replies.paths.REPORT,
+                   guarded=proof.STAGES["guarded"]["report"],builtin=proof.STAGES["builtin"]["report"])
     for key,doc in (("paths","events"),("guarded","guards"),("builtin","covered")):
         _,other = dims.pinned(getattr(a,key),parents[key])
         check(all(files[n[:-5]].encode()==v for n,v in other.items() if n.endswith(".lean")),"parent")
@@ -158,8 +157,9 @@ def audit(a):
     model = read(a.arm/"compiler/fixed/arm-v9.4-a/c/armv9.c",512<<20,abi.dec.MODEL)
     spans = abi.census.index(model)
     check(all(sources["src/v8_base.sail"].count(body)==1 for body in (USING,HAVE)),"source modes")
-    for k,template in (("zUsingAArch32",USING_C),("zHaveAArch64",register_modes.C["zHaveAArch64"])):
-        abi.census.correspond(template.encode(),model[spans[k]])
+    abi.census.correspond(USING_C.encode(),model[spans["zUsingAArch32"]])
+    modes = read(Path(__file__).resolve().parent/"register_paths/modes.json",1<<20)
+    proof.run_checker("reconciliation/register_paths",["a64"],[modes,model[spans["zHaveAArch64"]]])
     projection = route(sources["src/fetch.sail"],model,spans)
     records = json.loads(raw["partition.json"])
     selected = [[n,*v] for n,v in enumerate(records) if v[-1] in ("it","imm5")]

@@ -1,0 +1,277 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_pool::Pool;
+use std::byte_pool::intern;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_object::Index;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_value::array_offsets;
+use std::json_value::same;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use std::decimal::digits;
+
+struct Clause {
+    tag: u64,
+    bits: [u64;2],
+    group: usize,
+    fields: usize,
+    opcode: Vec<u8>,
+    target: Vec<u8>,
+    record: Vec<u8>,
+    retry: bool,
+}
+
+struct Root {
+    bits: [u64;2],
+    vector: bool,
+}
+
+// Generated A64 routes use an unconditional final arm. Compare every
+// earlier predicate and every destination with the independent Sail read.
+fn routes(doc: &[u8]) -> Option<Vec<Root>> uses alloc {
+    let source = array_offsets(&doc,field(&doc,0,b"roots"))?;
+    let actual = array_offsets(&doc,field(&doc,0,b"routes"))?;
+    if source.len() == 0 || actual.len() != source.len() { return None; }
+    let mut out: Vec<Root> = vec_new();
+    for i in 0usize..source.len() {
+        if i >= source.len() || i >= actual.len() { return None; }
+        let left = array_offsets(&doc,source[i])?;
+        let right = array_offsets(&doc,actual[i])?;
+        if left.len() != 2 || right.len() != 2 || !same(&doc,left[1],right[1]) { return None; }
+        if i+1 == source.len() {
+            if !is_value(&doc,right[0],b"[]") { return None; }
+        } else if !same(&doc,left[0],right[0]) { return None; }
+        let bits = issue::mask(&doc,right[0])?;
+        let name = string(&doc,right[1])?;
+        let vector = equal(&name,b"A64_DataProcFPSIMD");
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,Root { bits:bits,vector:vector });
+    }
+    Some(out)
+}
+
+fn accepts(roots: &[Root], word: u64) -> bool {
+    for i in 0usize..roots.len() {
+        if i >= roots.len() { return false; }
+        if (word & roots[i].bits[0]) == roots[i].bits[1] { return roots[i].vector; }
+    }
+    false
+}
+
+fn positions(sites: &[u8], offset: usize, insert: bool) -> Option<[u64;2]> uses alloc {
+    let calls = array_offsets(&sites,field(&sites,offset,b"calls"))?;
+    let n = if insert { 8usize } else { 1usize };
+    if calls.len() != n { return None; }
+    let mut count = 0u64;
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        let args = array_offsets(&sites,item(&sites,calls[i],1))?;
+        let length = args.len() as u64;
+        if count > u64::MAX-length { return None; }
+        count += length;
+    }
+    Some([n as u64,count])
+}
+
+fn numeric(data: &mut Vec<u8>, name: &[u8], n: u64) -> Option<()> uses alloc {
+    let text = digits(n)?;
+    add(&mut data,&name,&text,false)
+}
+
+fn active(name: &[u8]) -> bool {
+    let family = starts_with(&name,b"zexecute_aarch64_instrs_vector_") ||
+                 starts_with(&name,b"zexecute_aarch64_instrs_float_");
+    family && !equal(&name,b"zexecute_aarch64_instrs_float_convert_int")
+}
+
+fn clause(doc: &[u8], p: usize, sites: &[u8], calls: &Index, bodies: &[u8], table: &Index,
+          groups: &mut Pool) -> Option<Clause> uses alloc {
+    if !is_value(&doc,field(&doc,p,b"avoid"),b"[]") ||
+       !is_value(&doc,field(&doc,p,b"invalid"),b"[]") ||
+       !is_value(&doc,field(&doc,p,b"nested"),b"false") { return None; }
+    let tag = unsigned(&doc,field(&doc,p,b"tag"))?;
+    let bits = issue::mask(&doc,field(&doc,p,b"need"))?;
+    let inner = string(&doc,field(&doc,p,b"target"))?;
+    let fields = field(&doc,p,b"fields");
+    let at = match get(&calls,&inner) { Some(pos) => pos, None => sites.len(), };
+    let target = if at < sites.len() { string(&sites,field(&sites,at,b"target"))? } else { vec_new() };
+    // Every predicate participates in priority, including a dispatch
+    // arm whose execution target belongs to a separate trial.
+    if !active(&target) {
+        return Some(Clause { tag:tag,bits:bits,group:usize::MAX,fields:fields,
+            opcode:vec_new(),target:target,record:vec_new(),retry:false });
+    }
+    let group = intern(&mut groups,&target)?;
+    let part = std::byte_fields::column(&inner,1,95)?;
+    if part.start >= part.end || part.end > inner.len() { return None; }
+    let opcode = std::source_text::replace_all(&inner[part.start..part.end],b"zz",b"z")?;
+    let insert = equal(&target,b"zexecute_aarch64_instrs_vector_transfer_vector_insert");
+    let stats = positions(&sites,at,insert)?;
+    let exec = string(&bodies,get(&table,&target)?)?;
+    let decoder = string(&bodies,get(&table,&inner)?)?;
+    let body_hash = hex(&exec);
+    let decode_hash = hex(&decoder);
+    let retry = tag == 339 && find(&decoder,b"zError_See(",0) < decoder.len() &&
+                find(&decoder,b"\"asimdimm\"",0) < decoder.len();
+    let mut data: Vec<u8> = vec_new();
+    numeric(&mut data,b"tag",tag)?;
+    numeric(&mut data,b"mask",bits[0])?;
+    numeric(&mut data,b"base",bits[1])?;
+    add(&mut data,b"k",&opcode,true)?;
+    add_value(&mut data,b"fields",&doc,fields)?;
+    add(&mut data,b"inner",&inner,true)?;
+    add(&mut data,b"execute",&target,true)?;
+    numeric(&mut data,b"calls",stats[0])?;
+    numeric(&mut data,b"positions",stats[1])?;
+    add(&mut data,b"body",&body_hash,true)?;
+    add(&mut data,b"decode",&decode_hash,true)?;
+    let record = std::json_members::object(&data)?;
+    Some(Clause { tag:tag,bits:bits,group:group,fields:fields,
+                  opcode:opcode,target:target,record:record,retry:retry })
+}
+
+fn clauses(doc: &[u8], sites: &[u8], bodies: &[u8]) -> Option<Vec<Clause>> uses alloc {
+    let source = field(&doc,0,b"source");
+    if !same(&doc,source,field(&doc,0,b"emitted")) ||
+       !same(&doc,field(&doc,0,b"expected"),field(&doc,0,b"miss")) { return None; }
+    let rows = array_offsets(&doc,source)?;
+    let calls = index(&sites,0)?;
+    let table = index(&bodies,0)?;
+    let mut groups = pool();
+    let mut out: Vec<Clause> = vec_new();
+    let mut count = 0usize;
+    let mut previous = 0u64;
+    let mut first = [0u64;2];
+    let mut aliases = 0usize;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = clause(&doc,rows[i],&sites,&calls,&bodies,&table,&mut groups)?;
+        if row.tag <= previous { return None; }
+        previous = row.tag;
+        if row.group != usize::MAX {
+            if count >= 561 { return None; }
+            count += 1;
+            if row.tag == 83 { first = row.bits; }
+            if shadow(row.tag) {
+                if first[0] == 0 || (row.bits[0] & first[0]) != first[0] ||
+                   (row.bits[1] & first[0]) != first[1] || aliases >= 3 { return None; }
+                aliases += 1;
+            }
+        }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,row);
+    }
+    if size(&groups) != 174 || count != 561 || aliases != 3 { return None; }
+    Some(out)
+}
+
+fn shadow(t: u64) -> bool {
+    t == 84 || t == 85 || t == 406
+}
+
+// A zero immh takes the generated Error_See retry at 339. All other
+// candidate words use the first matching clause, in the original order.
+fn destination(rows: &[Clause], limit: usize, word: u64) -> Option<usize> {
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i > limit { return None; }
+        if (word & rows[i].bits[0]) != rows[i].bits[1] { continue; }
+        if rows[i].group == usize::MAX { return None; }
+        if rows[i].tag == 339 && ((word >> 19) & 15) == 0 {
+            if !rows[i].retry { return None; }
+            continue;
+        }
+        return Some(i);
+    }
+    None
+}
+
+fn write_pair(out: &mut Writer, words: &mut Pool, word: u64, tag: u64) -> Option<()> uses alloc {
+    let mut key = [0u8;4];
+    if word > 4294967295 { return None; }
+    let saved = std::little_endian::store32(&mut key,0,word as u32);
+    if !saved { return None; }
+    let count = size(&words);
+    let word_id = intern(&mut words,&key)?;
+    if word_id == count {
+        if count > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        number(&mut out,word);
+        put(&mut out,b",");
+        number(&mut out,tag);
+        put(&mut out,b"]");
+    }
+    Some(())
+}
+
+fn ordered(doc: &[u8], roots: &[Root], rows: &[Clause]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[[");
+    let mut words = pool();
+    let mut reached = std::bytes::repeat(0,rows.len())?;
+    // The first sight of a target determines the group order. Selectors
+    // retain first-insertion order, including words covered by aliases.
+    for group in 0usize..174usize {
+        for i in 0usize..rows.len() {
+            if i >= rows.len() { return None; }
+            if rows[i].group != group { continue; }
+            let bits = rows[i].bits;
+            let samples = issue::issue(bits,&rows[i].opcode,&rows[i].target,&doc,rows[i].fields)?;
+            for j in 0usize..samples.len() {
+                if j >= samples.len() { return None; }
+                let word = samples[j];
+                if (word & bits[0]) != bits[1] || !accepts(&roots,word) { return None; }
+                let k = destination(&rows,i,word)?;
+                if k >= rows.len() || k >= reached.len() { return None; }
+                reached[k] = 1;
+                write_pair(&mut out,&mut words,word,rows[k].tag)?;
+            }
+        }
+    }
+    if size(&words) != 3420 { return None; }
+    put(&mut out,b"],[");
+    let mut any = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= reached.len() { return None; }
+        if rows[i].group == usize::MAX { continue; }
+        if (reached[i] == 0) != shadow(rows[i].tag) { return None; }
+        if any { put(&mut out,b","); }
+        any = true;
+        put(&mut out,&rows[i].record);
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+pub fn selected(doc: &[u8], sites: &[u8], bodies: &[u8]) -> Option<Vec<u8>> {
+    let roots = match routes(&doc) {
+        Some(values) => values,
+        None => { eprint_bytes(b"different A64 route table\n"); return None; },
+    };
+    let rows = match clauses(&doc,&sites,&bodies) {
+        Some(values) => values,
+        None => { eprint_bytes(b"different AdvSIMD dispatch or site inventory\n"); return None; },
+    };
+    let text = match ordered(&doc,&roots,&rows) {
+        Some(values) => values,
+        None => { eprint_bytes(b"unexpected vector selector, retry or coverage\n"); return None; },
+    };
+    if text.len() < 7 { return None; }
+    Some(text)
+}

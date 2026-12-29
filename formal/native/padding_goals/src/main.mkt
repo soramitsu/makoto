@@ -1,0 +1,500 @@
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_string::encode;
+
+struct Buffer {
+    data: Vec<u8>,
+    ok: bool,
+}
+
+fn buffer() -> Buffer
+    uses alloc
+{
+    Buffer { data: vec_new(), ok: true }
+}
+
+fn put(out: &mut Buffer, text: &[u8])
+    uses alloc
+{
+    let done = append(&mut out.data, &text);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn number(out: &mut Buffer, n: u64)
+    uses alloc
+{
+    let done = append_decimal(&mut out.data, n);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn num(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    parse_u64(&d[p..q])
+}
+
+// Only decimal natural numbers can be substituted into the checked Lean
+// syntax. The labels represent independent bytes, not observed byte values.
+fn emit(out: &mut Buffer, pattern: &[u8], args: &[u64; 8])
+    uses alloc
+{
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i < pattern.len()
+        decreases pattern.len() - i
+    {
+        if pattern[i] != 64 {
+            i += 1;
+            continue;
+        }
+        if start > i || pattern.len() - i < 2 {
+            out.ok = false;
+            return;
+        }
+        put(&mut out, &pattern[start..i]);
+        let key = pattern[i + 1];
+        if key < 48 || key >= 56 {
+            out.ok = false;
+            return;
+        }
+        number(&mut out, args[(key - 48) as usize]);
+        i += 2;
+        start = i;
+    }
+    if start > pattern.len() {
+        out.ok = false;
+        return;
+    }
+    put(&mut out, &pattern[start..pattern.len()]);
+}
+
+fn test(out: &mut Buffer, pattern: &[u8], args: &[u64; 8])
+    uses alloc
+{
+    if out.data.len() > 0 {
+        put(&mut out, b" && ");
+    }
+    put(&mut out, b"(");
+    emit(&mut out, &pattern, &args);
+    put(&mut out, b")");
+}
+
+// All words appear literally in the statement. Lean checks the opcode,
+// register and immediate fields against the linked instructions.
+fn prelude(d: &[u8], code: usize, out: &mut Buffer) -> Option<usize>
+    uses alloc
+{
+    let mut count = 0usize;
+    while count < d.len()
+        decreases d.len() - count
+    {
+        let p = item(&d, code, count);
+        if p == d.len() {
+            break;
+        }
+        let w = num(&d, p)?;
+        if w > 4294967295u64 {
+            return None;
+        }
+        put(&mut out, b"let w");
+        number(&mut out, count as u64);
+        put(&mut out, b" : Nat := ");
+        number(&mut out, w);
+        put(&mut out, b"\n  ");
+        count += 1;
+    }
+    put(
+        &mut out,
+        b"let rd := fun (w : Nat) => w % 32\n  let rn := fun (w : Nat) => (w >>> 5) % 32\n  ",
+    );
+    put(
+        &mut out,
+        b"let rm := fun (w : Nat) => (w >>> 16) % 32\n  let imm12 := fun (w : Nat) => (w >>> 10) % 4096\n  ",
+    );
+    put(&mut out, b"let imm16 := fun (w : Nat) => (w >>> 5) % 65536\n  ");
+    Some(count)
+}
+
+fn finish(out: &mut Buffer, tests: &Buffer) -> Option<bool>
+    uses alloc
+{
+    if !tests.ok || tests.data.len() == 0 {
+        return None;
+    }
+    put(&mut out, b"(");
+    put(&mut out, &tests.data);
+    put(
+        &mut out,
+        b") = true \xE2\x88\xA7 native = source \xE2\x88\xA7 observe native = observe source",
+    );
+    if !out.ok {
+        return None;
+    }
+    Some(true)
+}
+
+fn writer(d: &[u8], row: usize, size: usize, out: &mut Buffer) -> Option<bool>
+    uses alloc
+{
+    if size != 64 && size != 128 {
+        return None;
+    }
+    let params = num(&d, field(&d, row, b"params"))?;
+    if params != (size / 64) as u64 || !is_value(&d, field(&d, row, b"requires"), b"[]") {
+        return None;
+    }
+    let code = field(&d, row, b"code");
+    let parsed = prelude(&d, code, &mut out);
+    let count = parsed?;
+    if count < 3 {
+        return None;
+    }
+    let last = count - 2;
+    put(
+        &mut out,
+        b"let put := fun (r : Nat \xE2\x86\x92 Nat \xE2\x86\x92 Nat) (d : Nat) (v : Nat \xE2\x86\x92 Nat) (i : Nat) => if i = d then v else r i\n  ",
+    );
+    put(&mut out, b"let r0 := fun (reg lane : Nat) => ");
+    number(&mut out, (size + 1) as u64);
+    put(&mut out, b" + 8*(reg-1) + lane\n  let m0 := fun (i : Nat) => i+1\n  ");
+    let mut tests = buffer();
+    let mut reg = 0u64;
+    let mut mem = 0u64;
+    // Substitutions 0/1 are the current and next instruction numbers,
+    // 2/3 the live register file and memory, 4/5 the store width and tag.
+    for i in 0usize..last {
+        let w = num(&d, item(&d, code, i))?;
+        let tag = w & 0xffc00000u64;
+        let width = if tag == 0x39000000u64 { 1u64 } else { 8u64 };
+        let args = [i as u64, (i + 1) as u64, reg, mem, width, tag, size as u64, (size + 1) as u64];
+        if (w & 0xfffffc00u64) == 0xdac00c00u64 {
+            test(&mut tests, b"w@0 &&& 0xfffffc00 == 0xdac00c00", &args);
+            emit(&mut out, b"let r@1 := put r@2 (rd w@0) (fun j => r@2 (rn w@0) (7-j))\n  ", &args);
+        } else if (w & 0xffc0fc00u64) == 0xd340fc00u64 {
+            test(&mut tests, b"w@0 &&& 0xffc0fc00 == 0xd340fc00", &args);
+            test(&mut tests, b"((w@0 >>> 16) % 64) % 8 == 0", &args);
+            emit(
+                &mut out,
+                b"let r@1 := put r@2 (rd w@0) (fun j => let k := j + ((w@0 >>> 16) % 64)/8; if k < 8 then r@2 (rn w@0) k else 0)\n  ",
+                &args,
+            );
+        } else if tag == 0x39000000u64 || tag == 0xf9000000u64 {
+            test(&mut tests, b"w@0 &&& 0xffc00000 == @5", &args);
+            test(&mut tests, b"rn w@0 == 0", &args);
+            test(&mut tests, b"0 < rd w@0", &args);
+            test(&mut tests, b"rd w@0 < 31", &args);
+            test(&mut tests, b"@4*imm12 w@0 + @4 \xE2\x89\xA4 @6", &args);
+            emit(
+                &mut out,
+                b"let m@1 := fun (i : Nat) => let off := @4*imm12 w@0; if off \xE2\x89\xA4 i \xE2\x88\xA7 i < off+@4 then r@2 (rd w@0) (i-off) else m@3 i\n  ",
+                &args,
+            );
+            mem = (i + 1) as u64;
+            continue;
+        } else {
+            return None;
+        }
+        // X0 holds the live pointer. Only caller-saved registers may
+        // receive temporaries, and X30 is the return continuation.
+        test(&mut tests, b"0 < rd w@0", &args);
+        test(&mut tests, b"rd w@0 < 18", &args);
+        test(&mut tests, b"0 < rn w@0", &args);
+        test(&mut tests, b"rn w@0 < 31", &args);
+        reg = (i + 1) as u64;
+    }
+    let args = [
+        last as u64,
+        (last + 1) as u64,
+        reg,
+        mem,
+        0u64,
+        0u64,
+        size as u64,
+        (size + 1) as u64,
+    ];
+    test(&mut tests, b"w@0 &&& 0xffe0001f == 0x52800000", &args);
+    test(&mut tests, b"imm16 w@0 == 0", &args);
+    test(&mut tests, b"w@1 == 0xd65f03c0", &args);
+    emit(&mut out, b"let native := (List.range @6).map m@3\n  let source : List Nat := [", &args);
+    let table = field(&d, row, b"effects");
+    for i in 0usize..size {
+        let value = num(&d, item(&d, table, i))?;
+        if value == 0 || value > (size as u64) + 8 * params {
+            return None;
+        }
+        if i > 0 {
+            put(&mut out, b", ");
+        }
+        number(&mut out, value);
+    }
+    if item(&d, table, size) != d.len() {
+        return None;
+    }
+    put(
+        &mut out,
+        b"]\n  let observe := fun (labels : List Nat) (old : Int \xE2\x86\x92 BitVec 8) (regs : Nat \xE2\x86\x92 Nat \xE2\x86\x92 BitVec 8) (q : Int) =>\n  ",
+    );
+    emit(
+        &mut out,
+        b"  if 0 \xE2\x89\xA4 q \xE2\x88\xA7 q < @6 then\n      let label := labels[q.toNat]!\n      if label = 0 then 0 else if label \xE2\x89\xA4 @6 then old (label-1 : Nat) else regs (1+(label-@7)/8) ((label-@7)%8)\n    else old q\n  ",
+        &args,
+    );
+    finish(&mut out, &tests)
+}
+
+fn domain(d: &[u8], row: usize, size: usize) -> bool {
+    let req = field(&d, row, b"requires");
+    if item(&d, req, 1) != d.len() {
+        return false;
+    }
+    let prop = field(&d, item(&d, req, 0), b"prop");
+    let op = field(&d, field(&d, prop, b"kind"), b"Binary");
+    if !is_value(&d, item(&d, op, 0), b"\"Le\"") || item(&d, op, 3) != d.len() {
+        return false;
+    }
+    let left = field(&d, item(&d, op, 1), b"kind");
+    let lifted = field(&d, field(&d, left, b"Lift"), b"kind");
+    let right = field(&d, item(&d, op, 2), b"kind");
+    if !is_value(&d, lifted, b"{\"Local\":1}") {
+        return false;
+    }
+    (size == 64 && is_value(&d, right, b"{\"Int\":\"64\"}"))
+        || (size == 128 && is_value(&d, right, b"{\"Int\":\"128\"}"))
+}
+
+// Reconstruct the exact suffix for each starting position. The independent
+// Core interpreter reports -1 for a stored zero and i+1 for an untouched byte.
+fn suffix(d: &[u8], row: usize, size: usize) -> Option<usize> {
+    if size > 128 || row >= d.len() || d[row] != 91 {
+        return None;
+    }
+    let mut cut = size;
+    for j in 0usize..size {
+        let p = item(&d, row, j);
+        if is_value(&d, p, b"-1") {
+            if j < cut {
+                cut = j;
+            }
+        } else {
+            let label = num(&d, p)?;
+            if label != (j + 1) as u64 || j >= cut {
+                return None;
+            }
+        }
+    }
+    if item(&d, row, size) != d.len() {
+        return None;
+    }
+    Some(cut)
+}
+
+fn clearer(d: &[u8], row: usize, size: usize, pc: u64, bzero: u64, out: &mut Buffer) -> Option<bool>
+    uses alloc
+{
+    if !domain(&d, row, size) || size > 128 || pc > u64::MAX - 40 {
+        return None;
+    }
+    if num(&d, field(&d, row, b"params"))? != 1 {
+        return None;
+    }
+    let code = field(&d, row, b"code");
+    let parsed = prelude(&d, code, &mut out);
+    let count = parsed?;
+    if count != 12 {
+        return None;
+    }
+    let args = [size as u64, (size + 1) as u64, pc + 4, pc + 32, pc + 40, bzero, 0u64, 0u64];
+    put(
+        &mut out,
+        b"let sx := fun (x bits : Nat) => if x < 2^(bits-1) then (x : Int) else (x : Int) - (2^bits : Nat)\n  ",
+    );
+    emit(
+        &mut out,
+        b"let branch : Int := @2 + 4*sx ((w1 >>> 5)%2^19) 19\n  let call : Int := @3 + 4*sx (w8%2^26) 26\n  ",
+        &args,
+    );
+    // Pin the private 16-byte stack frame, public register dependencies,
+    // out-of-range branch and the target of the imported zeroing call.
+    let mut tests = buffer();
+    test(&mut tests, b"w0 &&& 0xffc003ff == 0xf100003f", &args);
+    test(&mut tests, b"w1 &&& 0xff00001f == 0x54000008", &args);
+    test(&mut tests, b"branch == @4", &args);
+    test(&mut tests, b"w2 == 0xa9bf7bfd", &args);
+    test(&mut tests, b"w3 == 0x910003fd", &args);
+    test(&mut tests, b"w4 &&& 0xffe00000 == 0x52800000", &args);
+    test(&mut tests, b"1 < rd w4", &args);
+    test(&mut tests, b"rd w4 < 18", &args);
+    test(&mut tests, b"w5 &&& 0xffe0fc00 == 0xcb000000", &args);
+    test(&mut tests, b"rn w5 == rd w4", &args);
+    test(&mut tests, b"rm w5 == 1", &args);
+    test(&mut tests, b"1 < rd w5", &args);
+    test(&mut tests, b"rd w5 < 18", &args);
+    test(&mut tests, b"w6 == 0x8b010000", &args);
+    test(&mut tests, b"w7 &&& 0xffe0ffff == 0xaa0003e1", &args);
+    test(&mut tests, b"rm w7 == rd w5", &args);
+    test(&mut tests, b"w8 >>> 26 == 37", &args);
+    test(&mut tests, b"call == @5", &args);
+    test(&mut tests, b"w9 == 0xa8c17bfd", &args);
+    test(&mut tests, b"w10 &&& 0xffe0001f == 0x52800000", &args);
+    test(&mut tests, b"imm16 w10 == 0", &args);
+    test(&mut tests, b"w11 == 0xd65f03c0", &args);
+    emit(
+        &mut out,
+        b"let step := fun (s : Nat) =>\n    if imm12 w0 < s then some (@0,0) else\n    let n := imm16 w4 - s\n    if s \xE2\x89\xA4 imm16 w4 \xE2\x88\xA7 s + n \xE2\x89\xA4 @0 then some (if n = 0 then @0 else s,n) else none\n  ",
+        &args,
+    );
+    emit(
+        &mut out,
+        b"let native := (List.range @1).map step\n  let source : List (Option (Nat \xC3\x97 Nat)) := [",
+        &args,
+    );
+    let effects = field(&d, row, b"effects");
+    for i in 0usize..size + 1 {
+        let cut = suffix(&d, item(&d, effects, i), size)?;
+        if cut > size {
+            return None;
+        }
+        if i > 0 {
+            put(&mut out, b",");
+        }
+        put(&mut out, b"some (");
+        number(&mut out, cut as u64);
+        put(&mut out, b", ");
+        number(&mut out, (size - cut) as u64);
+        put(&mut out, b")");
+    }
+    if item(&d, effects, size + 1) != d.len() {
+        return None;
+    }
+    emit(
+        &mut out,
+        b"]\n  let observe := fun (rows : List (Option (Nat \xC3\x97 Nat))) (s : Fin @1) (old : Int \xE2\x86\x92 BitVec 8) (q : Int) =>\n    match rows[s.val]! with\n    | none => none\n    | some (lo, n) => some (if (lo : Int) \xE2\x89\xA4 q \xE2\x88\xA7 q < (lo+n : Nat) then 0 else old q)\n  ",
+        &args,
+    );
+    finish(&mut out, &tests)
+}
+
+fn entry(d: &[u8], row: usize, bzero: u64, out: &mut Buffer) -> Option<usize>
+    uses alloc
+{
+    let module = field(&d, row, b"module");
+    let name = field(&d, row, b"name");
+    let pc = num(&d, field(&d, row, b"pc"))?;
+    let size = num(&d, field(&d, row, b"size"))?;
+    let small = is_value(&d, module, b"\"sha2\"");
+    let clear = is_value(&d, name, b"\"clear_tail\"");
+    if !small && !is_value(&d, module, b"\"sha512\"") {
+        return None;
+    }
+    if !clear && !is_value(&d, name, b"\"write_length\"") {
+        return None;
+    }
+    if (small && size != 64) || (!small && size != 128) {
+        return None;
+    }
+    let mut claim = buffer();
+    let built = if clear {
+        clearer(&d, row, size as usize, pc, bzero, &mut claim)
+    } else {
+        writer(&d, row, size as usize, &mut claim)
+    };
+    built?;
+    let quoted = encode(&claim.data)?;
+    if small {
+        put(&mut out, b"\"sha2::");
+    } else {
+        put(&mut out, b"\"sha512::");
+    }
+    if clear {
+        put(&mut out, b"clear_tail");
+    } else {
+        put(&mut out, b"write_length");
+    }
+    put(&mut out, b"\":{\"kind\":\"Padding\",\"address\":");
+    number(&mut out, pc);
+    put(&mut out, b",\"proposition\":");
+    put(&mut out, &quoted);
+    put(&mut out, b"}");
+    if small {
+        if clear { Some(0usize) } else { Some(1usize) }
+    } else if clear {
+        Some(2usize)
+    } else {
+        Some(3usize)
+    }
+}
+
+fn generate() -> Option<bool>
+    uses alloc, io, fs, env
+{
+    let raw = input(1)?;
+    let d = compact(&raw)?;
+    let bzero = num(&d, field(&d, 0, b"bzero"))?;
+    let rows = field(&d, 0, b"rows");
+    if item(&d, rows, 4) != d.len() {
+        return None;
+    }
+    let mut out = buffer();
+    put(&mut out, b"{");
+    let mut seen = [false; 4];
+    for i in 0usize..4 {
+        let row = item(&d, rows, i);
+        if row >= d.len() {
+            return None;
+        }
+        if i > 0 {
+            put(&mut out, b",");
+        }
+        let built = entry(&d, row, bzero, &mut out);
+        let key = built?;
+        if key >= 4 || seen[key] {
+            return None;
+        }
+        seen[key] = true;
+    }
+    put(&mut out, b"}\n");
+    if !out.ok {
+        return None;
+    }
+    print_bytes(&out.data);
+    Some(true)
+}
+
+fn main() -> u8
+    uses alloc, io, fs, env
+{
+    match generate() {
+        Some(true) => 0,
+        _ => {
+            eprint_bytes(b"invalid SHA padding helper, instructions or Core effects\n");
+            1
+        },
+    }
+}

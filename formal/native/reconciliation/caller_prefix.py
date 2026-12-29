@@ -7,58 +7,65 @@ Its declared scope is mandatory. No gate is imputed for an absent case.
 """
 import argparse
 from dataclasses import replace
+from functools import lru_cache
 import json
 from math import isfinite
 from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
 
 if __package__:
-    from . import deferred_timing as timing
+    from . import deferred_timing as timing, verify, trajectory
 else:
     import deferred_timing as timing
+    import verify
+    import trajectory
 
-require, digest = timing.require, timing.mixes.digest
+require, digest, rejects = timing.require, timing.mixes.digest, timing.rejects
 runs = timing.delta_runs
 PRIOR = "a22e9c974ddf4d2d635b73d3ed9b866c43c434b800a91c06c02d8055a691b334"
-# delta_runs.measure alternates the control order on the second pass.
-STAGES = {
-    "matched-first": ("delta", "first"),
-    "per-row-first": ("difference", "first"),
-    "per-row-repeat": ("difference", "repeat"),
-    "slices": ("delta", "repeat"),
-    "matched-chain": ("delta", "chain"),
-    "chains": ("difference", "chain"),
-}
+CHECKER = "reconciliation/caller_checks"
+STAGES = ("matched-first", "per-row-first", "per-row-repeat", "slices", "matched-chain", "chains")
+
+
+def repeatability(root):
+    """Read the three studies with the independent integer-clock checker."""
+    args = ["--archive", root]
+    return json.loads(trajectory.run_checker("reconciliation/caller_consistency", args, ()))
+
+
+def clocks(path, chain):
+    mode = "--chain" if chain else "--slices"
+    data = trajectory.run_checker("reconciliation/caller_consistency", [mode, path], ())
+    return {name: tuple(map(tuple, rows)) for name, rows in json.loads(data).items()}
+
+
+def summary(block):
+    return json.loads(trajectory.run_checker(
+        "reconciliation/caller_consistency", ["--summary"], [trajectory.canonical(block)]))
+
+
+@lru_cache(maxsize=len(STAGES))
+def _scope(scope):
+    harness = {"references": list(runs.REFERENCES), "sources": list(timing.mixes.SOURCES),
+               "files": timing.mixes.FILES, "runs": runs.room_chain.RUNS}
+    return json.loads(trajectory.run_checker(CHECKER, ["scope", scope], [trajectory.encoded(harness)]))
 
 
 def stages(scope):
-    require(scope in STAGES, "unknown timing scope")
-    return list(STAGES.values())[:list(STAGES).index(scope) + 1]
+    return list(map(tuple, _scope(scope)["stages"]))
 
 
 def folders(scope):
-    return ["study/edges/" + key for key in runs.REFERENCES] + [
-        f"study/comparisons/{key}/{step}" for key, step in stages(scope)
-    ]
+    return list(_scope(scope)["folders"])
 
 
 def declaration(scope):
-    return (json.dumps({"version": 1, "scope": scope, "folders": folders(scope)}, indent=2) + "\n").encode()
+    return _scope(scope)["declaration"].encode()
 
 
 def _inventory(root, scope):
-    expected = {"host-before.log", "scope.json"}
-    if scope == "chains":
-        expected.update(("host-after.log", "study.json", "study.md"))
-    for folder in folders(scope):
-        if folder.startswith("study/edges/"):
-            names = "kernel.o main.rs measure oracles.rs results.log selfcheck.rs timing.rs".split()
-        elif folder.endswith("/chain"):
-            names = ["kernel.o", "main.rs", "measure", *timing.mixes.SOURCES]
-            names += [f"{label}/{filename}" for label in runs.room_chain.RUNS
-                      for filename in ("manifest.json", "measurement.log", "trials.csv")]
-        else:
-            names = timing.mixes.FILES
-        expected.update(folder + "/" + name for name in [*names, "manifest.json"])
+    expected = set(_scope(scope)["files"])
     dirs = {parent.as_posix() for item in expected for parent in Path(item).parents if parent != Path(".")}
     require(root.is_dir() and not root.is_symlink(), "indirect campaign")
     actual, found = set(), set()
@@ -101,7 +108,7 @@ def check(previous: Path, campaign: Path, scope: str) -> dict:
     manifest = digest(base / "manifest.json")
     require(manifest == timing.delta_verify.MANIFESTS["delta-run"], "changed primary manifest")
     meta = runs.grouped_runs.load(base)
-    runs.timing.check(base, meta)
+    runs.check_timing(base, meta)
     require(meta["thread_cpu"] is True and meta["samples"] == timing.PAIRS, "changed primary samples")
     seen = set()
     require(list(timing._trials(base, seen)) == [("chain", None)], "different primary trials")
@@ -165,10 +172,53 @@ def check(previous: Path, campaign: Path, scope: str) -> dict:
             "new_pairs": expected * timing.PAIRS, "pairs_including_previous": len(seen) * timing.PAIRS}
 
 
+def controls(previous, campaign, scope):
+    """Exercise the campaign reader on a private copy, including path checks."""
+    _inventory(campaign, scope)
+    tested = []
+    with TemporaryDirectory(prefix="caller-clock-") as scratch:
+        root = shutil.copytree(campaign, Path(scratch) / "copy")
+        stage = root / "study/comparisons/delta/first"
+        manifest, trial = stage / "manifest.json", stage / "trials.csv"
+        changed, short = json.loads(trajectory.run_checker(CHECKER, ["prefix", manifest, trial], ()))
+        other = "slices" if scope != "slices" else "matched-first"
+        with rejects(tested, "wrong scope", "timing files disagree"):
+            _inventory(root, other)
+        with rejects(tested, "unknown scope", "unknown timing scope"):
+            _inventory(root, "custom")
+        with verify.edited(root / "scope.json", declaration(other)), rejects(tested, "relabeled", "changed timing"):
+            _inventory(root, scope)
+        with verify.edited(manifest, changed.encode()), rejects(tested, "manifest", "noncanonical"):
+            _inventory(root, scope)
+        extra = root / "extra.csv"
+        extra.write_bytes(trial.read_bytes())
+        with rejects(tested, "undeclared", "timing files disagree"):
+            _inventory(root, scope)
+        extra.unlink()
+        extra.symlink_to(trial)
+        with rejects(tested, "indirect", "indirect timing input"):
+            _inventory(root, scope)
+        extra.unlink()
+        with verify.edited(trial, short.encode()), rejects(tested, "short", "incomplete or repeated clocks"):
+            timing._trials(stage, set())
+        seen = set()
+        timing._trials(previous / "validation/delta-run", seen)
+        _history(previous, seen)
+        repeat = previous / "retest/study/comparisons/delta/first/trials.csv"
+        with verify.edited(trial, repeat.read_bytes()), rejects(tested, "prior clocks", "incomplete or repeated clocks"):
+            timing._trials(stage, seen)
+        trial.unlink()
+        with rejects(tested, "omitted", "timing files disagree"):
+            _inventory(root, scope)
+    return tested
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--previous", type=Path, required=True)
     parser.add_argument("--campaign", type=Path, required=True)
     parser.add_argument("--scope", choices=STAGES, required=True)
+    parser.add_argument("--controls", action="store_true", help="run timing mutation checks")
     args = parser.parse_args()
-    print(json.dumps(check(args.previous, args.campaign, args.scope), sort_keys=True, indent=2, allow_nan=False))
+    run = controls if args.controls else check
+    print(json.dumps(run(args.previous, args.campaign, args.scope), sort_keys=True, indent=2, allow_nan=False))

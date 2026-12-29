@@ -1,0 +1,90 @@
+use std::float_parse::parse;
+use std::binary64::add;
+use std::binary64::sub;
+use std::binary64::mul;
+use std::binary64::div;
+
+const SIGN: u64 = 0x8000000000000000;
+const ONE: u64 = 0x3ff0000000000000;
+const TWO: u64 = 0x4000000000000000;
+const HUNDRED: u64 = 0x4059000000000000;
+
+fn key(bits: u64) -> i128 {
+    if bits >= SIGN { -((bits - SIGN) as i128) } else { bits as i128 }
+}
+
+fn bits(value: i128) -> u64 {
+    if value < -0x7fefffffffffffffi128 || value > 0x7fefffffffffffffi128 {
+        return 0x7ff0000000000000;
+    }
+    if value < 0 { SIGN | ((-value) as u64) } else { value as u64 }
+}
+
+pub fn ordered(text: &[u8]) -> Option<i128> {
+    if text.len() == 0 {
+        return None;
+    }
+    match parse(&text) {
+        Some(raw) => Some(key(raw)),
+        None => None,
+    }
+}
+
+pub fn remaining(initial: i128, opt: i128, best: i128) -> Option<i128> {
+    if initial <= opt {
+        return None;
+    }
+    let n = sub(bits(best), bits(opt))?;
+    let d = sub(bits(initial), bits(opt))?;
+    match div(n, d) {
+        Some(x) => Some(key(x)),
+        None => None,
+    }
+}
+
+pub fn close(x: i128, y: i128) -> bool {
+    if x == y {
+        return true;
+    }
+    let a = bits(x);
+    let b = bits(y);
+    let diff = match sub(a, b) {
+        Some(v) => v % SIGN,
+        None => {
+            return false;
+        },
+    };
+    let large = if a % SIGN > b % SIGN { a % SIGN } else { b % SIGN };
+    match mul(large, 0x3e112e0be826d695) {
+        Some(limit) => diff <= limit,
+        None => false,
+    }
+}
+
+pub fn percentage(lo: i128, hi: i128) -> Option<u64> {
+    let sum = add(bits(lo), bits(hi))?;
+    let median = div(sum, TWO)?;
+    let closed = sub(ONE, median)?;
+    let pct = mul(HUNDRED, closed)?;
+    // Round the exact binary64 result to two decimal places. Multiplying
+    // its significand as an integer avoids a second floating-point rounding.
+    let exponent = (pct >> 52) as% u32;
+    if exponent > 1029 {
+        return None;
+    }
+    if exponent < 1015 {
+        return Some(0u64);
+    }
+    let n = (4503599627370496u64 + pct % 4503599627370496u64) * 100;
+    let d = 1u64 <<% (1075u32 - exponent);
+    if d == 0 {
+        return None;
+    }
+    let q = n / d;
+    let r = n % d;
+    let rounded = if r > d / 2 || (r == d / 2 && q % 2 == 1) { q +% 1 } else { q };
+    if rounded > 10000 {
+        return None;
+    }
+    Some(rounded)
+}

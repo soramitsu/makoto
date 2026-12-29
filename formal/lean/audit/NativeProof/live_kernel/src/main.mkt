@@ -1,0 +1,67 @@
+// Reify all five typed function tables from the direct Rust traversal.
+// Each changed table must be valid Core even though it differs from the
+// typed projection. A sixth observation must fail the reachability check.
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json_value::unsigned;
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match std::path::join(&root,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    let bytes = match std::fs::read(&path,16777216) { Ok(raw) => raw, Err(_) => { return None; }, };
+    if bytes.len() == 0 { return None; }
+    std::byte_fields::normalize_newlines(&bytes)
+}
+
+fn slot(ids: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let n = unsigned(&ids,field(&ids,0,&name))?;
+    std::decimal::digits(n)
+}
+
+fn changed(out: &mut Writer, root: &[u8], template: &[u8], label: &[u8], id: &[u8]) -> Option<()> uses alloc,fs {
+    let log = concat(&label,b".log")?;
+    let status = read(&root,&log)?;
+    let expected = std::template::render_one(b"Core validator accepted @0@\n",&label)?;
+    if !equal(&status,&expected) { return None; }
+    let program = read(&root,&label)?;
+    let module_text = std::template::render_three(&template,&label,&program,&id)?;
+    put(&mut out,&module_text);
+    Some(())
+}
+
+fn generate() -> Option<Vec<u8>> uses alloc,env,fs {
+    let root = path_argument(1)?;
+    let templates = path_argument(2)?;
+    let raw = read(&root,b"ids.json")?;
+    let ids = std::json_order::sorted_utf8(&raw)?;
+    let entry = slot(&ids,b"contradiction")?;
+    let greater = slot(&ids,b"greater")?;
+    let add = slot(&ids,b"add_at")?;
+    let observed = read(&root,b"original")?;
+    let header = read(&templates,b"LiveKernel.lean.in")?;
+    let template = read(&templates,b"Changed.lean.in")?;
+    let text = std::template::render_two(&header,&observed,&entry)?;
+    let mut out = writer();
+    put(&mut out,&text);
+    changed(&mut out,&root,&template,b"opcode",&add)?;
+    changed(&mut out,&root,&template,b"operands",&greater)?;
+    changed(&mut out,&root,&template,b"arguments",&entry)?;
+    changed(&mut out,&root,&template,b"branch",&greater)?;
+    let log = read(&root,b"callee.log")?;
+    if find(&log,b"Core validator accepted callee",0) == log.len() ||
+        find(&log,b"unexpected reachable function main::different_greater",0) == log.len() { return None; }
+    finish(out)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match generate() {
+        Some(module_text) => { print_bytes(&module_text); 0 },
+        None => { eprint_bytes(b"Missing typed Core observation or mutation result\n"); 1 },
+    }
+}

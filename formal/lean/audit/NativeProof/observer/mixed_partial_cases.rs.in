@@ -1,0 +1,55 @@
+
+pub fn run() {
+    use ukehi::term::{and, infix, int, Bv};
+    let [x,xs,p,local,unknown] = ["x","xs","p","local","unknown"].map(Bv::new);
+    let list = Carrier::List(Box::new(Carrier::Int));
+    let bind = |t: Carrier, body| Term::Let(local.clone(),t,Box::new(xs.var()),Box::new(body));
+    for cases in @ {
+        let mut ctx = Lowering {
+            width: 4, bound: BTreeMap::from([(x.id,(2,Sort::Int)),(xs.id,(0,Sort::List(&Carrier::Int))),
+                                            (p.id,(1,Sort::Prop))]),
+            locals: BTreeMap::new(), columns: BTreeMap::new(), length_facts: vec![],
+            formulas: vec![], interned: HashMap::new(), terms: 0,
+        };
+        let mut snapshots = vec![];
+        for k in cases {
+            let lhs = if k == 6 { Term::False } else { infix(Op::Ge,x.var(),int(0)) };
+            let rhs = match k {
+                0 => bind(list.clone(),p.var()),
+                1 | 6 => bind(list.clone(),Term::Const("unrecognized")),
+                2 => bind(list.clone(),local.var()),
+                3 => bind(list.clone(),unknown.var()),
+                4 => bind(Carrier::Int,p.var()),
+                5 => bind(list.clone(),Term::Let(local.clone(),Carrier::Prop,Box::new(p.var()),Box::new(local.var()))),
+                _ => unreachable!(),
+            };
+            let status = match ctx.hypothesis(&and(lhs,rhs)) {
+                Ok(id) => id as i64,
+                Err(LowerError::Unsupported(_)) => -1,
+                Err(LowerError::InvalidOrLimit(_)) => -2,
+            };
+            assert!(ctx.locals.is_empty());
+            let mut columns = ctx.columns.iter().map(|(p,(c,_))| (*c,*p)).collect::<Vec<_>>();
+            columns.sort_unstable();
+            let used = columns.iter().map(|(_,p)|*p).collect::<Vec<_>>();
+            let cache = (0..3).map(|j| match ctx.columns.get(&j).map(|(_,v)|v) {
+                None => "none".to_string(),
+                Some(Value::Int(r)) => format!("some (.int {r:?})"),
+                Some(Value::Prop(i)) => format!("some (.prop {i})"),
+                Some(Value::Bool(i)) => format!("some (.bool {i})"),
+                Some(Value::Sequence {element: Carrier::Int, length}) => format!("some (.list 0 {length:?})"),
+                _ => panic!("unknown element"),
+            }).collect::<Vec<_>>();
+            let nodes = ctx.formulas.iter().map(|n| match n {
+                Formula::Nonnegative(r) => format!(".atom {r:?}"),
+                Formula::Constant(b) => format!(".literal {b}"),
+                Formula::And(i,j) => format!(".binary .conj {i} {j}"),
+                _ => panic!("unexpected gate"),
+            }).collect::<Vec<_>>();
+            snapshots.push(format!("({status},{used:?},[{}],{:?},[{}])",
+                cache.join(","),ctx.length_facts,nodes.join(",")));
+            if status == -2 { break }
+        }
+        println!("[{}]",snapshots.join(","));
+    }
+}

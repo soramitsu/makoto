@@ -1,0 +1,223 @@
+mod call_checks;
+mod call_transcript;
+mod call_batches;
+mod goal_transcript;
+mod transcript;
+mod verdicts;
+mod obligations;
+mod ukehi_edits;
+mod validator_edits;
+mod batches;
+mod statements;
+mod aggregate;
+mod arithmetic;
+mod control;
+mod edits;
+mod events;
+mod files;
+mod full;
+mod packets;
+mod sources;
+use call_batches::assemble;
+use call_batches::distribute;
+use call_batches::call_inventory;
+use packets::full_check;
+use packets::goal_check;
+use packets::call_check;
+use call_checks::record_failure;
+use call_checks::validator_failure;
+use batches::census;
+use obligations::inventory;
+use ukehi_edits::collect;
+use ukehi_edits::contrast;
+use validator_edits::altered;
+use validator_edits::select;
+use validator_edits::import_checker;
+use validator_edits::rejection;
+use edits::swap;
+use edits::change;
+use edits::theorem;
+use edits::compared;
+use sources::extended;
+use sources::goal_inputs;
+use sources::call_inputs;
+use std::decimal::digits;
+use full::survey;
+use full::differences;
+use aggregate::measure;
+use control::coverage;
+use events::traces;
+use packets::check;
+use packets::check_parent;
+use sources::instrument;
+use sources::production;
+use sources::inputs;
+use std::bytes::equal;
+use std::json_order::sorted_utf8;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+fn last(n: usize) -> bool uses env requires n < usize::MAX {
+    let mut text = [0u8;1];
+    let value = os_arg(n+1,&mut text);
+    value == -2
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,fs,env {
+    let path = path_argument(1)?;
+    let op = path_argument(2)?;
+    if last(2) {
+        if equal(&op,b"import-checker") {
+            let vm = read_argument(1,16777216)?;
+            return import_checker(&vm);
+        }
+        if equal(&op,b"swap") {
+            let text = read_argument(1,16777216)?;
+            return swap(&text);
+        }
+        if equal(&op,b"canonical") {
+            let doc = read_argument(1,67108864)?;
+            return sorted_utf8(&doc);
+        }
+        if equal(&op,b"instrument") {
+            let exec_src = read_argument(1,16777216)?;
+            return instrument(&exec_src);
+        }
+        if equal(&op,b"production") { return production(&path,b""); }
+        if equal(&op,b"full") { return survey(&path); }
+        if equal(&op,b"calls") { return call_inventory(&path); }
+        if equal(&op,b"goals") { return inventory(&path); }
+        if equal(&op,b"static") { return census(&path); }
+        if equal(&op,b"data") { return measure(&path); }
+        if equal(&op,b"control") { return coverage(&path,false); }
+        if equal(&op,b"materialize") { return coverage(&path,true); }
+        return None;
+    }
+    let arg = path_argument(3)?;
+    if last(3) {
+        if equal(&op,b"pack") || equal(&op,b"pack-duty") {
+            return assemble(&path,&arg,equal(&op,b"pack-duty"));
+        }
+        if equal(&op,b"full-inputs") { return extended(&path,&arg,false); }
+        if equal(&op,b"goal-inputs") { return goal_inputs(&path,&arg,&path); }
+        if equal(&op,b"static-inputs") { return extended(&path,&arg,true); }
+        if equal(&op,b"differences") {
+            let core = read_argument(1,16777216)?;
+            let runs = read_argument(3,16777216)?;
+            let n = differences(&core,&runs)?;
+            return digits(n);
+        }
+        if equal(&op,b"traces") {
+            let log = read_argument(1,16777216)?;
+            return traces(&log,&arg);
+        }
+        if equal(&op,b"data-inputs") { return inputs(&path,&arg,b"",true); }
+        if equal(&op,b"parent-proof") {
+            check_parent(&path,&arg)?;
+            return Some(vec_new());
+        }
+        return None;
+    }
+    if equal(&op,b"altered") && last(4) {
+        let core = read_argument(1,16777216)?;
+        let seen = read_argument(3,16777216)?;
+        let label = path_argument(4)?;
+        return altered(&core,&seen,&label);
+    }
+    if equal(&op,b"call-record") && last(4) {
+        let text = read_argument(1,16777216)?;
+        let name = path_argument(4)?;
+        return record_failure(&text,&arg,&name);
+    }
+    if equal(&op,b"call-validator") && last(4) {
+        let text = read_argument(1,16777216)?;
+        let cases = path_argument(4)?;
+        return validator_failure(&text,&arg,&cases);
+    }
+    if equal(&op,b"rejection") && last(4) {
+        let text = read_argument(1,16777216)?;
+        let cases = path_argument(4)?;
+        return rejection(&text,&arg,&cases);
+    }
+    if equal(&op,b"compared") && last(4) {
+        let text = read_argument(1,16777216)?;
+        let cases = path_argument(4)?;
+        return compared(&text,&arg,&cases);
+    }
+    if equal(&op,b"rust-edit") || equal(&op,b"lean-edit") || equal(&op,b"theorem") {
+        let text = read_argument(1,16777216)?;
+        let plan = read_argument(3,1048576)?;
+        let label = path_argument(4)?;
+        if equal(&op,b"theorem") {
+            if last(4) { return theorem(&text,&plan,&label,b""); }
+            if !last(5) { return None; }
+            let log = read_argument(5,16777216)?;
+            if log.len() == 0 { return None; }
+            return theorem(&text,&plan,&label,&log);
+        }
+        if !last(4) { return None; }
+        return change(&text,&plan,&label,equal(&op,b"rust-edit"));
+    }
+    if equal(&op,b"inputs") && last(4) {
+        let exec_src = read_argument(4,16777216)?;
+        if exec_src.len() == 0 { return None; }
+        return inputs(&path,&arg,&exec_src,false);
+    }
+    let assets = path_argument(4)?;
+    if last(4) {
+        if equal(&op,b"call-inputs") { return call_inputs(&path,&arg,&assets); }
+        if equal(&op,b"goal-inputs") { return goal_inputs(&path,&arg,&assets); }
+        if equal(&op,b"unpack") || equal(&op,b"unpack-duty") {
+            let data = read_argument(4,16777216)?;
+            distribute(&path,&arg,&data,equal(&op,b"unpack-duty"))?;
+            return Some(vec_new());
+        }
+        if equal(&op,b"changed-goals") {
+            collect(&path,&arg,&assets)?;
+            return Some(vec_new());
+        }
+        if equal(&op,b"finish-goals") || equal(&op,b"archive-goals") {
+            return goal_check(&path,&arg,&assets,equal(&op,b"finish-goals"),false);
+        }
+        if equal(&op,b"finish-goals-snapshot") || equal(&op,b"archive-goals-snapshot") {
+            return goal_check(&path,&arg,&assets,equal(&op,b"finish-goals-snapshot"),true);
+        }
+        if equal(&op,b"finish-static") || equal(&op,b"archive-static") {
+            return full_check(&path,&arg,&assets,equal(&op,b"finish-static"),false,true);
+        }
+        if equal(&op,b"finish-static-snapshot") || equal(&op,b"archive-static-snapshot") {
+            return full_check(&path,&arg,&assets,equal(&op,b"finish-static-snapshot"),true,true);
+        }
+        let current = equal(&op,b"finish-full") || equal(&op,b"finish-snapshot");
+        let snapshot = equal(&op,b"archive-snapshot") || equal(&op,b"finish-snapshot");
+        if !current && !snapshot && !equal(&op,b"archive-full") { return None; }
+        return full_check(&path,&arg,&assets,current,snapshot,false);
+    }
+    let parent = path_argument(5)?;
+    if !last(5) { return None; }
+    if equal(&op,b"archive-calls") || equal(&op,b"finish-calls") {
+        return call_check(&path,&arg,&assets,&parent,equal(&op,b"finish-calls"),false);
+    }
+    if equal(&op,b"archive-calls-snapshot") || equal(&op,b"finish-calls-snapshot") {
+        return call_check(&path,&arg,&assets,&parent,equal(&op,b"finish-calls-snapshot"),true);
+    }
+    if equal(&op,b"contrast") {
+        let log = read_argument(3,16777216)?;
+        return contrast(&path,&log,&assets,&parent);
+    }
+    if equal(&op,b"select") || equal(&op,b"select-cases") {
+        select(&path,&arg,&assets,&parent,equal(&op,b"select-cases"))?;
+        return Some(vec_new());
+    }
+    let data = equal(&op,b"archive-data") || equal(&op,b"finish-data");
+    let fresh = equal(&op,b"finish") || equal(&op,b"finish-data");
+    if !data && !fresh && !equal(&op,b"archive") { return None; }
+    check(&path,&arg,&assets,&parent,data,fresh)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(output) => { print_bytes(&output); 0 },
+        None => { eprint_bytes(b"Invalid raw observer input or packet\n"); 1 },
+    }
+}

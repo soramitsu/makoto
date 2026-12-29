@@ -1,0 +1,158 @@
+mod goals;
+mod selection;
+mod pins;
+mod witness;
+use std::bytes::equal;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_value::string;
+fn path(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&root,&name) { Ok(file) => Some(file), Err(_) => None, }
+}
+
+fn read(root: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::fs::read(&file,1073741824) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn save(root: &[u8], name: &[u8], data: &[u8]) -> Option<()> uses alloc,fs {
+    let file = path(&root,&name)?;
+    match std::fs::write_new(&file,&data) { Ok(_) => Some(()), Err(_) => None, }
+}
+
+fn verify() -> Option<()> uses alloc,env,fs,io {
+    let manifest = read_argument(2,1073741824)?;
+    let lines = read_argument(3,1073741824)?;
+    let kernel = path_argument(4)?;
+    let trust = path_argument(5)?;
+    let reviewed = equal(&trust,b"reviewed");
+    if !reviewed && !equal(&trust,b"unreviewed") { return None; }
+    if !std::makoto_artifact::accepted_verification(&manifest,&lines,&kernel,reviewed) { return None; }
+    let digest = std::makoto_digest::v1(b"ofuda",&manifest)?;
+    print_bytes(b"Verified ");
+    print_bytes(&digest);
+    print_bytes(b"\n");
+    Some(())
+}
+
+fn reports(root: &[u8], cases: &selection::Selection, service: bool) -> Option<()> uses alloc,fs {
+    let mut progress = writer();
+    let mut out = writer();
+    if service {
+        if cases.mutations > 0 {
+            put(&mut progress,b"Rejected ");
+            number(&mut progress,cases.mutations as u64);
+            put(&mut progress,b" changed service receipts.\n");
+        }
+        put(&mut out,&cases.revision);
+        put(&mut out,b": Lean proofs complete, bounds=");
+        number(&mut out,cases.size as u64);
+        put(&mut out,b", contiguous=");
+        number(&mut out,cases.contiguous.len() as u64);
+        put(&mut out,b", distinct=");
+        if cases.bounds.len() > usize::MAX - cases.contiguous.len() { return None; }
+        number(&mut out,(cases.bounds.len()+cases.contiguous.len()) as u64);
+        put(&mut out,b".\n");
+    } else {
+        put(&mut progress,b"Matched ");
+        number(&mut progress,cases.bounds.len() as u64);
+        put(&mut progress,b" bounds receipts to original Ukehi syntax on ");
+        put(&mut progress,&cases.revision);
+        put(&mut progress,b".\n");
+        put(&mut out,b"Lean independently proved ");
+        number(&mut out,cases.bounds.len() as u64);
+        put(&mut out,b"/");
+        number(&mut out,cases.size as u64);
+        put(&mut out,b" bounds-selected propositions on ");
+        put(&mut out,&cases.revision);
+        put(&mut out,b".\n");
+        if cases.mutations == 7 {
+            put(&mut out,b"Rejected seven inventory and receipt controls and proved the changed quotient false.\n");
+        }
+    }
+    let before = finish(progress)?;
+    let after = finish(out)?;
+    save(&root,b"progress",&before)?;
+    save(&root,b"report",&after)
+}
+
+fn flag(value: &[u8], yes: &[u8], no: &[u8]) -> Option<bool> {
+    if equal(&value,&yes) { return Some(true); }
+    if equal(&value,&no) { return Some(false); }
+    None
+}
+
+fn plan() -> Option<()> uses alloc,env,fs {
+    let mode = path_argument(2)?;
+    let service = flag(&mode,b"service",b"bounds")?;
+    let raw = read_argument(3,1073741824)?;
+    let archive = std::json_text::compact(&raw)?;
+    let directory = path_argument(4)?;
+    let inventory = read_argument(5,1073741824)?;
+    let syntax = std::json_text::compact(&inventory)?;
+    let templates = path_argument(6)?;
+    let root = path_argument(7)?;
+    let tests = path_argument(8)?;
+    let controls = flag(&tests,b"controls",b"plain")?;
+    let cases = selection::collect(&archive,&syntax,&directory,service,controls)?;
+    let definitions = string(&syntax,field(&syntax,0,b"definitions"))?;
+    save(&root,b"Defs.lean",&definitions)?;
+    if service {
+        let header = read(&templates,b"ServiceGoals.lean.in")?;
+        let site = read(&templates,b"Contiguous.lean.in")?;
+        let content = goals::services(&syntax,&cases,&header,&site)?;
+        save(&root,b"ServiceGoals.lean",&content)?;
+    } else {
+        let body = goals::bounds(&syntax,&cases)?;
+        save(&root,b"BoundsBody.lean",&body)?;
+        if controls {
+            let edit = goals::strengthen(&syntax,cases.quotient)?;
+            save(&root,b"edit.jsonl",&edit.request)?;
+            save(&root,b"original.json",&edit.original)?;
+        }
+    }
+    reports(&root,&cases,service)
+}
+
+fn assemble() -> Option<()> uses alloc,env,fs {
+    let root = path_argument(2)?;
+    let header = read_argument(3,1073741824)?;
+    let tests = path_argument(5)?;
+    let controls = flag(&tests,b"controls",b"plain")?;
+    let body = read(&root,b"BoundsBody.lean")?;
+    let mut out = writer();
+    put(&mut out,&header);
+    put(&mut out,b"\n");
+    if controls {
+        let template = read_argument(4,1073741824)?;
+        let original = read(&root,b"original.json")?;
+        let reply = read(&root,b"reply.jsonl")?;
+        let extra = goals::refusal(&original,&reply,&template)?;
+        put(&mut out,&extra);
+    }
+    put(&mut out,b"\n");
+    put(&mut out,&body);
+    let content = finish(out)?;
+    save(&root,b"Bounds.lean",&content)
+}
+
+fn run() -> Option<()> uses alloc,env,fs,io {
+    let action = path_argument(1)?;
+    if equal(&action,b"verify") { return verify(); }
+    if equal(&action,b"plan") { return plan(); }
+    if equal(&action,b"finish") { return assemble(); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"Verifier report, source inventory or selected receipt mismatch\n"); 1 },
+    }
+}

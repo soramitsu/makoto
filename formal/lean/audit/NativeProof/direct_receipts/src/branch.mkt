@@ -1,0 +1,81 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use released::literal;
+use released::digest;
+
+struct Weights {
+    left: Vec<u8>,
+    right: Vec<u8>,
+    changed: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+fn vector(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let xs = array_offsets(&d,p)?;
+    for i in 0usize..xs.len() {
+        if i >= xs.len() { return None; }
+        let n = unsigned(&d,xs[i])?;
+        let digits = std::decimal::digits(n)?;
+        if !is_value(&d,xs[i],&digits) { return None; }
+    }
+    let end = std::json::end(&d,p);
+    if p >= end || end > d.len() { return None; }
+    copy(&d[p..end])
+}
+
+fn weights(bytes: &[u8]) -> Option<Weights> uses alloc {
+    let d = std::json_text::compact(&bytes)?;
+    let rows = field(&d,0,b"weights");
+    if count(&d,rows)? != 2 { return None; }
+    let a = item(&d,rows,0);
+    let b = item(&d,rows,1);
+    let active = count(&d,a)?;
+    if active == 0 { return None; }
+    let last = item(&d,a,active-1);
+    if !is_value(&d,last,b"1") { return None; }
+    let edited = std::json_edit::replace_value(&d,last,b"0")?;
+    let changed = std::json_order::sorted_utf8(&edited)?;
+    let updated = item(&changed,field(&changed,0,b"weights"),0);
+    Some(Weights { left:vector(&d,a)?, right:vector(&d,b)?, changed:vector(&changed,updated)?, bytes:changed })
+}
+
+pub fn load_words(archive: &[u8], directory: &[u8], syntax: &[u8], graphs: &released::Graphs,
+    kernel: &[u8], template: &[u8]) -> Option<ProofSource>
+{
+    let id = b"sha2::load_words#d.spec_wf.1";
+    let index = std::json_array::index_by_string(&archive,field(&archive,0,b"obligations"),b"id")?;
+    let ob = std::json_object::get(&index,&id)?;
+    let entry = std::json_object::get(&graphs.table,&id)?;
+    let address = string(&archive,field(&archive,ob,b"evidence"))?;
+    let observed = string(&graphs.data,field(&graphs.data,entry,b"evidence"))?;
+    if address.len() != 71 || !equal(&address,&observed) { return None; }
+    let goal = released::goal(&syntax,&id)?;
+    if count(&syntax,goal)? != 6 || !is_value(&syntax,item(&syntax,goal,5),b"[\"x0_block\",\"x0_n\"]") { return None; }
+    let statement = string(&syntax,item(&syntax,goal,4))?;
+    let graph = field(&graphs.data,entry,b"graph");
+    let branches = field(&graphs.data,graph,b"branches");
+    if !is_value(&graphs.data,field(&graphs.data,graph,b"columns"),b"[0,1]")
+        || !is_value(&graphs.data,field(&graphs.data,graph,b"included"),b"[false,true,true]")
+        || count(&graphs.data,branches)? != 2 { return None; }
+    let first = branch_rows::derive(&graphs.data,item(&graphs.data,branches,0),true)?;
+    let second = branch_rows::derive(&graphs.data,item(&graphs.data,branches,1),false)?;
+    let bytes = std::makoto_digest::load_v1(b"evidence",&directory,&address,1073741824)?;
+    let proof_weights = weights(&bytes)?;
+    let base = string(&archive,field(&archive,0,b"base"))?;
+    let goal_hash = string(&archive,field(&archive,ob,b"goal"))?;
+    let keys = [copy(b"BASE")?,copy(b"ID")?,copy(b"DIGEST")?,copy(b"KERNEL")?,copy(b"BYTES")?,
+        copy(b"FIRST")?,copy(b"SECOND")?,copy(b"WRONG")?,copy(b"LEFT_WEIGHTS")?,copy(b"RIGHT_WEIGHTS")?,
+        copy(b"LEFT_COVER")?,copy(b"RIGHT_COVER")?,copy(b"STATEMENT")?,copy(b"CHANGED_WEIGHT")?,copy(b"CHANGED_BYTES")?];
+    let values = [digest(&base)?,std::json_string::encode(&id)?,digest(&goal_hash)?,copy(&kernel)?,literal(&bytes,false)?,
+        copy(&first.matrix)?,copy(&second.matrix)?,copy(&first.changed)?,copy(&proof_weights.left)?,copy(&proof_weights.right)?,
+        copy(&first.cover)?,copy(&second.cover)?,statement,copy(&proof_weights.changed)?,literal(&proof_weights.bytes,false)?];
+    let source = std::template::render_named(&template,&keys,&values)?;
+    Some(ProofSource { module:source, address:address })
+}

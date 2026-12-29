@@ -1,6 +1,6 @@
 # MemAtomic operation and conditional write
 
-[The binding](closure_atomic_proof.py) reconstructs the policy C model
+[The binding](atomic_bindings/src/main.mkt) reconstructs the policy C model
 from the pinned inputs and checks the normal alternatives of
 `MemAtomic` in `v8_base.sail` and `armv9.c`. The Sail function starts at
 line 28334 in the new model. The C operation switch starts near line
@@ -37,7 +37,7 @@ the modeled RAM. The proof excludes exceptional control flow, device
 memory, concurrent interference, tag and monitor effects, sampling and
 the unmatched default arm. It supplies no linearizability or general
 compiler correctness theorem. [The executable decoder
-comparison](closure_atomic.py) is separate.
+comparison](atomic_trials/src/main.mkt) is separate.
 
 ## Reproduce
 
@@ -47,10 +47,10 @@ logged axiom dependency and the report digest. It does not run Lean.
 
 ```sh
 e=target/services-02
-proof=formal/native/reconciliation/closure_atomic_proof.py
+proof=formal/native/reconciliation/closure_execution.py
 set -- --packet "$e/qualification-sail-20261221" \
        --arm "$e/qualification-dispatch-20261221/arm64"
-python3.12 -OBS "$proof" "$@" \
+python3.12 -OBS "$proof" --run-atomic-proof "$@" \
   --archive "$e/qualification-closure-20261222/atomic-proof"
 ```
 
@@ -64,6 +64,6 @@ guard, the minimum operation and the comparison predicate.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS "$proof" "$@" \
+python3.12 -OBS "$proof" --run-atomic-proof "$@" \
   --lean-bin "$(dirname "$(command -v lean)")" --out "$work/atomic-proof"
 ```

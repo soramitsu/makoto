@@ -1,0 +1,241 @@
+use std::bytes::append;
+use std::bytes::equal;
+use std::bytes::find;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json_text::compact;
+
+struct Module {
+    first: usize,
+    last: usize,
+    seen: bool,
+    unproved: bool,
+}
+
+// Use the generated module list as the denominator. Missing observations
+// must not make a false variant disappear from the coverage check.
+fn modules(manifest: &[u8]) -> Option<Vec<Module>>
+    uses alloc
+{
+    let mut list: Vec<Module> = vec_new();
+    let marker = find(&manifest, b"modules = [", 0);
+    if marker >= manifest.len() || manifest.len() - marker < 11 {
+        return None;
+    }
+    let mut i = marker + 11;
+    while i < manifest.len()
+        decreases manifest.len() - i
+    {
+        if manifest[i] == 93 {
+            return Some(list);
+        }
+        if manifest[i] != 34 {
+            return None;
+        }
+        let j = find(&manifest, b"\"", i + 1);
+        if j <= i + 1 || j >= manifest.len() {
+            return None;
+        }
+        let room = vec_try_reserve(&mut list, 1);
+        if !room {
+            return None;
+        }
+        vec_push(&mut list, Module { first: i + 1, last: j, seen: false, unproved: false });
+        if manifest.len() - j >= 3 && manifest[j + 1] == 44 && manifest[j + 2] == 32 {
+            i = j + 3;
+        } else {
+            i = j + 1;
+        }
+    }
+    None
+}
+
+fn lookup(manifest: &[u8], list: &[Module], id: &[u8]) -> Option<usize> {
+    let sep = find(&id, b"::", 0);
+    if sep == 0 || sep >= id.len() {
+        return None;
+    }
+    for i in 0usize..list.len() {
+        let a = list[i].first;
+        let b = list[i].last;
+        if a >= b || b > manifest.len() {
+            return None;
+        }
+        if equal(&manifest[a..b], &id[0..sep]) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn wide(data: &[u8], pos: usize) -> bool {
+    let stop = end(&data, pos);
+    if stop <= pos || stop > data.len() || stop - pos < 16 || data[pos] != 34 {
+        return false;
+    }
+    equal(&data[stop - 16..stop], b"-big-integers/1\"")
+}
+
+fn summary(
+    manifest: &[u8],
+    list: &[Module],
+    positive: bool,
+    total: usize,
+    nwide: usize,
+    missed: usize,
+    ids: &[u8],
+) -> bool
+    uses io
+{
+    let mut rejected = 0usize;
+    for i in 0usize..list.len()
+        invariant rejected <= i
+    {
+        let a = list[i].first;
+        let b = list[i].last;
+        if a >= b || b > manifest.len() {
+            return false;
+        }
+        if !list[i].seen {
+            print_str("No obligations reported for ");
+            print_bytes(&manifest[a..b]);
+            println();
+            return false;
+        }
+        if list[i].unproved {
+            rejected += 1;
+        } else if !positive {
+            print_str("False contract proved in ");
+            print_bytes(&manifest[a..b]);
+            println();
+        }
+    }
+    if !positive {
+        print_str("Left an obligation open in ");
+        print_uint(rejected as u64);
+        print_str(" of ");
+        print_uint(list.len() as u64);
+        print_str(" false variants.");
+        println();
+        return rejected == list.len();
+    }
+    if missed > total {
+        return false;
+    }
+    print_str("Replayed ");
+    print_uint((total - missed) as u64);
+    print_str(" of ");
+    print_uint(total as u64);
+    print_str(" goals in ");
+    print_uint(list.len() as u64);
+    print_str(" modules, ");
+    print_uint(nwide as u64);
+    print_str(" under the big integer interpretation. Open: ");
+    if missed == 0 {
+        print_str("none");
+    } else {
+        print_bytes(&ids);
+    }
+    print_str(".");
+    println();
+    missed == 2
+        && equal(
+            &ids,
+            b"cube_sign::cube_sign#s2.postcondition.1, i64_quad::i64_quad#s3.postcondition.1",
+        )
+}
+
+pub fn check(manifest: &[u8], raw: &[u8], positive: bool) -> bool {
+    if manifest.len() == 0 || raw.len() == 0 {
+        return false;
+    }
+    let mut list = match modules(&manifest) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    if (positive && list.len() != 88) || (!positive && list.len() != 109) {
+        return false;
+    }
+    let data = match compact(&raw) {
+        Some(v) => v,
+        None => {
+            return false;
+        },
+    };
+    let mut ids: Vec<u8> = vec_new();
+    let mut total = 0usize;
+    let mut nwide = 0usize;
+    let mut missed = 0usize;
+    let array = field(&data, 0, b"obligations");
+    if array >= data.len() || data[array] != 91 {
+        return false;
+    }
+    let mut pos = array + 1;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        if data[pos] == 93 {
+            break;
+        }
+        if data[pos] != 123 || total == usize::MAX || missed == usize::MAX || nwide == usize::MAX {
+            return false;
+        }
+        let id = field(&data, pos, b"id");
+        let stop = end(&data, id);
+        if id >= stop || stop > data.len() || stop - id <= 2 || data[id] != 34 {
+            return false;
+        }
+        let k = match lookup(&manifest, &list, &data[id + 1..stop - 1]) {
+            Some(i) => i,
+            None => {
+                return false;
+            },
+        };
+        if k >= list.len() {
+            return false;
+        }
+        list[k].seen = true;
+        let replay = field(&data, pos, b"replayed");
+        if is_value(&data, replay, b"false") {
+            list[k].unproved = true;
+            if positive {
+                if missed > 0 {
+                    let comma = append(&mut ids, b", ");
+                    if !comma {
+                        return false;
+                    }
+                }
+                let saved = append(&mut ids, &data[id + 1..stop - 1]);
+                if !saved {
+                    return false;
+                }
+            }
+            missed += 1;
+        } else if !is_value(&data, replay, b"true") {
+            return false;
+        }
+        let profile = field(&data, pos, b"evidence_profile");
+        if profile >= data.len() || (data[profile] != 34 && !is_value(&data, profile, b"null")) {
+            return false;
+        }
+        if wide(&data, profile) {
+            nwide += 1;
+        }
+        total += 1;
+        let next = end(&data, pos);
+        if next <= pos || next >= data.len() {
+            return false;
+        }
+        if data[next] == 93 {
+            break;
+        }
+        if data[next] != 44 {
+            return false;
+        }
+        pos = next + 1;
+    }
+    summary(&manifest, &list, positive, total, nwide, missed, &ids)
+}

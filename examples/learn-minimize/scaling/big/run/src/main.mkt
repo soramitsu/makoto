@@ -1,0 +1,711 @@
+use std::mt19937::seed;
+use std::mt19937::next_word;
+use bigint::abs;
+use bigint::to_decimal;
+use std::decimal::parse_u64;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json_text::compact;
+use std::binary64::add;
+use std::float_parse::parse;
+use std::bytes::find;
+use std::decimal::argument;
+use std::fs::read;
+
+struct Stream {
+    state: [u32; 624],
+    cursor: usize,
+}
+
+// CPython getrandbits consumes the least significant words first,
+// retaining the high bits of the last word. Force the requested top bit.
+fn draw(rng: &mut Stream, bits: usize) -> BigInt {
+    if bits < 2 || bits > 16384 {
+        return 0;
+    }
+    let count = (bits + 30) / 32;
+    let mut value: BigInt = 0;
+    let mut place: BigInt = 1;
+    for i in 0usize..count {
+        let cursor = rng.cursor;
+        if cursor >= 624 {
+            return 0;
+        }
+        let mut word = next_word(&mut rng.state, cursor);
+        rng.cursor = (cursor + 1) % 624;
+        if i + 1 == count {
+            let tail = ((bits - 1) % 32) as u32;
+            if tail > 0 {
+                word = (word >> (32 - tail)) | (1u32 <<% tail);
+            }
+        }
+        value = value + place * (word as BigInt);
+        place = place * 4294967296;
+    }
+    if (bits - 1) % 32 == 0 { value + place } else { value }
+}
+
+fn decimal(x: BigInt) -> bool
+    uses alloc, io
+{
+    if x < 0 {
+        print_str("-");
+    }
+    let digits = match to_decimal(abs(x)) {
+        Ok(data) => data,
+        Err(_) => { return false; },
+    };
+    print_bytes(&digits);
+    true
+}
+
+fn file(index: usize) -> Vec<u8>
+    uses alloc, env, fs
+{
+    let mut path = [0u8; 4096];
+    let size = os_arg(index, &mut path);
+    if size <= 0 {
+        return vec_new();
+    }
+    match read(&path[0..size as usize], 67108864) {
+        Ok(data) => data,
+        Err(_) => vec_new(),
+    }
+}
+
+fn width(index: usize) -> usize {
+    if index == 0 { 64usize } else { if index == 1 { 1024usize } else { 16384usize } }
+}
+
+// Expand the same three definitions and contracts at every width.
+fn render(template: &[u8]) -> bool
+    uses io
+{
+    let marker = find(&template, b"@repeat\n", 0);
+    let stop = find(&template, b"@end\n", 0);
+    if marker >= template.len() || stop >= template.len() || marker + 8 >= stop {
+        return false;
+    }
+    print_bytes(&template[0..marker]);
+    for i in 0usize..3usize {
+        let mut start = marker + 8;
+        for j in marker + 8..stop
+            invariant start <= j
+        {
+            if template[j] == 35 {
+                print_bytes(&template[start..j]);
+                print_uint(width(i) as u64);
+                start = j + 1;
+            }
+        }
+        print_bytes(&template[start..stop]);
+    }
+    print_bytes(&template[stop + 5..template.len()]);
+    true
+}
+
+fn name(kind: usize, n: usize)
+    uses io
+{
+    if kind == 0 {
+        print_str("bowl_");
+    } else if kind == 1 {
+        print_str("distance_");
+    } else if kind == 2 {
+        print_str("steps_");
+    } else {
+        print_str("ridge_");
+    }
+    print_uint(n as u64);
+}
+
+fn centers(n: usize, c: BigInt, d: BigInt) -> bool
+    uses alloc, io
+{
+    print_str("pub const C");
+    print_uint(n as u64);
+    print_str(": BigInt = ");
+    let a = decimal(c);
+    print_str(";\npub const D");
+    print_uint(n as u64);
+    print_str(": BigInt = ");
+    let b = decimal(d);
+    print_str(";\n");
+    a && b
+}
+
+fn examples(n: usize, c: BigInt, d: BigInt, floor: BigInt) -> bool
+    uses alloc, io
+{
+    println();
+    for i in 0usize..4usize {
+        print_str("example ");
+        name(i, n);
+        print_str("(");
+        if i == 3 {
+            let a = decimal(c + d);
+            print_str(", ");
+            let b = decimal(c - d);
+            if !a || !b {
+                return false;
+            }
+        } else {
+            let ok = decimal(if i == 0 { -c } else { c });
+            if !ok {
+                return false;
+            }
+        }
+        print_str(") admits FLOOR;\n");
+    }
+    for i in 0usize..4usize {
+        print_str("example ");
+        name(i, n);
+        if i == 3 {
+            print_str("(0, 0) forbids ");
+        } else {
+            print_str("(0) forbids ");
+        }
+        let ok = decimal(floor - 1);
+        if !ok {
+            return false;
+        }
+        print_str(";\n");
+    }
+    true
+}
+
+fn initial() -> Stream {
+    let mut rng = Stream { state: [0u32; 624], cursor: 0 };
+    seed(&mut rng.state, 20261222);
+    rng
+}
+
+fn threshold() -> BigInt {
+    let mut rng = initial();
+    let value = draw(&mut rng, 120);
+    -value
+}
+
+fn specification(template: &[u8]) -> bool
+    uses alloc, io
+{
+    // The specification groups constants, contracts and examples. Replay
+    // the stream from the seed to use the same centers in the examples.
+    for pass in 0usize..2usize {
+        let mut rng = initial();
+        let value = draw(&mut rng, 120);
+        let floor = -value;
+        if pass == 0 {
+            print_str("pub const FLOOR: BigInt = ");
+            let ok = decimal(floor);
+            if !ok {
+                return false;
+            }
+            print_str(";\n");
+        }
+        for i in 0usize..3usize {
+            let n = width(i);
+            let c = draw(&mut rng, n);
+            let d = draw(&mut rng, n);
+            let ok = if pass == 0 { centers(n, c, d) } else { examples(n, c, d, floor) };
+            if !ok {
+                return false;
+            }
+        }
+        if pass == 0 {
+            let ok = render(&template);
+            if !ok {
+                return false;
+            }
+        } else {
+            print_str("\nexample endless(0, 5) admits ");
+            let ok = decimal(floor + 5);
+            if !ok {
+                return false;
+            }
+            print_str(";\nexample endless(0, 5) forbids FLOOR;\n");
+            print_str("example needle(C64) admits FLOOR;\nexample needle(0) forbids FLOOR;\n");
+        }
+    }
+    true
+}
+
+fn plan() -> bool
+    uses alloc, io
+{
+    let floor = threshold();
+    print_str("needle 1 -\n");
+    for i in 0usize..3usize {
+        for j in 0usize..4usize {
+            name(j, width(i));
+            print_str(" 256 ");
+            let ok = decimal(floor);
+            if !ok {
+                return false;
+            }
+            println();
+        }
+    }
+    print_str("endless 256 -\nneedle 256 ");
+    let ok = decimal(floor);
+    println();
+    ok
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() == 0 || a.len() != b.len() {
+        return false;
+    }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+// A single unbounded search can have megabytes of decimal observations.
+// Find the largest magnitude by digit count and lexical order, then parse
+// only that integer to recover the exact bit length.
+struct Span {
+    start: usize,
+    stop: usize,
+    negative: bool,
+}
+
+fn digits(data: &[u8], pos: usize, limit: usize) -> Span {
+    let bad = Span { start: 0, stop: 0, negative: false };
+    if pos >= limit || limit > data.len() {
+        return bad;
+    }
+    let quoted = data[pos] == 34;
+    let mut start = pos;
+    let mut stop = limit;
+    if quoted {
+        if data[limit - 1] != 34 || limit - pos < 3 {
+            return bad;
+        }
+        start += 1;
+        stop -= 1;
+    }
+    if start >= stop {
+        return bad;
+    }
+    let negative = data[start] == 45;
+    if negative {
+        start += 1;
+    }
+    if start >= stop || (stop - start > 1 && data[start] == 48) {
+        return bad;
+    }
+    for i in start..stop {
+        if data[i] < 48 || data[i] > 57 {
+            return bad;
+        }
+    }
+    Span { start: start, stop: stop, negative: negative }
+}
+
+fn larger(data: &[u8], a: &Span, b: &Span) -> bool {
+    if a.start > a.stop || a.stop > data.len() || b.start > b.stop || b.stop > data.len() {
+        return false;
+    }
+    let n = a.stop - a.start;
+    let m = b.stop - b.start;
+    if n != m {
+        return n > m;
+    }
+    for i in 0usize..n {
+        if data[a.start + i] != data[b.start + i] {
+            return data[a.start + i] > data[b.start + i];
+        }
+    }
+    false
+}
+
+fn width_in_bits(text: &[u8]) -> usize {
+    let mut n = match bigint::parse(&text) {
+        Some(value) => value,
+        None => { return usize::MAX; },
+    };
+    let mut count = 0usize;
+    while n >= 18446744073709551616
+        decreases n
+    {
+        if count > usize::MAX - 64 {
+            return usize::MAX;
+        }
+        count += 64;
+        n = n / 18446744073709551616;
+    }
+    while n > 0
+        decreases n
+    {
+        if count == usize::MAX {
+            return usize::MAX;
+        }
+        count += 1;
+        n = n / 2;
+    }
+    count
+}
+
+fn inputs(data: &[u8], array: usize, widest: &mut Span) -> bool {
+    if array >= data.len() || data[array] != 91 {
+        return false;
+    }
+    let mut p = array + 1;
+    while p < data.len()
+        decreases data.len() - p
+    {
+        let stop = end(&data, p);
+        let value = digits(&data, p, stop);
+        if stop <= p || stop >= data.len() || value.start >= value.stop {
+            return false;
+        }
+        if larger(&data, &value, &widest) {
+            widest.start = value.start;
+            widest.stop = value.stop;
+        }
+        if data[stop] == 93 {
+            return true;
+        }
+        if data[stop] != 44 {
+            return false;
+        }
+        p = stop + 1;
+    }
+    false
+}
+
+fn widest_input(data: &[u8], report: usize) -> usize {
+    let model = field(&data, report, b"model");
+    let array = field(&data, model, b"observations");
+    if array >= data.len() || data[array] != 91 {
+        return usize::MAX;
+    }
+    let mut widest = Span { start: 0, stop: 0, negative: false };
+    let mut p = array + 1;
+    while p < data.len()
+        decreases data.len() - p
+    {
+        let stop = end(&data, p);
+        if stop <= p || stop >= data.len() {
+            return usize::MAX;
+        }
+        let input = field(&data, p, b"input");
+        let ok = inputs(&data, input, &mut widest);
+        if !ok {
+            return usize::MAX;
+        }
+        if data[stop] == 93 {
+            if widest.start >= widest.stop || widest.stop > data.len() {
+                return usize::MAX;
+            }
+            return width_in_bits(&data[widest.start..widest.stop]);
+        }
+        if data[stop] != 44 {
+            return usize::MAX;
+        }
+        p = stop + 1;
+    }
+    usize::MAX
+}
+
+fn number(data: &[u8], start: usize, stop: usize) -> u64 {
+    if start >= stop || stop > data.len() {
+        return u64::MAX;
+    }
+    match parse_u64(&data[start..stop]) {
+        Some(n) => n,
+        None => u64::MAX,
+    }
+}
+
+struct Outcome {
+    valid: bool,
+    hit: u8,
+    probes: u64,
+    widest: usize,
+}
+
+fn outcome(data: &[u8], item: &[u8], budget: u64, result_data: &mut Outcome) -> bool {
+    let report = field(&data, 0, b"report");
+    let p = field(&data, report, b"item");
+    let stop = end(&data, p);
+    if stop <= p || stop > data.len() || stop - p < 9 || !same(&data[p..p + 7], b"\"cost::")
+        || !same(&data[p + 7..stop - 1], &item) {
+        return false;
+    }
+    let pos = field(&data, report, b"evaluations");
+    let calls = number(&data, pos, end(&data, pos));
+    if calls == 0 || calls > budget {
+        return false;
+    }
+    let hit = field(&data, report, b"target_met");
+    let mut status = 0u8;
+    if budget == 1 || same(&item, b"endless") {
+        if !is_value(&data, hit, b"null") {
+            return false;
+        }
+    } else {
+        let best = field(&data, report, b"best");
+        let index = field(&data, best, b"value");
+        let value = digits(&data, index, end(&data, index));
+        if value.start >= value.stop || value.stop > data.len() {
+            return false;
+        }
+        let mut reached = false;
+        if value.negative {
+            if value.stop - value.start > 37 {
+                return false;
+            }
+            let magnitude = match bigint::parse(&data[value.start..value.stop]) {
+                Some(n) => n,
+                None => { return false; },
+            };
+            let limit = abs(threshold());
+            if magnitude > limit {
+                return false;
+            }
+            reached = magnitude == limit;
+        }
+        if reached {
+            if !is_value(&data, hit, b"true") {
+                return false;
+            }
+            status = 1;
+        } else {
+            if !is_value(&data, hit, b"false") {
+                return false;
+            }
+            status = 2;
+        }
+    }
+    let widest = widest_input(&data, report);
+    if widest == usize::MAX {
+        return false;
+    }
+    result_data.valid = true;
+    result_data.hit = status;
+    result_data.probes = calls;
+    result_data.widest = widest;
+    true
+}
+
+fn messages(raw: &[u8], item: &[u8], budget: u64, result_data: &mut Outcome) -> bool
+    uses alloc
+{
+    let mut start = 0usize;
+    while start < raw.len()
+        decreases raw.len() - start
+    {
+        let stop = find(&raw, b"\n", start);
+        if start >= stop {
+            return false;
+        }
+        let record = match compact(&raw[start..stop]) {
+            Some(data) => data,
+            None => { return false; },
+        };
+        let kind = field(&record, 0, b"kind");
+        if is_value(&record, kind, b"\"learn\"") {
+            if result_data.valid {
+                return false;
+            }
+            let ok = outcome(&record, &item, budget, &mut result_data);
+            if !ok {
+                return false;
+            }
+        }
+        if stop == raw.len() {
+            break;
+        }
+        start = stop + 1;
+    }
+    result_data.valid
+}
+
+// BSD time -l reports wall, user and system seconds and peak resident
+// bytes. Take a numeric token immediately before each of its labels.
+fn metric(data: &[u8], label: &[u8], integer: bool) -> u64 {
+    let pos = find(&data, &label, 0);
+    if pos == data.len() {
+        return u64::MAX;
+    }
+    let mut stop = pos;
+    while stop > 0 && (data[stop - 1] == 32 || data[stop - 1] == 9)
+        invariant stop <= pos
+        decreases stop
+    {
+        stop -= 1;
+    }
+    let mut start = stop;
+    while start > 0 && data[start - 1] > 32
+        invariant start <= stop
+        decreases start
+    {
+        start -= 1;
+    }
+    if start == stop || pos == stop {
+        return u64::MAX;
+    }
+    if integer {
+        return number(&data, start, stop);
+    }
+    match parse(&data[start..stop]) {
+        Some(n) => n,
+        None => u64::MAX,
+    }
+}
+
+// Round binary64 seconds to centiseconds after combining the CPU clocks.
+fn hundredths(seconds: u64) -> u64 {
+    let exp = seconds >> 52;
+    if exp < 1015 {
+        return 0;
+    }
+    if exp > 1075 {
+        return u64::MAX;
+    }
+    let shift = (1075 - exp) as u32;
+    let scaled = ((seconds & 0xfffffffffffff) + 0x10000000000000) * 100;
+    if shift == 0 {
+        return scaled;
+    }
+    let q = scaled >> shift;
+    let rest = scaled ^ (q <<% shift);
+    let half = 1u64 <<% (shift - 1);
+    if rest > half || (rest == half && q % 2 != 0) {
+        return q + 1;
+    }
+    q
+}
+
+fn seconds(n: u64)
+    uses io
+{
+    print_uint(n / 100);
+    print_str(".");
+    if n % 100 < 10 {
+        print_str("0");
+    }
+    print_uint(n % 100);
+}
+
+fn mib(bytes: u64) -> u64 {
+    let q = bytes / 1048576;
+    let rest = bytes % 1048576;
+    if rest > 524288 || (rest == 524288 && q % 2 != 0) {
+        return q + 1;
+    }
+    q
+}
+
+fn row(item: &[u8], side: u64, budget: u64, data: &Outcome, timing: &[u8]) -> bool
+    uses io
+{
+    let user = metric(&timing, b"user", false);
+    let system = metric(&timing, b"sys", false);
+    let combined = match add(user, system) {
+        Some(n) => n,
+        None => { return false; },
+    };
+    let wall = hundredths(metric(&timing, b"real", false));
+    let cpu = hundredths(combined);
+    let peak = metric(&timing, b"maximum resident set size", true);
+    if user >= 0x8000000000000000 || system >= 0x8000000000000000
+        || wall == u64::MAX || cpu == u64::MAX || peak == u64::MAX {
+        return false;
+    }
+    if budget == 1 {
+        print_str("| (checks only)");
+    } else {
+        print_str("| `");
+        print_bytes(&item);
+        print_str("`");
+    }
+    if side == 0 {
+        print_str(" | current | ");
+    } else {
+        print_str(" | previous | ");
+    }
+    if data.hit == 1 {
+        print_str("yes");
+    } else if data.hit == 2 {
+        print_str("no");
+    } else {
+        print_str("-");
+    }
+    print_str(" | ");
+    print_uint(data.probes);
+    print_str(" | ");
+    print_uint(data.widest as u64);
+    print_str(" | ");
+    seconds(cpu);
+    print_str(" | ");
+    seconds(wall);
+    print_str(" | ");
+    print_uint(mib(peak));
+    print_str(" |");
+    println();
+    true
+}
+
+fn read_result() -> bool
+    uses env, fs, alloc, io
+{
+    let mut name = [0u8; 64];
+    let n = os_arg(2, &mut name);
+    if n <= 0 {
+        return false;
+    }
+    let side = match argument(3, 1) {
+        Some(n) => n,
+        None => { return false; },
+    };
+    let budget = match argument(4, 256) {
+        Some(n) => n,
+        None => { return false; },
+    };
+    let raw = file(5);
+    let timing = file(6);
+    let status = match argument(7, 1) {
+        Some(n) => n,
+        None => { return false; },
+    };
+    let mut data = Outcome { valid: false, probes: 0, widest: 0, hit: 0 };
+    let valid = messages(&raw, &name[0..n as usize], budget, &mut data);
+    // A missed threshold is reported with a nonzero status and a valid
+    // learn record. Keep that outcome, including the needle control.
+    if !valid || (status == 1 && data.hit != 2) {
+        return false;
+    }
+    row(&name[0..n as usize], side, budget, &data, &timing)
+}
+
+fn main() -> u8
+    uses alloc, io, env, fs
+{
+    let op = match argument(1, 4) {
+        Some(n) => n,
+        None => { return 2; },
+    };
+    if op == 0 || op == 1 {
+        let template = file(2);
+        let ok = if op == 0 { render(&template) } else { specification(&template) };
+        return if ok { 0u8 } else { 1u8 };
+    }
+    if op == 2 {
+        let ok = plan();
+        return if ok { 0u8 } else { 1u8 };
+    }
+    if op == 3 {
+        print_str("| Objective | Search | Minimum reached | Calls | Widest input, bits | CPU s | Elapsed s | Peak MiB |\n");
+        print_str("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |\n");
+        return 0;
+    }
+    let valid = read_result();
+    if valid { 0u8 } else { 1u8 }
+}

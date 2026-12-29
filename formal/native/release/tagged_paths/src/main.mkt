@@ -1,0 +1,292 @@
+mod mutate;
+mod paths;
+use mutate::alternate;
+use paths::sweep;
+use paths::strings;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::field;
+use std::json::item;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+fn controls(kind: usize, name: &[u8], pc: u64, target: u64, code: &mut [u64],
+            rows: &[u64;48], out: &mut Writer) -> Option<bool> uses alloc {
+    if pc > 0xffffffff || code.len() > 96 { return None; }
+    let mut call = false;
+    let mut access = false;
+    for i in 0usize..code.len() {
+        if i >= 96 || i >= code.len() { return None; }
+        let w = code[i];
+        let branch = w >> 26 == 37 && !call;
+        let tag = (w & 0xffe0fc00) == (if kind < 3 { 0x38606800u64 } else { 0x38206800u64 }) && !access;
+        if branch || tag {
+            let changed = w ^ (if tag && kind < 3 { 65536u64 } else { 1u64 });
+            code[i] = changed;
+            match sweep(kind, pc, &code, target, false) {
+                None => (),
+                Some(other) => {
+                    let mut different = false;
+                    for j in 0usize..48 {
+                        if rows[j] != other[j] { different = true; }
+                    }
+                    if !different { return None; }
+                },
+            }
+            code[i] = w;
+            if kind > 0 || call || access { put(&mut out, b","); }
+            put(&mut out, b"{\"entry\":\"");
+            put(&mut out, &name);
+            put(&mut out, b"\",\"property\":\"");
+            if branch { put(&mut out, b"call target"); call = true; }
+            else {
+                if kind < 3 { put(&mut out, b"tag load index"); }
+                else { put(&mut out, b"tag store register"); }
+                access = true;
+            }
+            put(&mut out, b"\",\"pc\":");
+            number(&mut out, pc+4*(i as u64));
+            put(&mut out, b",\"old\":");
+            number(&mut out, w);
+            put(&mut out, b",\"new\":");
+            number(&mut out, changed);
+            put(&mut out, b"}");
+        }
+    }
+    if !call || !access { return None; }
+    Some(true)
+}
+
+fn string_controls(d: &[u8], read: bool, name: &[u8], pc: u64, target: u64, validator: u64,
+                   code: &mut [u64], out: &mut Writer) -> Option<bool> uses alloc {
+    let tests = field(&d, field(&d, 0, b"edits"), &name);
+    let n = count(&d, tests)?;
+    if n != (if read { 6usize } else { 5usize }) { return None; }
+    let mut seen = [false;96];
+    for i in 0usize..n {
+        let item_at = item(&d, tests, i);
+        let offset = unsigned(&d, item(&d, item_at, 0))?;
+        let mask = unsigned(&d, item(&d, item_at, 1))?;
+        let reason = string(&d, item(&d, item_at, 2))?;
+        let pos = (offset/4) as usize;
+        if offset%4 != 0 || pos >= code.len() || pos >= 96 || seen[pos] ||
+            mask == 0 || mask > 0xffffffff { return None; }
+        seen[pos] = true;
+        let before = code[pos];
+        code[pos] = before ^ mask;
+        match strings(read, pc, &code, target, validator) {
+            None => (),
+            Some(_) => { return None; },
+        }
+        code[pos] = before;
+        if !read || i > 0 { put(&mut out, b","); }
+        let mut text = writer();
+        put(&mut text, &name);
+        put(&mut text, b": ");
+        put(&mut text, &reason);
+        let label = finish(text)?;
+        let quoted = encode(&label)?;
+        put(&mut out, &quoted);
+    }
+    Some(true)
+}
+
+fn routine(d: &[u8], kind: usize, name: &[u8], merged: &mut [u64;48],
+           meta: &mut Writer, edits: &mut Writer) -> Option<bool> uses alloc {
+    let key = if kind < 3 || kind == 6 { b"get" } else { b"put" };
+    let targets = if kind >= 6 { field(&d, 0, b"targets") } else { 0usize };
+    let target = unsigned(&d, field(&d, targets, &key))?;
+    let entry = field(&d, 0, &name);
+    let pc = unsigned(&d, field(&d, entry, b"pc"))?;
+    let words = field(&d, entry, b"code");
+    let n = count(&d, words)?;
+    if n > 96 { return None; }
+    let mut code = [0u64;96];
+    let mut raw = [0u8;384];
+    for i in 0usize..n {
+        if i >= 96 { return None; }
+        let word = unsigned(&d, item(&d, words, i))?;
+        if word > 0xffffffff { return None; }
+        code[i] = word;
+        for j in 0usize..4 {
+            let pos = 4*i+j;
+            if pos >= 384 { return None; }
+            raw[pos] = ((word >> (8*(j as u32)))&255) as u8;
+        }
+    }
+    let mut rows = [255u64;48];
+    if kind >= 6 {
+        let validator = unsigned(&d, field(&d, targets, b"utf"))?;
+        rows = strings(kind == 6, pc, &code[0..n], target, validator)?;
+        string_controls(&d, kind == 6, &name, pc, target, validator, &mut code[0..n], &mut edits)?;
+    } else {
+        rows = sweep(kind, pc, &code[0..n], target, true)?;
+        controls(kind, &name, pc, target, &mut code[0..n], &rows, &mut edits)?;
+    }
+    let mut normalized = 0u64;
+    for i in 0usize..48 {
+        let value = rows[i];
+        if value != 255 {
+            if merged[i] != 255 && merged[i] != value { return None; }
+            merged[i] = value;
+            if normalized >= 48 { return None; }
+            normalized += 1;
+        }
+    }
+    let size = 4*n;
+    if size > 384 { return None; }
+    let digest = hex(&raw[0..size]);
+    if kind > 0 && kind != 6 { put(&mut meta, b","); }
+    put(&mut meta, b"\"");
+    put(&mut meta, &name);
+    put(&mut meta, b"\":{\"address\":");
+    number(&mut meta, pc);
+    put(&mut meta, b",\"machine_sha256\":\"");
+    put(&mut meta, &digest);
+    if kind >= 6 {
+        put(&mut meta, b"\",\"instructions\":");
+        number(&mut meta, n as u64);
+    } else {
+        put(&mut meta, b"\",\"instruction_words\":");
+        number(&mut meta, n as u64);
+        put(&mut meta, b",\"normalized_rows\":");
+        number(&mut meta, normalized);
+    }
+    put(&mut meta, b"}");
+    Some(true)
+}
+
+fn table(rows: &[u64;48], n: usize) -> Option<Vec<u8>> uses alloc {
+    if n > 48 { return None; }
+    let mut out = writer();
+    put(&mut out, b"[");
+    for i in 0usize..n {
+        if i >= 48 || rows[i] == 255 { return None; }
+        if i > 0 { put(&mut out, b", "); }
+        number(&mut out, rows[i]);
+    }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn row_source(d: &[u8], readers: &[u8], writers: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let rows = string(&d, field(&d, 0, b"template"))?;
+    let r = replace_unique(&rows, b"READ_ROWS", &readers)?;
+    let w = replace_unique(&r, b"WRITE_ROWS", &writers)?;
+    encode(&w)
+}
+
+fn utf8_callers(d: &[u8], audit: bool) -> Option<Vec<u8>> uses alloc {
+    let mut read = [255u64;48];
+    let mut write = [255u64;48];
+    let mut meta = writer();
+    let mut controls = writer();
+    routine(&d, 6, b"read_string", &mut read, &mut meta, &mut controls)?;
+    routine(&d, 7, b"write_string", &mut write, &mut meta, &mut controls)?;
+    let readers = table(&read, 36)?;
+    let writers = table(&write, 12)?;
+    let entries = finish(meta)?;
+    let edits = finish(controls)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    if audit {
+        put(&mut out, b"{\"read_string\":");
+        put(&mut out, &readers);
+        put(&mut out, b",\"write_string\":");
+        put(&mut out, &writers);
+        put(&mut out, b"}");
+    } else {
+        let quoted = row_source(&d, &readers, &writers)?;
+        put(&mut out, &quoted);
+    }
+    let targets = field(&d, 0, b"targets");
+    put(&mut out, b",{\"entries\":{");
+    put(&mut out, &entries);
+    put(&mut out, b"},\"rejected_mutations\":[");
+    put(&mut out, &edits);
+    put(&mut out, b"],\"targets\":{\"get\":");
+    number(&mut out, unsigned(&d, field(&d, targets, b"get"))?);
+    put(&mut out, b",\"put\":");
+    number(&mut out, unsigned(&d, field(&d, targets, b"put"))?);
+    put(&mut out, b",\"utf\":");
+    number(&mut out, unsigned(&d, field(&d, targets, b"utf"))?);
+    put(&mut out, b"}}]");
+    finish(out)
+}
+
+fn lift(d: &[u8], audit: bool) -> Option<Vec<u8>> uses alloc {
+    let mut read = [255u64;48];
+    let mut write = [255u64;48];
+    let mut meta = writer();
+    let mut controls = writer();
+    routine(&d, 0, b"get_tagged", &mut read, &mut meta, &mut controls)?;
+    routine(&d, 1, b"read_option", &mut read, &mut meta, &mut controls)?;
+    routine(&d, 2, b"read_result", &mut read, &mut meta, &mut controls)?;
+    routine(&d, 3, b"put_tagged", &mut write, &mut meta, &mut controls)?;
+    routine(&d, 4, b"write_option", &mut write, &mut meta, &mut controls)?;
+    routine(&d, 5, b"write_result", &mut write, &mut meta, &mut controls)?;
+    let readers = table(&read, 48)?;
+    let writers = table(&write, 16)?;
+    let entries = finish(meta)?;
+    let edits = finish(controls)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    if audit {
+        put(&mut out, &readers);
+        put(&mut out, b",");
+        put(&mut out, &writers);
+    } else {
+        let quoted = row_source(&d, &readers, &writers)?;
+        let control = string(&d, field(&d, 0, b"control"))?;
+        let altered = string(&d, field(&d, 0, b"alternate"))?;
+        let opened = replace_unique(&altered, b"namespace Norito.Release.TaggedSigned",
+            b"namespace Norito.Release.TaggedMutated")?;
+        let renamed = replace_unique(&opened, b"end Norito.Release.TaggedSigned",
+            b"end Norito.Release.TaggedMutated")?;
+        let src = replace_unique(&control, b"CHANGED", &renamed)?;
+        let changed = encode(&src)?;
+        put(&mut out, &quoted);
+        put(&mut out, b",");
+        put(&mut out, &changed);
+    }
+    put(&mut out, b",{");
+    put(&mut out, &entries);
+    put(&mut out, b"},[");
+    put(&mut out, &edits);
+    put(&mut out, b"]]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut mode = [0u8;32];
+    let n = os_arg(1, &mut mode);
+    let mut extra = [0u8;1];
+    let more = os_arg(3, &mut extra);
+    if n <= 0 || more != -2 { return None; }
+    let raw = read_argument(2, 4*1024*1024)?;
+    let d = compact(&raw)?;
+    if equal(&mode[0..n as usize], b"reader") { return alternate(&d, true); }
+    if equal(&mode[0..n as usize], b"writer") { return alternate(&d, false); }
+    if equal(&mode[0..n as usize], b"audit") { return lift(&d, true); }
+    if equal(&mode[0..n as usize], b"rows") { return lift(&d, false); }
+    if equal(&mode[0..n as usize], b"utf8") { return utf8_callers(&d, false); }
+    if equal(&mode[0..n as usize], b"audit-utf8") { return utf8_callers(&d, true); }
+    None
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid tagged operation or contract\n"); 1 },
+    }
+}

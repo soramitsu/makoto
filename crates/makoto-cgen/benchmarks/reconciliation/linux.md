@@ -106,8 +106,13 @@ The [runner](p4_native.py) verifies both complete files and all seven
 function bodies before execution. On a quiet physical Linux x86-64 host,
 the second command below makes four single-worker runs with 120 trials
 each, in original, difference, difference, original order. The first and
-last commands work offline on either architecture. The standalone kit
-places the four Python files alongside the `p4` directory.
+last commands work offline on either architecture. For the standalone kit
+place `p4_native.py`, `p4_build.py`, `linux_elf.py` and `run.py` next to
+the `p4` directory. Include [the checker launcher](../../../../formal/native/core_binding.py)
+as `core_binding.py` and copy `Kamotsu.toml` and `src` from
+[the timing package](../../../../formal/native/reconciliation/replay)
+into a sibling `replay` directory. Put matching `kamotsu` and `makotoc`
+on PATH for the timing checks. Use the original kit for historical runs.
 
 ```sh
 python3.12 -OB p4_native.py p4 --check

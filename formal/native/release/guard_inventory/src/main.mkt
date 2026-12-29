@@ -1,0 +1,887 @@
+// Inventory the failure calls of every linked function and preserve the
+// original, conditional statements of the individual memory proofs.
+mod protection;
+mod flow;
+use flow::failure_image;
+use protection::protected_calls;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_fields::line;
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json::end;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::json_string::decode;
+use std::little_endian::load32;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8;4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn uint(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    parse_u64(&d[p..q])
+}
+
+fn token(out: &mut Writer, d: &[u8], p: usize) -> Option<bool>
+    uses alloc
+{
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    put(&mut out, &d[p..q]);
+    Some(true)
+}
+
+fn same(d: &[u8], a: usize, b: usize) -> bool {
+    let q = end(&d, a);
+    a < q && q <= d.len() && a < d.len() && d[a] == 34 && is_value(&d, b, &d[a..q])
+}
+
+fn position(d: &[u8], rows: usize, name: usize) -> Option<usize> {
+    let n = count(&d, rows)?;
+    let mut index = n;
+    for i in 0usize..n {
+        let row = item(&d, rows, i);
+        if same(&d, name, field(&d, row, b"name")) {
+            if index != n { return None; }
+            index = i;
+        }
+    }
+    if index >= n { return None; }
+    Some(index)
+}
+
+fn attr(d: &[u8], row: usize, key: &[u8]) -> Option<u64> {
+    uint(&d, field(&d, row, &key))
+}
+
+fn below(d: &[u8], p: usize) -> Option<u64> {
+    if p >= d.len() || d[p] != 45 { return None; }
+    let q = end(&d, p);
+    if q <= p+1 || q > d.len() { return None; }
+    parse_u64(&d[p+1..q])
+}
+
+fn text(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if q <= p || q > d.len() { return None; }
+    decode(&d[p..q])
+}
+
+fn qualified(name: &[u8]) -> bool {
+    if name.len() == 0 { return false; }
+    for i in 0usize..name.len() {
+        let c = name[i];
+        if !(c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95
+            || (i > 0 && (c >= 48 && c <= 57 || c == 46))) { return false; }
+    }
+    true
+}
+
+// Keep statement order in the theorem and proof. A separately sorted
+// index detects duplicate conjuncts without changing their order.
+fn conjunction(out: &mut Writer, name: &[u8], refs: &[u8]) -> Option<usize>
+    uses alloc
+{
+    if !qualified(&name) { return None; }
+    put(&mut out, b"theorem ");
+    put(&mut out, &name);
+    put(&mut out, b" : ");
+    let mut keys: Vec<Key> = vec_new();
+    let mut terms = writer();
+    let mut p = 0usize;
+    while p < refs.len()
+        decreases refs.len()-p
+    {
+        let r = line(&refs, p)?;
+        if r.end <= p || r.end > refs.len() || r.next <= p { return None; }
+        let ok = vec_try_reserve(&mut keys, 1);
+        if !ok || !qualified(&refs[p..r.end]) { return None; }
+        if keys.len() > 0 {
+            put(&mut out, b" ∧\n    ");
+            put(&mut terms, b",\n    ");
+        }
+        put(&mut out, b"(claim_of% ");
+        put(&mut out, &refs[p..r.end]);
+        put(&mut out, b")");
+        put(&mut terms, b"@");
+        put(&mut terms, &refs[p..r.end]);
+        vec_push(&mut keys, Key { start: p, end: r.end, value: 0 });
+        p = r.next;
+    }
+    let sorted = sort_unique(&refs, &mut keys);
+    if !sorted || keys.len() == 0 { return None; }
+    let statements = finish(terms)?;
+    put(&mut out, b" :=\n    ");
+    if keys.len() > 1 { put(&mut out, b"⟨"); }
+    put(&mut out, &statements);
+    if keys.len() > 1 { put(&mut out, b"⟩"); }
+    Some(keys.len())
+}
+
+fn read_word(raw: &[u8], base: u64, addr: u64) -> Option<u64> {
+    if addr < base || (addr-base)%4 != 0 || addr-base > raw.len() as u64 { return None; }
+    let p = (addr-base) as usize;
+    if p > raw.len() || raw.len()-p < 4 { return None; }
+    Some(load32(&raw, p) as u64)
+}
+
+fn scan_words(out: &mut Writer, d: &[u8], raw: &[u8], failures: &[u64], base: u64) -> Option<bool>
+    uses alloc
+{
+    let terminal = attr(&d, 0, b"terminal")?;
+    let functions = field(&d, 0, b"functions");
+    let n = count(&d, functions)?;
+    let mut chunks = writer();
+    let mut calls = writer();
+    let mut offset = 0usize;
+    let mut seen = 0usize;
+    for i in 0usize..n {
+        let row = item(&d, functions, i);
+        let start = uint(&d, item(&d, row, 0))?;
+        let size = uint(&d, item(&d, row, 1))?;
+        if base > 4294967295 || offset > 67108864 || start != base + (offset as u64)
+            || size == 0 || size > 16777216 { return None; }
+        let mut left = size as usize;
+        while left > 0
+            decreases left
+        {
+            if offset > 67108864 || base > 4294967295 { return None; }
+            let pc = base + (offset as u64);
+            let words = if left > 80 { 80usize } else { left };
+            if words == 0 || words > 80 || words > left { return None; }
+            if offset > 0 {
+                put(&mut chunks, b",\n");
+                put(&mut calls, b", ");
+            }
+            put(&mut chunks, b"failureCalls ");
+            number(&mut chunks, terminal);
+            put(&mut chunks, b" ");
+            number(&mut chunks, pc);
+            put(&mut chunks, b" chunk");
+            number(&mut chunks, pc);
+            put(&mut calls, b"scan");
+            number(&mut calls, pc);
+            put(&mut out, b"def chunk");
+            number(&mut out, pc);
+            put(&mut out, b" : List Nat := [");
+            for j in 0usize..words {
+                if j > 0 { put(&mut out, b", "); }
+                if j >= 80 || pc > 5000000000 { return None; }
+                let w = read_word(&raw, base, pc + 4*(j as u64))?;
+                number(&mut out, w);
+            }
+            put(&mut out, b"]\ntheorem scan");
+            number(&mut out, pc);
+            put(&mut out, b" : failureCalls ");
+            number(&mut out, terminal);
+            put(&mut out, b" ");
+            number(&mut out, pc);
+            put(&mut out, b" chunk");
+            number(&mut out, pc);
+            put(&mut out, b" = [");
+            let mut comma = false;
+            for k in 0usize..failures.len() {
+                let addr = failures[k];
+                if addr >= pc && (addr-pc)/4 < words as u64 {
+                    if seen >= failures.len() || failures[seen] != addr { return None; }
+                    seen += 1;
+                    if comma { put(&mut out, b", "); }
+                    number(&mut out, addr);
+                    comma = true;
+                }
+            }
+            put(&mut out, b"] := by decide +kernel\n");
+            offset += words*4;
+            left -= words;
+        }
+    }
+    if seen != failures.len() || offset != raw.len() { return None; }
+    let statements = finish(chunks)?;
+    let scans = finish(calls)?;
+    put(&mut out, b"def linkedFailureCalls := [");
+    put(&mut out, &statements);
+    put(&mut out, b"].flatten\ntheorem fullText : linkedFailureCalls = [");
+    for k in 0usize..failures.len() {
+        if k > 0 { put(&mut out, b", "); }
+        number(&mut out, failures[k]);
+    }
+    put(&mut out, b"] := by\n  unfold linkedFailureCalls\n  simp only [");
+    put(&mut out, &scans);
+    put(&mut out, b"]\n  decide +kernel\n");
+    Some(true)
+}
+
+fn address(out: &mut Writer, refs: &mut Writer, d: &[u8], raw: &[u8], base: u64, row: usize) -> Option<bool>
+    uses alloc
+{
+    let site = field(&d, row, b"site");
+    let fid = attr(&d, row, b"fid")?;
+    let depth = attr(&d, row, b"depth")?;
+    let setup = read_word(&raw, base, attr(&d, site, b"setup")?)?;
+    let save = attr(&d, site, b"save")?;
+    let mut load = attr(&d, site, b"checkAt")?;
+    if save > 4294967295 || load > 4294967295 { return None; }
+    if is_value(&d, field(&d, site, b"reversed_loads"), b"true") { load += 12; }
+    let saved = read_word(&raw, base, save+12)?;
+    let restored = read_word(&raw, base, load)?;
+    let frame = attr(&d, site, b"frameDepth")?;
+    let displacement = below(&d, field(&d, site, b"fp_offset"))?;
+    if frame > 4294967295 || displacement > 256 { return None; }
+    let slot = frame+displacement;
+    let setup_depth = (setup/1024)%4096 + frame;
+    let declarations = text(&d, field(&d, row, b"decoded"))?;
+    put(&mut out, &declarations);
+    put(&mut out, b"\n");
+    put(&mut out, b"theorem address");
+    number(&mut out, fid);
+    put(&mut out, b" : ");
+    number(&mut out, setup);
+    put(&mut out, b" &&& (0xffc003ff : Nat) = 0x910003fd ∧\n    Norito.Release.GuardSha.spill ");
+    number(&mut out, saved);
+    put(&mut out, b" ");
+    number(&mut out, restored);
+    put(&mut out, b" (((");
+    number(&mut out, setup);
+    put(&mut out, b" : Nat) >>> 10 % 4096 : Nat) - (");
+    number(&mut out, setup_depth);
+    put(&mut out, b" : Int)) = some (-");
+    number(&mut out, slot);
+    put(&mut out, b") ∧\n    (-");
+    number(&mut out, depth);
+    put(&mut out, b" : Int) ≤ -");
+    number(&mut out, slot);
+    put(&mut out, b" ∧ (-");
+    number(&mut out, slot);
+    put(&mut out, b" : Int)+8 ≤ 0 := by decide +kernel\n");
+    put(&mut refs, b"ReleaseInventory.save");
+    number(&mut refs, fid);
+    put(&mut refs, b"Decoded\nReleaseInventory.guard");
+    number(&mut refs, fid);
+    put(&mut refs, b"Decoded\nReleaseInventory.failure");
+    number(&mut refs, fid);
+    put(&mut refs, b"Decoded\nReleaseInventory.address");
+    number(&mut refs, fid);
+    put(&mut refs, b"\n");
+    Some(true)
+}
+
+fn scan(out: &mut Writer, d: &[u8], raw: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let rows = field(&d, 0, b"rows");
+    let n = count(&d, rows)?;
+    let mut failures: Vec<u64> = vec_new();
+    let mut last = 0u64;
+    for i in 0usize..n {
+        let site = field(&d, item(&d, rows, i), b"site");
+        let pc = attr(&d, site, b"failure")?;
+        let ok = vec_try_reserve(&mut failures, 1);
+        if !ok || pc <= last || pc % 4 != 0 { return None; }
+        vec_push(&mut failures, pc);
+        last = pc;
+    }
+    let functions = field(&d, 0, b"functions");
+    let base = uint(&d, item(&d, item(&d, functions, 0), 0))?;
+    let mut source = writer();
+    let mut refs = writer();
+    put(&mut source, b"namespace ReleaseInventory\nopen Norito.Release.Guards Norito.Native.Flow\nopen Norito.Release.GuardPackage\nset_option maxRecDepth 65536\n");
+    scan_words(&mut source, &d, &raw, &failures, base)?;
+    put(&mut refs, b"ReleaseInventory.fullText\n");
+    let order = field(&d, 0, b"order");
+    if count(&d, order)? != n { return None; }
+    for i in 0usize..n {
+        let index = uint(&d, item(&d, order, i))?;
+        if index >= n as u64 { return None; }
+        address(&mut source, &mut refs, &d, &raw, base, item(&d, rows, index as usize))?;
+    }
+    put(&mut source, b"end ReleaseInventory");
+    let text_data = finish(source)?;
+    let names = finish(refs)?;
+    let mut decl = writer();
+    let claims = conjunction(&mut decl, b"decodedInventory", &names)?;
+    let rendered = finish(decl)?;
+    let stock = encode(&text_data)?;
+    let decoded = encode(&rendered)?;
+    put(&mut out, b"{\"inventory\":");
+    put(&mut out, &stock);
+    put(&mut out, b",\"theorem\":");
+    put(&mut out, &decoded);
+    put(&mut out, b",\"inventory_claims\":");
+    number(&mut out, claims as u64);
+    put(&mut out, b",\"linked_words\":");
+    number(&mut out, (raw.len()/4) as u64);
+    put(&mut out, b"}");
+    Some(true)
+}
+
+// Validate the body family, caller stack depth and spill address before
+// publishing the names of the independently checked Lean declarations.
+fn first(d: &[u8], row: usize, a: &[u8], b: &[u8], c: &[u8]) -> usize {
+    let x = field(&d, row, &a);
+    if x < d.len() { return x; }
+    let y = field(&d, row, &b);
+    if y < d.len() { return y; }
+    field(&d, row, &c)
+}
+
+fn layout(d: &[u8], row: usize, obs: usize, frame: bool) -> Option<bool> {
+    let site = field(&d, obs, b"site");
+    let pos = first(&d, row, b"slot", b"guard", b"guard_offset_from_entry_sp");
+    let distance = if pos < d.len() && !is_value(&d, pos, b"null") {
+        below(&d, pos)?
+    } else if frame { attr(&d, row, b"canary_below_entry_sp")? }
+    else { attr(&d, row, b"guard_below_entry_sp")? };
+    let depth = uint(&d, first(&d, row, b"depth", b"frame_depth", b"frame"))?;
+    let fp = attr(&d, site, b"frameDepth")?;
+    if fp > distance || distance-fp != below(&d, field(&d, site, b"fp_offset"))?
+        || depth != attr(&d, obs, b"depth")? { return None; }
+    let start = field(&d, row, b"start");
+    if start < d.len() && uint(&d, start)? != attr(&d, site, b"start")? { return None; }
+    Some(true)
+}
+
+fn check_cases(d: &[u8], row: usize, wide: bool, finalizer: bool) -> Option<usize> {
+    let cases = field(&d, row, b"cases");
+    let n = count(&d, cases)?;
+    let limit = if wide { 4usize } else { 1usize };
+    if finalizer {
+        if n != limit { return None; }
+        for i in 0usize..n {
+            if attr(&d, item(&d, cases, i), b"tag")? != i as u64 { return None; }
+        }
+        return Some(n);
+    }
+    let mut seen = [false;8];
+    if n != (if wide { 8usize } else { 1usize }) { return None; }
+    for i in 0usize..n {
+        let c = item(&d, cases, i);
+        let tag = attr(&d, c, b"tag")?;
+        if tag >= 4 { return None; }
+        let accepted = field(&d, c, b"accepted_width");
+        let mut index = 2*(tag as usize);
+        if is_value(&d, accepted, b"true") { index += 1; }
+        else if !is_value(&d, accepted, b"false") { return None; }
+        if index >= 8 || seen[index] || (!wide && index != 1) { return None; }
+        seen[index] = true;
+    }
+    Some(n)
+}
+
+fn local_names(d: &[u8], kind: &[u8], row: usize, obs: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let fid = attr(&d, obs, b"fid")?;
+    let name = field(&d, obs, b"name");
+    if equal(&kind, b"update") { return text(&d, field(&d, row, b"declarations")); }
+    let is_frame = equal(&kind, b"frame");
+    layout(&d, row, obs, is_frame)?;
+    let mut out = writer();
+    if is_frame {
+        put(&mut out, b"preserved");
+        number(&mut out, fid);
+        put(&mut out, b"\nclosed");
+        number(&mut out, fid);
+        put(&mut out, b"\n");
+    } else if equal(&kind, b"units") {
+        let start = attr(&d, row, b"start")?;
+        put(&mut out, b"preserves");
+        number(&mut out, fid);
+        put(&mut out, b"\ncomplete");
+        number(&mut out, start);
+        put(&mut out, b"\n");
+    } else if equal(&kind, b"sha_fixtures") {
+        put(&mut out, b"preserves");
+        number(&mut out, fid);
+        put(&mut out, b"\n");
+    } else if equal(&kind, b"text") {
+        if is_value(&d, name, b"\"text::empty\"") {
+            put(&mut out, b"protected_publicText\npublicTextEveryZero\n");
+        } else if is_value(&d, name, b"\"text::owns_validated_bytes_and_preserves_failures\"") {
+            put(&mut out, b"protected_fixture\nfixtureEveryZero\n");
+        } else { return None; }
+    } else {
+        let full = text(&d, name)?;
+        let sep = find(&full, b"::", 0);
+        if sep == 0 || sep >= full.len() { return None; }
+        let wide = equal(&full[0..sep], b"sha512");
+        if equal(&kind, b"init") {
+            put(&mut out, b"preserved_");
+            put(&mut out, &full[0..sep]);
+            put(&mut out, b"\ndecoded_");
+            put(&mut out, &full[0..sep]);
+            put(&mut out, b"\n");
+        } else if equal(&kind, b"final") {
+            let n = check_cases(&d, row, wide, true)?;
+            for i in 0usize..n {
+                put(&mut out, b"protected_");
+                put(&mut out, &full[0..sep]);
+                put(&mut out, b"_");
+                number(&mut out, i as u64);
+                put(&mut out, b"\n");
+            }
+            put(&mut out, b"paddingSafe_");
+            put(&mut out, &full[0..sep]);
+            put(&mut out, b"\n");
+        } else if equal(&kind, b"digest") {
+            let n = check_cases(&d, row, wide, false)?;
+            for i in 0usize..n {
+                for j in 0usize..3 {
+                    if j == 0 { put(&mut out, b"kept_d"); }
+                    else if j == 1 { put(&mut out, b"index_d"); }
+                    else { put(&mut out, b"mask_d"); }
+                    number(&mut out, fid);
+                    put(&mut out, b"_");
+                    number(&mut out, (i/2) as u64);
+                    put(&mut out, b"_");
+                    number(&mut out, if wide { (i%2) as u64 } else { 1 });
+                    put(&mut out, b"\n");
+                }
+            }
+        } else { return None; }
+    }
+    finish(out)
+}
+
+fn reference_list(out: &mut Writer, scope: &[u8], local: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    if !qualified(&scope) { return None; }
+    let mut refs = writer();
+    put(&mut out, b"[");
+    let mut p = 0usize;
+    while p < local.len()
+        decreases local.len()-p
+    {
+        let r = line(&local, p)?;
+        if r.end <= p || r.end > local.len() || r.next <= p || !qualified(&local[p..r.end]) { return None; }
+        if p != 0 { put(&mut out, b","); }
+        put(&mut out, b"\"");
+        put(&mut out, &scope);
+        put(&mut out, b".");
+        put(&mut out, &local[p..r.end]);
+        put(&mut out, b"\"");
+        put(&mut refs, &scope);
+        put(&mut refs, b".");
+        put(&mut refs, &local[p..r.end]);
+        put(&mut refs, b"\n");
+        p = r.next;
+    }
+    put(&mut out, b"]");
+    finish(refs)
+}
+
+fn claims(out: &mut Writer, d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let rows = field(&d, 0, b"rows");
+    let groups = field(&d, 0, b"groups");
+    let n = count(&d, rows)?;
+    if n == 0 || n > 512 || count(&d, groups)? != 8 { return None; }
+    let mut records = [0usize;512];
+    let mut owners = [0usize;512];
+    let mut bounded = false;
+    let mut prefix = false;
+    for i in 0usize..n {
+        let name = field(&d, item(&d, rows, i), b"name");
+        if is_value(&d, name, b"\"frame::streamed_header_uses_the_protocol_payload_limit\"") { bounded = true; }
+        if is_value(&d, name, b"\"sha512::update_prefix\"") { prefix = true; }
+    }
+    for i in 0usize..8 {
+        let group = item(&d, groups, i);
+        let kind = item(&d, group, 0);
+        let update = is_value(&d, kind, b"\"update\"");
+        let mut expected = uint(&d, item(&d, group, 2))?;
+        if expected > 512 { return None; }
+        if update && prefix || bounded && is_value(&d, kind, b"\"frame\"") { expected += 1; }
+        let members = item(&d, group, 3);
+        let m = count(&d, members)?;
+        if m as u64 != expected { return None; }
+        for j in 0usize..m {
+            let record = item(&d, members, j);
+            let name = if update { field(&d, record, b"routine") } else { field(&d, record, b"name") };
+            let k = position(&d, rows, name)?;
+            if k >= 512 || records[k] != 0 { return None; }
+            records[k] = record;
+            owners[k] = group;
+        }
+    }
+    let mut combined = writer();
+    let mut all = writer();
+    put(&mut all, b"Norito.Release.PackageGuard.decodedInventory\n");
+    put(&mut out, b"{\"entries\":[");
+    let mut total = 0usize;
+    let mut previous = 0u64;
+    for i in 0usize..n {
+        if i >= 512 || records[i] == 0 { return None; }
+        let group = owners[i];
+        let key = item(&d, group, 0);
+        let kind = text(&d, key)?;
+        let ns = text(&d, item(&d, group, 1))?;
+        let obs = item(&d, rows, i);
+        let site = field(&d, obs, b"site");
+        let start = attr(&d, site, b"start")?;
+        if i != 0 && start <= previous { return None; }
+        previous = start;
+        let mut prefix_name = writer();
+        put(&mut prefix_name, b"Group");
+        put(&mut prefix_name, &ns);
+        if equal(&kind, b"update") { number(&mut prefix_name, start); }
+        let scope = finish(prefix_name)?;
+        let local = local_names(&d, &kind, records[i], obs)?;
+        if i > 0 { put(&mut out, b","); }
+        put(&mut out, b"{\"name\":");
+        token(&mut out, &d, field(&d, obs, b"name"))?;
+        put(&mut out, b",\"group\":");
+        token(&mut out, &d, key)?;
+        put(&mut out, b",\"claims\":");
+        let refs = reference_list(&mut out, &scope, &local)?;
+        let save = attr(&d, site, b"save")?;
+        let check = attr(&d, site, b"checkAt")?;
+        let failure = attr(&d, site, b"failure")?;
+        put(&mut out, b",\"start\":");
+        number(&mut out, start);
+        put(&mut out, b",\"save\":");
+        number(&mut out, save);
+        put(&mut out, b",\"check\":");
+        number(&mut out, check);
+        put(&mut out, b",\"failure\":");
+        number(&mut out, failure);
+        put(&mut out, b"}");
+        let mut routine = writer();
+        put(&mut routine, b"routine");
+        number(&mut routine, start);
+        let label = finish(routine)?;
+        let added = conjunction(&mut combined, &label, &refs)?;
+        if total > 67108864 || added > 67108864 { return None; }
+        total += added;
+        put(&mut combined, b"\n");
+        put(&mut all, b"Norito.Release.PackageGuard.");
+        put(&mut all, &label);
+        put(&mut all, b"\n");
+    }
+    let names = finish(all)?;
+    let checked = conjunction(&mut combined, b"allGuardedBodies", &names)?;
+    if checked <= n { return None; }
+    let source = finish(combined)?;
+    let declarations = encode(&source)?;
+    put(&mut out, b"],\"body_claims\":");
+    number(&mut out, total as u64);
+    put(&mut out, b",\"theorems\":");
+    put(&mut out, &declarations);
+    put(&mut out, b"}");
+    Some(true)
+}
+
+// Specialize the same guarded body theorems to the saved link register.
+// A closed fixture owns stack windows. Other callers can additionally
+// write an indirect result disjoint from the current activation.
+fn link_window(out: &mut Writer, refs: &mut Writer, d: &[u8], row: usize,
+               fixture: bool, frame: bool) -> Option<bool>
+    uses alloc
+{
+    let name = text(&d, item(&d, row, 0))?;
+    if !qualified(&name) { return None; }
+    let depth = uint(&d, item(&d, row, 1))?;
+    put(&mut refs, b"lr_");
+    put(&mut refs, &name);
+    put(&mut refs, b"\n");
+    if fixture {
+        put(&mut out, b"theorem lr_");
+        put(&mut out, &name);
+        put(&mut out, b" (sp : Nat) (valid : ");
+        number(&mut out, depth);
+        put(&mut out, b" ≤ sp) (a b : Mem)\n    (trace : ");
+        if frame { put(&mut out, b"Effects"); }
+        else { put(&mut out, b"Walk"); }
+        put(&mut out, b" sp ");
+        number(&mut out, depth);
+        put(&mut out, b" ");
+        put(&mut out, &name);
+        put(&mut out, b" a b) : ∀ j, j < 8 → b (sp-8+j) = a (sp-8+j) :=\n  ");
+        if frame {
+            put(&mut out, b"intact sp ");
+            number(&mut out, depth);
+            put(&mut out, b" 8 valid (by decide +kernel) trace (by decide +kernel)\n");
+        } else { put(&mut out, b"walk_intact valid (by decide +kernel) (by decide +kernel) trace\n"); }
+    } else {
+        let size = uint(&d, item(&d, row, 2))?;
+        put(&mut out, b"theorem lr_");
+        put(&mut out, &name);
+        put(&mut out, b" (top result : Int) (a b : Memory)\n    (separate : result+");
+        number(&mut out, size);
+        put(&mut out, b" ≤ top-");
+        number(&mut out, depth);
+        put(&mut out, b" ∨ top ≤ result)\n    (trace : Trace top result ");
+        number(&mut out, depth);
+        put(&mut out, b" ");
+        put(&mut out, &name);
+        put(&mut out, b" a b) :\n    ∀ j : Int, 0 ≤ j → j < 8 → b (top+(-8)+j) = a (top+(-8)+j) :=\n  intact (by decide +kernel) separate (by decide +kernel) trace\n");
+    }
+    Some(true)
+}
+
+fn log_width(n: u64) -> Option<u64> {
+    let mut value = n;
+    for i in 0usize..64 {
+        if value == 1 { return Some(i as u64); }
+        if value%2 != 0 { return None; }
+        value = value/2;
+    }
+    None
+}
+
+fn link_update(out: &mut Writer, refs: &mut Writer, d: &[u8], row: usize, sites: usize) -> Option<bool>
+    uses alloc
+{
+    let n = count(&d, sites)?;
+    if n == 0 { return None; }
+    let depth = attr(&d, item(&d, sites, 0), b"caller_stack_bytes")?;
+    let cursor = attr(&d, row, b"cursor_store_pc")?;
+    let offset = below(&d, field(&d, row, b"block_from_entry_sp"))?;
+    let width = attr(&d, row, b"block_bytes")?;
+    let power = log_width(width)?;
+    let cap = attr(&d, row, b"context_bytes")?;
+    let setup = attr(&d, row, b"block_setup_pc")?;
+    let mask = attr(&d, row, b"mask_pc")?;
+    put(&mut refs, b"lr_indexed\n");
+    put(&mut out, b"theorem lr_indexed (top : Int) (cursor : BitVec 64) (a b : Memory)\n    (eff : StoreWrites a b (top+(-");
+    number(&mut out, offset);
+    put(&mut out, b")+((cursor &&& BitVec.ofNat 64 (");
+    number(&mut out, width);
+    put(&mut out, b"-1)).toNat : Int)) 1) :\n    indexedBlock (atPC ");
+    number(&mut out, setup);
+    put(&mut out, b") (atPC ");
+    number(&mut out, mask);
+    put(&mut out, b") (atPC ");
+    number(&mut out, cursor);
+    put(&mut out, b") (depth ");
+    number(&mut out, cursor);
+    put(&mut out, b") = some (-");
+    number(&mut out, offset);
+    put(&mut out, b",");
+    number(&mut out, width);
+    put(&mut out, b") ∧\n    SameGuard a b (top+(-8)) := by\n  constructor\n  · decide +kernel\n  · have masked : (cursor &&& BitVec.ofNat 64 (");
+    number(&mut out, width);
+    put(&mut out, b"-1)).toNat = cursor.toNat % ");
+    number(&mut out, width);
+    put(&mut out, b" := by\n      change (cursor &&& BitVec.ofNat 64 (2^");
+    number(&mut out, power);
+    put(&mut out, b"-1)).toNat = cursor.toNat % 2^");
+    number(&mut out, power);
+    put(&mut out, b"\n      rw [BitVec.toNat_and]\n      simpa using Nat.and_two_pow_sub_one_eq_mod cursor.toNat ");
+    number(&mut out, power);
+    put(&mut out, b"\n    rw [masked] at eff\n    exact indexed_preserves (by decide +kernel) (by decide +kernel) top cursor a b eff\n");
+    let stores = field(&d, row, b"context_stores");
+    let m = count(&d, stores)?;
+    for i in 0usize..m {
+        let store = item(&d, stores, i);
+        let pc = attr(&d, store, b"pc")?;
+        let off = attr(&d, store, b"ctx_offset")?;
+        let size = attr(&d, store, b"size")?;
+        put(&mut refs, b"lr_ctx");
+        number(&mut refs, pc);
+        put(&mut refs, b"\n");
+        put(&mut out, b"theorem lr_ctx");
+        number(&mut out, pc);
+        put(&mut out, b" (top ctx : Int) (a b : Memory)\n    (separate : ctx+");
+        number(&mut out, cap);
+        put(&mut out, b" ≤ top-");
+        number(&mut out, depth);
+        put(&mut out, b" ∨ top ≤ ctx)\n    (eff : StoreWrites a b (ctx+");
+        number(&mut out, off);
+        put(&mut out, b") ");
+        number(&mut out, size);
+        put(&mut out, b") :\n    contextRange (atPC ");
+        number(&mut out, pc);
+        put(&mut out, b") = some (");
+        number(&mut out, off);
+        put(&mut out, b",");
+        number(&mut out, size);
+        put(&mut out, b") ∧ SameGuard a b (top+(-8)) := by\n  constructor\n  · decide +kernel\n  · exact context_preserves (by decide +kernel) (by decide +kernel) separate a b eff\n");
+    }
+    for i in 0usize..n {
+        let call = item(&d, sites, i);
+        let pc = attr(&d, call, b"pc")?;
+        let target = attr(&d, call, b"target")?;
+        let state = below(&d, field(&d, call, b"state_offset_from_entry_sp"))?;
+        let block = below(&d, field(&d, call, b"block_offset_from_entry_sp"))?;
+        let size = attr(&d, call, b"state_bytes")?;
+        put(&mut refs, b"lr_call");
+        number(&mut refs, pc);
+        put(&mut refs, b"\n");
+        put(&mut out, b"theorem lr_call");
+        number(&mut out, pc);
+        put(&mut out, b" (top x29 : Int) (d : Nat) (reach : Reach env f ⟨");
+        number(&mut out, pc);
+        put(&mut out, b",d⟩ x29)\n    (a b : Memory) (eff : CompressorWrites a b (top-d) (top+(-");
+        number(&mut out, state);
+        put(&mut out, b")) ");
+        number(&mut out, size);
+        put(&mut out, b") :\n    arguments ");
+        number(&mut out, pc);
+        put(&mut out, b" (atPC (");
+        number(&mut out, pc);
+        put(&mut out, b"-8)) (atPC (");
+        number(&mut out, pc);
+        put(&mut out, b"-4)) (atPC ");
+        number(&mut out, pc);
+        put(&mut out, b") d ");
+        number(&mut out, target);
+        put(&mut out, b" (some x29) = some (-");
+        number(&mut out, state);
+        put(&mut out, b",-");
+        number(&mut out, block);
+        put(&mut out, b") ∧\n    SameGuard a b (top+(-8)) := by\n  have hd := depth_invariant frameInvariant reach\n  have hf : x29 = (-16 : Int) := fp_invariant frameInvariant initialFrame allEdges reach _\n    (by change fp ");
+        number(&mut out, pc);
+        put(&mut out, b" = some (-16 : Int); decide +kernel)\n  rw [← hd, hf]; rw [← hd] at eff\n  exact ⟨decode");
+        number(&mut out, pc);
+        put(&mut out, b", loan_preserves (by decide +kernel) (by decide +kernel) top a b eff⟩\n");
+    }
+    Some(true)
+}
+
+fn link_group(out: &mut Writer, refs: &mut Writer, d: &[u8], group: usize) -> Option<bool>
+    uses alloc
+{
+    let kind = field(&d, group, b"kind");
+    let scope = text(&d, field(&d, group, b"scope"))?;
+    if !qualified(&scope) { return None; }
+    let mut labels = writer();
+    put(&mut out, b"namespace ");
+    put(&mut out, &scope);
+    put(&mut out, b"\n");
+    if is_value(&d, kind, b"\"update\"") {
+        put(&mut out, b"open Norito.Native.ShaLoans Norito.Release.GuardSha\n");
+        link_update(&mut out, &mut labels, &d, field(&d, group, b"row"), field(&d, group, b"sites"))?;
+    } else {
+        let frame = is_value(&d, kind, b"\"frame\"");
+        let fixture = frame || is_value(&d, kind, b"\"units\"") || is_value(&d, kind, b"\"sha_fixtures\"");
+        if fixture {
+            put(&mut out, b"open Norito.Release.GuardWrites");
+            if !frame { put(&mut out, b" Norito.Release.UnitGuards"); }
+            put(&mut out, b"\n");
+        } else { put(&mut out, b"open Norito.Release.FinalGuard\n"); }
+        let windows = field(&d, group, b"windows");
+        let n = count(&d, windows)?;
+        if n as u64 != attr(&d, group, b"expected")? { return None; }
+        for i in 0usize..n {
+            link_window(&mut out, &mut labels, &d, item(&d, windows, i), fixture, frame)?;
+        }
+    }
+    let local = finish(labels)?;
+    let mut p = 0usize;
+    while p < local.len()
+        decreases local.len()-p
+    {
+        let r = line(&local, p)?;
+        if r.next <= p || r.next > local.len() { return None; }
+        put(&mut refs, &scope);
+        put(&mut refs, b".");
+        put(&mut refs, &local[p..r.next]);
+        p = r.next;
+    }
+    put(&mut out, b"end ");
+    put(&mut out, &scope);
+    put(&mut out, b"\n");
+    Some(true)
+}
+
+fn loans(out: &mut Writer, d: &[u8]) -> Option<bool>
+    uses alloc
+{
+    let mut source = writer();
+    let mut refs = writer();
+    put(&mut source, b"import PackageGuardBodies\nset_option maxRecDepth 65536\nset_option maxHeartbeats 2000000\n");
+    let n = count(&d, 0)?;
+    for i in 0usize..n {
+        link_group(&mut source, &mut refs, &d, item(&d, 0, i))?;
+    }
+    let labels = finish(refs)?;
+    put(&mut source, b"open Norito.Release.GuardPackage\n");
+    let k = conjunction(&mut source, b"allBodyLinkSlots", &labels)?;
+    if k == 0 { return None; }
+    put(&mut source, b"\n#print axioms allBodyLinkSlots\n");
+    let program = finish(source)?;
+    let quoted = encode(&program)?;
+    let names = encode(&labels)?;
+    put(&mut out, b"{\"source\":");
+    put(&mut out, &quoted);
+    put(&mut out, b",\"claims\":");
+    put(&mut out, &names);
+    put(&mut out, b"}");
+    Some(true)
+}
+
+fn run() -> Option<Vec<u8>>
+    uses env, fs, alloc, io
+{
+    let mut mode = [0u8;16];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return None; }
+    let mut extra = [0u8;1];
+    let scanning = equal(&mode[0..n as usize], b"scan");
+    let protect = equal(&mode[0..n as usize], b"protected");
+    let full_flow = equal(&mode[0..n as usize], b"flow");
+    let next = if full_flow { 8usize } else if protect { 5usize } else if scanning { 4usize } else { 3usize };
+    let more = os_arg(next, &mut extra);
+    if more != -2 { return None; }
+    let data = input(2)?;
+    let d = compact(&data)?;
+    let mut out = writer();
+    if full_flow {
+        let code = input(3)?;
+        return failure_image(&d,&code);
+    }
+    if protect {
+        let model = input(3)?;
+        let row = input(4)?;
+        return protected_calls(&d,&model,&row);
+    }
+    if scanning {
+        let raw = input(3)?;
+        scan(&mut out, &d, &raw)?;
+    } else if equal(&mode[0..n as usize], b"loans") {
+        loans(&mut out, &d)?;
+    } else if equal(&mode[0..n as usize], b"claims") {
+        claims(&mut out, &d)?;
+    } else if equal(&mode[0..n as usize], b"conjunction") {
+        let name = text(&d, item(&d, 0, 0))?;
+        let refs = text(&d, item(&d, 0, 1))?;
+        let nrefs = conjunction(&mut out, &name, &refs)?;
+        if nrefs == 0 { return None; }
+    } else { return None; }
+    finish(out)
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid guard inventory\n"); 1 },
+    }
+}

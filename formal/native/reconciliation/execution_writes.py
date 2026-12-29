@@ -3,13 +3,14 @@
 import argparse
 from collections import Counter,defaultdict
 from hashlib import sha256
+from itertools import islice
 import json
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
 import dispatch_audit
-import execution_writes_lean as rows
+import operand_proofs as proof
 import execution_writes_values as values
 import open_operands as inventory
 import scalar_inputs
@@ -98,7 +99,7 @@ def controls(sample):
     reject("FP16 disabled",lambda:feature("function HaveFP16Ext() = false\n"))
     reject("incomplete match",lambda:values.paths.compact(["0b00","0b01","0b11"]))
     no = values.integer(0)
-    reject("uninitialized",lambda:rows.trace(((no,no),(no,no),(no,no)),("integer",)))
+    reject("uninitialized",lambda:proof.projected([(((no,no),(no,no),(no,no)),("integer",))]))
     return tests
 
 
@@ -170,6 +171,11 @@ def cutoff(ctx,x,y,events,reads):
     return cl,n
 
 
+def batches(histories):
+    while batch := list(islice(histories,128)):
+        yield batch
+
+
 def audit(packet,arm,root):
     request,scalar = defaultdict(list),defaultdict(list)
     for k,i,j,x,y,label,a,b in inventory.read_open(arm,root):
@@ -204,38 +210,45 @@ def audit(packet,arm,root):
     initial = set()
     prefixes = []
     sample = None
-    for k,refs in sorted(request.items()):
-        target,actuals,body = bodies[k]
-        expected = sites[k]
-        check(target==expected["target"] and actuals==
-              [xs for xs,_,_ in expected["calls"]]+expected["pruned"],"changed call")
-        code = model[spans[k]].decode()
-        emitted = abi.CALL.findall(code)
-        shape = dec[k]
-        check(abi.dec.shape(shape.args)==shape.pattern and
-              slices[k]["slices"]==list(map(list,shape.slices)),"decoder fields")
-        fields = dict(zip(map(abi.encode,shape.args),shape.slices,strict=True))
-        params,_ = abi.head(code,k)
-        check(params==", ".join("uint64_t "+y for y in fields),"field order")
-        ctx = values.Context(body,code,fields,tags)
-        local_names = {x for i,j,x,*_ in refs if j<0}
-        uses = consumers(ctx,scalar[k]) if local_names else {}
-        check(set(uses)==local_names,"selector domain")
-        parameters = signatures[target]["parameters"]
-        for i,j,x,y,a,b in sorted(refs):
-            if j>=0:
-                check(emitted[i][2].split(", ")[j]==y and actuals[i][j]==x,"wrong slot")
-                pair = (ctx.sail.expression(x),ctx.c.writers(x,y,i)[0])
-                check(json.loads(json.dumps(pair))==[a,b],"different history")
-                ty = parameters[j]
-            else:
-                ty = None
-            vals = ctx.project(x,y,i)
-            if j<0:
-                cl,count = cutoff(ctx,x,y,ctx.entries(x,y,i),uses[x])
-                prefixes.append([k,x,y,count,len(vals),cl,uses[x]])
-                vals = vals[:count]
-            trace = rows.trace(vals,kind(ctx,x,ty,i))
+    # Keep the source and C contexts for a bounded batch. The checker
+    # returns one normalized trace and its required replies per history.
+    def histories():
+        for k,refs in sorted(request.items()):
+            target,actuals,body = bodies[k]
+            expected = sites[k]
+            check(target==expected["target"] and actuals==
+                  [xs for xs,_,_ in expected["calls"]]+expected["pruned"],"changed call")
+            code = model[spans[k]].decode()
+            emitted = abi.CALL.findall(code)
+            shape = dec[k]
+            check(abi.dec.shape(shape.args)==shape.pattern and
+                  slices[k]["slices"]==list(map(list,shape.slices)),"decoder fields")
+            fields = dict(zip(map(abi.encode,shape.args),shape.slices,strict=True))
+            params,_ = abi.head(code,k)
+            check(params==", ".join("uint64_t "+y for y in fields),"field order")
+            ctx = values.Context(body,code,fields,tags)
+            local_names = {x for i,j,x,*_ in refs if j<0}
+            uses = consumers(ctx,scalar[k]) if local_names else {}
+            check(set(uses)==local_names,"selector domain")
+            parameters = signatures[target]["parameters"]
+            for i,j,x,y,a,b in sorted(refs):
+                if j>=0:
+                    check(emitted[i][2].split(", ")[j]==y and actuals[i][j]==x,"wrong slot")
+                    pair = (ctx.sail.expression(x),ctx.c.writers(x,y,i)[0])
+                    check(json.loads(json.dumps(pair))==[a,b],"different history")
+                    ty = parameters[j]
+                else:
+                    ty = None
+                vals = ctx.project(x,y,i)
+                if j<0:
+                    cl,count = cutoff(ctx,x,y,ctx.entries(x,y,i),uses[x])
+                    prefixes.append([k,x,y,count,len(vals),cl,uses[x]])
+                    vals = vals[:count]
+                yield k,i,j,x,y,ctx,vals,kind(ctx,x,ty,i),(body,code,fields,x,y,i,tags)
+
+    for batch in batches(histories()):
+        traces = proof.projected([(vals,ty) for *_,vals,ty,sample_info in batch])
+        for (k,i,j,x,y,ctx,vals,ty,sample_info),(trace,needs) in zip(batch,traces,strict=True):
             gated,carrier,start,_ = trace
             if gated:
                 sg = ctx.sail.paths["#calls"][i][0][0]
@@ -243,14 +256,13 @@ def audit(packet,arm,root):
                 check(sg[0]=="ConditionPassed()" and sg[2] and cg[2] and
                       ctx.c.pred(*cg[:2])==("condition",),"ungated call")
             idx = programs.setdefault(trace,len(programs))
-            needs = rows.contracts(trace)
             if gated:
                 needs.append("ConditionPassed")
             starts[start[0]] += 1
             marks = []
-            for path,n,m,v,_,proof in ctx.entries(x,y,i)[:len(vals)]:
-                marks.append([n,m,[(s,c,truth) for q,truth,s,c in path],proof])
-                erasures.update(proof)
+            for path,n,m,v,_,erased in ctx.entries(x,y,i)[:len(vals)]:
+                marks.append([n,m,[(s,c,truth) for q,truth,s,c in path],erased])
+                erasures.update(erased)
                 if v[0]=="undefined_enum":
                     initial.add(v[1])
             if j>=0:
@@ -260,7 +272,7 @@ def audit(packet,arm,root):
             else:
                 locals_.append([k,x,y,idx,len(vals),needs])
             if k=="zdecode_fminnmp_advsimd_pair_aarch64_instrs_vector_reduce_fp_maxnm_sisd" and x=="op":
-                sample = body,code,fields,x,y,i,tags
+                sample = sample_info
     positions = [r[:3] for r in bindings]
     check(len(set(map(tuple,positions)))==len(positions)==2810 and
           len(set(tuple(r[:3]) for r in locals_))==len(locals_)==576,"coverage")
@@ -277,7 +289,8 @@ def audit(packet,arm,root):
                   helper_values=sum(any(n!="ConditionPassed" for n in r[-2]) for r in bindings),
                   elisions=sorted(erasures.items()))
     products = dict(prefixes=prefixes,bindings=bindings,positions=positions,locals=sorted(locals_),traces=list(programs))
-    return report,products,rows.Proof().output(programs,erasures)
+    _,table = proof.expressions("writes",[list(programs),sorted(erasures)])
+    return report,products,table
 
 
 def run(packet,arm,root,lean,archive):

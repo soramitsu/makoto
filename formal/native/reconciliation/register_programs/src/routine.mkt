@@ -1,0 +1,241 @@
+use std::template::captures;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::byte_fields::line;
+use std::byte_fields::identifier;
+use std::byte_fields::separated;
+use std::byte_pool::Pool;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_pool::size;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::source_text::words;
+use std::source_text::replace_all;
+
+fn suffix(text: &[u8], prefix: &[u8]) -> bool {
+    if !starts_with(&text,&prefix) || prefix.len() >= text.len() { return false; }
+    for i in prefix.len()..text.len() {
+        if i >= text.len() || text[i] < 48 || text[i] > 57 { return false; }
+    }
+    true
+}
+
+fn declare(keys: &mut Pool, name: &[u8]) -> Option<()> uses alloc {
+    let n = size(&keys);
+    let id = intern(&mut keys,&name)?;
+    if id != n { return None; }
+    Some(())
+}
+
+fn push(rows: &mut Vec<Vec<u8>>, value: &[u8]) -> Option<()> uses alloc {
+    let item = copy(&value)?;
+    let room = vec_try_reserve(&mut rows,1);
+    if !room { return None; }
+    vec_push(&mut rows,item);
+    Some(())
+}
+
+fn scratch(decls: &[u8], startup: &[u8], shutdown: &[u8], proc: &mut Procedure)
+    -> Option<()> uses alloc
+{
+    let mut names = pool();
+    let mut pos = 0usize;
+    let mut closed = false;
+    let mut init = writer();
+    while pos < decls.len() decreases decls.len()-pos {
+        let row = line(&decls,pos)?;
+        pos = row.next;
+        if row.start == row.end {
+            if size(&names) > 0 { closed = true; }
+            continue;
+        }
+        if closed { return None; }
+        let fields = captures(&decls[row.start..row.end],b"@0@ @1@;")?;
+        if fields.len() != 2 || !suffix(&fields[1],b"zghz") { return None; }
+        if !equal(&fields[0],b"lbits") && !equal(&fields[0],b"sail_int") { return None; }
+        if size(&names) > 0 { put(&mut init,b" "); }
+        declare(&mut names,&fields[1])?;
+        push(&mut proc.names,&fields[1])?;
+        push(&mut proc.types,&fields[0])?;
+        let create = render_two(b"CREATE(@0@)(&@1@);",&fields[0],&fields[1])?;
+        put(&mut init,&create);
+    }
+    let expected = finish(init)?;
+    let found = words(&startup)?;
+    if !equal(&expected,&found) { return None; }
+    let mut kill = writer();
+    let mut remaining = proc.names.len();
+    while remaining > 0 decreases remaining {
+        remaining = remaining-1;
+        if remaining >= proc.names.len() || remaining >= proc.types.len() { return None; }
+        let drop = render_two(b"KILL(@0@)(&@1@); ",&proc.types[remaining],&proc.names[remaining])?;
+        put(&mut kill,&drop);
+    }
+    put(&mut kill,b"}");
+    let deaths = finish(kill)?;
+    let actual = words(&shutdown)?;
+    if !equal(&deaths,&actual) { return None; }
+    Some(())
+}
+
+fn result_cell(body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut name: Vec<u8> = vec_new();
+    let mut pos = 0usize;
+    while pos < body.len() decreases body.len()-pos {
+        let s = match identifier(&body,pos) { Some(k) => k, None => { break; }, };
+        if suffix(&body[s.start..s.end],b"zcbz") {
+            if name.len() > 0 && !equal(&body[s.start..s.end],&name) { return None; }
+            name = copy(&body[s.start..s.end])?;
+        }
+        pos = s.next;
+    }
+    if name.len() == 0 { return None; }
+    Some(name)
+}
+
+fn declaration(text: &[u8], keys: &mut Pool) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let end = find(&text,b", ",pos);
+        if end <= pos || end > text.len() { return None; }
+        declare(&mut keys,&text[pos..end])?;
+        if end == text.len() { break; }
+        if text.len()-end <= 2 { return None; }
+        pos = end+2;
+    }
+    Some(())
+}
+
+fn labels(code: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut declared = pool();
+    let mut defined = pool();
+    let mut pos = 0usize;
+    let mut out = writer();
+    while pos < code.len() decreases code.len()-pos {
+        let at = find(&code,b"__label__ ",pos);
+        if at < pos || at > code.len() { return None; }
+        put(&mut out,&code[pos..at]);
+        if at == code.len() { break; }
+        if code.len()-at < 10 { return None; }
+        let stop = find(&code,b"; ",at+10);
+        if stop <= at+10 || stop >= code.len() || code.len()-stop < 2 { return None; }
+        declaration(&code[at+10..stop],&mut declared)?;
+        pos = stop+2;
+    }
+    let body = finish(out)?;
+    let mut i = 0usize;
+    while i < body.len() decreases body.len()-i {
+        let s = match identifier(&body,i) { Some(k) => k, None => { break; }, };
+        if starts_with(&body[s.end..body.len()],b": ;") {
+            let bound = locate(&declared,&body[s.start..s.end])?;
+            declare(&mut defined,&body[s.start..s.end])?;
+        }
+        i = s.next;
+    }
+    if size(&declared) != size(&defined) { return None; }
+    Some(body)
+}
+
+// Locate the *definition* of the common return label. A void helper
+// also has a second epilogue shared by its normal and exceptional exits.
+fn epilogue(body: &[u8], ret: &[u8], output: &[u8]) -> Option<usize> uses alloc {
+    let mut pos = 0usize;
+    while pos < body.len() decreases body.len()-pos {
+        let s = identifier(&body,pos)?;
+        pos = s.next;
+        if !suffix(&body[s.start..s.end],b"end_function_")
+            || !starts_with(&body[s.end..body.len()],b": ; ") { continue; }
+        if equal(&ret,b"void") {
+            let p = captures(&body[s.end..body.len()],b": ; goto @0@; @1@: ; goto @2@; @3@: ; }")?;
+            if p.len() != 4 || !suffix(&p[0],b"end_function_") || !suffix(&p[1],b"end_block_exception_") ||
+               !equal(&p[0],&p[2]) || !equal(&p[0],&p[3]) { return None; }
+        } else {
+            let p = captures(&body[s.end..body.len()],b": ; return @0@; @1@: ; return @2@; }")?;
+            if p.len() != 3 || !equal(&p[0],&output) || !suffix(&p[1],b"end_block_exception_") { return None; }
+            if equal(&ret,b"unit") {
+                if !equal(&p[2],b"UNIT") { return None; }
+            } else if !equal(&ret,b"sbits") || !equal(&p[2],b"undefined_sbits()") { return None; }
+        }
+        return Some(s.start);
+    }
+    None
+}
+
+fn cleanup(text: &[u8], end: &[u8], vector_set: bool) -> Option<Vec<u8>> uses alloc {
+    if !starts_with(&text,b"goto ") || text.len() <= 5 { return None; }
+    let first = separated(&text,5,59)?;
+    if vector_set {
+        if !suffix(&text[first.start..first.end],b"finish_match_") { return None; }
+        let next = first.next;
+        if next > text.len() || text.len()-next < 4 || !starts_with(&text[next..text.len()],b" } ") { return None; }
+        let other = separated(&text,next+3,58)?;
+        if !suffix(&text[other.start..other.end],b"case_") { return None; }
+        return render_two(b"goto @0@; } @1@: ; sail_match_failure(\"V_set\"); @0@: ;",
+            &text[first.start..first.end],&text[other.start..other.end]);
+    }
+    if !suffix(&text[first.start..first.end],b"cleanup_") { return None; }
+    let at = find(&text,b"end_cleanup_",first.next);
+    if at >= text.len() { return None; }
+    let other = separated(&text,at,59)?;
+    if !suffix(&text[other.start..other.end],b"end_cleanup_") { return None; }
+    render_three(b"goto @0@; /* unreachable after return */ goto @1@; @0@: ; goto @2@; @1@: ;",
+        &text[first.start..first.end],&text[other.start..other.end],&end)
+}
+
+fn fold(body: &[u8], name: &[u8], ret: &[u8], output: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let stop = epilogue(&body,&ret,&output)?;
+    if stop == 0 || stop >= body.len() || body[stop-1] != 32 { return None; }
+    let end = separated(&body,stop,58)?;
+    let vector_set = equal(&name,b"V_set");
+    let jumps = if vector_set { copy(b"goto finish_match_")? } else { copy(b"goto cleanup_")? };
+    let count = if vector_set || equal(&name,b"X_read") || equal(&name,b"Vpart_read") { 2usize } else { 1usize };
+    let mut out = writer();
+    let mut pos = 0usize;
+    for i in 0usize..count {
+        if stop == 0 || stop >= body.len() || end.start > end.end || end.end > body.len() { return None; }
+        let at = find(&body,&jumps,pos);
+        if at < pos || at >= stop { return None; }
+        let expected = cleanup(&body[at..stop-1],&body[end.start..end.end],vector_set)?;
+        if !starts_with(&body[at..stop-1],&expected) || expected.len() > stop-1-at { return None; }
+        put(&mut out,&body[pos..at]);
+        if vector_set { put(&mut out,b"}"); }
+        else { put(&mut out,b"STOP;"); }
+        pos = at+expected.len();
+    }
+    if stop == 0 || stop >= body.len() || pos >= stop { return None; }
+    put(&mut out,&body[pos..stop-1]);
+    put(&mut out,b" }");
+    let code = finish(out)?;
+    if vector_set { return replace_all(&code,b"/* Case with num_cases: 1 */ ",b""); }
+    Some(code)
+}
+
+pub fn routine(src: &[u8], name: &[u8], prototype: &[u8], ret: &[u8], header: &[u8])
+    -> Option<Procedure>
+{
+    if src.len() == 0 || !starts_with(&src,&prototype) || prototype.len() >= src.len() { return None; }
+    let pattern = render_one(b"@@0@@void startup_z@0@(void)\n{@@1@@\n}@@2@@void finish_z@0@(void)\n{@@3@@",&name)?;
+    let regions = captures(&src[prototype.len()..src.len()],&pattern)?;
+    if regions.len() != 4 { return None; }
+    let out = result_cell(&regions[2])?;
+    let head = if equal(&ret,b"void") { render_one(&header,&out)? } else { copy(&header)? };
+    let parts = captures(&regions[2],b"@0@\n{@1@")?;
+    if parts.len() != 2 { return None; }
+    let signature = words(&parts[0])?;
+    if !equal(&signature,&head) { return None; }
+    let code = words(&parts[1])?;
+    let body = labels(&code)?;
+    let folded = fold(&body,&name,&ret,&out)?;
+    let mut proc = Procedure { names: vec_new(), types: vec_new(), output: out, code: folded };
+    scratch(&regions[0],&regions[1],&regions[3],&mut proc)?;
+    if proc.names.len() != proc.types.len() { return None; }
+    Some(proc)
+}

@@ -1,0 +1,309 @@
+use std::json::end;
+use std::json_value::array_offsets;
+use std::json_edit::replace_value;
+use std::bytes::append;
+
+pub fn octets(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let values = array_offsets(&doc,pos)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let n = std::json_value::unsigned(&doc,values[i])?;
+        if n > 255 { return None; }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,n as u8);
+    }
+    if out.len() > doc.len()-pos { return None; }
+    Some(out)
+}
+
+pub fn select_mask(doc: &[u8], pos: usize, mask: &[u8], offset: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() || offset >= mask.len() { return None; }
+    let values = array_offsets(&doc,pos)?;
+    let flags = array_offsets(&mask,offset)?;
+    if values.len() != flags.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let opened = append(&mut out,b"[");
+    if !opened { return None; }
+    for i in 0usize..values.len() {
+        if i >= values.len() || i >= flags.len() { return None; }
+        if std::json::is_value(&mask,flags[i],b"0") { continue; }
+        if !std::json::is_value(&mask,flags[i],b"1") { return None; }
+        let start = values[i];
+        let limit = end(&doc,start);
+        if start >= limit || limit > doc.len() { return None; }
+        if out.len() > 1 {
+            let separator = append(&mut out,b",");
+            if !separator { return None; }
+        }
+        let kept = append(&mut out,&doc[start..limit]);
+        if !kept { return None; }
+    }
+    let closed = append(&mut out,b"]");
+    if !closed || out.len() < 2 || out.len() > doc.len()-pos { return None; }
+    Some(out)
+}
+
+pub fn reverse(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let offsets = array_offsets(&doc,pos)?;
+    let mut out: Vec<u8> = vec_new();
+    let mut ok = append(&mut out,b"[");
+    if !ok { return None; }
+    for i in 0usize..offsets.len() {
+        if i > 0 {
+            ok = append(&mut out,b",");
+            if !ok { return None; }
+        }
+        if i >= offsets.len() { return None; }
+        let at = offsets[offsets.len()-1-i];
+        let limit = end(&doc,at);
+        if at >= limit || limit > doc.len() { return None; }
+        ok = append(&mut out,&doc[at..limit]);
+        if !ok { return None; }
+    }
+    ok = append(&mut out,b"]");
+    if !ok { return None; }
+    let reversed = replace_value(&doc,pos,&out)?;
+    if reversed.len() != doc.len() { return None; }
+    Some(reversed)
+}
+
+fn key_table(doc: &[u8], pos: usize, key: &[u8], decimal: bool, quoted: bool)
+    -> Option<std::json_object::Index> uses alloc {
+    if pos >= doc.len() { return None; }
+    let offsets = array_offsets(&doc,pos)?;
+    let mut names: Vec<u8> = vec_new();
+    let mut keys: Vec<std::byte_index::Key> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let row = offsets[i];
+        let members = std::json_object::index(&doc,row)?;
+        let field = std::json_object::get(&members,&key)?;
+        let name = if quoted { std::json_value::string(&doc,field)? }
+            else { std::json_value::encoded(&doc,field)? };
+        let start = names.len();
+        if decimal {
+            // Canonical unsigned decimals compare numerically by length
+            // first, then lexically. One extra byte encodes that order.
+            std::decimal::canonical_u64(&name)?;
+            if name.len() > 20 { return None; }
+            let prefix = [name.len() as u8];
+            let prefixed = append(&mut names,&prefix);
+            if !prefixed { return None; }
+        }
+        let saved = append(&mut names,&name);
+        if !saved { return None; }
+        let room = vec_try_reserve(&mut keys,1);
+        if !room { return None; }
+        vec_push(&mut keys,std::byte_index::Key { start:start, end:names.len(), value:row });
+    }
+    let unique = std::byte_index::sort_unique(&names,&mut keys);
+    if !unique || keys.len() != offsets.len() || keys.len() >= doc.len() { return None; }
+    Some(std::json_object::Index { names:names, keys:keys })
+}
+
+pub fn index_by_string(doc: &[u8], pos: usize, key: &[u8]) -> Option<std::json_object::Index> {
+    let table = key_table(&doc,pos,&key,false,true)?;
+    if pos >= doc.len() || table.keys.len() >= doc.len() { return None; }
+    Some(table)
+}
+
+pub fn order_by_decimal(doc: &[u8], pos: usize, key: &[u8]) -> Option<Vec<usize>> {
+    let rows = ordered(&doc,pos,&key,true)?;
+    if pos >= doc.len() || rows.len() >= doc.len() { return None; }
+    Some(rows)
+}
+
+pub fn order_by_unsigned(doc: &[u8], pos: usize, key: &[u8]) -> Option<Vec<usize>> {
+    let rows = ordered(&doc,pos,&key,false)?;
+    if pos >= doc.len() || rows.len() >= doc.len() { return None; }
+    Some(rows)
+}
+
+fn ordered(doc: &[u8], pos: usize, key: &[u8], quoted: bool) -> Option<Vec<usize>> uses alloc {
+    let table = key_table(&doc,pos,&key,true,quoted)?;
+    let mut out: Vec<usize> = vec_new();
+    for i in 0usize..table.keys.len() {
+        if i >= table.keys.len() { return None; }
+        let offset = table.keys[i].value;
+        if offset <= pos || offset >= doc.len() { return None; }
+        let room = vec_try_reserve(&mut out,1);
+        if !room { return None; }
+        vec_push(&mut out,offset);
+    }
+    Some(out)
+}
+
+// Decode first. A delimiter inside a string is part of its contents,
+// and an empty string still has a place between the adjacent separators.
+pub fn join_strings(doc: &[u8], pos: usize, separator: &[u8]) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let offsets = array_offsets(&doc,pos)?;
+    let mut out: Vec<u8> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let text = std::json_value::string(&doc,offsets[i])?;
+        if i > 0 {
+            let joined = append(&mut out,&separator);
+            if !joined { return None; }
+        }
+        let added = append(&mut out,&text);
+        if !added { return None; }
+    }
+    Some(out)
+}
+
+pub fn subarray(doc: &[u8], pos: usize, start: usize, stop: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() || start > stop { return None; }
+    let offsets = array_offsets(&doc,pos)?;
+    if stop > offsets.len() { return None; }
+    let mut out: Vec<u8> = vec_new();
+    let opened = append(&mut out,b"[");
+    if !opened { return None; }
+    if start < stop {
+        let first = offsets[start];
+        let limit = end(&doc,offsets[stop-1]);
+        if first >= limit || limit > doc.len() { return None; }
+        let kept = append(&mut out,&doc[first..limit]);
+        if !kept { return None; }
+    }
+    let closed = append(&mut out,b"]");
+    if !closed || out.len() < 2 || out.len() > doc.len()-pos { return None; }
+    Some(out)
+}
+
+// Keep one cursor per input row. Repeatedly looking up item(i) from the
+// beginning of every row would take quadratic time on wide matrices.
+pub fn transpose(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let mut cursors = array_offsets(&doc,pos)?;
+    let mut width = 0usize;
+    for i in 0usize..cursors.len() {
+        if i >= cursors.len() { return None; }
+        let row = cursors[i];
+        if row >= doc.len() || doc[row] != 91 { return None; }
+        let n = std::json::count(&doc,row)?;
+        if i > 0 && width != n { return None; }
+        width = n;
+        cursors[i] = row+1;
+    }
+    let mut out: Vec<u8> = vec_new();
+    let opened = append(&mut out,b"[");
+    if !opened { return None; }
+    for column in 0usize..width {
+        let prefix = if column == 0 { append(&mut out,b"[") } else { append(&mut out,b",[") };
+        if !prefix { return None; }
+        for i in 0usize..cursors.len() {
+            if i >= cursors.len() { return None; }
+            let cell = std::json::element(&doc,cursors[i])?;
+            if cell.start >= cell.limit || cell.limit > doc.len() { return None; }
+            if i > 0 {
+                let separator = append(&mut out,b",");
+                if !separator { return None; }
+            }
+            let stored = append(&mut out,&doc[cell.start..cell.limit]);
+            if !stored { return None; }
+            cursors[i] = cell.next;
+        }
+        let done = append(&mut out,b"]");
+        if !done { return None; }
+    }
+    let closed = append(&mut out,b"]");
+    if !closed || out.len() < 2 { return None; }
+    Some(out)
+}
+
+pub fn unique_by_string(doc: &[u8], pos: usize, key: &[u8], value: &[u8]) -> Option<usize> {
+    let offsets = array_offsets(&doc,pos)?;
+    let mut found = doc.len();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let row = offsets[i];
+        let members = std::json_object::index(&doc,row)?;
+        let field = std::json_object::get(&members,&key)?;
+        let name = std::json_value::string(&doc,field)?;
+        if std::bytes::equal(&name,&value) {
+            if found != doc.len() { return None; }
+            found = row;
+        }
+    }
+    if found <= pos || found >= doc.len() { return None; }
+    Some(found)
+}
+
+pub fn messages_contain(doc: &[u8], pos: usize, patterns: &[u8], delimiter: u8) -> Option<bool> {
+    if pos >= doc.len() { return None; }
+    let values = array_offsets(&doc,pos)?;
+    let mut cursor = 0usize;
+    for i in 0usize..values.len() {
+        if i >= values.len() || cursor >= patterns.len() { return Some(false); }
+        let part = std::byte_fields::separated(&patterns,cursor,delimiter)?;
+        if part.start == part.end || (part.end < part.next && part.next == patterns.len()) {
+            return Some(false);
+        }
+        let text = match std::json_value::string(&doc,values[i]) {
+            Some(value) => value, None => { return Some(false); },
+        };
+        if std::bytes::find(&text,&patterns[part.start..part.end],0) == text.len() {
+            return Some(false);
+        }
+        cursor = part.next;
+    }
+    Some(cursor == patterns.len())
+}
+
+pub fn concat(left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+    if left.len() < 2 || right.len() < 2 { return None; }
+    let a = std::json_text::compact(&left)?;
+    let b = std::json_text::compact(&right)?;
+    if a.len() < 2 || b.len() < 2 || a[0] != 91 || b[0] != 91 { return None; }
+    if a.len() == 2 { return Some(b); }
+    if b.len() == 2 { return Some(a); }
+    let mut out: Vec<u8> = vec_new();
+    let first = append(&mut out,&a[0..a.len()-1]);
+    if !first { return None; }
+    let comma = append(&mut out,b",");
+    if !comma { return None; }
+    let second = append(&mut out,&b[1..b.len()]);
+    if !second || out.len() < 2 { return None; }
+    Some(out)
+}
+
+// Compare decoded text, so escape spelling has no effect on either
+// ordering or duplicate detection. Keep duplicates when requested.
+pub fn sorted_strings(doc: &[u8], pos: usize, unique: bool) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let offsets = array_offsets(&doc,pos)?;
+    let mut names: Vec<u8> = vec_new();
+    let mut keys: Vec<std::byte_index::Key> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let text = std::json_value::string(&doc,offsets[i])?;
+        let start = names.len();
+        let saved = append(&mut names,&text);
+        let room = vec_try_reserve(&mut keys,1);
+        if !saved || !room { return None; }
+        vec_push(&mut keys,std::byte_index::Key { start:start, end:names.len(), value:i });
+    }
+    let ok = if unique { std::byte_index::sort_unique(&names,&mut keys) }
+             else { std::byte_index::sort(&names,&mut keys) };
+    if !ok { return None; }
+    let mut out = std::byte_writer::writer();
+    std::byte_writer::put(&mut out,b"[");
+    for i in 0usize..keys.len() {
+        if i >= keys.len() { return None; }
+        let a = keys[i].start;
+        let b = keys[i].end;
+        if a > b || b > names.len() { return None; }
+        let encoded = std::json_string::encode(&names[a..b])?;
+        if i > 0 { std::byte_writer::put(&mut out,b","); }
+        std::byte_writer::put(&mut out,&encoded);
+    }
+    std::byte_writer::put(&mut out,b"]");
+    let result_text = std::byte_writer::finish(out)?;
+    if result_text.len() < 2 { return None; }
+    Some(result_text)
+}

@@ -1,0 +1,128 @@
+use source::load;
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::find;
+use std::decimal::digits;
+use std::fs::write_new;
+use std::hex::decode;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::path::join;
+
+fn label(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let name = string(&doc,pos)?;
+    if name.len() == 0 { return None; }
+    for i in 0usize..name.len() {
+        if i >= name.len() { return None; }
+        let c = name[i];
+        if c != 45 && c != 95 && !(97 <= c && c <= 122) && !(48 <= c && c <= 57) { return None; }
+    }
+    Some(name)
+}
+
+fn emit(out: &mut Writer, dir: &[u8], doc: &[u8], second: bool) -> Option<()> uses alloc,fs {
+    let cases = array_offsets(&doc,0)?;
+    if cases.len() == 0 { return None; }
+    for i in 0usize..cases.len() {
+        if i >= cases.len() { return None; }
+        let name = label(&doc,item(&doc,cases[i],0))?;
+        let text = string(&doc,item(&doc,cases[i],1))?;
+        let raw = decode(&text)?;
+        let path = match join(&dir,&name) { Ok(file) => file, Err(_) => { return None; }, };
+        match write_new(&path,&raw) { Ok(_) => {}, Err(_) => { return None; }, }
+        if second || i > 0 { put(&mut out,b" "); }
+        put(&mut out,&name);
+    }
+    Some(())
+}
+
+pub fn materialize(dir: &[u8], direct: &[u8], services: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 || direct.len() == 0 { return None; }
+    let mut out = writer();
+    emit(&mut out,&dir,&direct,false)?;
+    emit(&mut out,&dir,&services,true)?;
+    finish(out)
+}
+
+pub fn plan(dir: &[u8], direct: &[u8], services: &[u8], changes: &[u8]) -> Option<Vec<u8>> {
+    if dir.len() == 0 || direct.len() == 0 { return None; }
+    let rows = array_offsets(&changes,0)?;
+    if rows.len() == 0 { return None; }
+    let labels = materialize(&dir,&direct,&services)?;
+    let mut out = writer();
+    put(&mut out,&labels);
+    put(&mut out,b"\n");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let name = label(&changes,item(&changes,rows[i],2))?;
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+pub fn matches_line(text: &[u8], name: &[u8], status: &[u8], trace: &[u8], any_trace: bool) -> bool {
+    if text.len() == 0 { return false; }
+    let a = find(&text,b"|",0);
+    if a >= text.len() || !equal(&text[0..a],&name) { return false; }
+    let b = find(&text,b"|",a+1);
+    if a >= b || b >= text.len() || !equal(&text[a+1..b],&status) { return false; }
+    if find(&text,b"|",b+1) < text.len() { return false; }
+    any_trace || equal(&text[b+1..text.len()],&trace)
+}
+
+fn check(actual: &[u8], offset: usize, doc: &[u8], rows: &[usize]) -> Option<usize> uses alloc {
+    let mut p = offset;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = line(&actual,p)?;
+        let name = label(&doc,item(&doc,rows[i],0))?;
+        let status = string(&doc,item(&doc,rows[i],2))?;
+        let pos = item(&doc,rows[i],3);
+        let any_trace = is_value(&doc,pos,b"null");
+        let trace = if any_trace { vec_new() } else { string(&doc,pos)? };
+        if !matches_line(&actual[p..row.end],&name,&status,&trace,any_trace) { return None; }
+        p = row.next;
+    }
+    Some(p)
+}
+
+pub fn report(direct: &[u8], services: &[u8], changes: &[u8], schema: &[u8]) -> Option<Vec<u8>> {
+    if direct.len() == 0 || schema.len() == 0 { return None; }
+    let initial = array_offsets(&direct,0)?;
+    let prepared = array_offsets(&services,0)?;
+    let mutations = array_offsets(&changes,0)?;
+    let selectors = array_offsets(&schema,item(&schema,0,0))?;
+    if initial.len() == 0 || prepared.len() == 0 || mutations.len() == 0 || selectors.len() == 0 { return None; }
+    let actual = load(2,b"actual0")?;
+    let p = check(&actual,0,&direct,&initial)?;
+    let q = check(&actual,p,&services,&prepared)?;
+    if q != actual.len() { return None; }
+    for i in 0usize..mutations.len() {
+        if i >= mutations.len() { return None; }
+        let name = label(&changes,item(&changes,mutations[i],2))?;
+        let id = digits((i+1) as u64)?;
+        let file = concat(b"actual",&id)?;
+        let data = load(2,&file)?;
+        let row = line(&data,0)?;
+        if row.next != data.len() || !matches_line(&data[0..row.end],&name,b"accepted",b"",true) { return None; }
+    }
+    if initial.len() > 1048576 || prepared.len() > 1048576 { return None; }
+    let mut out = writer();
+    put(&mut out,b"Rust certificate audit: ");
+    number(&mut out,(initial.len()+prepared.len()) as u64);
+    put(&mut out,b" inputs, ");
+    number(&mut out,selectors.len() as u64);
+    put(&mut out,b" selectors, ");
+    number(&mut out,mutations.len() as u64);
+    put(&mut out,b" replay mutations\n");
+    finish(out)
+}

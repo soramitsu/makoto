@@ -1,0 +1,261 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::decimal::canonical_u64;
+use std::json::count;
+use std::json::is_value;
+use std::json::field;
+use std::json::item;
+use std::json::only_member;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+const MATH: u8 = 1;
+const BOOL: u8 = 2;
+const SEQ: u8 = 3;
+const BYTE: u8 = 4;
+const WORD32: u8 = 5;
+const WORD64: u8 = 6;
+
+struct Signature {
+    index: u64,
+    slots: Vec<u64>,
+    output: u8,
+}
+
+struct Walk {
+    scope: Vec<u64>,
+    height: usize,
+    operand: Vec<u8>,
+    scope_error: bool,
+}
+
+fn typed(d: &[u8], pos: usize, want: u8) -> bool {
+    if want == MATH { return is_value(&d,pos,b"\"MathInt\""); }
+    if want == BOOL { return is_value(&d,pos,b"\"Bool\""); }
+    if want == SEQ { return is_value(&d,pos,b"{\"Seq\":{\"Int\":\"U8\"}}"); }
+    if want == BYTE { return is_value(&d,pos,b"{\"Int\":\"U8\"}"); }
+    if want == WORD32 { return is_value(&d,pos,b"{\"Int\":\"U32\"}"); }
+    want == WORD64 && is_value(&d,pos,b"{\"Int\":\"U64\"}")
+}
+
+fn arg_type(output: u8, i: usize) -> u8 {
+    if output != MATH && i == 0 { SEQ } else { MATH }
+}
+
+fn contains(ids: &[u64], slot: u64) -> bool {
+    for i in 0usize..ids.len() {
+        if ids[i] == slot { return true; }
+    }
+    false
+}
+
+fn signature(d: &[u8], index: u64, name: &[u8]) -> Option<Signature> uses alloc {
+    let output = if equal(&name,b"word") { WORD64 } else if equal(&name,b"var_bytes") { BOOL }
+        else if equal(&name,b"groups") { MATH } else { return None; };
+    if !typed(&d,field(&d,0,b"ret"),output) || !is_value(&d,field(&d,0,b"recursive"),b"true") { return None; }
+    let arity = if output == MATH { 1usize } else { 3usize };
+    let params = field(&d,0,b"params");
+    let locals = field(&d,0,b"locals");
+    if count(&d,params)? != arity { return None; }
+    let mut slots: Vec<u64> = vec_new();
+    for i in 0usize..arity {
+        let slot = unsigned(&d,item(&d,params,i))?;
+        let at = item(&d,locals,slot as usize);
+        if !typed(&d,field(&d,at,b"ty"),arg_type(output,i)) || contains(&slots,slot) { return None; }
+        let room = vec_try_reserve(&mut slots,1);
+        if !room { return None; }
+        vec_push(&mut slots,slot);
+    }
+    Some(Signature { index:index, slots:slots, output:output })
+}
+
+fn local(sig: &Signature, slot: u64, want: u8) -> Option<Vec<u8>> uses alloc {
+    for i in 0usize..sig.slots.len() {
+        if i >= sig.slots.len() { return None; }
+        if sig.slots[i] == slot && arg_type(sig.output,i) == want {
+            if sig.output == MATH || i == 2 { return copy(b".count"); }
+            if i == 0 { return copy(b".data"); }
+            return copy(b".offset");
+        }
+    }
+    None
+}
+
+fn literal(n: &[u8], want: u8) -> Option<Vec<u8>> uses alloc {
+    if want == WORD64 {
+        let value = canonical_u64(&n)?;
+    } else if want == MATH {
+        if !std::decimal::is_canonical_integer(&n) { return None; }
+    } else { return None; }
+    render_one(b"(.literal (@0@))",&n)
+}
+
+fn binary(name: &[u8], want: u8) -> Option<Vec<u8>> uses alloc {
+    if want == BOOL {
+        if equal(&name,b"And") { return copy(b"both"); }
+        if equal(&name,b"Eq") { return copy(b"equal"); }
+        if equal(&name,b"Le") || equal(&name,b"Ge") { return copy(b"le"); }
+        if equal(&name,b"Lt") { return copy(b"lt"); }
+    } else if want == MATH {
+        if equal(&name,b"Add") { return copy(b"plus"); }
+        if equal(&name,b"Sub") { return copy(b"minus"); }
+        if equal(&name,b"Mul") { return copy(b"times"); }
+        if equal(&name,b"Div") { return copy(b"div"); }
+        if equal(&name,b"Mod") { return copy(b"mod"); }
+    }
+    None
+}
+
+fn machine(name: &[u8], want: u8) -> Option<Vec<u8>> uses alloc {
+    let width = if want == WORD64 { copy(b"64")? } else if want == WORD32 { copy(b"32")? } else { return None; };
+    if equal(&name,b"Cast") { return render_one(b"cast @0@",&width); }
+    if equal(&name,b"BitOr") { return render_one(b"bor @0@",&width); }
+    if equal(&name,b"BitAnd") { return render_one(b"band @0@",&width); }
+    if equal(&name,b"ShlWrap") { return render_one(b"shlWrap @0@",&width); }
+    None
+}
+
+fn read(d: &[u8], node: usize, want: u8, sig: &Signature, walk: &mut Walk, fuel: usize)
+    -> Option<Vec<u8>> uses alloc decreases fuel
+{
+    if fuel == 0 || !typed(&d,field(&d,node,b"ty"),want) { return None; }
+    let kind = only_member(&d,field(&d,node,b"kind"))?;
+    let op = string(&d,kind.key)?;
+    let p = kind.value;
+    if equal(&op,b"Local") { return local(&sig,unsigned(&d,p)?,want); }
+    if equal(&op,b"Bound") {
+        let i = unsigned(&d,p)?;
+        if want != MATH || walk.height > walk.scope.len() || !contains(&walk.scope[0..walk.height],i) {
+            walk.scope_error = true;
+            return None;
+        }
+        let id = digits(i)?;
+        return render_one(b"(.bound @0@)",&id);
+    }
+    if equal(&op,b"Int") {
+        let n = string(&d,p)?;
+        return literal(&n,want);
+    }
+    if equal(&op,b"SeqLen") && want == MATH {
+        let xs = read(&d,p,SEQ,&sig,&mut walk,fuel-1)?;
+        return render_one(b"(.length @0@)",&xs);
+    }
+    if equal(&op,b"Lift") && want == MATH {
+        let x = read(&d,p,BYTE,&sig,&mut walk,fuel-1)?;
+        return render_one(b"(.lift @0@)",&x);
+    }
+    let a = item(&d,p,0);
+    let b = item(&d,p,1);
+    let n = count(&d,p)?;
+    if equal(&op,b"SeqIndex") && want == BYTE && n == 2 {
+        let xs = read(&d,a,SEQ,&sig,&mut walk,fuel-1)?;
+        let i = read(&d,b,MATH,&sig,&mut walk,fuel-1)?;
+        return render_two(b"(.get @0@ @1@)",&xs,&i);
+    }
+    if equal(&op,b"Call") && want == sig.output && n == 2 {
+        if unsigned(&d,a)? != sig.index || count(&d,b)? != sig.slots.len() { return None; }
+        let id = digits(sig.index)?;
+        if want == MATH {
+            let k = read(&d,item(&d,b,0),MATH,&sig,&mut walk,fuel-1)?;
+            if walk.operand.len() != 0 { return None; }
+            walk.operand = copy(&k)?;
+            return render_two(b"(.scalarCall @0@ @1@)",&id,&k);
+        }
+        let xs = read(&d,item(&d,b,0),SEQ,&sig,&mut walk,fuel-1)?;
+        let offset = read(&d,item(&d,b,1),MATH,&sig,&mut walk,fuel-1)?;
+        let k = read(&d,item(&d,b,2),MATH,&sig,&mut walk,fuel-1)?;
+        if walk.operand.len() != 0 { return None; }
+        walk.operand = copy(&k)?;
+        let args = render_three(b"@0@ @1@ @2@",&xs,&offset,&k)?;
+        if want == BOOL { return render_two(b"(.predCall @0@ @1@)",&id,&args); }
+        return render_two(b"(.call @0@ @1@)",&id,&args);
+    }
+    if n != 3 { return None; }
+    let c = item(&d,p,2);
+    if equal(&op,b"Binary") {
+        let name = string(&d,a)?;
+        let key = binary(&name,want)?;
+        let ty = if equal(&name,b"And") { BOOL } else { MATH };
+        let x = read(&d,b,ty,&sig,&mut walk,fuel-1)?;
+        let y = read(&d,c,ty,&sig,&mut walk,fuel-1)?;
+        if equal(&name,b"Ge") { return render_three(b"(.@0@ @2@ @1@)",&key,&x,&y); }
+        return render_three(b"(.@0@ @1@ @2@)",&key,&x,&y);
+    }
+    if equal(&op,b"Let") {
+        if !typed(&d,field(&d,a,b"ty"),MATH) || !is_value(&d,field(&d,a,b"range"),b"null") { return None; }
+        let i = unsigned(&d,field(&d,a,b"id"))?;
+        let id = digits(i)?;
+        let rhs = read(&d,b,MATH,&sig,&mut walk,fuel-1)?;
+        // A binder is visible only in its body. Wrap the operand when
+        // unwinding a binding that actually encloses the recursive call.
+        let outside = walk.operand.len() == 0;
+        let outer = walk.height;
+        if outer > walk.scope.len() || outer == usize::MAX { return None; }
+        if outer < walk.scope.len() { walk.scope[outer] = i; } else {
+            let room = vec_try_reserve(&mut walk.scope,1);
+            if !room { return None; }
+            vec_push(&mut walk.scope,i);
+        }
+        walk.height = outer+1;
+        let body = read(&d,c,want,&sig,&mut walk,fuel-1)?;
+        walk.height = outer;
+        if outside && walk.operand.len() != 0 {
+            let inner = render_three(b"(.letv @0@ @1@ @2@)",&id,&rhs,&walk.operand)?;
+            walk.operand = inner;
+        }
+        return render_three(b"(.letv @0@ @1@ @2@)",&id,&rhs,&body);
+    }
+    if equal(&op,b"If") {
+        let guard = read(&d,a,BOOL,&sig,&mut walk,fuel-1)?;
+        let yes = read(&d,b,want,&sig,&mut walk,fuel-1)?;
+        let no = read(&d,c,want,&sig,&mut walk,fuel-1)?;
+        return render_three(b"(.ite @0@ @1@ @2@)",&guard,&yes,&no);
+    }
+    if equal(&op,b"Machine") {
+        if !((want == WORD64 && is_value(&d,b,b"\"U64\"")) || (want == WORD32 && is_value(&d,b,b"\"U32\""))) { return None; }
+        let name = string(&d,a)?;
+        let key = machine(&name,want)?;
+        if equal(&name,b"Cast") {
+            if count(&d,c)? != 1 { return None; }
+            let x = read(&d,item(&d,c,0),MATH,&sig,&mut walk,fuel-1)?;
+            return render_two(b"(.@0@ @1@)",&key,&x);
+        }
+        if count(&d,c)? != 2 { return None; }
+        let ty = if equal(&name,b"ShlWrap") { WORD32 } else { want };
+        let x = read(&d,item(&d,c,0),want,&sig,&mut walk,fuel-1)?;
+        let y = read(&d,item(&d,c,1),ty,&sig,&mut walk,fuel-1)?;
+        return render_three(b"(.@0@ @1@ @2@)",&key,&x,&y);
+    }
+    None
+}
+
+fn equations(d: &[u8], sig: &Signature, walk: &mut Walk) -> Option<Equations> uses alloc {
+    let req = field(&d,0,b"requires");
+    let rank = field(&d,0,b"decreases");
+    if count(&d,req)? != 1 || count(&d,rank)? != 1 { return None; }
+    let prop = field(&d,item(&d,req,0),b"prop");
+    let pre = read(&d,prop,BOOL,&sig,&mut walk,513)?;
+    let measure = read(&d,item(&d,rank,0),MATH,&sig,&mut walk,513)?;
+    if walk.operand.len() != 0 { return None; }
+    let body = read(&d,field(&d,0,b"body"),sig.output,&sig,&mut walk,513)?;
+    if walk.operand.len() == 0 || walk.height != 0 { return None; }
+    Some(Equations { pre:pre, rank:measure, body:body, operand:copy(&walk.operand)? })
+}
+
+pub fn decode(d: &[u8], index: u64, name: &[u8]) -> Option<Equations> {
+    if d.len() == 0 { return None; }
+    let sig = signature(&d,index,&name)?;
+    let mut walk = Walk { scope:vec_new(), height:0, operand:vec_new(), scope_error:false };
+    equations(&d,&sig,&mut walk)
+}
+
+pub fn rejects_scope(d: &[u8], index: u64) -> bool {
+    if d.len() == 0 { return false; }
+    let sig = match signature(&d,index,b"word") { Some(s) => s, None => { return false; }, };
+    let mut walk = Walk { scope:vec_new(), height:0, operand:vec_new(), scope_error:false };
+    let read_result = equations(&d,&sig,&mut walk); match read_result { Some(_) => false, None => walk.scope_error, }
+}

@@ -1,0 +1,513 @@
+// Independent interpreter of checked Darwin readers. Decoded lengths,
+// cursors and unknown payload bytes keep distinct identities. Bits below
+// SYMBOL are concrete W-register values. Each opaque 64-bit word spills
+// through symbolic_bytes, including pointers and saved registers.
+use std::symbolic_bytes::Word;
+use std::symbolic_bytes::load;
+use std::symbolic_bytes::store;
+use std::bit_fields::relative;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_object::checked;
+use std::file_args::read_argument;
+use std::template::render_three;
+use std::bytes::equal;
+
+const SYMBOL: u64 = 0x100000000;
+const BASE: u64 = 0x100000001;
+const LENGTH: u64 = 0x100000002;
+const POS: u64 = 0x100000003;
+const END: u64 = 0x100000004;
+const AFTER: u64 = 0x100000005;
+const FIRST: u64 = 0x100000006;
+const LAST: u64 = 0x100000007;
+const POISON_A: u64 = 0x100000008;
+const POISON_B: u64 = 0x100000009;
+const RET: u64 = 0x10000000a;
+const SAVED: u64 = 0x100000100;
+const TOP: u64 = 0x100020000;
+const DESC: u64 = 0x100040000;
+const OUT: u64 = 0x100060000;
+const UNDEFINED: u64 = 0xffffffffffffffff;
+
+struct Inputs {
+    layout: u64,
+    optional: u64,
+    // Unsigned ordering encoded as 0, 1, 2 for less, equal, greater.
+    first: u64,
+    bound: u64,
+    tag: u64,
+    ok: u64,
+}
+
+struct State {
+    x: [u64;32],
+    // Vector lanes are either complete symbolic words, zeros or a mask.
+    pair: [u64;2],
+    mask: u64,
+    phase: u8,
+    frame: u64,
+    flags: u64,
+    read: bool,
+    called: bool,
+}
+
+struct Routine {
+    base: u64,
+    target: u64,
+    count: usize,
+    code: [u32;112],
+}
+
+fn bit(b: bool) -> u64
+    ensures result <= 1
+{
+    if b { 1 } else { 0 }
+}
+
+fn location(frame: u64, ptr: u64, size: usize, writing: bool) -> Option<usize> {
+    if frame > 4096 || size > 32 { return None; }
+    let bytes = size as u64;
+    if bytes > 32 { return None; }
+    if ptr >= TOP-frame && ptr <= TOP-bytes { return Some((ptr-(TOP-4096)) as usize); }
+    if ptr >= OUT && ptr <= OUT+32-bytes { return Some(4096+((ptr-OUT) as usize)); }
+    if !writing && ptr >= DESC && ptr <= DESC+16-bytes { return Some(4128+((ptr-DESC) as usize)); }
+    None
+}
+
+fn spill(mem: &mut [u64], at: usize, width: usize, v: u64) -> Option<()> {
+    if v == UNDEFINED { return None; }
+    let value = if v >= SYMBOL { Word::Symbol(v-SYMBOL) } else { Word::Bits(v) };
+    let ok = store(&mut mem,at,width,value);
+    if !ok { return None; }
+    Some(())
+}
+
+fn reload(mem: &[u64], at: usize, width: usize) -> Option<u64> {
+    match load(&mem,at,width) {
+        Word::Invalid => None,
+        Word::Bits(bits) => if bits < SYMBOL { Some(bits) } else { None },
+        Word::Symbol(id) => if id <= 0x60020 { Some(id+SYMBOL) } else { None },
+    }
+}
+
+fn start(a: &Inputs, mem: &mut [u64]) -> Option<State> {
+    let mut x = [UNDEFINED;32];
+    x[0] = DESC;
+    x[1] = POS;
+    x[2] = END;
+    x[3] = a.layout;
+    x[4] = a.optional;
+    x[8] = OUT;
+    x[31] = 0;
+    for j in 19usize..31usize {
+        if j >= 32 { return None; }
+        x[j] = SAVED+(j as u64);
+    }
+    spill(&mut mem,4128,8,BASE)?;
+    spill(&mut mem,4136,8,LENGTH)?;
+    Some(State { x:x,pair:[UNDEFINED;2],mask:0,phase:0,frame:0,flags:3,read:false,called:false })
+}
+
+fn addr(s: &State, reg: usize) -> Option<u64> {
+    if reg >= 32 || s.frame > 4096 { return None; }
+    if reg == 31 { return Some(TOP-s.frame); }
+    if s.x[reg] == UNDEFINED { return None; }
+    Some(s.x[reg])
+}
+
+fn transfer(s: &mut State, mem: &mut [u64], w: u32, n: usize, d: usize) -> Option<()> {
+    if d >= 32 { return None; }
+    let ptr = addr(&s,n)?;
+    let read = (w & 0x400000) != 0;
+    let vector = (w & 0x4000000) != 0;
+    let op = w & 0xffc00000;
+    if op == 0xa9000000 || op == 0xa9400000 || op == 0xad000000 {
+        let pair = ((w>>10)&31) as usize;
+        if pair >= 32 { return None; }
+        let scale = if vector { 4u32 } else { 3u32 };
+        let address = relative(ptr,((w>>15)&127) as u64,7,scale)?;
+        let width = if vector { 32usize } else { 16usize };
+        let at = location(s.frame,address,width,!read)?;
+        if at > 4144 { return None; }
+        if read {
+            s.x[d] = reload(&mem,at,8)?;
+            s.x[pair] = reload(&mem,at+8,8)?;
+        } else if vector {
+            if d != 0 || pair != 0 { return None; }
+            spill(&mut mem,at,8,s.pair[0])?;
+            spill(&mut mem,at+8,8,s.pair[1])?;
+            spill(&mut mem,at+16,8,s.pair[0])?;
+            spill(&mut mem,at+24,8,s.pair[1])?;
+        } else {
+            spill(&mut mem,at,8,s.x[d])?;
+            spill(&mut mem,at+8,8,s.x[pair])?;
+        }
+        return Some(());
+    }
+    let width = if vector { 16usize } else { 1usize<<(w>>30) };
+    if width > 16 || ptr > u64::MAX-65536 { return None; }
+    let address = if (w&0x1000000) != 0 {
+        let offset = ((((w>>10)&4095) as u64)*(width as u64));
+        if offset > 65536 { return None; }
+        ptr+offset
+    } else { relative(ptr,((w>>12)&511) as u64,9,0)? };
+    let at = location(s.frame,address,width,!read)?;
+    if at > 4144 { return None; }
+    if vector {
+        if d != 0 { return None; }
+        if read {
+            s.pair[0] = reload(&mem,at,8)?;
+            s.pair[1] = reload(&mem,at+8,8)?;
+        } else {
+            spill(&mut mem,at,8,s.pair[0])?;
+            spill(&mut mem,at+8,8,s.pair[1])?;
+        }
+    } else if read {
+        s.x[d] = reload(&mem,at,width)?;
+    } else {
+        spill(&mut mem,at,width,s.x[d])?;
+    }
+    Some(())
+}
+
+// The incoming descriptor must be forwarded intact, allowing a stack
+// copy. Model both return cases of get_span. Failure exposes only its
+// discriminant and leaves two fully unconstrained payload words.
+fn call(s: &mut State, a: &Inputs, mem: &mut [u64]) -> Option<()> {
+    if s.called || s.x[8] >= TOP || s.x[1] != AFTER || s.x[2] != END
+        || s.x[3] != bit(a.layout != 0) { return None; }
+    let src = location(s.frame,s.x[0],16,false)?;
+    let dst = location(s.frame,s.x[8],24,true)?;
+    if src > 4144 || dst > 4144 || reload(&mem,src,8)? != BASE || reload(&mem,src+8,8)? != LENGTH { return None; }
+    if a.ok != 0 {
+        spill(&mut mem,dst,8,1)?;
+        spill(&mut mem,dst+8,8,FIRST)?;
+        spill(&mut mem,dst+16,8,LAST)?;
+    } else {
+        if dst+24 > mem.len() { return None; }
+        for i in dst..dst+8 {
+            if i >= mem.len() { return None; }
+            mem[i] = 0;
+        }
+        spill(&mut mem,dst,1,0)?;
+        spill(&mut mem,dst+8,8,POISON_A)?;
+        spill(&mut mem,dst+16,8,POISON_B)?;
+    }
+    s.called = true;
+    for j in 0usize..19usize {
+        if j >= 32 { return None; }
+        s.x[j] = UNDEFINED;
+    }
+    s.x[30] = RET;
+    s.flags = 3;
+    s.phase = 0;
+    s.pair = [UNDEFINED;2];
+    Some(())
+}
+
+fn order(a: &Inputs, lhs: u64, rhs: u64) -> Option<u64> {
+    if lhs == POS && rhs == END { return Some(a.first); }
+    if lhs == END && rhs == LENGTH { return Some(a.bound); }
+    if lhs == UNDEFINED || rhs == UNDEFINED { return None; }
+    if lhs == rhs { return Some(1); }
+    if lhs >= SYMBOL || rhs >= SYMBOL { return None; }
+    Some(if lhs < rhs { 0u64 } else { 2u64 })
+}
+
+fn condition(flags: u64, cc: u32) -> Option<bool> {
+    if flags > 2 { return None; }
+    if cc == 0 { return Some(flags == 1); }
+    if cc == 1 { return Some(flags != 1); }
+    if cc == 2 { return Some(flags >= 1); }
+    if cc == 3 { return Some(flags < 1); }
+    if cc == 8 { return Some(flags > 1); }
+    if cc == 9 { return Some(flags <= 1); }
+    None
+}
+
+// DUP.2S copies one W-register twice. USHLL.2D widens both lanes.
+// SHL.2D #63 and CMLT.2D #0 turn their low bits into full masks.
+// AND.16B therefore either preserves or clears both symbolic words.
+fn vector(s: &mut State, w: u32) -> Option<()> {
+    if w == 0x6f00e400 { s.pair = [0u64;2]; }
+    else if w == 0x4e080c20 {
+        if s.x[1] == UNDEFINED { return None; }
+        s.pair = [s.x[1],s.x[1]];
+    } else if w == 0x0e040d21 {
+        if s.x[9] >= SYMBOL { return None; }
+        s.mask = s.x[9];
+        s.phase = 1;
+    } else if w == 0x2f20a421 && s.phase == 1 { s.phase = 2; }
+    else if w == 0x4f7f5421 && s.phase == 2 {
+        s.mask = s.mask&1;
+        s.phase = 3;
+    } else if w == 0x4ee0a821 && s.phase == 3 { s.phase = 4; }
+    else if w == 0x4e201c20 && s.phase == 4 {
+        if s.pair[0] == UNDEFINED || s.pair[1] == UNDEFINED { return None; }
+        if s.mask == 0 { s.pair = [0u64;2]; }
+    } else { return None; }
+    Some(())
+}
+
+fn step(s: &mut State, a: &Inputs, mem: &mut [u64], w: u32) -> Option<()> {
+    let d = (w&31) as usize;
+    let n = ((w>>5)&31) as usize;
+    let m = ((w>>16)&31) as usize;
+    let imm = ((w>>10)&4095) as u64;
+    if d >= 32 || n >= 32 || m >= 32 || imm > 4095 { return None; }
+    let long = w&0xffc00000;
+    let short = w&0xffe00c00;
+    let mov = w&0xffe0ffe0;
+    if (w&0xffc003ff) == 0xd10003ff {
+        if s.frame != 0 || imm%16 != 0 { return None; }
+        s.frame = imm;
+    } else if (w&0xffc003ff) == 0x910003ff {
+        if s.frame != imm { return None; }
+        s.frame = 0;
+    } else if long == 0x91000000 {
+        if d == 31 { return None; }
+        let src = addr(&s,n)?;
+        if src == POS {
+            if imm != 1 || a.first != 0 || a.bound > 1 { return None; }
+            s.x[d] = AFTER;
+        } else {
+            if src < TOP-4096 || src > TOP { return None; }
+            s.x[d] = src+imm;
+        }
+    } else if mov == 0xaa0003e0 || mov == 0x2a0003e0 {
+        if s.x[m] == UNDEFINED || (w>>31 == 0 && s.x[m] >= SYMBOL) { return None; }
+        s.x[d] = s.x[m];
+    } else if (w&0x7fe00000) == 0x52800000 {
+        let shift = (w>>21)&3;
+        if shift > 1 { return None; }
+        s.x[d] = (((w>>5)&65535) as u64)<<(16*shift);
+    } else if long == 0xa9000000 || long == 0xa9400000 || long == 0xad000000 ||
+              long == 0xf9400000 || long == 0xf9000000 || long == 0xb9400000 || long == 0xb9000000 ||
+              long == 0x39400000 || long == 0x39000000 || long == 0x3dc00000 || long == 0x3d800000 ||
+              short == 0xb8400000 || short == 0xb8000000 || short == 0x3cc00000 || short == 0x3c800000 {
+        transfer(&mut s,&mut mem,w,n,d)?;
+    } else if long == 0xf1000000 || long == 0x71000000 {
+        if d != 31 { return None; }
+        s.flags = order(&a,s.x[n],imm)?;
+    } else if (w&0xffe0fc00) == 0xeb000000 {
+        if d != 31 { return None; }
+        s.flags = order(&a,s.x[n],s.x[m])?;
+    } else if (w&0xffff0fe0) == 0x1a9f07e0 {
+        s.x[d] = bit(!condition(s.flags,(w>>12)&15)?);
+    } else if (w&0x7fe00c00) == 0x1a800000 || (w&0x7fe00c00) == 0x1a800400 {
+        let take = condition(s.flags,(w>>12)&15)?;
+        let mut value = if take { s.x[n] } else { s.x[m] };
+        if !take && (w&1024) != 0 {
+            if value >= SYMBOL-1 { return None; }
+            value = value + 1;
+        }
+        if value == UNDEFINED || (w>>31 == 0 && value >= SYMBOL) { return None; }
+        s.x[d] = value;
+    } else if (w&0xffe0fc00) == 0x38606800 {
+        if s.read || s.x[n] != BASE || s.x[m] != POS || a.first != 0 || a.bound > 1 { return None; }
+        s.read = true;
+        s.x[d] = a.tag;
+    } else {
+        vector(&mut s,w)?;
+    }
+    Some(())
+}
+
+fn verify(s: &State, a: &Inputs, mem: &[u64]) -> Option<u64> {
+    if s.frame != 0 { return None; }
+    for j in 19usize..31usize {
+        if j >= 32 || s.x[j] != SAVED+(j as u64) { return None; }
+    }
+    let valid = a.first == 0 && a.bound <= 1;
+    let allowed = valid && a.tag <= 1;
+    let empty = allowed && a.optional == 1 && a.tag == 0;
+    let called = allowed && !empty;
+    let accepted = empty || (called && a.ok == 1);
+    if s.read != valid || s.called != called { return None; }
+    let first = if empty { AFTER } else { FIRST };
+    let last = if empty { AFTER } else { LAST };
+    // Loading all 32 bytes of the option includes the two padding areas.
+    if reload(&mem,4096,8)? != bit(accepted) ||
+       reload(&mem,4104,8)? != (if accepted { a.tag } else { 0u64 }) ||
+       reload(&mem,4112,8)? != (if accepted { first } else { 0u64 }) ||
+       reload(&mem,4120,8)? != (if accepted { last } else { 0u64 }) { return None; }
+    Some((bit(s.read)<<2) | (bit(s.called)<<1) | bit(accepted))
+}
+
+fn execute(r: &Routine, a: &Inputs, seen: &mut [u8]) -> Option<u64> {
+    let mut mem = [0u64;4144];
+    let mut s = start(&a,&mut mem)?;
+    let mut pc = 0u64;
+    for i in 0usize..112usize {
+        let at = (pc/4) as usize;
+        if pc%4 != 0 || pc >= 448 || at >= 112 || at >= r.count || at >= seen.len() { return None; }
+        seen[at] = 1;
+        let w = r.code[at];
+        if w == 0xd65f03c0 { return verify(&s,&a,&mem); }
+        let mut next = pc+4;
+        if (w&0xff000010) == 0x54000000 {
+            if condition(s.flags,w&15)? { next = relative(pc,((w>>5)&0x7ffff) as u64,19,2)?; }
+        } else if (w&0x7e000000) == 0x34000000 {
+            let d = (w&31) as usize;
+            if d >= 32 || s.x[d] >= SYMBOL { return None; }
+            if (s.x[d] != 0) == (((w>>24)&1) != 0) { next = relative(pc,((w>>5)&0x7ffff) as u64,19,2)?; }
+        } else if (w&0x7e000000) == 0x36000000 {
+            let d = (w&31) as usize;
+            let shift = ((w>>31)<<5) | ((w>>19)&31);
+            if d >= 32 || s.x[d] >= SYMBOL || shift >= 64 { return None; }
+            if ((s.x[d]>>shift)&1) == (((w>>24)&1) as u64) {
+                next = relative(pc,((w>>5)&0x3fff) as u64,14,2)?;
+            }
+        } else if w>>26 == 37 {
+            if r.base > u64::MAX-448 || relative(r.base+pc,(w&0x3ffffff) as u64,26,2)? != r.target { return None; }
+            call(&mut s,&a,&mut mem)?;
+        } else if w>>26 == 5 {
+            next = relative(pc,(w&0x3ffffff) as u64,26,2)?;
+        } else {
+            step(&mut s,&a,&mut mem,w)?;
+        }
+        if s.x[31] != 0 || s.x[18] != UNDEFINED { return None; }
+        pc = next;
+    }
+    None
+}
+
+fn routine(d: &[u8], pos: usize, kind: usize) -> Option<Routine> uses alloc {
+    let name = field(&d,pos,b"name");
+    if (kind == 0 && !is_value(&d,name,b"\"get_tagged\"")) ||
+       (kind == 1 && !is_value(&d,name,b"\"read_option\"")) ||
+       (kind == 2 && !is_value(&d,name,b"\"read_result\"")) { return None; }
+    let base = unsigned(&d,field(&d,pos,b"base"))?;
+    let target = unsigned(&d,field(&d,pos,b"target"))?;
+    let words = array_offsets(&d,field(&d,pos,b"code"))?;
+    let count = words.len();
+    if count == 0 || count > 112 || base%4 != 0 || base > u64::MAX-448 || target%4 != 0 { return None; }
+    let mut code = [0u32;112];
+    for i in 0usize..count {
+        if i >= 112 || i >= words.len() { return None; }
+        let word = unsigned(&d,words[i])?;
+        if word > 0xffffffff { return None; }
+        code[i] = word as u32;
+    }
+    Some(Routine { base:base,target:target,code:code,count:count })
+}
+
+// Enumerate directly by ordinal, independently of reader_calls. First
+// cover all comparisons with representative octets 0, 1 and 2. Then
+// cover every remaining octet on all in-bounds reads.
+fn arguments(kind: usize, index: u64) -> Option<Inputs> {
+    if kind > 2 { return None; }
+    let opts = if kind == 0 { 2u64 } else { 1u64 };
+    if opts < 1 || opts > 2 || index >= 3198*opts { return None; }
+    if index < 162*opts {
+        let opt = bit(kind == 1 || (index/54)%opts == 1);
+        return Some(Inputs { layout:(index/54)/opts, optional:opt, first:(index/18)%3,
+                             bound:(index/6)%3, tag:(index/2)%3, ok:index%2 });
+    }
+    let j = index-162*opts;
+    let opt = bit(kind == 1 || (j/12)%opts == 1);
+    if j > 6396 { return None; }
+    Some(Inputs { layout:(j/4)%3, optional:opt, first:0, bound:(j/2)%2,
+                  tag:3+(j/12)/opts, ok:j%2 })
+}
+
+fn order_value(d: &[u8], pos: usize) -> Option<u64> {
+    let rel = signed(&d,pos)?;
+    if rel == -1 { return Some(0); }
+    if rel == 0 { return Some(1); }
+    if rel == 1 { return Some(2); }
+    None
+}
+
+fn projection(d: &[u8], pos: usize, a: &Inputs) -> Option<u64> uses alloc {
+    let row = array_offsets(&d,pos)?;
+    if row.len() != 7 || unsigned(&d,row[0])? != a.layout || unsigned(&d,row[1])? != a.optional
+        || order_value(&d,row[2])? != a.first || order_value(&d,row[3])? != a.bound
+        || unsigned(&d,row[4])? != a.tag || unsigned(&d,row[5])? != a.ok { return None; }
+    let value = unsigned(&d,row[6])?;
+    if value > 7 || (a.tag > 2 && value != 4) { return None; }
+    Some(value)
+}
+
+fn table(d: &[u8], kind: usize, projected: bool) -> Option<Vec<u8>> uses alloc {
+    let pos = if kind == 0 { field(&d,0,b"get_tagged") }
+        else if kind == 1 { field(&d,0,b"read_option") }
+        else { field(&d,0,b"read_result") };
+    let count = if kind == 0 { 6396usize } else { 3198usize };
+    let primary = if kind == 0 { 324usize } else { 162usize };
+    let r = if projected { Routine {base:0,target:0,count:0,code:[0u32;112]} }
+        else { routine(&d,pos,kind)? };
+    let rows: Vec<usize> = if projected { array_offsets(&d,pos)? } else { vec_new() };
+    if projected && rows.len() != count { return None; }
+    let mut seen = [0u8;112];
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..count {
+        let a = arguments(kind,i as u64)?;
+        let value = if projected {
+            if i >= rows.len() { return None; }
+            projection(&d,rows[i],&a)?
+        } else {
+            let observation = execute(&r,&a,&mut seen)?;
+            observation
+        };
+        if i < primary {
+            if i != 0 { put(&mut out,b", "); }
+            number(&mut out,value);
+        }
+    }
+    for i in 0usize..r.count {
+        if i >= 112 || seen[i] == 0 { return None; }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, fs, env {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n < 1 || n > 16 { return None; }
+    let len = n as usize;
+    if len > 16 { return None; }
+    let mut extra = [0u8;1];
+    let tail = os_arg(4,&mut extra);
+    if tail != -2 { return None; }
+    let raw = read_argument(2,4194304)?;
+    let d = checked(&raw)?;
+    let entries = std::json_object::index(&d,0)?;
+    if equal(&mode[0..len],b"control") {
+        let third = os_arg(3,&mut extra);
+        if third != -2 || entries.keys.len() != 1 { return None; }
+        if field(&d,0,b"get_tagged") < d.len() { return table(&d,0,false); }
+        if field(&d,0,b"read_option") < d.len() { return table(&d,1,false); }
+        return table(&d,2,false);
+    }
+    if entries.keys.len() != 3 { return None; }
+    let projected = equal(&mode[0..len],b"project");
+    if !projected && !equal(&mode[0..len],b"checked") { return None; }
+    if !projected {
+        let target = unsigned(&d,field(&d,field(&d,0,b"get_tagged"),b"target"))?;
+        if unsigned(&d,field(&d,field(&d,0,b"read_option"),b"target"))? != target ||
+           unsigned(&d,field(&d,field(&d,0,b"read_result"),b"target"))? != target { return None; }
+    }
+    let template = read_argument(3,1048576)?;
+    let generic = table(&d,0,projected)?;
+    let optional = table(&d,1,projected)?;
+    let required = table(&d,2,projected)?;
+    render_three(&template,&generic,&optional,&required)
+}
+
+fn main() -> u8 uses alloc, fs, env, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid tagged reader packet\n"); 1 },
+    }
+}

@@ -9,15 +9,14 @@ import tempfile
 
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
+from core_binding import encoded, replay, run_checker
 from core_expr import typename
-from core_lrat import replay
-from flow import PIN,linkage,words
+from macho import PIN,linkage,words
 from header_write import bind
 from macho import Image,require
-from norito import sha,write_json
+from norito import bind_source, signed_clauses, sha,write_json
 from prepared_frame import Stack
 from release.acyclic_progress import compile_module
-from release.header_writer_core import HeaderBody
 from release.link_slot_memory_header import HeaderWindows,run as footprint
 
 
@@ -25,7 +24,7 @@ def model(core):
     table={f['name']['name']:i for i,f in enumerate(core['fns']) if f['name']['module']=='frame'}
     fn=core['fns'][table['write_header']]
     require(not fn['public'] and fn['ret']=='Unit' and [p['mode'] for p in fn['params']]==['RefMut','Ref','Value','Value','Value'],'changed header interface')
-    code=HeaderBody(core,fn,table['write_word']).translate()
+    code=signed_clauses(core, 'header-body')
     js=[0,1,2,3,4,5,22,39]
     return ((HERE/'header_writer_model.lean.inc').read_text().replace('CORE_BODY',code)
             .replace('HAVE_EQUIVALENCES','\n  '.join(f'have h{j} : j={j} ↔ j.toNat={j} := eql j {j} (by decide)' for j in js))
@@ -88,15 +87,180 @@ def native_source(trace,symbol,label):
     return '\n'.join(lines)+'\n'
 
 
-def sat_module(stage,mod,src,imports):
+def sat_module(stage,mod,src,imports, *, keep_log=True):
     stage.mkdir(parents=True,exist_ok=True);file=stage/(mod+'.lean');file.write_text(src)
     sat=subprocess.check_output(['lake','env','which','cadical'],cwd=PIN,text=True).strip()
     env=dict(os.environ,LEAN_PATH=os.pathsep.join(map(str,[stage,*imports])),MAKOTO_CORE_LRAT_DIR=str(stage),MAKOTO_CORE_CADICAL=sat)
-    with (stage/(mod+'.log')).open('w') as log:
-        ret=subprocess.run(['lean',f'-Dsat.solver={HERE.parent/"core_lrat.py"}','-DwarningAsError=true','-R',stage,'-o',file.with_suffix('.olean'),file],cwd=PIN,env=env,stdout=log,stderr=log)
-    if ret.returncode:raise ValueError((stage/(mod+'.log')).read_text()[:5000])
+    command = ['lean', f'-Dsat.solver={HERE.parent/"core_lrat.sh"}', '-DwarningAsError=true',
+               '-R', stage, '-o', file.with_suffix('.olean'), file]
+    if keep_log:
+        log_path = stage/(mod+'.log')
+        with log_path.open('w') as log:
+            process = subprocess.run(command, cwd=PIN, env=env, stdout=log, stderr=log)
+        if process.returncode:
+            raise ValueError(log_path.read_text()[:5000])
+    else:
+        subprocess.run(command, cwd=PIN, env=env, check=True)
     subprocess.run(['leanchecker',mod],cwd=PIN,env=env,check=True);replay(stage/'problem.cnf',stage/'refutation.lrat')
     return {'source':sha(file.read_bytes()),'cnf':sha((stage/'problem.cnf').read_bytes()),'lrat':sha((stage/'refutation.lrat').read_bytes())}
+
+
+def render(mode, data):
+    return run_checker("release/term_projection", [mode], [encoded(data)]).decode()
+
+
+def projection(mode, terms, roots, **data):
+    if mode in ("refusal", "actions", "word", "open-result", "open-calls"):
+        data["audit"] = (HERE.parent / "core_axioms.lean.inc").read_text()
+    data["vars"] = list(terms.vars)
+    data["lines"] = [(term.name, term.width, expression) for term, expression in terms.lines]
+    data["roots"] = roots if mode == "bindings" else [[term.name for term in group] for group in roots]
+    return render(mode, data)
+
+
+def primitive_projection(image, core, fn, pc, raw, name):
+    from core_arm import run as machine
+    from core_expr import Terms
+    from core_source import inputs
+
+    terms = Terms()
+    _, registers, domain = inputs(core, fn, terms)
+    paths, rejected = machine(raw, registers, terms, domain, 64, False, pc, image)
+    require(paths and not rejected, 'partial primitive machine model')
+    return projection('primitive', terms, [terms.outcomes(paths, 64)], name=name)
+
+
+def primitive_modules(image, core):
+    # The Core equations, Layout discriminants and template joins are checked
+    # in Makoto. The independent ARM observer supplies both outcome terms.
+    selected = json.loads(run_checker('release/frame_checks', ['primitives'], [encoded(core)]))
+    entries, blocks, identities = image.core_entries(core), [], {}
+    for fid, name, declaration in selected:
+        pc, body = entries[fid]
+        blocks.append(primitive_projection(image, core, core['fns'][fid], pc, body, declaration))
+        identities[name] = dict(id=fid, address=pc, bytes=len(body), machine_sha256=sha(body))
+    sources = run_checker('release/frame_checks', ['modules'], [
+        '\n\n'.join(blocks).encode(), (HERE/'frame_primitives.lean.inc').read_bytes(),
+        (HERE.parent/'core_axioms.lean.inc').read_bytes()])
+    return json.loads(sources), identities
+
+
+def primitives(image, core, stage, definitions):
+    stage = stage.resolve()
+    stage.mkdir(parents=True, exist_ok=True)
+    paths = [stage, definitions, PIN/'.lake/build/lib/lean']
+    sources, identities = primitive_modules(image, core)
+    compile_module(stage, 'FramePrimitiveProjection', sources['FramePrimitiveProjection'], paths)
+    checks = {}
+    for key, module in (('offset', 'NativeOffset'), ('crc', 'NativeCrc')):
+        replayed = sat_module(stage/key, module, sources[module], paths, keep_log=False)
+        paths.insert(0, stage/key)
+        checks[key] = dict(theorem_sha256=replayed['source'], cnf_sha256=replayed['cnf'],
+                           lrat_sha256=replayed['lrat'])
+    stem = stage/'audit/Norito/Crc64Contract'
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    source = stem.with_suffix('.lean')
+    source.write_bytes((PIN/'audit/Norito/Crc64Contract.lean').read_bytes())
+    env = dict(os.environ, LEAN_PATH=os.pathsep.join(map(str, paths)))
+    subprocess.run(['lean', '-DwarningAsError=true', '-R', stage, '-o', stem.with_suffix('.olean'), source],
+                   cwd=PIN, env=env, check=True)
+    subprocess.run(['leanchecker', 'audit.Norito.Crc64Contract'], cwd=PIN, env=env, check=True)
+    join = compile_module(stage, 'FramePrimitiveSource', sources['FramePrimitiveSource'], paths)
+    report = dict(image_sha256=sha(image.data), entries=identities, checks=checks, source_join_sha256=join,
+                  definitions_sha256=sha((definitions/'MakotoPkg/Defs.lean').read_bytes()),
+                  theorems=['Norito.Release.FramePrimitives.linkedPayloadStart',
+                            'Norito.Release.FramePrimitives.linkedExtendCrc'])
+    write_json(stage/'frame-primitives.json', report)
+    return report
+
+
+def frame_paths(image, core, mode, terms):
+    from frame_write import PathProof, Sample, bind as caller_binding
+
+    names, targets = caller_binding(image, core)
+    for sample in (Sample(), Sample(length=40), Sample(length=0), Sample(length=120), Sample(cap=20),
+                   Sample(length=125829120, cap=134217728, src=134217728), Sample(schema=9), Sample(src=3),
+                   Sample(length=80, src=100), Sample(align=3), Sample(align=3, length=100000000)):
+        trace = PathProof(image, targets, terms, mode, sample)
+        guard, good = trace.result(names[mode])
+        yield trace, guard, good
+
+
+def writer_refusal(image, core, mode):
+    from core_expr import Terms, boolean, num
+
+    t = Terms()
+    selected = []
+    for trace, guard, good in frame_paths(image, core, mode, t):
+        path = (guard, good, t.resize(trace.reg[0].term, 8), boolean(bool(trace.events)), trace.reg[1].term)
+        if path not in selected:
+            selected.append(path)
+    covered, claims, calls = boolean(False), boolean(True), boolean(False)
+    tag, used = num(0, 8), num(0, 64)
+    for guard, good, value, changed, count in selected:
+        claims = t.both(claims, t.either(t.no(guard), good))
+        used = t.select(guard, count, used)
+        tag = t.select(guard, value, tag)
+        covered = t.either(covered, guard)
+        calls = t.select(guard, changed, calls)
+    covered = t.both(covered, claims)
+    domain = trace.conjunction(w.term for w in trace.domain)
+    roots = [(covered, tag, calls), (used,), (domain,)]
+    return tuple(json.loads(projection("refusal", t, roots, seal=mode == "seal_frame")))
+
+
+def actions(image, core, mode):
+    from core_expr import Terms, boolean, num
+
+    t = Terms()
+    program = {(): 0, ("header", "word"): 1, ("crc", "header", "word"): 2, ("header", "crc", "word"): 3}
+    complete, claims, route = boolean(False), boolean(True), num(0, 2)
+    for trace, guard, good in frame_paths(image, core, mode, t):
+        complete = t.either(complete, guard)
+        claims = t.both(claims, t.either(t.no(guard), good))
+        route = t.select(guard, num(program[tuple(trace.events)], 2), route)
+    roots = [(route,), (t.both(complete, claims),)]
+    return tuple(json.loads(projection("actions", t, roots, seal=mode == "seal_frame")))
+
+
+def admission(mode):
+    data = dict(seal=mode == "seal_frame", audit=(HERE.parent / "core_axioms.lean.inc").read_text())
+    return tuple(json.loads(render("admission", data)))
+
+
+def parts_source():
+    return render("parts", dict(template=(HERE / "frame_success.lean.inc").read_text()))
+
+
+def missing_call_controls(image, core, mode):
+    import struct
+    from core_expr import Terms
+    from frame_write import PathProof, Sample, bind as caller_binding
+
+    entries, targets = caller_binding(image, core)
+    entry = entries[mode]
+    base, code = image.symbol(entry)
+    labels = ["write_header", "crc", "write_word"]
+    data = dict(base=base, targets=[targets[name] for name in labels], code=words(code))
+    mutations = {}
+    for key, index, replacement in json.loads(render("calls", data)):
+        callee = labels[key]
+        patched = bytearray(code)
+        struct.pack_into("<I", patched, index*4, replacement)
+
+        class MissingCall:
+            def symbol(self, name):
+                require(name == entry, "mutant left the public function")
+                return base, patched
+
+        try:
+            PathProof(MissingCall(), targets, Terms(), mode, Sample()).result(entry)
+        except ValueError as error:
+            require("unknown instruction" not in str(error), "mutation escaped the supported decoder")
+            mutations[callee] = dict(pc=base + 4*index, rejection=str(error))
+        else:
+            raise ValueError(f"omitting {callee} from {mode} escaped the check")
+    return mutations
 
 
 def word_projection(image,core,all_offsets=False):
@@ -110,29 +274,7 @@ def word_projection(image,core,all_offsets=False):
     chosen,refused=machine(code,regs,t,boolean(True),8,True,pc,image,observe_unit=True)
     require(chosen, 'no native word return: '+str(refused))
     cover,byte=t.outcomes(chosen,8)
-    import re
-    lines=[];live={cover.name,byte.name}
-    for term,expr in reversed(t.lines):
-        if term.name in live:
-            if 'initialBytes' in expr:
-                require(expr=='initialBytes observe','word writer read unrelated caller data');expr='old'
-            live.update(re.findall(r'\b\w+\b',expr));lines.append(f'  let {term.name} : {typename(term.width)} := {expr}')
-    require(set(t.vars)&live <= {'cap','off','val','observe'},'word write depends on uninitialized register')
-    projection=('import Lean\nimport Std.Tactic.BVDecide\nset_option maxRecDepth 65536\nset_option maxHeartbeats 4000000\n'
-            'namespace HeaderWordStore\ndef run (cap val observe : BitVec 64) (old : BitVec 8) : Bool × BitVec 8 :=\n'+
-            '\n'.join(reversed(lines))+f'\n  ({cover.name},{byte.name})\n'
-            'theorem normal (cap val j : BitVec 64) (old : BitVec 8) (fit : 40 ≤ cap) :\n'
-            '    ((run cap val j old).1 && ((run cap val j old).2 == (if j-23 < (8 : BitVec 64) then (val >>> ((j-23)*8)).setWidth 8 else old))) = true := by\n'
-            '  unfold run\n  bv_decide (config := {binaryProofs := false,trimProofs := false,timeout := 180})\n'
-            'end HeaderWordStore\nnamespace HeaderWordStore.Audit\n'+(HERE.parent/'core_axioms.lean.inc').read_text()+
-            '\nrun_cmd checkCoreAxioms `HeaderWordStore.normal true\nend HeaderWordStore.Audit\n')
-
-    if all_offsets:
-        projection=(projection.replace('HeaderWordStore','FrameWordRange').replace('cap val observe','cap off val observe')
-                    .replace('cap val j','cap off val j').replace('j-23','j-off')
-                    .replace('(fit : 40 ≤ cap)', '(fits : off ≤ cap) (fit : (8 : BitVec 64) ≤ cap-off)'))
-    return projection
-
+    return projection("word", t, [(cover, byte)], arbitrary=all_offsets)
 
 
 def word_bits():
@@ -249,9 +391,7 @@ end Norito.Release.HeaderWriterControl
 def run(inputs, header, primitives, out):
     from frame_write import bind as writer_bind,mutation_controls
     from header_write import mutations
-    from release import header_contract,header_writer_callers
-    from release.composition_source import bind_source
-    from release.header_writer_core import signed_clauses
+    from release import header_contract
     inputs,header,primitives,out=(p.resolve() for p in (inputs,header,primitives,out))
     out.mkdir(parents=True,exist_ok=True)
     image,core,_,ids=header_contract.inputs(*(inputs/p for p in ('image','core','artifact','ofuda','definitions')))
@@ -288,13 +428,13 @@ def run(inputs, header, primitives, out):
     names,callee_ids=writer_bind(image,core)
     controls={'native_header':mutations(image,core)}
     for mode in ('seal_frame','write_frame'):
-        name,src,_,_=header_writer_callers.native(image,core,mode)
+        name,src,_,_=writer_refusal(image,core,mode)
         sat(mode,name,src)
         controls[mode]=mutation_controls(image,names[mode],callee_ids,mode)
     lean('HeaderWriterPost',post_source())
     lean('HeaderWriterRefusal',refuse_source())
     lean('HeaderWriterLink',join_source())
-    actual=signed_clauses(core)
+    actual=signed_clauses(core, 'header')
     lean('HeaderWriterClauses',clauses_source(actual))
     controls['changed_core_magic']=source_control(core,out,paths)
     result=dict(source=source,image_sha256=ids['image_sha256'],ofuda=ids['ofuda'],core=ids['core'],
@@ -327,3 +467,64 @@ def clauses_source(actual):
   obtain ⟨checked,bytes,guards,windows⟩ := linked{label} {args} xs ys mem l capABI schemaABI layoutABI memoryABI valid
   exact ⟨_,exactPrivatePost _ _ _ _ _ _ checked,bytes,guards,windows⟩""")
     return (HERE/'header_writer_clauses.lean.inc').read_text().replace('SIGNED_POST',actual).replace('PHYSICAL_SOURCE_POST','\n\n'.join(proofs))
+
+
+def word_source(core):
+    fn = next(f for f in core["fns"] if f["name"] == {"module": "frame", "name": "write_word"})
+    return render("word-source", dict(ret=fn["ret"], public=fn["public"], ensures=len(fn["ensures"]),
+                                      body=signed_clauses(core, "word-body"), clauses=signed_clauses(core, "word"),
+                                      template=(HERE / "frame_word_source.lean.inc").read_text()))
+
+
+def changed_store(image, core, out, paths):
+    import struct
+
+    fid = next(i for i, f in enumerate(core["fns"]) if f["name"] == {"module": "frame", "name": "write_word"})
+    entries = image.core_entries(core)
+    pc, code = entries[fid]
+    edit = json.loads(render("word-edit", words(code)))
+    changed = bytearray(code)
+    offset = 4 * edit.pop("index")
+    struct.pack_into("<I", changed, offset, edit["altered"])
+
+    class ChangedImage:
+        def core_entries(self, _):
+            return {**entries, fid: (pc, bytes(changed))}
+
+        def __getattr__(self, name):
+            return getattr(image, name)
+
+    control = render("word-control", word_projection(ChangedImage(), core, True))
+    return dict(edit, pc=pc+offset, source=compile_module(out, "FrameWordRangeControl", control, paths))
+
+
+def word_proofs(inputs, header, writers, out):
+    from release import header_contract
+
+    inputs, header, writers, out = (p.resolve() for p in (inputs, header, writers, out))
+    out.mkdir(exist_ok=True, parents=True)
+    image, core, _, ids = header_contract.inputs(*(inputs / p for p in ("image", "core", "artifact", "ofuda", "definitions")))
+    signed = bind_source(image, (inputs / "core").read_bytes(), (inputs / "artifact").read_bytes(),
+                         (inputs / "ofuda").read_bytes(), (inputs / "source-replay.jsonl").read_bytes())
+    require((header / "MakotoPkg/Defs.lean").read_bytes() == (inputs / "definitions").read_bytes(),
+            "header and general word store inputs differ")
+    writer = json.loads((writers / "header-writer.json").read_bytes())
+    obligations = json.loads((inputs / "ofuda").read_bytes())["obligations"]
+    report = json.loads(render("word-inputs", dict(ids=ids, writer=writer, obligations=obligations)))
+    paths = [out, out / "native", writers, writers / "bits", header, PIN / ".lake/build/lib/lean"]
+    sat = sat_module(out / "native", "FrameWordRange", word_projection(image, core, True), paths)
+    checked = compile_module(out, "FrameWordSource", word_source(core), paths)
+    report.update(source=signed, image_sha256=ids["image_sha256"], ofuda=ids["ofuda"], core=ids["core"],
+                  proof=checked, native=sat, control=changed_store(image, core, out, paths))
+    write_json(out / "frame-word.json", report)
+    return report
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Check the linked word store against its signed postconditions.")
+    parser.add_argument("frame_proofs", type=Path, help="frame archive containing inputs and header")
+    parser.add_argument("writers", type=Path, help="directory containing header-writer.json")
+    parser.add_argument("out", type=Path)
+    args = parser.parse_args()
+    report = word_proofs(args.frame_proofs / "inputs", args.frame_proofs / "header", args.writers, args.out)
+    print(f"Checked {report['private_routine']} against all of its signed postconditions.")

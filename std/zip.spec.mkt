@@ -1,0 +1,53 @@
+use std::byte_index::Key;
+
+/// Byte offsets in the original archive, the uncompressed size and its
+/// CRC-32. Method 0 stores the bytes and method 8 uses raw DEFLATE.
+/// Before trusting the bytes, check the decompressed size and checksum.
+#[derive(Copy)]
+pub struct Member {
+    pub start: usize,
+    pub end: usize,
+    pub size: usize,
+    pub method: u16,
+    pub crc: u32,
+}
+
+pub struct Directory {
+    /// Name ranges sorted by key. Each value indexes entries.
+    pub names: Vec<Key>,
+    /// Members in their original archive order.
+    pub entries: Vec<Member>,
+}
+
+/// Index a single-disk ZIP32 archive. Require contiguous members in
+/// directory order, agreeing local headers, unique nonempty ASCII or flagged UTF-8 names
+/// and a final uncommented end record. Reject encryption, data descriptors,
+/// versions above 2.0, ZIP64, unsupported flags and methods and allocation failure. Names
+/// are byte keys, not validated paths. Never extract them as file names.
+pub fn directory(data: &[u8]) -> Option<Directory>
+    uses alloc
+    ensures match result { Some(d) => data.len() >= 22 && d.names.len() == d.entries.len() && d.entries.len() < 65535, None => true, };
+
+/// Look up an exact member name without interpreting path components.
+/// Use the same archive bytes as for directory.
+pub fn member(d: &Directory, data: &[u8], key: &[u8]) -> Option<Member>
+    ensures match result {
+        Some(m) => d.entries.len() > 0 && m.start <= m.end && m.end <= data.len() &&
+            (m.method == 0 || m.method == 8),
+        None => true,
+    };
+
+example directory(b"") admits None;
+example directory(b"PK\x05\x06") admits None;
+example directory(b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0x") admits None;
+example directory(b"PK\x05\x06\0\0\0\0\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0") admits None;
+example directory(b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0") admits Some(Directory { names:[], entries:[] });
+example directory(b"PK") forbids Some(Directory { names:[], entries:[] });
+example member(Directory { names:[], entries:[] },b"",b"a") admits None;
+example member(Directory { names:[], entries:[] },b"",b"a") forbids Some(Member {
+    start:0, end:0, size:0, method:0, crc:0,
+});
+example member(Directory {
+    names:[Key { start:1, end:2, value:0 }],
+    entries:[Member { start:0, end:1, size:1, method:0, crc:0 }],
+},b"Xa",b"a") admits Some(Member { start:0, end:1, size:1, method:0, crc:0 });

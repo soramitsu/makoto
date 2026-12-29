@@ -1,0 +1,197 @@
+use std::json_string::encode;
+use std::json::end;
+use std::json::item;
+use std::json::member;
+use std::json_object::Index;
+use std::json_object::get;
+use std::json_object::index;
+use std::json_object::unique_names;
+use std::json_value::string;
+use std::json_text::compact;
+use std::source_text::replace_span;
+use std::bytes::append;
+use std::bytes::equal;
+
+// Only accept value boundaries in a compact document. In particular,
+// commas and brackets inside string literals do not begin new values.
+fn value_start(doc: &[u8], pos: usize) -> bool {
+    if pos >= doc.len() { return false; }
+    let mut i = 0usize;
+    while i < pos
+        invariant i <= doc.len()
+        decreases pos-i
+    {
+        if doc[i] == 34 {
+            let after = end(&doc,i);
+            if after <= i || after > pos { return false; }
+            i = after;
+        } else {
+            i += 1;
+        }
+    }
+    if pos > 0 {
+        let sep = doc[pos-1];
+        if sep != 58 && sep != 44 && sep != 91 { return false; }
+    }
+    let after = end(&doc,pos);
+    if after <= pos || after > doc.len() { return false; }
+    after == doc.len() || doc[after] == 44 || doc[after] == 93 || doc[after] == 125
+}
+
+pub fn replace_value(doc: &[u8], pos: usize, replacement: &[u8]) -> Option<Vec<u8>> {
+    if pos >= doc.len() || !value_start(&doc,pos) { return None; }
+    let value = compact(&replacement)?;
+    replace_span(&doc,pos,end(&doc,pos),&value)
+}
+
+pub fn remove_item(doc: &[u8], array: usize, index: usize) -> Option<Vec<u8>> {
+    if array >= doc.len() || !value_start(&doc,array) { return None; }
+    let pos = item(&doc,array,index);
+    if pos >= doc.len() || pos == 0 { return None; }
+    let after = end(&doc,pos);
+    if after <= pos || after >= doc.len() { return None; }
+    if index > 0 {
+        if doc[pos-1] != 44 { return None; }
+        return replace_span(&doc,pos-1,after,b"");
+    }
+    let stop = if doc[after] == 44 { after+1 } else { after };
+    replace_span(&doc,pos,stop,b"")
+}
+
+pub fn remove_member(doc: &[u8], object: usize, name: &[u8]) -> Option<Vec<u8>> {
+    if object >= doc.len() || doc[object] != 123 || !value_start(&doc,object) { return None; }
+    let mut at = object + 1;
+    let mut start = doc.len();
+    let mut stop = 0usize;
+    while at < doc.len()
+        decreases doc.len() - at
+    {
+        if doc[at] == 125 {
+            if start >= stop { return None; }
+            return replace_span(&doc,start,stop,b"");
+        }
+        let m = member(&doc,at)?;
+        let key = string(&doc,m.key)?;
+        if equal(&key,&name) {
+            if start != doc.len() || at == 0 { return None; }
+            // Keep the separator before a middle member. For the last
+            // member consume its leading comma, if any.
+            start = if m.next == m.limit && doc[at-1] == 44 { at-1 } else { at };
+            stop = m.next;
+        }
+        at = m.next;
+    }
+    None
+}
+
+pub fn swap_values(doc: &[u8], a: usize, b: usize) -> Option<Vec<u8>> {
+    if a >= doc.len() || b >= doc.len() || a == b { return None; }
+    if !value_start(&doc,a) || !value_start(&doc,b) { return None; }
+    let left = if a < b { a } else { b };
+    let right = if a < b { b } else { a };
+    let after_left = end(&doc,left);
+    let after_right = end(&doc,right);
+    if left >= after_left || after_left > right || right >= after_right || after_right > doc.len() {
+        return None;
+    }
+    // Keep the untouched spans verbatim, including object keys and escapes.
+    let mut out: Vec<u8> = vec_new();
+    let mut ok = append(&mut out,&doc[0..left]);
+    if !ok { return None; }
+    ok = append(&mut out,&doc[right..after_right]);
+    if !ok { return None; }
+    ok = append(&mut out,&doc[after_left..right]);
+    if !ok { return None; }
+    ok = append(&mut out,&doc[left..after_left]);
+    if !ok { return None; }
+    ok = append(&mut out,&doc[after_right..doc.len()]);
+    if !ok || out.len() != doc.len() { return None; }
+    Some(out)
+}
+
+// Visit each object in its original order. Keep the spelling of the
+// first key even if the patch spells that key using different escapes.
+fn members(out: &mut Vec<u8>, doc: &[u8], other: &[u8], table: &Index, base: bool, replace: bool)
+    -> Option<()> uses alloc
+{
+    let mut at = 1usize;
+    while at < doc.len() && doc[at] != 125
+        decreases doc.len() - at
+    {
+        let m = member(&doc, at)?;
+        let key = string(&doc, m.key)?;
+        let replacement = get(&table, &key);
+        if base || replacement == None {
+            if out.len() > 1 {
+                let comma = append(&mut out, b",");
+                if !comma { return None; }
+            }
+            let head = append(&mut out, &doc[m.key..m.value]);
+            if !head { return None; }
+            let ok = match replacement {
+                Some(p) => {
+                    let stop = end(&other, p);
+                    if p >= stop || stop > other.len() { return None; }
+                    if !replace && !equal(&doc[m.value..m.limit], &other[p..stop]) { return None; }
+                    append(&mut out, &other[p..stop])
+                },
+                None => append(&mut out, &doc[m.value..m.limit]),
+            };
+            if !ok { return None; }
+        }
+        at = m.next;
+    }
+    Some(())
+}
+
+fn merge(doc: &[u8], patch: &[u8], replace: bool) -> Option<Vec<u8>> uses alloc {
+    if doc.len() == 0 || patch.len() == 0 { return None; }
+    let a = compact(&doc)?;
+    let b = compact(&patch)?;
+    if !unique_names(&a) || !unique_names(&b) { return None; }
+    let left = index(&a, 0)?;
+    let right = index(&b, 0)?;
+    let mut out: Vec<u8> = vec_new();
+    let start = append(&mut out, b"{");
+    if !start { return None; }
+    members(&mut out, &a, &b, &right, true, replace)?;
+    members(&mut out, &b, &a, &left, false, replace)?;
+    let closed = append(&mut out, b"}");
+    if !closed { return None; }
+    Some(out)
+}
+
+pub fn overlay(doc: &[u8], patch: &[u8]) -> Option<Vec<u8>> {
+    if doc.len() == 0 || patch.len() == 0 { return None; }
+    merge(&doc, &patch, true)
+}
+
+pub fn union(left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+    if left.len() == 0 || right.len() == 0 { return None; }
+    merge(&left, &right, false)
+}
+
+pub fn set_member(doc: &[u8], pos: usize, name: &[u8], replacement: &[u8]) -> Option<Vec<u8>> {
+    if pos >= doc.len() || !value_start(&doc,pos) || doc[pos] != 123 { return None; }
+    let table = index(&doc,pos)?;
+    match get(&table,&name) {
+        Some(value) => { return replace_value(&doc,value,&replacement); },
+        None => {},
+    }
+    let key = encode(&name)?;
+    let value = compact(&replacement)?;
+    let stop = end(&doc,pos);
+    if stop <= pos+1 || stop > doc.len() || doc[stop-1] != 125 { return None; }
+    let mut field: Vec<u8> = vec_new();
+    if stop-1 > pos+1 {
+        let comma = append(&mut field,b",");
+        if !comma { return None; }
+    }
+    let quoted = append(&mut field,&key);
+    if !quoted { return None; }
+    let colon = append(&mut field,b":");
+    if !colon { return None; }
+    let written = append(&mut field,&value);
+    if !written { return None; }
+    replace_span(&doc,stop-1,stop-1,&field)
+}

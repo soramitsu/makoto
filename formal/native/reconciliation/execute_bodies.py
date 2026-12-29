@@ -15,10 +15,10 @@ else:
     import nofold_helpers
 
 if __package__:
-    from .decode_paths import ENUMS
+    from .decode_bodies import ENUMS
     from .decode_syntax import parse, require
 else:
-    from decode_paths import ENUMS
+    from decode_bodies import ENUMS
     from decode_syntax import parse, require
 
 EXTRA = "FPConvOp_CVT_FtoI_JS FPConvOp_CVT_FtoI FPConvOp_CVT_ItoF CompareOp_LT".split()

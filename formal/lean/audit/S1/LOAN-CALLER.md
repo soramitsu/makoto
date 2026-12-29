@@ -26,7 +26,7 @@ The [soundness proof](LoanCallerSound.lean) uses the authenticated
 weights to refute the matrices. For each nontrivial branch a failure
 of the corresponding source formula would give an assignment satisfying
 its signed inequalities. This connects the refutation to the original
-binders and hypotheses. The [matrix generator](loan_caller_rows.py)
+binders and hypotheses. The [Makoto matrix generator](loan_cases/src/rows.mkt)
 builds every row in order without reading a witness or an observed
 matrix. Lean checks the proofs it generates. Several rules normalize
 to a single constant contradiction. The reader checks that row and
@@ -92,9 +92,20 @@ the printed syntax.
 
 ## Reproduction
 
-Run from the repository root using Python 3.12. The first command
-regenerates the proof sources and checks the pinned archive without
-running Lean. Set `caller` to the directory containing this report.
+Use Kamotsu from this checkout. The focused check uses `jq` and `shasum`.
+It compares the 29 generated caller modules with the original emitter’s
+output, recounts branches, rows and integer cells for both layouts, and
+checks the assumption audits and the dependency walks for all four
+receipt stages. It also exercises malformed rules and reports. These
+checks need no receipt packet or Lean installation.
+
+```sh
+sh formal/lean/audit/S1/loan_cases/check.sh
+```
+
+The shared Bash host regenerates the proof sources with Makoto
+and checks the pinned archive without running Lean. Set `caller` to
+the directory containing this report.
 
 ```sh
 root=target/services-02
@@ -102,7 +113,7 @@ sail="$root/qualification-sail-20261221"
 dispatch="$root/qualification-dispatch-20261221"
 prior="$root/qualification-retry-20261221"
 check_caller() {
-  python3.12 -OBS formal/lean/audit/S1/loan_caller.py \
+  bash formal/lean/audit/S1/loan_loops_receipt.sh --stage caller \
     --bundle "$sail/s1" --dispatch "$dispatch/s1" \
     --loops "$prior/recognized-loops" --release "$prior/recognized-release" \
     --combined "$prior/recognized-combined" --step "$prior/recognized-step" "$@"

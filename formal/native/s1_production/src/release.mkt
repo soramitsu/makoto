@@ -1,0 +1,179 @@
+use std::bytes::equal;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_array::unique_by_string;
+use std::makoto_digest::v1;
+
+fn text(d: &[u8], p: usize, k: &[u8]) -> Option<Vec<u8>> uses alloc {
+    string(&d,field(&d,p,&k))
+}
+fn matches(d: &[u8], p: usize, k: &[u8], expected: &[u8]) -> Option<bool> uses alloc {
+    let actual = text(&d,p,&k)?;
+    Some(equal(&actual,&expected))
+}
+fn numeric(d: &[u8], p: usize, k: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,p,&k))
+}
+fn error(records: &[u8], row: usize) -> Option<bool> uses alloc {
+    if !matches(&records,row,b"kind",b"diagnostic")? { return Some(false); }
+    matches(&records,row,b"severity",b"error")
+}
+
+pub fn check(records: &[u8], expected: &[u8], status: u64) -> Option<()> {
+    let success = equal(&expected,b"ok");
+    if status > 1 || success != (status == 0) { return None; }
+    let rows = array_offsets(&records,0)?;
+    let mut found = false;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let at = rows[i];
+        if error(&records,at)? {
+            if success || !matches(&records,at,b"code",&expected)? { return None; }
+            found = true;
+        }
+    }
+    if success == found { return None; }
+    Some(())
+}
+
+fn refusal(records: &[u8], opens: &[u8], worker: bool) -> Option<Vec<u8>> uses alloc {
+    let ids = array_offsets(&opens,0)?;
+    let rows = array_offsets(&records,0)?;
+    let mut seen = 0usize;
+    let mut refused = false;
+    let mut w = writer();
+    put(&mut w,b"Native release refused with open goals [");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let at = rows[i];
+        if matches(&records,at,b"kind",b"release")? { return None; }
+        if !error(&records,at)? { continue; }
+        if refused { return None; }
+        if seen == ids.len() {
+            if !matches(&records,at,b"code",b"K0301")? { return None; }
+            refused = true;
+            continue;
+        }
+        if seen >= ids.len() || !matches(&records,at,b"code",b"K0201")? { return None; }
+        let message = text(&records,at,b"message")?;
+        let id = string(&opens,ids[seen])?;
+        let span = std::byte_fields::column(&message,1,96)?;
+        if span.start >= span.end || span.end >= message.len() ||
+            !equal(&message[span.start..span.end],&id) { return None; }
+        if seen != 0 { put(&mut w,b", "); }
+        let quoted = std::unicode::quoted(&id)?;
+        put(&mut w,&quoted);
+        seen += 1;
+    }
+    if !refused { return None; }
+    put(&mut w,b"]\n");
+    if worker {
+        let mut worker_message = writer();
+        put(&mut worker_message,b"False worker postcondition refused by the native release gate.\n");
+        return finish(worker_message);
+    }
+    finish(w)
+}
+
+pub fn search(records: &[u8], info: &[u8], opens: &[u8], status: u64, worker: bool)
+    -> Option<Vec<u8>>
+{
+    let goals = array_offsets(&info,field(&info,0,b"goals"))?;
+    let total = goals.len();
+    let rows = array_offsets(&opens,0)?;
+    let missing = rows.len();
+    if status > 1 || (missing == 0) != (status == 0) || missing > total { return None; }
+    let at = unique_by_string(&records,0,b"kind",b"witness-cache")?;
+    if numeric(&records,at,b"searches")? != total as u64 ||
+       numeric(&records,at,b"replays")? != (total-missing) as u64 ||
+       numeric(&records,at,b"cache_hits")? != 0 || numeric(&records,at,b"rejected")? != 0 ||
+       !matches(&records,at,b"profile",b"makoto-linear/4")? { return None; }
+    if status == 1 {
+        let message = refusal(&records,&opens,worker)?;
+        if message.len() == 0 { return None; }
+        return Some(message);
+    }
+    let built = unique_by_string(&records,0,b"kind",b"release")?;
+    if numeric(&records,built,b"obligations")? != total as u64 ||
+       !is_value(&records,field(&records,built,b"reviewed"),b"false") { return None; }
+    Some(vec_new())
+}
+
+pub fn generation(records: &[u8], pointer: &[u8]) -> Option<Vec<u8>> {
+    if pointer.len() != 65 || pointer[64] != 10 { return None; }
+    let at = unique_by_string(&records,0,b"kind",b"release")?;
+    let digest = text(&records,at,b"ofuda")?;
+    let key = std::makoto_digest::key(&digest)?;
+    if !equal(&pointer[0..64],&key) { return None; }
+    let path = text(&records,at,b"generation")?;
+    if path.len() == 0 { return None; }
+    Some(path)
+}
+
+fn obligations(cert: &[u8], info: &[u8], core: &[u8]) -> Option<u64> uses alloc {
+    let expected = array_offsets(&info,field(&info,0,b"goals"))?;
+    let actual = array_offsets(&cert,field(&cert,0,b"obligations"))?;
+    let rules = numeric(&info,0,b"rules")?;
+    let observed = v1(b"core",&core)?;
+    let tool = field(&cert,0,b"toolchain");
+    let policy = field(&cert,0,b"package_policy");
+    if actual.len() != expected.len() || rules != 2 ||
+       !matches(&info,0,b"core",&observed)? || !matches(&cert,0,b"core",&observed)? ||
+       numeric(&cert,tool,b"ukehi_rules")? != rules ||
+       !matches(&cert,tool,b"saniwa_profile",b"makoto-linear/4")? ||
+       !matches(&cert,policy,b"verdict",b"pass")? ||
+       !is_value(&cert,field(&cert,0,b"assumptions"),b"[]") { return None; }
+    let total = actual.len() as u64;
+    let s = field(&cert,0,b"summary");
+    if std::json_value::member_offsets(&cert,s)?.len() != 4 ||
+       numeric(&cert,s,b"assumed")? != 0 || numeric(&cert,s,b"open")? != 0 ||
+       numeric(&cert,s,b"proved")? != total || numeric(&cert,s,b"total")? != total { return None; }
+    for i in 0usize..actual.len() {
+        if i >= actual.len() || i >= expected.len() { return None; }
+        let a = actual[i];
+        let e = expected[i];
+        let id = text(&info,e,b"id")?;
+        let class = text(&info,e,b"class")?;
+        let goal = text(&info,e,b"digest")?;
+        if !matches(&cert,a,b"id",&id)? || !matches(&cert,a,b"class",&class)? ||
+           !matches(&cert,a,b"goal",&goal)? || !is_value(&cert,field(&cert,a,b"axioms"),b"[]") ||
+           !is_value(&cert,field(&cert,a,b"depends_on"),b"[]") { return None; }
+    }
+    Some(total)
+}
+
+pub fn accepted(build: &[u8], verify: &[u8], core: &[u8], info: &[u8],
+                certificate: &[u8], binary: &[u8], worker: bool) -> Option<Vec<u8>>
+{
+    let cert = std::json_object::checked(&certificate)?;
+    let total = obligations(&cert,&info,&core)?;
+    let artifact = v1(b"artifact",&binary)?;
+    let ofuda = v1(b"ofuda",&certificate)?;
+    let built = unique_by_string(&build,0,b"kind",b"release")?;
+    let verified = unique_by_string(&verify,0,b"kind",b"verify")?;
+    if numeric(&build,built,b"obligations")? != total ||
+       !is_value(&build,field(&build,built,b"reviewed"),b"false") ||
+       !is_value(&verify,field(&verify,verified,b"reviewed"),b"false") ||
+       !matches(&verify,verified,b"outcome",b"accepted")? ||
+       !matches(&build,built,b"ofuda",&ofuda)? || !matches(&verify,verified,b"ofuda",&ofuda)? ||
+       !matches(&build,built,b"artifact",&artifact)? || !matches(&verify,verified,b"artifact",&artifact)? ||
+       !matches(&cert,field(&cert,0,b"artifact"),b"digest",&artifact)? { return None; }
+    let mut w = writer();
+    if worker {
+        put(&mut w,b"Verified worker receipt, native release and identical locked rebuild.\n");
+    } else {
+        put(&mut w,b"Verified native makoto-linear/4 release, ");
+        number(&mut w,total);
+        put(&mut w,b" receipts and identical locked rebuild\n");
+    }
+    let out = finish(w)?;
+    if out.len() == 0 { return None; }
+    Some(out)
+}

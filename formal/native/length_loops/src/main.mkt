@@ -1,0 +1,279 @@
+use std::little_endian::load32;
+use std::json_string::encode;
+use std::bytes::append;
+use std::bytes::append_decimal;
+use std::bytes::equal;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::item;
+use std::json_text::compact;
+use std::json_string::decode;
+
+struct Buffer {
+    data: Vec<u8>,
+    ok: bool,
+}
+
+fn buffer() -> Buffer
+    uses alloc
+{
+    Buffer { data: vec_new(), ok: true }
+}
+
+fn put(out: &mut Buffer, text: &[u8])
+    uses alloc
+{
+    let done = append(&mut out.data, &text);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn number(out: &mut Buffer, n: u64)
+    uses alloc
+{
+    let done = append_decimal(&mut out.data, n);
+    if !done {
+        out.ok = false;
+    }
+}
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 {
+        return None;
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn num(d: &[u8], p: usize) -> Option<u64> {
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    parse_u64(&d[p..q])
+}
+
+fn string(d: &[u8], p: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let q = end(&d, p);
+    if p >= q || q > d.len() {
+        return None;
+    }
+    decode(&d[p..q])
+}
+
+// Match opcode families only. Lean decodes all operands, shifts and targets.
+fn candidate(a: u32, b: u32, c: u32, d: u32) -> bool {
+    (a & 0xffc00000) == 0xd3400000
+        && (b & 0xffc00000) == 0xd3400000
+        && (c & 0xff800000) == 0x91000000
+        && (d & 0x7e000000) == 0x34000000
+}
+
+fn site(name: &[u8]) -> usize {
+    if equal(&name, b"encoder::write_length") {
+        return 0;
+    }
+    if equal(&name, b"encoder::write_count") {
+        return 1;
+    }
+    if equal(&name, b"encoder::write_tag") {
+        return 2;
+    }
+    if equal(&name, b"payload::length_size") {
+        return 3;
+    }
+    if equal(&name, b"payload::write_length") {
+        return 4;
+    }
+    if equal(&name, b"payload::write_count") {
+        return 5;
+    }
+    if equal(&name, b"payload::write_tag") {
+        return 6;
+    }
+    if equal(&name, b"payload::varint_width") {
+        return 7;
+    }
+    if equal(&name, b"payload::prefix_width") {
+        return 8;
+    }
+    if equal(&name, b"payload::put_prefix") {
+        return 9;
+    }
+    if equal(&name, b"payload::finish_field") {
+        return 10;
+    }
+    if equal(&name, b"payload::put_span") {
+        return 11;
+    }
+    if equal(&name, b"text::write") {
+        return 12;
+    }
+    13
+}
+
+// @0..@3 are raw words, @4 is the PC. Only the three physical
+// destination registers @5..@7 are supplied to the reference.
+fn render(out: &mut Buffer, template: &[u8], args: [u64; 8]) -> bool
+    uses alloc
+{
+    let mut start = 0usize;
+    for i in 0usize..template.len() {
+        if template[i] == 64 {
+            if start > i || i + 1 >= template.len() {
+                return false;
+            }
+            let k = template[i + 1];
+            if k < 48 || k >= 56 {
+                return false;
+            }
+            put(&mut out, &template[start..i]);
+            number(&mut out, args[(k - 48) as usize]);
+            start = i + 2;
+        }
+    }
+    if start > template.len() {
+        return false;
+    }
+    put(&mut out, &template[start..template.len()]);
+    out.ok
+}
+
+fn run() -> Option<Vec<u8>>
+    uses alloc, env, fs
+{
+    let code = input(1)?;
+    let json = input(2)?;
+    let rows = compact(&json)?;
+    let source = input(3)?;
+    if source.len() < 2 || source[source.len() - 1] != 10 {
+        return None;
+    }
+    let template = encode(&source[0..source.len() - 1])?;
+    let mut seen = [false; 13];
+    let mut out = buffer();
+    put(&mut out, b"{");
+    for i in 0usize..4097 {
+        let row = item(&rows, 0, i);
+        if row == rows.len() {
+            break;
+        }
+        if i >= 4096 {
+            return None;
+        }
+        let name = string(&rows, item(&rows, row, 0))?;
+        let key = site(&name);
+        let pc = num(&rows, item(&rows, row, 1))?;
+        let base = num(&rows, item(&rows, row, 2))? as usize;
+        let size = num(&rows, item(&rows, row, 3))? as usize;
+        if base > code.len()
+            || size > code.len() - base
+            || size % 4 != 0
+            || pc % 4 != 0
+            || pc > u64::MAX - size as u64 {
+            return None;
+        }
+        let mut count = 0u64;
+        for delta in 0usize..size / 4 {
+            let offset = delta * 4;
+            if offset > size
+                || size - offset < 16
+                || base > code.len()
+                || offset > code.len() - base {
+                break;
+            }
+            let p = base + offset;
+            if p > code.len() || code.len() - p < 16 {
+                return None;
+            }
+            let a = load32(&code, p);
+            let b = load32(&code, p + 4);
+            let c = load32(&code, p + 8);
+            let d = load32(&code, p + 12);
+            if candidate(a, b, c, d) {
+                if key >= 13 || count >= 2 || pc > u64::MAX - offset as u64 {
+                    return None;
+                }
+                let addr = pc + offset as u64;
+                count += 1;
+                if out.data.len() > 1 {
+                    put(&mut out, b", ");
+                }
+                put(&mut out, b"\"");
+                put(&mut out, &name);
+                put(&mut out, b"/length-loop-");
+                number(&mut out, count);
+                put(&mut out, b"\": {\"kind\": \"LengthLoop\", \"address\": ");
+                number(&mut out, addr);
+                put(&mut out, b", \"proposition\": ");
+                let ok = render(
+                    &mut out,
+                    &template,
+                    [
+                        a as u64,
+                        b as u64,
+                        c as u64,
+                        d as u64,
+                        addr,
+                        (a % 32) as u64,
+                        (b % 32) as u64,
+                        (c % 32) as u64,
+                    ],
+                );
+                if !ok {
+                    return None;
+                }
+                put(&mut out, b", \"value\": ");
+                number(&mut out, (b % 32) as u64);
+                put(&mut out, b"}");
+            }
+        }
+        if key < 13 {
+            if seen[key] || count != (if key >= 10 { 2u64 } else { 1u64 }) {
+                return None;
+            }
+            seen[key] = true;
+        }
+    }
+    for i in 0usize..13 {
+        if !seen[i] {
+            return None;
+        }
+    }
+    put(&mut out, b"}\n");
+    if !out.ok {
+        return None;
+    }
+    let goals = mem_replace(&mut out.data, vec_new());
+    Some(goals)
+}
+
+fn main() -> u8
+    uses alloc, env, fs, io
+{
+    let mut extra = [0u8; 1];
+    let more = os_arg(4, &mut extra);
+    if more != -2 {
+        return 2;
+    }
+    match run() {
+        Some(goals) => {
+            print_bytes(&goals);
+            0
+        },
+        None => {
+            eprint_bytes(b"unexpected inventory of release inlined length counters\n");
+            1
+        },
+    }
+}

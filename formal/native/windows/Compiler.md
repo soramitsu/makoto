@@ -1,6 +1,7 @@
 # Checking a Windows translation
 
-For each console package, the [release generator](core_link.py) emits a
+For each console package, the [release generator](core_sources/src/main.mkt)
+and its [host](core_link.py) emit a
 `*_certified` theorem that combines two results for **the same Core bytes**.
 `*_contract_checked` proves the public functions satisfy their contracts in
 the decoded fragment. `*_validated` proves that the linked Windows entry
@@ -51,7 +52,9 @@ To replay just these proofs from a trusted local export and its
 [pinned Lean tools](../../lean/lean-toolchain) on PATH.
 
 ```sh
-python3 -B formal/native/windows/contract_check.py x86_64 --unsigned --mutations \
+cargo build --locked -p makotoc -p kamotsu
+export KAMOTSU="$PWD/target/debug/kamotsu"
+python3 -B formal/native/windows/refine.py contracts x86_64 --unsigned --mutations \
   --inputs target/windows-inputs/x86_64 --proofs target/windows-proofs/x86_64
 ```
 
@@ -59,9 +62,12 @@ For [hosted inputs](README.md#authenticate-a-hosted-run), replace
 `--unsigned` with `--run-id "$run" --attempt "$attempt" --commit "$revision"`.
 The replay reads only Core data from the proof archive and regenerates
 the Lean sources in a fresh directory. Both schedule jobs also require
-the mutation checks. They change the octet specification text and typed
+the [Makoto mutation checks](core_sources/src/controls.mkt). They change
+the octet specification text and typed
 result independently, remove pair preconditions, change the mask model
-operator and delete a transfer postcondition. The writer proofs include
+operator and delete a transfer postcondition. The host requires exactly
+one kernel type mismatch for each intended equality. Missing paths, obsolete
+operators and empty lists to remove invalidate the controls. The writer proofs include
 two erroneous implementations, one of which preserves the entry output.
 
 These are proofs for a closed set of declarations and two execution
@@ -109,10 +115,18 @@ the chunk bytes from the unique source output. The
 can change which bytes survive a failed write.
 
 With the pinned Lean tools on the path, run these checks from this directory.
+Use Kamotsu and makotoc built together from this checkout.
 
 ```sh
-python3 -B -m unittest core_link_tests compare_tests refine_tests reader_tests
+KAMOTSU="$PWD/../../../target/debug/kamotsu" python3 -B -m unittest core_link_tests compare_tests refine_tests
 ```
+
+The [projection controls](projection_cases/src/main.mkt) apply ordered
+path edits to the [reader](projection_cases/reader-cases.json) and
+[writer](projection_cases/writer-cases.json) programs. The expected Lean
+terms come from the original independent projections. Replay checks 17
+exact terms and 134 rejected programs or noncanonical byte streams. The
+control generator has no dependency on the [projector](projection/src/main.mkt).
 
 The validators assume the admitted Core, fragment semantics and Windows
 machine model described in the [entry audit](README.md). A successful
@@ -128,11 +142,25 @@ directory to the Lean host. From the repository root use a fresh compiler
 for the same source revision.
 
 ```sh
-cargo build --locked -p makotoc
-python3 -B formal/native/windows/reader.py x86_64 --bound 2 --jobs 3 \
+cargo build --locked -p makotoc -p kamotsu
+export KAMOTSU="$PWD/target/debug/kamotsu"
+python3 -B formal/native/windows/refine.py reader x86_64 --bound 2 --jobs 3 \
   --inputs target/windows-reader --makotoc target/debug/makotoc --unsigned \
   --output target/windows-proofs/x86_64/reader
 ```
+
+The [Makoto planner](reader_plans/src/plan.mkt) checks proposed byte paths
+for depth, duplicate nodes and missing prefixes. It emits leaf batches,
+then joins their ranges and the singleton branches in byte order. Lean
+checks EOF at each branch and the coverage of all 256 next bytes.
+The [archive tests](core_link_tests.py) also check empty plans, reordered
+paths and branches at the first and last byte.
+The [native archive checker](reader_plans/src/main.mkt) requires a complete
+ordered batch transcript. It regenerates the 83 Lean sources and checks
+them and the toolchain pin before publishing a fresh archive. Run
+`sh formal/native/windows/reader_plans/test.sh` for portable controls
+using a simulated transcript. The host runs the compiler, Lean and
+leanchecker for the release check above.
 
 The [escape fixture](fixtures/escape/src/main.mkt) reads a second byte
 only after byte 125. The check binds fresh Core to the verified release,

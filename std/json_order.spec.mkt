@@ -1,0 +1,79 @@
+/// Write compact ASCII JSON with each object's decoded keys sorted by
+/// Unicode scalar value. Preserve array order and the original spelling
+/// of numbers, including arbitrarily wide integers. Escape non-ASCII
+/// characters using lowercase hex and surrogate pairs. Reject invalid
+/// documents and duplicate names, including equivalent escape spellings.
+/// This function does not normalize numbers or Unicode.
+pub fn sorted_ascii(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => data.len() > 0, None => true, };
+
+example sorted_ascii(b" {\"b\":1,\"a\":2} ") admits Some([123,34,97,34,58,50,44,34,98,34,58,49,125]);
+example sorted_ascii(b"[ {}, [2,1],0]") admits Some([91,123,125,44,91,50,44,49,93,44,48,93]);
+example sorted_ascii(b"\"\\u0061\"") admits Some([34,97,34]);
+example sorted_ascii(b"\"\xc3\xa9\"") admits Some([34,92,117,48,48,101,57,34]);
+example sorted_ascii(b"-0.50E+2") admits Some([45,48,46,53,48,69,43,50]);
+example sorted_ascii(b"{\"a\":1,\"\\u0061\":2}") admits None;
+example sorted_ascii(b"[{\"b\":[],\"b\":false}]") admits None;
+example sorted_ascii(b"1 2") admits None;
+example sorted_ascii(b"\"\\udfff\"") admits None;
+example sorted_ascii(b"") forbids Some([]);
+
+/// Write compact UTF-8 JSON with the same decoded-key order and duplicate
+/// checks as sorted_ascii. Escape quotation marks, backslashes and ASCII
+/// controls below 32. Leave other scalar values unescaped. Preserve array
+/// order and numeric spellings. Enforce any numeric bounds separately.
+pub fn sorted_utf8(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => data.len() > 0, None => true, };
+
+example sorted_utf8(b" { \"\\u00e9\" : \"λ\", \"a\": 2 }") admits Some([123,34,97,34,58,50,44,34,195,169,34,58,34,206,187,34,125]);
+example sorted_utf8(b"\"\\ud83d\\ude00\"") admits Some([34,240,159,152,128,34]);
+example sorted_utf8(b"\"\\u000a\\u001e\\u007f\\/\"") admits Some([34,92,110,92,117,48,48,49,101,127,47,34]);
+example sorted_utf8(b"[{\"b\":1,\"a\":2},0]") admits Some([91,123,34,97,34,58,50,44,34,98,34,58,49,125,44,48,93]);
+example sorted_utf8(b"-0.50E+2") admits Some([45,48,46,53,48,69,43,50]);
+example sorted_utf8(b"[{\"é\":1,\"\\u00e9\":2}]") admits None;
+example sorted_utf8(b"\"\\ud800\"") admits None;
+example sorted_utf8(b"\"\xff\"") admits None;
+example sorted_utf8(b"") forbids Some([]);
+
+/// Compact ASCII JSON with the same escaping and unique-name checks as
+/// sorted_ascii, preserving the original order of members at every depth.
+/// Leave numeric tokens unchanged. Use json_text::spaced on the result
+/// when the receiver expects spaces after commas and colons.
+pub fn compact_ascii(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+    ensures match result { Some(_) => data.len() > 0, None => true, };
+
+example compact_ascii(b" {\"b\":1,\"a\":2} ") admits Some([123,34,98,34,58,49,44,34,97,34,58,50,125]);
+example compact_ascii(b"\"h\xe2\x82\x81\"") admits Some([34,104,92,117,50,48,56,49,34]);
+example compact_ascii(b"\"\\u0061\\/\"") admits Some([34,97,47,34]);
+example compact_ascii(b"[\"\xf0\x9f\x98\x80\"]") admits Some([91,34,92,117,100,56,51,100,92,117,100,101,48,48,34,93]);
+example compact_ascii(b"-0.50E+2") admits Some([45,48,46,53,48,69,43,50]);
+example compact_ascii(b"[{\"a\":1,\"\\u0061\":2}]") admits None;
+example compact_ascii(b"true,0") admits None;
+example compact_ascii(b"\"\\udfff\"") admits None;
+example compact_ascii(b"") forbids Some([]);
+
+/// Check compact UTF-8 JSON with sorted unique keys, minimal string
+/// escaping and integer numeric tokens. Reject negative zero, fractions
+/// and exponents. Set signed64 to require each number to fit in i64.
+/// With signed64 false the integer width is unrestricted. Numbers
+/// inside string values have no effect. Allocation failure returns false.
+pub fn is_canonical_integers(data: &[u8], signed64: bool) -> bool
+    uses alloc
+    ensures result ==> data.len() > 0;
+
+example is_canonical_integers(b"{\"a\":-1,\"s\":\"1.2e-3\",\"z\":[null,true,0]}",true) admits true;
+example is_canonical_integers(b"[-9223372036854775808,9223372036854775807]",true) admits true;
+example is_canonical_integers(b"9223372036854775808",true) admits false;
+example is_canonical_integers(b"-9223372036854775809",true) admits false;
+example is_canonical_integers(b"-9223372036854775809",false) admits true;
+example is_canonical_integers(b"340282366920938463463374607431768211456",false) admits true;
+example is_canonical_integers(b"-0",false) admits false;
+example is_canonical_integers(b"[1.0]",false) admits false;
+example is_canonical_integers(b"1E3",true) admits false;
+example is_canonical_integers(b"{\"a\":0,\"a\":1}",true) admits false;
+example is_canonical_integers(b"{\"z\":1,\"a\":0}",false) admits false;
+example is_canonical_integers(b"[1, 2]",true) admits false;
+example is_canonical_integers(b"",false) forbids true;

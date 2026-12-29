@@ -1,0 +1,65 @@
+use word_terms::Word;
+use word_terms::Terms;
+use word_terms::blank;
+
+/// The frame observer handles memory and call effects because their
+/// meaning depends on the checked routine. A step of kind 0 falls through,
+/// 1 branches on data, 2 calls, 3 returns, 4 transfers one or two registers
+/// at address data, and 5 branches unconditionally. Register 64 in second
+/// means a single transfer. Vector registers occupy indices 32 to 63.
+#[derive(Copy)]
+pub struct Step {
+    pub kind: u8,
+    pub target: u64,
+    pub data: Word,
+    pub reg: usize,
+    pub second: usize,
+    pub size: usize,
+    pub load: bool,
+}
+
+/// Opaque kinds 3..9 denote a private stack offset, a descriptor, two
+/// cache slots, a preserved caller value, an unknown word and a return PC.
+pub fn opaque(kind: u8, id: usize) -> Word
+    ensures result.kind == kind && result.id == id && result.width == 64;
+
+/// Apply an integer displacement to a byte pointer. Stack addresses use
+/// a private 4096-byte window ending at offset 4096. Cache pointers admit
+/// only constant, nonnegative displacements.
+pub fn offset(t: &mut Terms, base: Word, delta: Word) -> Option<Word> uses alloc
+    ensures match result { Some(_) => base.kind <= 6 && delta.kind <= 2, None => true, };
+
+/// Execute one instruction from the checked ARM64 subset. regs[31] holds
+/// SP and regs[64..66] hold C,Z. Register 31 otherwise reads as zero.
+pub fn step(t: &mut Terms, regs: &mut [Word], at: u64, w: u32) -> Option<Step> uses alloc
+    ensures match result { Some(_) => regs.len() == 66 && at % 4 == 0, None => true, };
+
+/// A spill retains both its complete expression and the byte lane written.
+#[derive(Copy)]
+pub struct Cell {
+    pub value: Word,
+    pub lane: usize,
+}
+
+pub fn spill(cells: &mut [Cell], sp: Word, p: Word, size: usize, value: Word) -> bool
+    ensures result ==> p.kind == 3 && sp.kind == 3 && size > 0 && size <= 16 && p.id >= sp.id;
+
+pub fn reload(t: &mut Terms, cells: &[Cell], sp: Word, p: Word, size: usize) -> Option<Word> uses alloc
+    ensures match result { Some(_) => p.kind == 3 && sp.kind == 3 && size > 0 && size <= 16 && p.id >= sp.id, None => true, };
+
+spec fn reg(k: u8) -> Word {
+    Word {kind:k,id:0,width:64,literal:0,high:0,sample:0}
+}
+
+example opaque(8,0) admits Word {kind:8,id:0,width:64,literal:0,high:0,sample:0};
+example opaque(3,0) forbids Word {kind:8,id:0,width:64,literal:0,high:0,sample:0};
+example offset(blank() => blank(),reg(3),reg(0)) admits Some(reg(3));
+example offset(blank() => blank(),reg(8),reg(0)) forbids Some(reg(0));
+example step(blank() => blank(),[] => [],0,0) admits None;
+example step(blank() => blank(),[] => [],0,0) forbids Some(Step {
+    kind:0,target:0,data:reg(0),reg:0,second:64,size:0,load:false
+});
+example spill([] => [],reg(3),reg(3),1,reg(0)) admits false;
+example spill([] => [],reg(3),reg(3),0,reg(0)) forbids true;
+example reload(blank() => blank(),[],reg(3),reg(3),1) admits None;
+example reload(blank() => blank(),[],reg(3),reg(3),0) forbids Some(reg(0));

@@ -1,0 +1,163 @@
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn slot(depth: u64, offset: u64) -> Option<Vec<u8>> uses alloc {
+    if offset > depth { return None; }
+    let n = digits(depth-offset)?;
+    render_one(b"(sp-@0@)",&n)
+}
+
+fn signals(out: &mut Writer) uses alloc {
+    put(&mut out,b" (if utf1 then (1 : BitVec 64) else 0) (if utf2 then (1 : BitVec 64) else 0) (if tagMatch then (1 : BitVec 64) else 0) crc16");
+}
+
+fn parse(d: &[u8], row: usize, depth: u64, slices: usize, head: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let tag = item(&d,slices,0);
+    let data = item(&d,slices,1);
+    let bytes = array_offsets(&d,field(&d,data,b"octets"))?;
+    let n = unsigned(&d,field(&d,data,b"length"))?;
+    let t = unsigned(&d,field(&d,tag,b"length"))?;
+    if n != bytes.len() as u64 || n < 5 || t >= n { return None; }
+    let output = slot(depth,unsigned(&d,field(&d,row,b"indirect_result"))?)?;
+    let candidate = slot(depth,unsigned(&d,field(&d,data,b"data"))?)?;
+    let label = slot(depth,unsigned(&d,field(&d,tag,b"data"))?)?;
+    let dst = slot(depth,unsigned(&d,field(&d,data,b"descriptor"))?)?;
+    let src = slot(depth,unsigned(&d,field(&d,tag,b"descriptor"))?)?;
+    let mut args = writer();
+    let start = render_three(b"@0@ @1@ @2@ 0 ",&output,&candidate,&label)?;
+    put(&mut args,&start);
+    put(&mut args,&dst);
+    put(&mut args,b" ");
+    put(&mut args,&src);
+    put(&mut args,b" 0 ");
+    number(&mut args,n);
+    put(&mut args,b" ");
+    number(&mut args,t);
+    put(&mut args,b" 0");
+    signals(&mut args);
+    // The two separators and four trailing digits are read from the real
+    // candidate. Keep symbolic bytes universally quantified, in read order.
+    let mut unknown = writer();
+    let mut bind = false;
+    for i in 0usize..6 {
+        if n < 5 || i > 5 { return None; }
+        let index = if i == 0 { t as usize } else { (n-5) as usize + (i-1) };
+        if index >= bytes.len() { return None; }
+        put(&mut args,b" ");
+        if is_value(&d,bytes[index],b"null") {
+            if bind { put(&mut unknown,b" "); }
+            bind = true;
+            put(&mut unknown,b"b");
+            number(&mut unknown,i as u64);
+            put(&mut args,b"b");
+            number(&mut args,i as u64);
+        } else {
+            let x = unsigned(&d,bytes[index])?;
+            if x > 255 { return None; }
+            number(&mut args,x);
+        }
+    }
+    let values = finish(args)?;
+    let vars = finish(unknown)?;
+    let mut out = writer();
+    put(&mut out,b" ∧ ParseProgress.Done ParseProgress.start ∧ (");
+    put(&mut out,&candidate);
+    put(&mut out,b" ≤ (0xffffffffffffffff : BitVec 64)-");
+    number(&mut out,n);
+    put(&mut out,b" ∧ ");
+    put(&mut out,&label);
+    put(&mut out,b" ≤ (0xffffffffffffffff : BitVec 64)-");
+    number(&mut out,t);
+    put(&mut out,b") ∧ ∀ (utf1 utf2 tagMatch : Bool) (crc16 : BitVec 16)");
+    if bind {
+        put(&mut out,b" (");
+        put(&mut out,&vars);
+        put(&mut out,b" : BitVec 8)");
+    }
+    put(&mut out,b", claim (ParseArguments.literalCase ");
+    put(&mut out,&values);
+    put(&mut out,b")");
+    put(&mut out,&head);
+    put(&mut out,b", ParseProgress.nativeReturns.1, ⟨by bv_omega,by bv_omega⟩, ?_⟩\n  intro utf1 utf2 tagMatch crc16 ");
+    put(&mut out,&vars);
+    put(&mut out,b"\n  exact ParseArguments.literalCase ");
+    put(&mut out,&values);
+    finish(out)
+}
+
+fn format(d: &[u8], depth: u64, slices: usize, head: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut args = writer();
+    put(&mut args,b"0");
+    for k in 0usize..3 {
+        for j in 0usize..3 {
+            let p = item(&d,slices,j);
+            put(&mut args,b" ");
+            if k == 2 {
+                number(&mut args,unsigned(&d,field(&d,p,b"length"))?);
+            } else {
+                let value = if k == 0 { field(&d,p,b"data") } else { field(&d,p,b"descriptor") };
+                let s = slot(depth,unsigned(&d,value)?)?;
+                put(&mut args,&s);
+            }
+        }
+    }
+    signals(&mut args);
+    let values = finish(args)?;
+    let mut out = writer();
+    put(&mut out,b" ∧ ∀ (utf1 utf2 tagMatch : Bool) (crc16 : BitVec 16) (tagCached bodyCached : Bool), FormatProgress.Ready");
+    for i in 0u64..4 {
+        put(&mut out,b" (FormatProgress.R");
+        number(&mut out,i);
+        put(&mut out,b".Done ");
+        put(&mut out,&values);
+        put(&mut out,b")");
+    }
+    put(&mut out,b" tagCached bodyCached");
+    put(&mut out,&head);
+    put(&mut out,b", ?_⟩\n  intro utf1 utf2 tagMatch crc16 tagCached bodyCached\n  apply FormatProgress.helperReturns\n  unfold FormatCases0.valid\n  cases utf1 <;> cases utf2 <;> cases tagMatch <;> simp <;> bv_omega");
+    finish(out)
+}
+
+pub fn declaration(doc: &[u8], pos: usize) -> Option<Vec<u8>> {
+    if pos >= doc.len() { return None; }
+    let pc = digits(unsigned(&doc,field(&doc,pos,b"pc"))?)?;
+    let depth = unsigned(&doc,field(&doc,pos,b"frame"))?;
+    let bytes = digits(depth)?;
+    let first = render_one(b"def At@0@ (sp : BitVec 64) := claim @@site@0@",&pc)?;
+    let preamble = render_two(b"\ntheorem child@0@ (sp : BitVec 64) (room : @1@ ≤ sp) : At@0@ sp := by\n  unfold At@0@\n  ",&pc,&bytes)?;
+    let callee = field(&doc,pos,b"callee");
+    let slices = field(&doc,pos,b"slices");
+    let mut out = writer();
+    put(&mut out,&first);
+    if is_value(&doc,callee,b"\"literal::prefix_crc\"") {
+        let size = digits(unsigned(&doc,field(&doc,item(&doc,slices,0),b"length"))?)?;
+        let count = digits(unsigned(&doc,field(&doc,pos,b"count"))?)?;
+        let claim = render_two(b"Norito.Release.Crc16.prefixReturns @0@ @1@ a b (by decide) (by decide)",&size,&count)?;
+        let clause = render_three(b" ∧ ∀ a b, claim (@0@)@1@exact ⟨@@site@2@, fun a b => @0@⟩",&claim,&preamble,&pc)?;
+        put(&mut out,&clause);
+    } else {
+        let head = render_two(b"@0@refine ⟨@@site@1@",&preamble,&pc)?;
+        let clause = if is_value(&doc,callee,b"\"literal::parse\"") {
+            parse(&doc,pos,depth,slices,&head)?
+        } else {
+            format(&doc,depth,slices,&head)?
+        };
+        put(&mut out,&clause);
+    }
+    put(&mut out,b"\n");
+    let decl = finish(out)?;
+    if decl.len() == 0 { return None; }
+    Some(decl)
+}

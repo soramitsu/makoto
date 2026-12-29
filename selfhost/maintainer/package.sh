@@ -20,7 +20,7 @@ mkdir "$pkg" "$pkg/src"
 # Freeze the same inputs as tools.sh, plus a policy that rules out partial
 # functions. Neither the seed lock nor the installed package is modified.
 cp "$here/tools/package.mkt" "$pkg/src/main.mkt"
-for module in catalog tree resolver manifest digest files; do
+for module in catalog tree resolver standard manifest digest files; do
     cp "$here/tools/$module.mkt" "$here/tools/$module.spec.mkt" "$pkg/src/"
 done
 set -- compiler statements expr storage scan modules symbols tokens number emit lex
@@ -69,7 +69,7 @@ echo 'Package driver independently verified and reproduced, including lock, Ofud
 
 # Run only the freshly built executable from this checkout. Resolve the
 # frozen package through the driver and compare with independent framing.
-sh "$here/input.sh" "$pkg/src" catalog tree resolver manifest digest files "$@" > "$out/initial.mkt"
+sh "$here/input.sh" "$pkg/src" catalog tree resolver standard manifest digest files "$@" > "$out/initial.mkt"
 "$release" lock "$pkg" > "$out/package.seed.lock"
 "$release" locked "$pkg" "$out/package.seed.lock" > "$out/snapshot.mkt"
 cmp "$out/initial.mkt" "$out/snapshot.mkt"
@@ -83,3 +83,9 @@ cmp "$out/package.seed.lock" "$out/self.seed.lock"
 "$out/package-c" build-locked "$pkg" "$out/self.seed.lock" > "$out/self.c"
 cmp "$out/driver.c" "$out/self.c"
 echo 'Rebuilt package driver produced identical source lock and C bytes.'
+
+# The verified and self-built drivers must also agree on the checked path.
+"$release" build-checked-locked "$pkg" "$out/package.seed.lock" > "$out/driver-checked.c"
+"$out/package-c" build-checked-locked "$pkg" "$out/self.seed.lock" > "$out/self-checked.c"
+cmp "$out/driver-checked.c" "$out/self-checked.c"
+echo 'Both package drivers emitted identical runtime checks.'

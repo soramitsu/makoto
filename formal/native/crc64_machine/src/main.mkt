@@ -1,0 +1,253 @@
+// The symbolic CPU observes entry and tail words from the same image.
+// This checker independently finds the intervening machine blocks, joins
+// both sets of offsets and emits the Lean goals and coverage receipt.
+mod schedule;
+mod theory;
+use theory::generate;
+use schedule::Schedule;
+use schedule::Kind;
+use schedule::discover;
+use schedule::word;
+use std::file_args::read_argument;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::hex::is_lowercase;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_text::compact;
+
+fn flag(out: &mut Writer, enabled: bool) uses alloc {
+    if enabled { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+fn label(out: &mut Writer, text: &[u8], n: usize) uses alloc {
+    put(&mut out,&text);
+    number(&mut out,n as u64);
+}
+
+fn row(out: &mut Writer, fields: &[usize]) -> Option<()> uses alloc {
+    for i in 0usize..fields.len() {
+        if i >= fields.len() { return None; }
+        label(&mut out,b",",fields[i]);
+    }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn kind(out: &mut Writer, k: Kind) uses alloc {
+    match k {
+        Kind::Base => put(&mut out,b"\"base\""),
+        Kind::Fold => put(&mut out,b"\"fold\""),
+        Kind::Barrett => put(&mut out,b"\"barrett\""),
+    }
+}
+
+// All word slices are half-open. The observer reads actual words at
+// these positions, including the full control suffix of each small group.
+fn layout(s: &Schedule) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[[");
+    for i in 0usize..s.strides.len() {
+        if i >= s.strides.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        flag(&mut out,s.strides[i].copy);
+        let fields = [s.strides[i].first,s.strides[i].body,s.strides[i].merge,s.strides[i].residual,
+                      s.strides[i].end,s.strides[i].short,s.strides[i].short_init,
+                      s.strides[i].skip,s.strides[i].bridge_end];
+        row(&mut out,&fields)?;
+    }
+    put(&mut out,b"],[");
+    for i in 0usize..s.reductions.len() {
+        if i >= s.reductions.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        kind(&mut out,s.reductions[i].kind);
+        let fields = [s.reductions[i].first,s.reductions[i].end];
+        row(&mut out,&fields)?;
+    }
+    put(&mut out,b"],[");
+    for i in 0usize..s.small.len() {
+        if i >= s.small.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        flag(&mut out,s.small[i].copy);
+        put(&mut out,b",");
+        flag(&mut out,s.small[i].absorb);
+        let fields = [s.small[i].lanes,s.small[i].first,s.small[i].control,s.small[i].end,s.small[i].guard];
+        row(&mut out,&fields)?;
+    }
+    put(&mut out,b"]]");
+    finish(out)
+}
+
+fn span(out: &mut Writer, covered: &mut [bool], base: u64, start: usize, end: usize)
+    -> Option<()> uses alloc
+{
+    if start >= end || end > 16384 || base > u64::MAX-65536 { return None; }
+    for i in start..end {
+        if i >= covered.len() { return None; }
+        covered[i] = true;
+    }
+    put(&mut out,b"{\"start\":");
+    number(&mut out,base+4*(start as u64));
+    put(&mut out,b",\"end\":");
+    number(&mut out,base+4*(end as u64));
+    label(&mut out,b",\"instructions\":",end-start);
+    put(&mut out,b",\"kind\":");
+    Some(())
+}
+
+fn ranges(out: &mut Writer, covered: &mut [bool], base: u64, s: &Schedule) -> Option<()> uses alloc {
+    for i in 0usize..s.strides.len() {
+        if i >= s.strides.len() { return None; }
+        if i != 0 { put(&mut out,b","); }
+        span(&mut out,&mut covered,base,s.strides[i].first,s.strides[i].end)?;
+        put(&mut out,b"\"strides\",\"copy\":");
+        flag(&mut out,s.strides[i].copy);
+        put(&mut out,b"}");
+    }
+    for i in 0usize..s.reductions.len() {
+        if i >= s.reductions.len() { return None; }
+        put(&mut out,b",");
+        span(&mut out,&mut covered,base,s.reductions[i].first,s.reductions[i].end)?;
+        kind(&mut out,s.reductions[i].kind);
+        put(&mut out,b"}");
+    }
+    for i in 0usize..s.small.len() {
+        if i >= s.small.len() { return None; }
+        put(&mut out,b",");
+        span(&mut out,&mut covered,base,s.small[i].first,s.small[i].end)?;
+        if s.small[i].absorb { put(&mut out,b"\"absorb\""); } else { put(&mut out,b"\"merge\""); }
+        label(&mut out,b",\"lanes\":",s.small[i].lanes);
+        put(&mut out,b",\"copy\":");
+        flag(&mut out,s.small[i].copy);
+        put(&mut out,b"}");
+    }
+    for i in 0usize..s.strides.len() {
+        if i >= s.strides.len() { return None; }
+        put(&mut out,b",");
+        span(&mut out,&mut covered,base,s.strides[i].end,s.strides[i].bridge_end)?;
+        put(&mut out,b"\"short-initializer\",\"copy\":");
+        flag(&mut out,s.strides[i].copy);
+        put(&mut out,b"}");
+    }
+    Some(())
+}
+
+// The update ABI leaves the running CRC in X0. The complementing
+// copy ABI passes it to the scalar tail in X8. The edge observer runs
+// one extra mutation if a dynamic second short load exists.
+fn handoff(code: &[u8], s: &Schedule, update: bool, controls: usize, extra: u64) -> Option<()> {
+    let output = if update { 0u64 } else { 8u64 };
+    for i in 0usize..s.reductions.len() {
+        if i >= s.reductions.len() { return None; }
+        match s.reductions[i].kind {
+            Kind::Barrett => {
+                let end = s.reductions[i].end;
+                if end == 0 || word(&code,end-1)?&31 != output { return None; }
+            },
+            Kind::Base => {},
+            Kind::Fold => {},
+        }
+    }
+    if controls == 0 {
+        if extra != 0 { return None; }
+        return Some(());
+    }
+    let mut expected = 8u64;
+    for i in 0usize..code.len()/4 {
+        if word(&code,i)?&0xffe0fc00 == 0xf8606800 { expected = 9; }
+    }
+    if extra != expected { return None; }
+    Some(())
+}
+
+fn receipt(code: &[u8], d: &[u8], s: &Schedule, controls: usize, source: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let base = unsigned(&d,field(&d,0,b"start"))?;
+    let symbol = field(&d,0,b"symbol");
+    let hash = field(&d,0,b"image_sha256");
+    let digest = string(&d,hash)?;
+    let extra = unsigned(&d,field(&d,0,b"edge_controls"))?;
+    if digest.len() != 64 || !is_lowercase(&digest) || base%4 != 0 { return None; }
+    let update = is_value(&d,symbol,b"\"_mk_crc64_update\"");
+    if !update && !is_value(&d,symbol,b"\"_mk_crc64_xz_copy\"") { return None; }
+    if controls > 256 || extra > 9 { return None; }
+    handoff(&code,&s,update,controls,extra)?;
+    let mut out = writer();
+    let mut covered: Vec<bool> = vec_new();
+    for i in 0usize..code.len()/4 {
+        let ready = vec_try_reserve(&mut covered,1);
+        if !ready { return None; }
+        vec_push(&mut covered,false);
+    }
+    put(&mut out,b"{\"image_sha256\":");
+    put_json(&mut out,&d,hash)?;
+    put(&mut out,b",\"symbol\":");
+    put_json(&mut out,&d,symbol)?;
+    put(&mut out,b",\"function_start\":");
+    number(&mut out,base);
+    label(&mut out,b",\"function_bytes\":",code.len());
+    label(&mut out,b",\"whole_routine_words\":",covered.len());
+    let edges = array_offsets(&d,field(&d,0,b"entry_tail"))?;
+    label(&mut out,b",\"entry_and_tail_words\":",edges.len());
+    put(&mut out,b",\"entry_and_tail_offsets\":[");
+    let mut prev = 0u64;
+    for i in 0usize..edges.len() {
+        if i >= edges.len() { return None; }
+        let p = unsigned(&d,edges[i])?;
+        if p >= 16384 || p as usize >= covered.len() { return None; }
+        if i != 0 {
+            if p <= prev { return None; }
+            put(&mut out,b",");
+        }
+        covered[p as usize] = true;
+        prev = p;
+        number(&mut out,4*p);
+    }
+    put(&mut out,b"],\"domain\":\"valid nonwrapping stable source, optional disjoint destination, ");
+    put(&mut out,b"valid disjoint stack, little-endian AArch64 with PMULL\",\"checked_ranges\":[");
+    ranges(&mut out,&mut covered,base,&s)?;
+    for i in 0usize..covered.len() {
+        if i >= covered.len() || !covered[i] { return None; }
+    }
+    put(&mut out,b"],\"mutation_checks\":");
+    number(&mut out,extra+(controls as u64));
+    put(&mut out,b"}\n");
+    put(&mut out,&source);
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut mode = [0u8;16];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 || n > 16 { return None; }
+    let mut extra = [0u8;1];
+    let code = read_argument(2,65536)?;
+    let s = discover(&code)?;
+    if equal(&mode[0..n as usize],b"layout") {
+        let more = os_arg(3,&mut extra);
+        if more != -2 { return None; }
+        return layout(&s);
+    }
+    let controls = equal(&mode[0..n as usize],b"controls");
+    if !controls && !equal(&mode[0..n as usize],b"prove") { return None; }
+    let more = os_arg(4,&mut extra);
+    if more != -2 { return None; }
+    let raw = read_argument(3,1048576)?;
+    let data = compact(&raw)?;
+    let goals = generate(&code,&s,controls)?;
+    receipt(&code,&data,&s,goals.changed,&goals.source)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() { Some(packet) => { print_bytes(&packet); 0 }, None => 1, }
+}

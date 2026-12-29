@@ -1,0 +1,23 @@
+import audit.NativeProof.ScopedVisits
+open NativeProof NativeProof.ScopedVisits NativeProof.BinderRead NativeProof.DirectLet
+
+def fixture : Nat → Expr
+  | 0 => .var 0
+  | 1 => .letE 2 (.list 0) (.var 0) (.var 2)
+  | 2 => .letE 2 (.list 0) (.var 0) .unsupported
+  | 3 => .letE 2 (.list 0) (.var 0) (.letE 3 .int (.var 1) (.var 2))
+  | 4 => .letE 2 .int (.var 0) (.var 1)
+  | _ => .letE 2 (.list 0) .unsupported (.var 1)
+
+def inputs : Bound
+  | 0 => some (1,.list 0)
+  | 1 => some (0,.int)
+  | _ => none
+
+def observed (k count depth : Nat) : Nat × List Nat × List Nat × Int := Id.run do
+  let (endCount,s,result) := meter (visits inputs 64 (fun _ => none) (BinderTrace.initial 2 64)
+    depth (fixture k)) count
+  let status : Int := match result with
+    | none => -3 | some (.error .invalid) => -2 | some (.error .unsupported) => -1
+    | some (.ok (.list _ _)) => 1 | _ => 0
+  return (endCount,s.used,s.lengths,status)

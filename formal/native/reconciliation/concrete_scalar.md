@@ -11,6 +11,10 @@ the previous target list, so it excludes families qualified separately.
 
 ## Reproduce
 
+Use Kamotsu built from this checkout. The [Makoto renderer](scalar_rows/README.md)
+translates the jointly checked programs into Lean. Exercise it without an
+archive using `sh formal/native/reconciliation/scalar_rows/test.sh`.
+
 From the repository root with the packets unpacked, run
 
 ```sh
@@ -57,7 +61,7 @@ changed post-state fields.
   the input ordinal, argument types, body digests and dynamic event
   counts. `programs.json` contains the normalized commands. The reader
   checks scope and compares each Sail and C result with the prior
-  [execution values](effect_values.py). The 127 bodies contain 831
+  [execution values](effect_scope/src/main.mkt). The 127 bodies contain 831
   helper calls and assertions plus 68 conditionals. The generated Lean
   table preserves order, updates, nested loops and branch choices.
 * [Width agreement](ConcreteScalarWords.lean) compares 13 sized bit

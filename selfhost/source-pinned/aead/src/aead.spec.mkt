@@ -1,0 +1,49 @@
+/// Algorithm-supplied byte sizes for nonce-prefixed records with a trailing authentication tag.
+#[derive(Copy)]
+pub struct Geometry {
+    pub nonce_bytes: usize,
+    pub tag_bytes: usize,
+}
+
+/// Extent of the ciphertext and trailing tag within a caller-supplied capacity.
+pub fn postfix_len(geometry: &Geometry, message_len: usize, capacity: usize) -> Option<usize>
+    ensures match result {
+        Some(n) => n == message_len + geometry.tag_bytes && n <= capacity,
+        None => message_len + geometry.tag_bytes > capacity,
+    };
+
+/// Extent of a nonce followed by ciphertext and the tag, including empty messages.
+pub fn record_len(geometry: &Geometry, message_len: usize, capacity: usize) -> Option<usize>
+    ensures match result {
+        Some(n) => n == message_len + geometry.tag_bytes + geometry.nonce_bytes && n <= capacity,
+        None => message_len + geometry.tag_bytes + geometry.nonce_bytes > capacity,
+    };
+
+/// Return the offset of the trailing tag; the caller authenticates that tag.
+pub fn tag_offset(geometry: &Geometry, sealed_len: usize) -> Option<usize>
+    ensures match result {
+        Some(n) => n + geometry.tag_bytes == sealed_len,
+        None => sealed_len < geometry.tag_bytes,
+    };
+
+/// Extend a caller-owned logical prefix, leaving the previous contents intact on refusal.
+pub fn extend_from_slice(storage: &mut [u8], used: usize, suffix: &[u8]) -> Option<usize>
+    ensures match result {
+        Some(n) => n == used + suffix.len() && n <= storage.len(),
+        None => used + suffix.len() > storage.len() && storage == old(storage),
+    };
+
+/// Truncate the logical prefix to at most the requested length, like aead::Buffer::truncate.
+pub fn truncate(used: usize, length: usize) -> usize
+    ensures result == (if length < used { length } else { used });
+
+example postfix_len(Geometry { nonce_bytes: 12, tag_bytes: 16 }, 7, 23) == Some(23usize);
+example postfix_len(Geometry { nonce_bytes: 12, tag_bytes: 16 }, 7, 22) != Some(23usize);
+example record_len(Geometry { nonce_bytes: 12, tag_bytes: 16 }, 7, 35) == Some(35usize);
+example record_len(Geometry { nonce_bytes: 12, tag_bytes: 16 }, 7, 34) != Some(35usize);
+example tag_offset(Geometry { nonce_bytes: 24, tag_bytes: 16 }, 25) == Some(9usize);
+example tag_offset(Geometry { nonce_bytes: 24, tag_bytes: 16 }, 15) != Some(0usize);
+example extend_from_slice([1, 2, 3] => [1, 4, 5], 1usize, [4, 5]) == Some(3usize);
+example extend_from_slice([1, 2, 3] => [1, 2, 3], 2usize, [4, 5]) != Some(3usize);
+example truncate(3usize, 2usize) == 2usize;
+example truncate(3usize, 4usize) != 4usize;

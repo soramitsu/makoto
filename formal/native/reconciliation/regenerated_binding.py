@@ -12,9 +12,9 @@ from hashlib import sha256
 import re
 
 if __package__:
-    from . import regenerated_census as census
+    from . import regenerated_tokens as census
 else:
-    import regenerated_census as census
+    import regenerated_tokens as census
 
 check = census.check
 OLD = "d65d3d2747bfc627b2b20051b6383aa250cdf836fc1eda3b45113348c001fefa"
@@ -127,9 +127,7 @@ def bindings(raw):
     check(len(scopes) == 1 and labels == definitions, "unbalanced block or label set")
 
 
-def rename(raw, mapping):
-    # Retain every byte of the original, including comments and separators.
-    return census.LEXEME.sub(lambda m: mapping.get(m[0], m[0]), raw)
+rename = census.rename
 
 
 # Old labels of the final failure continuations removed by Sail 0.19.

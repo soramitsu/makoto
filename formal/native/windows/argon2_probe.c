@@ -1,4 +1,4 @@
-/* argon2.py inserts the pinned C fragments into a disposable copy. */
+/* provider_cases inserts the pinned C fragments into a disposable copy. */
 #include <stdint.h>
 #include <stddef.h>
 #define EINVAL 22

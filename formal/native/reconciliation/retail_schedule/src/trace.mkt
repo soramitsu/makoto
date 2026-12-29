@@ -1,0 +1,181 @@
+use std::bytes::copy;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::little_endian::store32;
+use std::little_endian::load32;
+use std::sha256::hex;
+
+const THUNK: usize = 0x3628;
+const CLOSURE: usize = 0x3080;
+const ADAPTER: usize = 0x1098c;
+const BATCH: usize = 0x449d0;
+const SCALAR: usize = 0x4527c;
+const BASE: u64 = 0x100174000;
+const RESUME: u64 = BASE+0x1098c+72*4;
+const ENTRY: u64 = BASE+0x449d0;
+const RETURN: u64 = 0x340000000;
+
+fn span(out: &mut Writer, base: usize, first: usize, stop: usize) -> Option<()> uses alloc {
+    if base > 0x47000 || first > stop || stop > 1527 { return None; }
+    for i in first..stop {
+        let mut bytes = [0u8;4];
+        let saved = store32(&mut bytes,0,(base+4*i) as u32);
+        if !saved { return None; }
+        put(&mut out,&bytes);
+    }
+    Some(())
+}
+
+fn reduction() -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    span(&mut out,BATCH,83,114)?;
+    for i in 0usize..32usize {
+        span(&mut out,BATCH,114,270)?;
+    }
+    span(&mut out,BATCH,270,368)?;
+    finish(out)
+}
+
+pub fn batch(n: usize, kinds: &[u8]) -> Option<Vec<u8>> {
+    if n < 256 || n > 65535 || kinds.len() == 0 || n%256 != kinds.len() {
+        eprint_bytes(b"unexpected group layout\n");
+        return None;
+    }
+    let mut out = writer();
+    span(&mut out,BATCH,0,47)?;
+    span(&mut out,BATCH,63,83)?;
+    let group = reduction()?;
+    for i in 0usize..n/256 { put(&mut out,&group); }
+
+    // The scalar suffix uses a different path for each payment. The
+    // order of the kinds affects the trace even at equal totals.
+    span(&mut out,BATCH,368,412)?;
+    span(&mut out,SCALAR,0,69)?;
+    span(&mut out,SCALAR,929,956)?;
+    for i in 0usize..kinds.len() {
+        span(&mut out,SCALAR,1012,1025)?;
+        if kinds[i] == 0 { span(&mut out,SCALAR,1025,1038)?; }
+        else if kinds[i] == 1 { span(&mut out,SCALAR,1038,1059)?; }
+        else { eprint_bytes(b"unknown kind\n"); return None; }
+        span(&mut out,SCALAR,1009,1012)?;
+    }
+    span(&mut out,SCALAR,1243,1273)?;
+    span(&mut out,SCALAR,1507,1523)?;
+    span(&mut out,BATCH,412,414)?;
+    span(&mut out,BATCH,415,422)?;
+    span(&mut out,BATCH,51,63)?;
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+fn caller(calls: &[u8], i: usize) -> Option<Vec<u8>> uses alloc
+    requires i <= 16 && calls.len() == 16
+{
+    let mut out = writer();
+    let mut pos = 0usize;
+    if i == 0 { span(&mut out,THUNK,0,7)?; }
+    else {
+        span(&mut out,ADAPTER,72,77)?;
+        pos = 1+(calls[i-1] as usize);
+    }
+    if i == 16 {
+        span(&mut out,CLOSURE,pos,278)?;
+        span(&mut out,THUNK,7,10)?;
+    } else {
+        span(&mut out,CLOSURE,pos,1+(calls[i] as usize))?;
+        span(&mut out,ADAPTER,0,2)?;
+        span(&mut out,ADAPTER,5,72)?;
+    }
+    finish(out)
+}
+
+fn phase(segments: &mut Writer, trace: &mut Writer, bytes: &[u8], expected: u64,
+         stop: u64, lo: usize, hi: usize, payments: usize) -> Option<()> uses alloc,io {
+    if bytes.len() < 4 || bytes.len()%4 != 0 || hi < lo { return None; }
+    let start = BASE+(load32(&bytes,0) as u64);
+    if start != expected { eprint_bytes(b"broken trace seam\n"); return None; }
+    put(&mut trace,&bytes);
+    if expected != BASE+0x3628 { put(&mut segments,b","); }
+    put(&mut segments,b"{\"name\":\"");
+    if hi == lo { put(&mut segments,b"caller"); }
+    else { put(&mut segments,b"batch"); }
+    put(&mut segments,b"\",\"start\":");
+    number(&mut segments,start);
+    put(&mut segments,b",\"stop\":");
+    number(&mut segments,stop);
+    put(&mut segments,b",\"steps\":");
+    number(&mut segments,(bytes.len()/4) as u64);
+    let hash = hex(&bytes);
+    put(&mut segments,b",\"sha256\":\"");
+    put(&mut segments,&hash);
+    put(&mut segments,b"\"");
+    if hi != lo {
+        put(&mut segments,b",\"lo\":");
+        number(&mut segments,lo as u64);
+        put(&mut segments,b",\"hi\":");
+        number(&mut segments,hi as u64);
+        put(&mut segments,b",\"groups\":");
+        number(&mut segments,((hi-lo)/256) as u64);
+        put(&mut segments,b",\"suffix\":");
+        number(&mut segments,((hi-lo)%256) as u64);
+        put(&mut segments,b",\"suffix_payments\":");
+        number(&mut segments,payments as u64);
+    }
+    put(&mut segments,b"}");
+    Some(())
+}
+
+pub fn predict(digest: &[u8], calls: &[u8], columns: &[u8], raw: bool) -> Option<Vec<u8>> {
+    if digest.len() != 64 || calls.len() != 16 || columns.len() != 50000000 { return None; }
+    let inputs = columns::summary(&columns)?;
+    let mut segments = writer();
+    let mut trace = writer();
+    let mut next = BASE+0x3628;
+    for i in 0usize..16usize {
+        let enter = caller(&calls,i)?;
+        phase(&mut segments,&mut trace,&enter,next,ENTRY,0,0,0)?;
+        let lo = i*65535;
+        let hi = if i == 15 { 1000000usize } else { lo+65535 };
+        if hi <= lo || hi > 1000000 { return None; }
+        let count = hi-lo;
+        let length = count%256;
+        if length > hi { return None; }
+        let kinds = copy(&columns[hi-length..hi])?;
+        let body = batch(count,&kinds)?;
+        let mut payments = 0usize;
+        for j in 0usize..kinds.len() {
+            if j >= kinds.len() || payments >= 256 { return None; }
+            payments += kinds[j] as usize;
+        }
+        phase(&mut segments,&mut trace,&body,ENTRY,RESUME,lo,hi,payments)?;
+        next = RESUME;
+    }
+    let done = caller(&calls,16)?;
+    phase(&mut segments,&mut trace,&done,next,RETURN,0,0,0)?;
+    let data = finish(trace)?;
+    let summaries = finish(segments)?;
+    let hash = hex(&data);
+    let mut out = writer();
+    put(&mut out,b"{\"image_sha256\":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"base\":");
+    number(&mut out,BASE);
+    put(&mut out,b",\"seed\":\"0x123456789abcdef\",\"rows\":1000000,\"control_sites\":116,");
+    put(&mut out,&inputs);
+    put(&mut out,b",\"steps\":");
+    number(&mut out,(data.len()/4) as u64);
+    put(&mut out,b",\"sha256\":\"");
+    put(&mut out,&hash);
+    put(&mut out,b"\",\"segments\":[");
+    put(&mut out,&summaries);
+    put(&mut out,b"]}");
+    if raw {
+        put(&mut out,b"\n");
+        put(&mut out,&data);
+    }
+    finish(out)
+}

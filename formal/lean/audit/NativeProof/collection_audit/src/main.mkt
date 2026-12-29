@@ -1,0 +1,238 @@
+// Preserve the exact package order and raw row bytes. Equal goal hashes
+// at different source sites remain distinct obligations.
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_fields::line;
+use std::bytes::equal;
+use std::bytes::find;
+use std::fs::read;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+fn input(i: usize) -> Option<Vec<u8>> uses fs, env, alloc {
+    let mut path = [0u8; 4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    let data = match read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => { return None; },
+    };
+    Some(data)
+}
+
+fn helper(name: &[u8]) -> bool {
+    if equal(&name, b"collections::append_entry") { return true; }
+    if equal(&name, b"collections::append_selected") { return true; }
+    if equal(&name, b"collections::bucket") { return true; }
+    if equal(&name, b"collections::chain_valid") { return true; }
+    if equal(&name, b"collections::empty_table") { return true; }
+    if equal(&name, b"collections::equal") { return true; }
+    if equal(&name, b"collections::erase_selected") { return true; }
+    if equal(&name, b"collections::find") { return true; }
+    if equal(&name, b"collections::hash_prefix") { return true; }
+    if equal(&name, b"collections::include_entries") { return true; }
+    if equal(&name, b"collections::replace_selected") { return true; }
+    if equal(&name, b"collections::set_value") { return true; }
+    if equal(&name, b"collections::singleton_table") { return true; }
+    if equal(&name, b"collections::valid") { return true; }
+    false
+}
+
+fn table(name: &[u8]) -> bool {
+    if equal(&name, b"collections::erase_table") { return true; }
+    if equal(&name, b"collections::pushed_table") { return true; }
+    if equal(&name, b"collections::replaced_table") { return true; }
+    if equal(&name, b"collections::table_equal") { return true; }
+    if equal(&name, b"collections::table_hit") { return true; }
+    if equal(&name, b"collections::table_miss") { return true; }
+    false
+}
+
+fn lemma_name(name: &[u8]) -> bool {
+    if equal(&name, b"collections::absent_step") { return true; }
+    if equal(&name, b"collections::distinct_hash") { return true; }
+    if equal(&name, b"collections::equal_cell") { return true; }
+    if equal(&name, b"collections::erase_absent") { return true; }
+    if equal(&name, b"collections::erase_after") { return true; }
+    if equal(&name, b"collections::erase_before") { return true; }
+    if equal(&name, b"collections::erase_length") { return true; }
+    if equal(&name, b"collections::erase_level") { return true; }
+    if equal(&name, b"collections::erase_prefix") { return true; }
+    if equal(&name, b"collections::fold_before_push") { return true; }
+    if equal(&name, b"collections::fold_equal") { return true; }
+    if equal(&name, b"collections::fold_other_insert") { return true; }
+    if equal(&name, b"collections::fold_remove_other") { return true; }
+    if equal(&name, b"collections::include_step") { return true; }
+    if equal(&name, b"collections::include_zero") { return true; }
+    if equal(&name, b"collections::keep_prefix") { return true; }
+    if equal(&name, b"collections::later_chain") { return true; }
+    if equal(&name, b"collections::lookup_found") { return true; }
+    if equal(&name, b"collections::lookup_missing") { return true; }
+    if equal(&name, b"collections::lookup_other") { return true; }
+    if equal(&name, b"collections::prefix_has") { return true; }
+    if equal(&name, b"collections::pushed_chain") { return true; }
+    if equal(&name, b"collections::replaced_chain") { return true; }
+    if equal(&name, b"collections::untouched_cell") { return true; }
+    if equal(&name, b"collections::untouched_chain") { return true; }
+    if equal(&name, b"collections::valid_before_push") { return true; }
+    if equal(&name, b"collections::valid_empty_buckets") { return true; }
+    if equal(&name, b"collections::valid_equal") { return true; }
+    if equal(&name, b"collections::valid_last") { return true; }
+    if equal(&name, b"collections::valid_step") { return true; }
+    if equal(&name, b"collections::valid_zero") { return true; }
+    false
+}
+
+// StoreLookup and StoreWrites already cover ten table conclusions.
+// Bind their actual names, including the site suffix, before hashing.
+fn prior(names: &[u8], name: &[u8]) -> bool {
+    let mut p = 0usize;
+    while p < names.len()
+        decreases names.len() - p
+    {
+        let q = find(&names, b"\n", p);
+        if q < p { return false; }
+        if equal(&names[p..q], &name) { return true; }
+        if q == names.len() { break; }
+        p = q + 1;
+    }
+    false
+}
+
+fn pinned(data: &[u8], store: bool, helpers: bool) -> bool {
+    let digest = hex(&data);
+    if helpers {
+        if store { return equal(&digest, b"02190cc17945d714659a9464ba81c52b2fc901bc224a65e0493ff88605ca5acb"); }
+        return equal(&digest, b"ac5649d9dab09dde0e977165674097921f68e8e22cf7ded605542e6c3734e5aa");
+    }
+    if store { return equal(&digest, b"08093e8cc541cd1ca23c5d516b18ef7d1b18c62c0d39c07ccb59ac30136aebc1"); }
+    equal(&digest, b"f44146a80bb95c8e51e0f2831c630e6961f6d619587eabfae8d7269e8e4ab641")
+}
+
+fn inventory(data: &[u8], names: &[u8], store: bool, helpers: bool) -> Option<Vec<u8>> uses alloc {
+    let mut rows = writer();
+    let mut ids = writer();
+    let mut p = 0usize;
+    while p < data.len()
+        decreases data.len() - p
+    {
+        let s = line(&data, p)?;
+        p = s.next;
+        let tab = find(&data, b"\t", s.start);
+        let hash = find(&data, b"#", s.start);
+        if tab >= s.end || hash <= s.start || hash >= tab { return None; }
+        if helpers {
+            if !helper(&data[s.start..hash]) { continue; }
+        } else {
+            if !table(&data[s.start..hash]) && !lemma_name(&data[s.start..hash]) { continue; }
+            if prior(&names, &data[s.start..tab]) { continue; }
+        }
+        put(&mut rows, &data[s.start..s.next]);
+        put(&mut ids, &data[s.start..tab]);
+        put(&mut ids, b"\n");
+    }
+    let selected = finish(rows)?;
+    if !pinned(&selected, store, helpers) { return None; }
+    finish(ids)
+}
+
+fn digits(d: &[u8]) -> bool {
+    if d.len() == 0 { return false; }
+    for i in 0usize..d.len() {
+        if d[i] < 48 || d[i] > 57 { return false; }
+    }
+    true
+}
+
+fn range_name(name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let hash = find(&name, b"#", 0);
+    if hash <= 13 || hash >= name.len() || !table(&name[0..hash]) { return None; }
+    let mark = find(&name, b".spec_wf.", hash);
+    if mark <= hash + 1 || mark >= name.len() || name.len() - mark < 10 { return None; }
+    if !equal(&name[hash + 1..mark], b"d") {
+        if name[hash + 1] != 115 || !digits(&name[hash + 2..mark]) { return None; }
+    }
+    if !digits(&name[mark + 9..name.len()]) { return None; }
+    let mut out = writer();
+    put(&mut out, b"NativeProof.CollectionRange.");
+    put(&mut out, &name[13..hash]);
+    put(&mut out, b"_");
+    put(&mut out, &name[hash + 1..mark]);
+    put(&mut out, b"_");
+    put(&mut out, &name[mark + 9..name.len()]);
+    finish(out)
+}
+
+// Statements may contain newlines. Keep the observer's NUL delimiter.
+// Return explicit theorem IDs, then NUL and the expanded range theorems.
+fn render(data: &[u8], template: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut ids = writer();
+    let mut ranges = writer();
+    let mut p = 0usize;
+    while p < data.len()
+        decreases data.len() - p
+    {
+        let t = find(&data, b"\t", p);
+        if t >= data.len() { return None; }
+        let q = find(&data, b"\t", t + 1);
+        if q >= data.len() { return None; }
+        let stop = find(&data, b"\0", q + 1);
+        if t <= p || q <= t + 1 || stop <= q || stop >= data.len() { return None; }
+        let mut explicit = true;
+        if equal(&data[t + 1..q], b"spec_wf") {
+            match range_name(&data[p..t]) {
+                None => {},
+                Some(ns) => {
+                    let instance = replace_unique(&template, b"@bounds@", &data[q + 1..stop])?;
+                    put(&mut ranges, b"namespace ");
+                    put(&mut ranges, &ns);
+                    put(&mut ranges, b"\n");
+                    put(&mut ranges, &instance);
+                    put(&mut ranges, b"\nend ");
+                    put(&mut ranges, &ns);
+                    put(&mut ranges, b"\n\n");
+                    explicit = false;
+                },
+            }
+        }
+        if explicit {
+            put(&mut ids, &data[p..t]);
+            put(&mut ids, b"\n");
+        }
+        p = stop + 1;
+    }
+    let expanded = finish(ranges)?;
+    put(&mut ids, b"\0");
+    put(&mut ids, &expanded);
+    finish(ids)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, fs, env {
+    let data = input(2)?;
+    if equal(&mode, b"render") {
+        let template = input(3)?;
+        return render(&data, &template);
+    }
+    let helpers = equal(&mode, b"helper");
+    if !helpers && !equal(&mode, b"lemma") { return None; }
+    let mut package = [0u8; 32];
+    let n = os_arg(3, &mut package);
+    if n <= 0 { return None; }
+    let store = equal(&package[0..n as usize], b"kvstore");
+    if !store && !equal(&package[0..n as usize], b"makoto_collections") { return None; }
+    let mut names = [0u8; 4096];
+    let size = os_arg(4, &mut names);
+    if size <= 0 { return None; }
+    inventory(&data, &names[0..size as usize], store, helpers)
+}
+
+fn main() -> u8 uses alloc, fs, env, io {
+    let mut mode = [0u8; 32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid collection inventory or range template\n"); 1 },
+    }
+}

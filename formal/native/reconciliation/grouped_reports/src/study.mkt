@@ -1,0 +1,128 @@
+// The independent benchmark reads both clocks in both execution orders.
+// Requests include full measurements, with strings for non-finite ratios.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::at_path;
+use std::json_edit::replace_value;
+use std::json_object::checked;
+
+fn ratio(out: &mut Writer, test: usize, first: bool, slot: usize) uses alloc {
+    // Slots are wall/Makoto, wall/Rust, CPU/Makoto, CPU/Rust.
+    if first && test == 9 && slot == 2 { put(&mut out,b"0.999"); return; }
+    if first && test == 9 && slot == 1 { put(&mut out,b"1"); return; }
+    if first && test >= 12 && test < 28 && (test-12)/4 == slot {
+        if test%4 == 0 { put(&mut out,b"0.99"); }
+        else if test%4 == 1 { put(&mut out,b"1"); }
+        else if test%4 == 2 { put(&mut out,b"\"nan\""); }
+        else { put(&mut out,b"\"inf\""); }
+        return;
+    }
+    if slot%2 == 0 { put(&mut out,b"1.96"); }
+    else if test == 8 || test == 9 { put(&mut out,b"1.25"); }
+    else if test >= 11 { put(&mut out,b"1.1"); }
+    else { put(&mut out,b"1"); }
+}
+
+fn row(out: &mut Writer, test: usize, first: bool) uses alloc {
+    put(&mut out,b"{\"sha256\":");
+    if first && test == 5 {
+        put(&mut out,b"\"1111111111111111111111111111111111111111111111111111111111111111\"");
+    } else {
+        put(&mut out,b"\"0000000000000000000000000000000000000000000000000000000000000000\"");
+    }
+    put(&mut out,b",\"wins\":90,\"pooled\":true,\"balanced\":");
+    if first && (test == 3 || test == 4) { put(&mut out,b"false"); } else { put(&mut out,b"true"); }
+    put(&mut out,b",\"cpu_balanced\":");
+    if first && test == 28 { put(&mut out,b"false"); } else { put(&mut out,b"true"); }
+    put(&mut out,b",\"diagnostic\":{\"over_twice_cpu\":0");
+    for clock in 0usize..2usize {
+        if clock == 0 { put(&mut out,b",\"wall\":"); } else { put(&mut out,b",\"cpu\":"); }
+        put(&mut out,b"{\"balanced\":1.4,\"interval95\":[0.95,1.7],\"makoto_first\":");
+        ratio(&mut out,test,first,clock*2);
+        put(&mut out,b",\"rust_first\":");
+        ratio(&mut out,test,first,clock*2+1);
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"}}");
+}
+
+fn operation(out: &mut Writer, test: usize) uses alloc {
+    if test == 0 { put(&mut out,b"\"orders\""); }
+    else if test <= 4 || test == 6 { put(&mut out,b"\"validate\""); }
+    else if test == 5 { put(&mut out,b"\"identity\""); }
+    else if test == 7 || test == 8 { put(&mut out,b"\"failures\""); }
+    else if test == 9 { put(&mut out,b"\"changed\""); }
+    else { put(&mut out,b"\"gate\""); }
+}
+
+pub fn requests(plan: &[u8]) -> Option<Vec<u8>> {
+    if plan.len() < 2 { return None; }
+    let doc = checked(&plan)?;
+    let images = field(&doc,0,b"images");
+    let builds = array_offsets(&doc,images)?;
+    let labels = array_offsets(&doc,field(&doc,0,b"workloads"))?;
+    if builds.len() != 2 || labels.len() != 9 { return None; }
+    let at = at_path(&doc,images,b"[0,\"chain\"]",0)?;
+    let changed = replace_value(&doc,at,b"\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for test in 0usize..30usize {
+        if test > 0 { put(&mut out,b","); }
+        put(&mut out,b"[");
+        operation(&mut out,test);
+        put(&mut out,b",{\"samples\":");
+        if test == 29 { put(&mut out,b"600"); } else { put(&mut out,b"120"); }
+        put(&mut out,b",\"pairs\":4320,\"joint\":");
+        if test == 4 { put(&mut out,b"35"); } else { put(&mut out,b"36"); }
+        put(&mut out,b",\"builds\":[");
+        for j in 0usize..2usize {
+            let index = if test == 1 { 1-j } else { j };
+            if index >= builds.len() { return None; }
+            if j > 0 { put(&mut out,b","); }
+            put(&mut out,b"{\"images\":");
+            let ok = put_json(&mut out,&doc,builds[index]);
+            if ok == None { return None; }
+            put(&mut out,b"}");
+        }
+        put(&mut out,b"],\"blocks\":{");
+        let mut more = false;
+        for k in 0usize..36usize {
+            if test == 6 && k == 0 { continue; }
+            let i = k%9;
+            if i >= labels.len() { return None; }
+            let name = string(&doc,labels[i])?;
+            // Workloads in the checkout use ASCII identifier keys.
+            for j in 0usize..name.len() {
+                if j >= name.len() { return None; }
+                let c = name[j];
+                if !(c == 95 || (c >= 48 && c <= 57) || (c >= 97 && c <= 122)) { return None; }
+            }
+            if more { put(&mut out,b","); }
+            more = true;
+            put(&mut out,b"\"");
+            number(&mut out,(k/18+1) as u64);
+            if k%18 < 9 { put(&mut out,b"/first/"); } else { put(&mut out,b"/repeat/"); }
+            put(&mut out,&name);
+            put(&mut out,b"\":");
+            row(&mut out,test,k == 0);
+        }
+        put(&mut out,b"}},");
+        if test == 2 {
+            let ok = put_json(&mut out,&changed,images);
+            if ok == None { return None; }
+        } else {
+            let ok = put_json(&mut out,&doc,images);
+            if ok == None { return None; }
+        }
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

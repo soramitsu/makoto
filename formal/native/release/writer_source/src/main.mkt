@@ -1,0 +1,347 @@
+// Read the signed operands and the inlined Writer forwarding statements
+// without trusting the expected marker, caller locals or field positions.
+mod summary;
+use summary::summary;
+use summary::archive;
+mod selection;
+use selection::select_jobs;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::json::count;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json::is_value;
+use std::json_string::encode;
+use std::json_value::unsigned;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_text::compact;
+use std::source_text::replace_unique;
+use std::fs::read;
+use std::bytes::equal;
+
+fn only(d: &[u8], row: usize, key: &[u8]) -> Option<usize> {
+    if count(&d, row)? != 1 { return None; }
+    let value = field(&d, row, &key);
+    if value >= d.len() { return None; }
+    Some(value)
+}
+
+fn operand(d: &[u8], node: usize, op: &[u8]) -> Option<usize> {
+    only(&d, field(&d, node, b"kind"), &op)
+}
+
+fn length(d: &[u8], posts: usize) -> Option<bool> {
+    if count(&d, posts)? != 1 { return None; }
+    let prop = field(&d, item(&d, posts, 0), b"prop");
+    let call = operand(&d, prop, b"Call")?;
+    let callee = unsigned(&d, item(&d, call, 0))?;
+    let args = item(&d, call, 1);
+    if callee > 0xffffffff || count(&d, call)? != 2 || count(&d, args)? != 5 { return None; }
+    let name = item(&d, field(&d, 0, b"specs"), callee as usize);
+    if !is_value(&d, name, b"{\"module\":\"encoder\",\"name\":\"write_state\"}") { return None; }
+    let before = operand(&d, item(&d, args, 0), b"Old")?;
+    let original = operand(&d, item(&d, args, 2), b"View")?;
+    let after = operand(&d, item(&d, args, 3), b"View")?;
+    if unsigned(&d, operand(&d, before, b"Local")?)? != 0
+        || unsigned(&d, operand(&d, item(&d, args, 1), b"Local")?)? != 0
+        || unsigned(&d, operand(&d, operand(&d, original, b"Old")?, b"Local")?)? != 1
+        || unsigned(&d, operand(&d, after, b"Local")?)? != 1 { return None; }
+    boolean(&d, operand(&d, item(&d, args, 4), b"Bool")?)
+}
+
+fn stmt(d: &[u8], body: usize, i: usize) -> usize {
+    field(&d, item(&d, body, i), b"kind")
+}
+
+fn load(d: &[u8], body: usize, i: usize, fields: usize, name: &[u8]) -> Option<u64> {
+    let assign = only(&d, stmt(&d, body, i), b"Let")?;
+    let place = only(&d, field(&d, assign, b"rv"), b"Load")?;
+    let proj = field(&d, place, b"proj");
+    if count(&d, place)? != 2 || !is_value(&d, field(&d, place, b"local"), b"0")
+        || count(&d, proj)? != 1 { return None; }
+    let index = unsigned(&d, only(&d, item(&d, proj, 0), b"Field")?)?;
+    if index > 0xffffffff || !is_value(&d, item(&d, fields, index as usize), &name) { return None; }
+    unsigned(&d, field(&d, assign, b"dst"))
+}
+
+fn copy(d: &[u8], args: usize, i: usize) -> Option<u64> {
+    let op = only(&d, item(&d, args, i), b"Value")?;
+    unsigned(&d, only(&d, op, b"Copy")?)
+}
+
+fn arguments(d: &[u8], call: usize, callee: usize, size: usize) -> Option<usize> {
+    let id = only(&d, field(&d, call, b"callee"), b"Fn")?;
+    let args = field(&d, call, b"args");
+    if unsigned(&d, id)? != unsigned(&d, callee)? || !is_value(&d, field(&d, call, b"ghost_args"), b"[]")
+        || count(&d, args)? != size { return None; }
+    Some(args)
+}
+
+fn forwarding(d: &[u8], job: usize, bytes: bool) -> Option<bool> {
+    let types = field(&d, 0, b"writers");
+    if count(&d, types)? != 1 { return None; }
+    let fields = item(&d, types, 0);
+    let body = field(&d, job, b"body");
+    if count(&d, body)? != 8 { return None; }
+    let failed = load(&d, body, 0, fields, b"\"failed\"")?;
+    let branch = only(&d, stmt(&d, body, 1), b"If")?;
+    let early = field(&d, branch, b"then_block");
+    if unsigned(&d, only(&d, field(&d, branch, b"cond"), b"Copy")?)? != failed
+        || !is_value(&d, field(&d, branch, b"else_block"), b"[]") || count(&d, early)? != 1
+        || !is_value(&d, stmt(&d, early, 0), b"{\"Return\":{\"value\":null}}")
+        || !is_value(&d, stmt(&d, body, 7), b"{\"Return\":{\"value\":null}}") { return None; }
+    let cursor = load(&d, body, 2, fields, b"\"pos\"")?;
+    let layout = load(&d, body, 3, fields, b"\"layout\"")?;
+    let call = only(&d, stmt(&d, body, 4), b"Call")?;
+    let args = arguments(&d, call, field(&d, job, b"payload"), 4)?;
+    if !is_value(&d, item(&d, args, 0), b"{\"Mut\":{\"local\":1,\"proj\":[]}}")
+        || copy(&d, args, 1)? != cursor || copy(&d, args, 2)? != layout
+        || !is_value(&d, item(&d, args, 3), b"{\"Shared\":{\"local\":2,\"proj\":[]}}") { return None; }
+    let assignment = only(&d, stmt(&d, body, 5), b"Let")?;
+    let value = only(&d, field(&d, assignment, b"rv"), b"Use")?;
+    if unsigned(&d, only(&d, value, b"Copy")?)? != unsigned(&d, field(&d, call, b"dst"))? { return None; }
+    let finish = only(&d, stmt(&d, body, 6), b"Call")?;
+    let update = arguments(&d, finish, field(&d, 0, b"advance"), 3)?;
+    let flag = only(&d, only(&d, item(&d, update, 2), b"Value")?, b"Const")?;
+    if !is_value(&d, field(&d, finish, b"dst"), b"null")
+        || !is_value(&d, item(&d, update, 0), b"{\"Mut\":{\"local\":0,\"proj\":[]}}")
+        || copy(&d, update, 1)? != unsigned(&d, field(&d, assignment, b"dst"))?
+        || boolean(&d, only(&d, flag, b"Bool")?)? == bytes { return None; }
+    Some(true)
+}
+
+fn marker(d: &[u8], job: usize) -> Option<bool> {
+    let name = field(&d, job, b"name");
+    let bytes = is_value(&d, name, b"\"write_bytes\"");
+    if !is_value(&d, name, b"\"write_text\"") {
+        if !bytes && !is_value(&d, name, b"\"write_field\"") && !is_value(&d, name, b"\"write_string\"") {
+            return None;
+        }
+        forwarding(&d, job, bytes)?;
+    }
+    length(&d, field(&d, job, b"ensures"))
+}
+
+fn flag(src: &[u8], key: &[u8], value: bool) -> Option<Vec<u8>>
+    uses alloc
+{
+    if value { return replace_unique(&src, &key, b"true"); }
+    replace_unique(&src, &key, b"false")
+}
+
+fn address(d: &[u8], job: usize, key: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let n = unsigned(&d, field(&d, job, &key))?;
+    if n > 0xffffffff || n%4 != 0 { return None; }
+    let mut out = writer();
+    number(&mut out, n);
+    finish(out)
+}
+
+fn append_list(out: &mut Writer, d: &[u8], at: usize, want: usize, comma: bool) -> Option<bool>
+    uses alloc
+{
+    let n = count(&d, at)?;
+    if n == 0 || n > 128 || (want != 0 && n != want) { return None; }
+    for i in 0usize..n {
+        let value = unsigned(&d, item(&d, at, i))?;
+        if value > 0xffffffff { return None; }
+        if i != 0 || comma { put(&mut out, b", "); }
+        number(&mut out, value);
+    }
+    Some(true)
+}
+
+fn words(d: &[u8], job: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    put(&mut out, b"[");
+    append_list(&mut out, &d, field(&d, job, b"code"), 0, false)?;
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn machine(d: &[u8], first: usize, second: usize) -> Option<Vec<u8>>
+    uses alloc
+{
+    let src = string(&d, field(&d, 0, b"machine"))?;
+    let helper = address(&d, 0, b"target")?;
+    let a = address(&d, first, b"base")?;
+    let b = address(&d, second, b"base")?;
+    let u = words(&d, first)?;
+    let v = words(&d, second)?;
+    let s = replace_unique(&src, b"HELPER_PC", &helper)?;
+    let t = replace_unique(&s, b"FIELD_PC", &a)?;
+    let f = replace_unique(&t, b"FIELD_WORDS", &u)?;
+    let h = replace_unique(&f, b"BYTES_PC", &b)?;
+    replace_unique(&h, b"BYTES_WORDS", &v)
+}
+
+fn modules(d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let jobs = field(&d, 0, b"jobs");
+    let n = count(&d, jobs)?;
+    if n != 1 && n != 2 { return None; }
+    let first = item(&d, jobs, 0);
+    let name = field(&d, first, b"name");
+    let src = string(&d, field(&d, 0, b"source"))?;
+    let negative = string(&d, field(&d, 0, b"control"))?;
+    let value = marker(&d, first)?;
+    let mut rows = writer();
+    let mut theorem = writer();
+    let mut changes = writer();
+    put(&mut rows, b"[");
+    if n == 2 {
+        let second = item(&d, jobs, 1);
+        if !is_value(&d, name, b"\"write_field\"") ||
+            !is_value(&d, field(&d, second, b"name"), b"\"write_bytes\"") { return None; }
+        let other = marker(&d, second)?;
+        let model = machine(&d, first, second)?;
+        let f = flag(&src, b"FIELD_LENGTH", value)?;
+        let both = flag(&f, b"BYTES_LENGTH", other)?;
+        let joined = replace_unique(&both, b"MACHINE_PROOF", &model)?;
+        let x = flag(&negative, b"FIELD_CHANGED", !value)?;
+        let y = flag(&x, b"BYTES_CHANGED", !other)?;
+        put(&mut theorem, &joined);
+        put(&mut changes, &y);
+        append_list(&mut rows, &d, field(&d, first, b"rows"), 24, false)?;
+        append_list(&mut rows, &d, field(&d, second, b"rows"), 24, true)?;
+    } else {
+        let text = is_value(&d, name, b"\"write_text\"");
+        if !text && !is_value(&d, name, b"\"write_string\"") { return None; }
+        let main = flag(&src, b"SOURCE_LENGTH", value)?;
+        let changed = flag(&negative, b"CHANGED", !value)?;
+        put(&mut theorem, &main);
+        put(&mut changes, &changed);
+        append_list(&mut rows, &d, field(&d, first, b"rows"), if text { 24usize } else { 48usize }, false)?;
+    }
+    put(&mut rows, b"]");
+    let values = finish(rows)?;
+    let base = finish(theorem)?;
+    let control = finish(changes)?;
+    let filled = replace_unique(&base, b"MACHINE_ROWS", &values)?;
+    let a = encode(&filled)?;
+    let b = encode(&control)?;
+    let mut out = writer();
+    put(&mut out, b"[");
+    put(&mut out, &a);
+    put(&mut out, b",");
+    put(&mut out, &b);
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn same(d: &[u8], a: usize, b: usize) -> bool {
+    let e = end(&d, a);
+    a < e && e <= d.len() && is_value(&d, b, &d[a..e])
+}
+
+fn signed(d: &[u8], report: usize) -> bool {
+    same(&d, field(&d, 0, b"signed"), field(&d, report, b"signed"))
+        && same(&d, field(&d, 0, b"image"), field(&d, report, b"image_sha256"))
+}
+
+fn linked(d: &[u8], name: &[u8], report: usize, key: &[u8]) -> bool {
+    let observed = field(&d, field(&d, 0, b"linked"), &name);
+    same(&d, field(&d, observed, b"pc"), field(&d, report, &key))
+        && same(&d, field(&d, observed, b"sha256"), field(&d, report, b"machine_sha256"))
+}
+
+// Tie each signed caller to the exact optimized callee and public archive.
+fn dependencies(d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let public = field(&d, 0, b"public");
+    let span = field(&d, 0, b"span");
+    let callers = field(&d, 0, b"callers");
+    let files = field(&d, 0, b"hashes");
+    let entries = field(&d, callers, b"entries");
+    if !signed(&d, public) || !signed(&d, span) || !signed(&d, callers) || count(&d, files)? != 3
+        || !same(&d, item(&d, files, 0), field(&d, span, b"byte_model_receipt_sha256"))
+        || !is_value(&d, field(&d, span, b"theorem"), b"\"Norito.Release.SpanWriter.verified\"")
+        || !linked(&d, b"put_span", span, b"start") { return None; }
+    let mut out = writer();
+    if boolean(&d, field(&d, 0, b"string"))? {
+        let names = field(&d, field(&d, callers, b"source_theorems"), b"payload::write_string");
+        let n = count(&d, names)?;
+        if n > 256 { return None; }
+        let mut theorem = false;
+        for i in 0usize..n {
+            if is_value(&d, item(&d, names, i), b"\"StringResults.writeString\"") { theorem = true; }
+        }
+        if !theorem || !is_value(&d, field(&d, public, b"theorem"), b"\"Norito.Release.Utf8Complete.validator\"")
+            || !same(&d, item(&d, files, 0), field(&d, callers, b"validator_receipt_sha256"))
+            || !same(&d, item(&d, files, 1), field(&d, callers, b"span_writer_receipt_sha256"))
+            || !linked(&d, b"write_string", field(&d, entries, b"write_string"), b"address") { return None; }
+        put(&mut out, b"{\"entry\":\"encoder::write_string\",\"source_mutations\":[\"compact length marker\"],");
+        put(&mut out, b"\"verified_inlined_source\":\"payload::write_string\",\"theorem\":\"Norito.Release.EncoderString.verified\",");
+        put(&mut out, b"\"state_and_return_theorems\":[\"Norito.Release.EncoderString.outcome\",\"Norito.Release.EncoderString.unitReturn\"],");
+        put(&mut out, b"\"domain\":\"Three typed layouts, 64-bit cursors, separate Writer and byte-slice loans, representable nonwrapping slice ends, isolated private stack, and returning Darwin memcpy.\"}");
+    } else {
+        if !is_value(&d, field(&d, callers, b"theorem"), b"\"Norito.Release.SpanCaller.verified\"")
+            || !is_value(&d, field(&d, callers, b"replayed_span_directory"), b"\"span\"")
+            || !same(&d, item(&d, files, 1), field(&d, callers, b"span_receipt_sha256"))
+            || !linked(&d, b"write_field", field(&d, entries, b"write_field"), b"start")
+            || !linked(&d, b"write_bytes", field(&d, entries, b"write_bytes"), b"start") { return None; }
+        put(&mut out, b"{\"theorem\":\"Norito.Release.EncoderSpan.verified\",\"state_theorem\":\"Norito.Release.EncoderSpan.outcome\",");
+        put(&mut out, b"\"instruction_theorem\":\"Norito.Release.EncoderSpan.executed\",\"source_mutations\":[\"write_field length flag\",\"write_bytes length flag\"],");
+        put(&mut out, b"\"instruction_controls\":[\"field prefix mode\",\"bytes prefix mode\",\"direct call target\",\"cursor store\"],");
+        put(&mut out, b"\"domain\":\"Separate typed Writer and slice loans, nonwrapping mapped extents, private stack and returning Darwin memcpy.\"}");
+    }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut mode = [0u8;32];
+    let mut path = [0u8;4096];
+    let mut extra = [0u8;1];
+    let n = os_arg(1, &mut mode);
+    let len = os_arg(2, &mut path);
+    let more = os_arg(3, &mut extra);
+    if n <= 0 || len <= 0 || more != -2 { return None; }
+    let raw = match read(&path[0..len as usize], 67108864) {
+        Ok(data) => data,
+        Err(_) => { return None; },
+    };
+    let d = compact(&raw)?;
+    if equal(&mode[0..n as usize], b"archive") {
+        if !archive(&d) { return None; }
+        let mut out = writer();
+        put(&mut out, b"true");
+        return finish(out);
+    }
+    if equal(&mode[0..n as usize], b"report-span")
+        || equal(&mode[0..n as usize], b"report-text")
+        || equal(&mode[0..n as usize], b"report-string") {
+        return summary(&d, &mode[0..n as usize]);
+    }
+    if equal(&mode[0..n as usize], b"select") { return select_jobs(&d); }
+    if equal(&mode[0..n as usize], b"modules") { return modules(&d); }
+    if equal(&mode[0..n as usize], b"dependencies") { return dependencies(&d); }
+    if !equal(&mode[0..n as usize], b"call") { return None; }
+    let jobs = field(&d, 0, b"jobs");
+    if count(&d, jobs)? != 1 { return None; }
+    let value = marker(&d, item(&d, jobs, 0))?;
+    let mut out = writer();
+    if value { put(&mut out, b"true"); } else { put(&mut out, b"false"); }
+    finish(out)
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid signed writer operands or instructions\n"); 1 },
+    }
+}

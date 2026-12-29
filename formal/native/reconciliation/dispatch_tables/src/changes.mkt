@@ -1,0 +1,76 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::template::render_one;
+use std::json::item;
+use std::json_value::string;
+use std::source_text::find_last;
+use std::source_text::replace_first;
+
+pub fn plan(mode: &[u8]) -> Option<Vec<u8>> {
+    if !equal(&mode,b"controls") { return None; }
+    let mut out = writer();
+    put(&mut out,b"[[\"A64_Reserved\",\"guard comparison\",\"lt(zSEE,\",\"gt(zSEE,\"]");
+    put(&mut out,b",[\"A64_Reserved\",\"guard tag\",\"INT64_C(1017)\",\"INT64_C(1018)\"]");
+    put(&mut out,b",[\"A64_Reserved\",\"guard skip\",\"goto case_149943\",\"goto case_149942\"]");
+    put(&mut out,b",[\"A64_Reserved\",\"limit alias\",\"zghz3254629\",\"zghz3254628\"]");
+    put(&mut out,b",[\"A64_Reserved\",\"signed write\",\"&zSEE, INT64_C(1017)\",\"&zSEE, INT64_C(1)\"]");
+    put(&mut out,b",[\"A64_Reserved\",\"opcode width\",\"64 - 16\",\"64 - 15\"]");
+    put(&mut out,b",[\"A64_Reserved\",\"argument shift\",\">> INT64_C(0)\",\">> INT64_C(1)\"]");
+    put(&mut out,b",[\"A64_Reserved\",\"C octal literal\",\"64 - 16\",\"64 - 016\"]");
+    put(&mut out,b",[\"A64_Reserved\",\"handler path\",\"if (have_exception)\",\"if (false)\"]");
+    put(&mut out,b",[\"A64_Reserved\",\"exception cleanup\",\"KILL(ztuple\",\"CREATE(ztuple\"]");
+    put(&mut out,b",[\"A64_Reserved\",\"miss exception\",\"zError_Undefined\",\"zError_See\"]");
+    put(&mut out,b",[\"A64_Unallocated1\",\"flag on miss\",\"have_exception = true\",\"have_exception = false\"]");
+    put(&mut out,b",[\"A64_Unallocated2\",\"lose throw\",\"goto end_block_exception\",\"goto end_function\"]");
+    put(&mut out,b",[\"A64\",\"selector target\",\"= z__DecodeA64_SME(\",\"= z__DecodeA64_SVE(\"]");
+    put(&mut out,b",[\"A64\",\"selector PC\",\"(zpc, zopcode);\",\"(zopcode, zopcode);\"]");
+    put(&mut out,b",[\"A32\",\"selector literal\",\"0b11110\",\"0b11111\"]");
+    put(&mut out,b",[\"A32_DataProMisc\",\"negative guard\",\"!= UINT64_C(0xF)\",\"== UINT64_C(0xF)\"]");
+    put(&mut out,b",[\"T16\",\"tuple type\",\"bv16z9\",\"bv32z9\"]");
+    put(&mut out,b",[\"T32\",\"singleton builder\",\"= update_fbits(\",\"= update_lbits(\"]");
+    put(&mut out,b",[\"T32\",\"post-match bit\",\"!= UINT64_C(0b0)\",\"!= UINT64_C(0b1)\"]");
+    put(&mut out,b",[\"A64_LoadStore\",\"nested match\",\"zb__0 >> INT64_C(3)\",\"zb__0 >> INT64_C(2)\"]");
+    put(&mut out,b",[\"A64_LoadStore\",\"negation\",\"not(zgaz3323971)\",\"not(zgaz3323970)\"]");
+    put(&mut out,b",[\"A64_LoadStore\",\"short circuit\",\"zgsz3237974 = true\",\"zgsz3237974 = false\"]");
+    put(&mut out,b",[\"A64_LoadStore\",\"throw constructor\",\"zError_ConstrainedUnpredictable\",\"zError_Undefined\"]");
+    put(&mut out,b",[\"A64_DataProcReg\",\"swapped arguments\",\"(zRd, zRn, zsf)\",\"(zRn, zRd, zsf)\"]");
+    put(&mut out,b",[\"A64_SME\",\"SME target\",\"= zdecode_\",\"= zdecode_BAD_\"]");
+    put(&mut out,b",[\"A64_SVE\",\"SVE target\",\"= zdecode_\",\"= zdecode_BAD_\"]");
+    put(&mut out,b",[\"source\",\"source nested guard\",\"0, 5) {\",\"0, 4) {\"]");
+    put(&mut out,b",[\"source\",\"source SEE update\",\"SEE = 661;\",\"SEE = 660;\"]");
+    put(&mut out,b",[\"source\",\"source hidden effect\",\"SEE = 661;\",\"SEE = 661; f();\"]]");
+    let data = finish(out)?;
+    if data.len() <= 2 { return None; }
+    Some(data)
+}
+
+pub fn mutate(text: &[u8], step: usize) -> Option<Vec<u8>> {
+    if step >= 30 { return None; }
+    let changes = plan(b"controls")?;
+    let row = item(&changes,0,step);
+    let name = string(&changes,item(&changes,row,0))?;
+    let before = string(&changes,item(&changes,row,2))?;
+    let after = string(&changes,item(&changes,row,3))?;
+    let mut start = 0usize;
+    let mut at = 0usize;
+    if equal(&name,b"source") {
+        // The special low five-bit guard contains its own closing
+        // brace. Locate the clause exit after the SEE condition.
+        at = find(&text,b"SEE < 661) = {\n",0);
+        if at >= text.len() { return None; }
+        start = find_last(&text[0..at],b"function clause __Decode");
+        if start >= at { return None; }
+    } else {
+        let header = render_one(b"unit z__Decode@0@(",&name)?;
+        start = find(&text,&header,0);
+        at = start;
+    }
+    let stop = find(&text,b"\n}",at);
+    if start >= stop || stop >= text.len() || text.len()-stop < 2 { return None; }
+    let changed = replace_first(&text[start..stop+2],&before,&after)?;
+    if changed.len() == 0 || equal(&changed,&text[start..stop+2]) { return None; }
+    Some(changed)
+}

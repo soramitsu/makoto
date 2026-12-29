@@ -75,8 +75,9 @@ program remains open.
 
 ## Comparison and reproduction
 
-[The observer](raw_observe.py) copies the workspace's Rust crates
-into a separate build directory and inserts read-only control
+[The launcher](../../../native/raw_runs/observe.sh) copies the workspace's
+Rust crates into a separate build directory. [Makoto](../../../native/raw_runs/src/sources.mkt)
+inserts read-only control
 observations in `makoto-interp/src/exec.rs`. The [example](raw_observe.rs)
 uses `Interpreter::new` and runs ten validator samples plus a
 nested depth-one break/continue case and an explicit trap. Each
@@ -97,16 +98,20 @@ are rebuilt with Lean and `leanchecker`. The assumption audit covers
 347 theorem declarations in the eight new proof modules.
 
 This packet preserves `exec.rs` from before the struct-field drop repair.
-The report pins its original digest. Every other production input is
-checked against the working tree. The post-repair run is documented in
+The report pins its original digest. Build Kamotsu from this checkout.
+By default the launcher extracts the other production inputs from
+`75826d8b` using `git archive`. Pass `--sources ROOT` to use a local
+source tree. The native reader measures the original observer driver
+as inert bytes and checks the actual instrumented Rust source. The
+post-repair run is documented in
 [the aggregate data guide](RAW-DATA.md).
 
-From the repository root, compare the archive with current sources,
+From the repository root, compare the archive with those sources,
 the instrumentation and the decoded measurements. This command runs
 neither Rust nor Lean.
 
 ```sh
-python3.12 -OBS formal/lean/audit/S1/raw_semantics.py \
+sh formal/lean/audit/S1/raw_semantics.sh \
   --archive target/services-02/qualification-semantics-20261222/core
 ```
 
@@ -115,10 +120,17 @@ Cargo needs the dependencies for its locked offline build.
 
 ```sh
 work=$(mktemp -d)
-python3.12 -OBS formal/lean/audit/S1/raw_semantics.py \
+sh formal/lean/audit/S1/raw_semantics.sh \
   --interpreter target/services-02/qualification-semantics-20261222/core/exec.rs \
   --work "$work/replay" --jobs 2
 ```
+
+The new directory contains `exec.rs` for replay with
+[`raw_data.sh`](raw_data.sh). The [event reader](../../../native/raw_runs/src/events.mkt)
+regenerates the four runs for each program. The [coverage check](../../../native/raw_runs/src/control.mkt)
+resolves every counted instruction against the function and site in the
+corresponding canonical Core. Exercise the standalone controls with
+`sh formal/native/raw_runs/test.sh`.
 
 This is a control refinement and a finite Rust comparison. General
 S1 still requires the production checker to establish the needed

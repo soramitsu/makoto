@@ -54,7 +54,7 @@ type, slice-length and invariant facts added after the cut, the translation of
 Rust terms into `Sim`, and the choice between checked and erased ghost
 execution for entry simulation are outside this module.
 
-The 41 Booleans of `LoopCutSource` are set by `loop_cut.py` from the presence
+The 41 Booleans of `LoopCutSource` are set by `loop_cut.sh` from the presence
 of reviewed text snippets in Ukehi's `modified_set`, in the cut and allocator
 of `while_` and `alloc_at`, and in `enumerate_with` and the validator's
 loop-condition and move rules. Flipping a flag makes this module fail to

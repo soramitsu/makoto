@@ -1,0 +1,128 @@
+// Inputs are the two native image-reader projections and the exact
+// linked bytes and Core which produced them. check.sh freezes those files,
+// joins the fixed Lean prelude and publishes only after kernel replay.
+mod term;
+mod source;
+mod machine;
+mod equations;
+
+use std::file_args::read_argument;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json::field;
+use std::json_matrix::unsigned_row;
+use std::bytes::equal;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+
+fn projection(arg: usize) -> Option<Vec<u8>> uses alloc,fs,env {
+    let raw = read_argument(arg,67108864)?;
+    std::json_text::compact(&raw)
+}
+
+fn segment(image: &[u8], index: &[u8]) -> Option<[u64;3]> uses alloc {
+    let segs = array_offsets(&index,field(&index,0,b"segments"))?;
+    let mut found = false;
+    let mut region = [0u64;3];
+    for i in 0usize..segs.len() {
+        if i >= segs.len() { return None; }
+        let row = unsigned_row(&index,segs[i],7)?;
+        if row.len() != 7 { return None; }
+        let name = row[0] as usize;
+        if name > image.len() || image.len()-name < 16 { return None; }
+        if !equal(&image[name..name+7],b"__TEXT\0") { continue; }
+        if found || row[4] > row[2] || row[5] != 5 || row[6] != 5 { return None; }
+        let start = row[3] as usize;
+        let len = row[4] as usize;
+        if start > image.len() || len > image.len()-start { return None; }
+        region = [row[1],row[3],(start+len) as u64];
+        found = true;
+    }
+    if !found { return None; }
+    Some(region)
+}
+
+fn width(core: &[u8], f: usize) -> Option<u64> uses alloc {
+    let name = field(&core,f,b"name");
+    let item = string(&core,field(&core,name,b"name"))?;
+    if !equal(&item,b"compress") { return Some(0); }
+    let owner = string(&core,field(&core,name,b"module"))?;
+    if equal(&owner,b"sha2") { return Some(32); }
+    if equal(&owner,b"sha512") { return Some(64); }
+    Some(0)
+}
+
+fn record(out: &mut Writer, bits: u64, bytes: u64, p: &equations::Proof) uses alloc {
+    put(&mut out,b"{\"name\": \"");
+    if bits == 32 { put(&mut out,b"sha2"); }
+    else { put(&mut out,b"sha512"); }
+    put(&mut out,b"::compress\", \"reachable_words\": ");
+    number(&mut out,bytes/4);
+    put(&mut out,b", \"cutpoints\": ");
+    number(&mut out,p.cuts as u64);
+    put(&mut out,b", \"universal_equations\": ");
+    number(&mut out,p.equations as u64);
+    put(&mut out,b", \"domain\": \"any state and message block, valid disjoint fixed-array loans\"}");
+}
+
+fn lift() -> Option<()> uses env,fs,io,alloc {
+    let image = read_argument(1,67108864)?;
+    let raw = read_argument(2,67108864)?;
+    let core = std::json_order::sorted_ascii(&raw)?;
+    let functions = array_offsets(&core,field(&core,0,b"fns"))?;
+    let index = projection(3)?;
+    let ranges = projection(4)?;
+    let entries = array_offsets(&ranges,0)?;
+    let region = segment(&image,&index)?;
+    let start = region[1] as usize;
+    let stop = region[2] as usize;
+    if stop > image.len() || start > stop { return None; }
+    let mut small = false;
+    let mut large = false;
+    let mut report = writer();
+    let mut lean = writer();
+    put(&mut report,b"[");
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let row = unsigned_row(&ranges,entries[i],4)?;
+        if row.len() != 4 { return None; }
+        let fid = row[0] as usize;
+        if fid >= functions.len() { return None; }
+        let bits = width(&core,functions[fid])?;
+        if bits == 0 { continue; }
+        if (bits == 32 && small) || (bits == 64 && large) { return None; }
+        if small || large { put(&mut report,b", "); }
+        if bits == 32 { small = true; } else { large = true; }
+        let pos = row[2] as usize;
+        let n = row[3] as usize;
+        if start > stop || stop > image.len() || pos < start || pos > stop || n > stop-pos || row[1] < region[0] ||
+            row[1]-region[0] != (pos-start) as u64 { return None; }
+        let left = source::execute(&core,&functions,fid,bits)?;
+        let right = machine::execute(&image[pos..pos+n],row[1],bits,&image[start..stop],region[0])?;
+        let p = equations::render(&left,&right,bits)?;
+        record(&mut report,bits,row[3],&p);
+        put(&mut lean,&p.lean);
+    }
+    if !small || !large { eprint_bytes(b"missing compression entry\n"); return None; }
+    put(&mut report,b"]\n");
+    let summary = finish(report)?;
+    let body = finish(lean)?;
+    print_bytes(&summary);
+    print_bytes(&body);
+    Some(())
+}
+
+fn main() -> u8 uses env,fs,io,alloc {
+    let mut extra = [0u8;1];
+    let more = os_arg(5,&mut extra);
+    if more != -2 {
+        eprint_bytes(b"usage: compression IMAGE CORE INDEX RANGES\n"); return 2;
+    }
+    match lift() {
+        Some(_) => 0,
+        None => { eprint_bytes(b"invalid compression code, Core or image projections\n"); 1 },
+    }
+}

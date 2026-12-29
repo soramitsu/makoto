@@ -1,0 +1,268 @@
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::template::render;
+
+// Linked text offsets, never process addresses.
+fn address(d: &[u8], name: &[u8]) -> Option<u64> {
+    let value = unsigned(&d,field(&d,0,&name))?;
+    if value > 0xffffffff || value%4 != 0 { return None; }
+    Some(value)
+}
+
+struct Entries {
+    prefix: u64, formatter: u64, cache: u64, crc: u64, utf: u64, label: Vec<u8>,
+}
+
+fn entries(d: &[u8]) -> Option<Entries> uses alloc {
+    let name = string(&d,field(&d,0,b"cache_name"))?;
+    if name.len() == 0 { return None; }
+    Some(Entries {prefix:address(&d,b"prefix")?,formatter:address(&d,b"public")?,
+        cache:address(&d,b"helper")?,crc:address(&d,b"crc")?,utf:address(&d,b"utf")?,label:encode(&name)?})
+}
+
+// The length load must feed a direct transfer. The public formatter
+// zeroes both private records before calling the cache helper.
+fn wrappers(e: &Entries, prefix: &[u8], formatter: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if prefix.len() != 8 || formatter.len() != 40 || e.prefix > 0xffffffff || e.formatter > 0xffffffff { return None; }
+    let load = load32(&prefix,0);
+    let branch = load32(&prefix,4);
+    if load != 0xf9400401 || branch >> 26 != 5 { return None; }
+    let setup = [0xd10083ffu32,0xa9017bfd,0x910043fd,0xb81fc3bf,0xd1000ba3,0xd10013a4];
+    for i in 0usize..6usize {
+        if i >= 6 || load32(&formatter,4*i) != setup[i] { return None; }
+    }
+    let call = load32(&formatter,24);
+    if call >> 26 != 37 { return None; }
+    if relative(e.prefix+4,(branch & 0x3ffffff) as u64,26,2)? != e.crc ||
+       relative(e.formatter+24,(call & 0x3ffffff) as u64,26,2)? != e.cache { return None; }
+    let args = [
+        digits(load32(&formatter,0) as u64)?, digits(load32(&formatter,8) as u64)?,
+        digits(load32(&formatter,12) as u64)?, digits(load32(&formatter,16) as u64)?,
+        digits(load32(&formatter,20) as u64)?, digits(load as u64)?,
+    ];
+    render(&model,&args)
+}
+
+fn transfer(out: &mut Writer, pc: u64, dest: u64, caller: &[u8], callee: &[u8]) uses alloc {
+    put(&mut out,b"{\"pc\":");
+    number(&mut out,pc);
+    put(&mut out,b",\"target\":");
+    number(&mut out,dest);
+    put(&mut out,b",\"caller\":");
+    put(&mut out,&caller);
+    put(&mut out,b",\"callee\":");
+    put(&mut out,&callee);
+}
+
+fn sites(out: &mut Writer, d: &[u8], e: &Entries) -> Option<()> uses alloc {
+    if e.prefix > 0xffffffff || e.formatter > 0xffffffff { return None; }
+    let mut seen = [0u64;7];
+    seen[0] = e.prefix+4;
+    seen[1] = e.formatter+24;
+    if seen[0] == seen[1] { return None; }
+    let mut count = 2usize;
+    put(&mut out,b"[");
+    transfer(&mut out,seen[0],e.crc,b"\"literal::checksum\"",b"\"literal::prefix_crc\"");
+    put(&mut out,b"},");
+    transfer(&mut out,seen[1],e.cache,b"\"literal::format\"",&e.label);
+    put(&mut out,b"}");
+    for group in 0usize..2usize {
+        let pos = if group == 0 { field(&d,0,b"parse") } else { field(&d,0,b"cache") };
+        let rows = array_offsets(&d,pos)?;
+        for i in 0usize..rows.len() {
+            if i >= rows.len() || count >= 7 { return None; }
+            let row = rows[i];
+            let pc = unsigned(&d,item(&d,row,0))?;
+            let dest = unsigned(&d,item(&d,row,1))?;
+            let depth = unsigned(&d,item(&d,row,2))?;
+            let offset = item(&d,row,3);
+            for j in 0usize..count {
+                if j >= 7 || seen[j] == pc { return None; }
+            }
+            seen[count] = pc;
+            count += 1;
+            if dest != e.utf && dest != e.crc { return None; }
+            put(&mut out,b",");
+            let caller = if group == 0 { copy(b"\"literal::parse\"")? } else { copy(&e.label)? };
+            if dest == e.utf { transfer(&mut out,pc,dest,&caller,b"\"simdutf8::valid_utf8\""); }
+            else { transfer(&mut out,pc,dest,&caller,b"\"literal::prefix_crc\""); }
+            put(&mut out,b",\"frame_bytes\":");
+            number(&mut out,depth);
+            put(&mut out,b",\"private_descriptor_offset\":");
+            if is_value(&d,offset,b"null") { put(&mut out,b"null"); }
+            else {
+                let slot = unsigned(&d,offset)?;
+                if slot%8 != 0 || slot > depth || depth-slot < 16 { return None; }
+                number(&mut out,slot);
+            }
+            put(&mut out,b"}");
+        }
+    }
+    if count != 7 { return None; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+fn lookup(d: &[u8], pairs: &[usize], key: u64) -> Option<usize> {
+    let mut position = d.len();
+    for i in 0usize..pairs.len() {
+        if i >= pairs.len() { return None; }
+        if unsigned(&d,item(&d,pairs[i],0))? == key {
+            if position != d.len() { return None; }
+            position = item(&d,pairs[i],1);
+            if position >= d.len() { return None; }
+        }
+    }
+    Some(position)
+}
+
+// Classify every copy from the linked helper, including calls absent
+// from the normal paths. Cross-check reached calls against the observer.
+fn memory(out: &mut Writer, d: &[u8], e: &Entries, code: &[u8]) -> Option<()> uses alloc {
+    let imports = array_offsets(&d,field(&d,0,b"imports"))?;
+    let observed = array_offsets(&d,field(&d,0,b"external"))?;
+    if code.len()%4 != 0 || e.cache > 0xffffffff { return None; }
+    let mut count = 0usize;
+    let mut reached = 0usize;
+    put(&mut out,b"[");
+    for i in 0usize..(code.len()/4) {
+        if i >= 16777216 { return None; }
+        let word = load32(&code,4*i);
+        if word >> 26 == 37 {
+            let pc = e.cache+(4*i) as u64;
+            let target = relative(pc,(word & 0x3ffffff) as u64,26,2)?;
+            let at = lookup(&d,&imports,target)?;
+            if at < d.len() {
+                let name = string(&d,at)?;
+                if equal(&name,b"_memcpy") || equal(&name,b"_memmove") {
+                    if count >= 4 { return None; }
+                    if count > 0 { put(&mut out,b","); }
+                    let site = lookup(&d,&observed,pc)?;
+                    if site < d.len() {
+                        if reached >= 4 || unsigned(&d,site)? != target || !equal(&name,b"_memcpy") { return None; }
+                        reached += 1;
+                        transfer(&mut out,pc,target,&e.label,b"\"_memcpy\"");
+                        put(&mut out,b",\"outcome\":\"domain proved\"}");
+                    } else {
+                        if !equal(&name,b"_memmove") { return None; }
+                        transfer(&mut out,pc,target,&e.label,b"\"_memmove\"");
+                        put(&mut out,b",\"outcome\":\"unreachable on helper domain\"}");
+                    }
+                    count += 1;
+                }
+            }
+        }
+    }
+    if count != 4 || reached != observed.len() { return None; }
+    put(&mut out,b"]");
+    Some(())
+}
+
+// Preserve every symbolic assignment here. Dropping dead values can change the
+// archived CNF, so this path cannot use the live-expression projection.
+fn loan_declaration(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let vars = array_offsets(&doc,field(&doc,0,b"vars"))?;
+    let lines = array_offsets(&doc,field(&doc,0,b"lines"))?;
+    if vars.len() == 0 || lines.len() == 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..vars.len() {
+        if i >= vars.len() { return None; }
+        let name = string(&doc,item(&doc,vars[i],0))?;
+        let width = unsigned(&doc,item(&doc,vars[i],1))?;
+        if !std::lean_tokens::identifier(&name,false) || width == 0 || width > 64 { return None; }
+        if i != 0 { put(&mut out,b" "); }
+        put(&mut out,b"(");
+        put(&mut out,&name);
+        put(&mut out,b" : BitVec ");
+        number(&mut out,width);
+        put(&mut out,b")");
+    }
+    put(&mut out,b" :\n");
+    for i in 0usize..lines.len() {
+        if i >= lines.len() { return None; }
+        let row = lines[i];
+        let name = string(&doc,item(&doc,row,0))?;
+        let width = unsigned(&doc,item(&doc,row,1))?;
+        let expr = string(&doc,item(&doc,row,2))?;
+        if name.len() < 2 || name[0] != 118 || std::decimal::canonical_u64(&name[1..name.len()])? != i as u64 ||
+           expr.len() == 0 || width > 64 { return None; }
+        put(&mut out,b"  let ");
+        put(&mut out,&name);
+        if width == 0 { put(&mut out,b" : Bool"); }
+        else {
+            put(&mut out,b" : BitVec ");
+            number(&mut out,width);
+        }
+        put(&mut out,b" := ");
+        put(&mut out,&expr);
+        put(&mut out,b"\n");
+        if i == lines.len()-1 {
+            let claim = string(&doc,field(&doc,0,b"claim"))?;
+            if width != 0 || !equal(&claim,&name) { return None; }
+            put(&mut out,b"  ");
+            put(&mut out,&claim);
+        }
+    }
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut extra = [0u8;1];
+    let mut mode = [0u8;8];
+    let n = os_arg(1,&mut mode);
+    if n == 8 && equal(&mode,b"--domain") {
+        let last = os_arg(5,&mut extra);
+        if last != -2 { return None; }
+        let raw = read_argument(2,16777216)?;
+        let doc = compact(&raw)?;
+        let claim = loan_declaration(&doc)?;
+        let template = read_argument(3,1048576)?;
+        let audit = read_argument(4,1048576)?;
+        if audit.len() == 0 { return None; }
+        return std::template::render_two(&template,&claim,&audit);
+    }
+    let last = os_arg(6,&mut extra);
+    if last != -2 { return None; }
+    let input = read_argument(1,1048576)?;
+    let d = compact(&input)?;
+    let prefix = read_argument(2,1048576)?;
+    let formatter = read_argument(3,1048576)?;
+    let code = read_argument(4,67108864)?;
+    let model = read_argument(5,1048576)?;
+    let e = entries(&d)?;
+    let source = wrappers(&e,&prefix,&formatter,&model)?;
+    let text = encode(&source)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&text);
+    put(&mut out,b",{\"sites\":");
+    sites(&mut out,&d,&e)?;
+    put(&mut out,b",\"memory_imports\":");
+    memory(&mut out,&d,&e,&code)?;
+    put(&mut out,b",\"assumptions\":[\"valid incoming loans\",\"two canonical and disjoint private cache records at helper entry\"]}]");
+    finish(out)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid literal wrapper or call observations\n"); 1 },
+    }
+}

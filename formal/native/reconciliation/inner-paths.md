@@ -159,7 +159,7 @@ scans and the architectural condition for the 24 Thumb IT sites.
 These groups partition the sites. They do not count executions.
 
 [InnerCoverage.lean](InnerCoverage.lean) recovers a proof ticket for
-every local ordinal of every decoder. The [generator](inner_coverage.py)
+every local ordinal of every decoder. The [generator](site_tables/src/main.mkt)
 packs the plain verdicts into two bit sets. Lean checks the unpacked
 lists, the full order of gate and program indices, and the decoder
 name, ordinal and path code at each nonplain ticket. Grouping by
@@ -181,7 +181,7 @@ is reachable. The T16 premise is conditional on membership in the
 24 names requiring IT support. It requires a successful T16 fetch
 projection with the same word and preserved nRW.
 
-The final [invocation replay](inner_invocation.py) checks 81 modules,
+The final [invocation replay](site_tables/README.md) checks 81 modules,
 633 declarations and seven false propositions. Every Lean statement
 uses the normalized projections and shared architectural inputs.
 Agreement of real state with these inputs is still an external
@@ -190,7 +190,7 @@ allowed Sail value into a universal result for arbitrary choices.
 
 ### From an invocation to its caller return
 
-[The return index](inner_exit_index.py) rebuilds the 11,235 return
+[The return index](exit_index/src/main.mkt) rebuilds the 11,235 return
 suffixes in exactly the argument-table order. It checks the decoder,
 ordinal, callee and branch kind. The generated `ExitIndex.lookup`
 proof gives each label its entry in the 261 distinct summaries.
@@ -215,7 +215,7 @@ no operand or caller proof included. `Tracks` relates finite execution
 of a body in the footprint to the actual graph entry. This theorem
 leaves callee behavior and possible divergence to their own proofs.
 The separate selected-family theorem below has its own state and
-return model. The [completion replay](inner_completion.py) checks 84
+return model. The [completion replay](operand_audit/src/main.mkt) checks 84
 modules and 644 declarations, including the invocation result, and
 three false statements about the return paths.
 
@@ -247,6 +247,9 @@ counterexamples.
 
 ## Reproduction
 
+Use `kamotsu` and `makotoc` built from this checkout on PATH. See the
+[decoder regression commands](README.md#decoder-and-operand-regressions) for generated inputs.
+
 Use Bash from a restored checkout, Python 3.12, Lean 4.30.0, and the
 matching Apple ARM64 Clang and LP64 GMP for the native runs. Set `base`
 to the directory holding the four extracted parent folders as shown
@@ -266,7 +269,11 @@ common=(--packet "$packet" --arm "$arm" --root "$prior")
 check_inner() {
   local name="$1"
   shift
-  python3.12 -OBS "$d/inner_$name.py" "$@" --out "$work/$name" --lean-bin "$leanbin"
+  local runner=("$d/inner_$name.py")
+  case "$name" in
+    join|plain|guarded|builtin|expand|masks|chain|selected|invocation) runner=("$d/operand_proofs.py" "--run-$name") ;;
+  esac
+  python3.12 -OBS "${runner[@]}" "$@" --out "$work/$name" --lean-bin "$leanbin"
 }
 for family in lengths returns; do
   check_inner "$family" "${common[@]}" --operands "$operands"
@@ -285,7 +292,8 @@ check_inner replies "${early[@]}" --guarded "$work/guarded" --builtin "$work/bui
 check_inner primitive "${early[@]}" --guarded "$work/guarded" --builtin "$work/builtin" --replies "$work/replies"
 check_inner expand "${early[@]}" --requests "$work/requests" --guarded "$work/guarded"
 check_inner masks "${early[@]}" --requests "$work/requests"
-python3.12 -OBS "$d/register_objects.py" --packet "$packet" --arm "$arm" \
+export KAMOTSU="$PWD/target/release/kamotsu"
+sh "$d/register_objects.sh" --packet "$packet" --arm "$arm" \
   --gmp "$gmp" --out "$work/objects"
 native=(--object "$work/objects/fixed/armv9.o" --gmp "$gmp")
 check_inner system "${common[@]}" --operands "$operands" "${native[@]}" --requests "$work/requests"
@@ -293,13 +301,16 @@ check_inner effects "${common[@]}" --operands "$operands" "${native[@]}"
 check_inner enable "${common[@]}" --operands "$operands" "${native[@]}" --effects "$work/effects"
 check_inner chain --join "$work/join" --effects "$work/effects" --paths "$work/paths" --returns "$work/returns"
 check_inner selected --packet "$packet" --chain "$work/chain" --observe "$work/observe" --enable "$work/enable"
-check_inner realized --system "$work/system" --masks "$work/masks" --expand "$work/expand" --chain "$work/chain"
+python3.12 -OBS "$d/operand_proofs.py" --run-realized --out "$work/realized" --lean-bin "$leanbin" \
+  --system "$work/system" --masks "$work/masks" --expand "$work/expand" --chain "$work/chain"
 check_inner invocation --operands "$operands" --realized "$work/realized" --primitive "$work/primitive" \
   --join "$work/join" --replies "$work/replies"
-check_inner completion --invocation "$work/invocation" --returns "$work/returns" --join "$work/join"
+python3.12 -OBS "$d/operand_proofs.py" --run-completion --out "$work/completion" --lean-bin "$leanbin" \
+  --invocation "$work/invocation" --returns "$work/returns" --join "$work/join"
 ```
 
-For archived verification use `inner_archive.py` as described in
+For a [matching local checkout](packets/README.md) use
+`semantics_packet.py --stage inner` as described in
 [the task list](../../../docs/native-proof-tasks.md). The reader
 compares the regenerated proof sources, inputs and recorded results
 without invoking Lean or executing archived binaries. Each fresh

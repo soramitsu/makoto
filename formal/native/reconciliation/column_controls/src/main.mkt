@@ -1,0 +1,223 @@
+// Lean proves the unchanged column modules, then checks each individual
+// edit. Reconstruct every candidate again before accepting the log and
+// process status. Import errors must never count as successful controls.
+use std::byte_fields::line;
+use std::byte_fields::normalize_newlines;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::diagnostics::first_local;
+use std::fs::read;
+use std::fs::write_new;
+use std::json_string::encode_ascii;
+use std::path::join;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+use std::utf8::valid;
+
+struct Run {
+    roots: Vec<u8>,
+    imports: Vec<u8>,
+    output: Vec<u8>,
+    statuses: Vec<u8>,
+    report: bool,
+}
+
+fn argument(index: usize) -> Option<Vec<u8>> uses env, alloc {
+    let mut data = [0u8;4096];
+    let n = os_arg(index,&mut data);
+    if n <= 0 { return None; }
+    copy(&data[0..n as usize])
+}
+
+fn location(folder: &[u8], file: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match join(&folder,&file) {
+        Ok(path) => Some(path),
+        Err(_) => None,
+    }
+}
+
+fn read_at(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let path = location(&dir,&file)?;
+    match read(&path,16777216) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn text_at(dir: &[u8], file: &[u8]) -> Option<Vec<u8>> uses fs, alloc {
+    let bytes = read_at(&dir,&file)?;
+    if !valid(&bytes) { return None; }
+    normalize_newlines(&bytes)
+}
+
+fn fail(reason: &[u8], name: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(&name);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn entry(out: &mut Writer, name: &[u8], module: &[u8], source: &[u8],
+         log: &[u8], first: usize) -> Option<()> uses alloc {
+    put(&mut out,b"  {\n    \"name\": \"");
+    put(&mut out,&name);
+    put(&mut out,b"\",\n    \"module\": \"");
+    put(&mut out,&module);
+    put(&mut out,b"\",\n    \"source_sha256\": \"");
+    let digest = hex(&source);
+    put(&mut out,&digest);
+    if first == log.len() {
+        put(&mut out,b"\",\n    \"rejected\": false,\n    \"first_error\": null");
+    } else {
+        let row = line(&log,first)?;
+        let message = encode_ascii(&log[row.start..row.end])?;
+        put(&mut out,b"\",\n    \"rejected\": true,\n    \"first_error\": ");
+        put(&mut out,&message);
+    }
+    put(&mut out,b"\n  }");
+    Some(())
+}
+
+fn check(run: &Run, out: &mut Writer, module: &[u8], name: &[u8],
+         source: &[u8], negative: bool) -> Option<()> uses alloc, io, fs {
+    let file = concat(&name,b".lean")?;
+    if !run.report {
+        let path = location(&run.output,&file)?;
+        match write_new(&path,&source) {
+            Ok(_) => {},
+            Err(_) => { return fail(b"unable to create ",&file); },
+        }
+        put(&mut out,&name);
+        put(&mut out,b"\n");
+        return Some(());
+    }
+    let actual = read_at(&run.output,&file)?;
+    if !equal(&actual,&source) { return fail(b"different generated source ",&name); }
+    let logfile = concat(&name,b".log")?;
+    let log = text_at(&run.output,&logfile)?;
+    let first = match first_local(&log,&file,b": error:",2) {
+        Some(n) => n,
+        None => { return fail(b"unexpected import error for ",&name); },
+    };
+    // Historical archives contain the Lean logs but no exit-code files.
+    // A live report must include a separately observed status for every job.
+    if run.statuses.len() != 0 {
+        let status = text_at(&run.statuses,&name)?;
+        let ok = if negative { equal(&status,b"1\n") } else { equal(&status,b"0\n") };
+        if !ok { return fail(b"unexpected proof outcome for ",&name); }
+    }
+    if (first < log.len()) != negative {
+        return fail(b"unexpected proof outcome for ",&name);
+    }
+    if negative { put(&mut out,b",\n"); }
+    entry(&mut out,&name,&module,&source,&log,first)
+}
+
+fn original(run: &Run, out: &mut Writer, module: &[u8]) -> Option<Vec<u8>> uses fs, io, alloc {
+    let file = concat(&module,b".lean")?;
+    let src = text_at(&run.roots,&file)?;
+    let local = text_at(&run.imports,&file)?;
+    if !equal(&src,&local) {
+        fail(b"different proof source ",&module)?;
+        return None;
+    }
+    let name = concat(b"Original",&module)?;
+    check(&run,&mut out,&module,&name,&src,false)?;
+    Some(src)
+}
+
+fn edit(run: &Run, out: &mut Writer, module: &[u8], src: &[u8], name: &[u8],
+        before: &[u8], after: &[u8]) -> Option<()> uses fs, io, alloc {
+    if equal(&before,&after) { return fail(b"changed proof anchor ",&name); }
+    let data = match replace_unique(&src,&before,&after) {
+        Some(data) => data,
+        None => { return fail(b"changed proof anchor ",&name); },
+    };
+    check(&run,&mut out,&module,&name,&data,true)
+}
+
+fn run(args: &Run) -> Option<Vec<u8>> uses alloc, fs, io {
+    let mut out = writer();
+
+    if args.report { put(&mut out,b"[\n"); }
+    let src = original(&args,&mut out,b"ColumnMemory")?;
+    edit(&args,&mut out,b"ColumnMemory",&src,b"endian",
+         b"b7 ++ b6 ++ b5",b"b6 ++ b7 ++ b5")?;
+    edit(&args,&mut out,b"ColumnMemory",&src,b"offset",
+         b"address (address (base c) lo (wide c)) j (wide c)",b"address (address (base c) lo (wide c)) (j + 1) (wide c)")?;
+    edit(&args,&mut out,b"ColumnMemory",&src,b"byteWidth",
+         b"0 < c && c < 7",b"0 < c && c < 8")?;
+    edit(&args,&mut out,b"ColumnMemory",&src,b"columns",
+         b"\xe2\x86\x90 read64 m (p 4), \xe2\x86\x90 read64 m (p 5)",b"\xe2\x86\x90 read64 m (p 5), \xe2\x86\x90 read64 m (p 4)")?;
+    edit(&args,&mut out,b"ColumnMemory",&src,b"shortRead",
+         b"let b7 \xe2\x86\x90 m (offset p 7)",b"let b7 \xe2\x86\x90 m (offset p 6)")?;
+    edit(&args,&mut out,b"ColumnMemory",&src,b"spill",
+         b"\xe2\x9f\xa8p, 96\xe2\x9f\xa9",b"\xe2\x9f\xa8p, 88\xe2\x9f\xa9")?;
+    edit(&args,&mut out,b"ColumnMemory",&src,b"overlap",
+         b"a.stop \xe2\x89\xa4 b.base.toNat \xe2\x88\xa8",b"a.stop \xe2\x89\xa4 b.base.toNat + 1 \xe2\x88\xa8")?;
+    edit(&args,&mut out,b"ColumnMemory",&src,b"writeLane",
+         b"some (lane x (p.toNat - dst.toNat))",b"some (lane x (p.toNat - dst.toNat + 1))")?;
+
+    if args.report { put(&mut out,b",\n"); }
+    let src = original(&args,&mut out,b"RecordMemory")?;
+    edit(&args,&mut out,b"RecordMemory",&src,b"recordShort",
+         b"fits : p.toNat + 96 \xe2\x89\xa4 2^64",b"fits : p.toNat + 95 \xe2\x89\xa4 2^64")?;
+    edit(&args,&mut out,b"RecordMemory",&src,b"recordLimb",
+         b"| 8 => t.sh",b"| 8 => t.sl")?;
+    edit(&args,&mut out,b"RecordMemory",&src,b"recordLane",
+         b"lane (field t (wordOffset i)) (i % 8)",b"lane (field t (wordOffset i)) (7 - i % 8)")?;
+    edit(&args,&mut out,b"RecordMemory",&src,b"recordRead",
+         b"\xe2\x86\x90 get 80, \xe2\x86\x90 get 88",b"\xe2\x86\x90 get 80, \xe2\x86\x90 get 80")?;
+    edit(&args,&mut out,b"RecordMemory",&src,b"recordWrite",
+         b"write64 mem (offset p off) (field t off)",b"write64 mem (offset p off) (field t 0)")?;
+    edit(&args,&mut out,b"RecordMemory",&src,b"recordSlot",
+         b"64, 72, 80, 88]",b"64, 72, 80, 80]")?;
+    edit(&args,&mut out,b"RecordMemory",&src,b"recordPair",
+         b"(offset p (k + 8)) y",b"(offset p k) y")?;
+    edit(&args,&mut out,b"RecordMemory",&src,b"recordBank",
+         b"scalar ctx (cpu.stores (wordOffset i))",b"scalar ctx (cpu.stores 0)")?;
+
+    if args.report { put(&mut out,b",\n"); }
+    let src = original(&args,&mut out,b"ByteBatch")?;
+    edit(&args,&mut out,b"ByteBatch",&src,b"inclusive",
+         b"if i.toNat < count.toNat",b"if i.toNat \xe2\x89\xa4 count.toNat")?;
+    edit(&args,&mut out,b"ByteBatch",&src,b"missingGuard",
+         b"if i.toNat < count.toNat then readRow m base lo i else none",b"readRow m base lo i")?;
+    edit(&args,&mut out,b"ByteBatch",&src,b"wrongRow",
+         b"then readRow m base lo i",b"then readRow m base lo (i + 1)")?;
+    edit(&args,&mut out,b"ByteBatch",&src,b"wrongColumnStart",
+         b"then readRow m base lo i",b"then readRow m base 0 i")?;
+    edit(&args,&mut out,b"ByteBatch",&src,b"wrongAccumulator",
+         b"loop w slice i t r",b"loop w slice i initial r")?;
+
+    if args.report { put(&mut out,b"\n]\n"); }
+    finish(out)
+}
+
+fn inputs() -> Option<Run> uses env, alloc {
+    let mode = argument(1)?;
+    let archive = equal(&mode,b"archive");
+    let report = archive || equal(&mode,b"report");
+    if !report && !equal(&mode,b"prepare") { return None; }
+    let roots = argument(2)?;
+    let imports = argument(3)?;
+    let output = argument(4)?;
+    let statuses = if archive { copy(b"")? } else { argument(5)? };
+    Some(Run { roots:roots, imports:imports, output:output, statuses:statuses, report:report })
+}
+
+fn main() -> u8 uses env, alloc, fs, io {
+    let args = match inputs() {
+        Some(value) => value,
+        None => { eprint_bytes(b"expected prepare|report SOURCE IMPORTS OUTPUT STATUSES or archive SOURCE IMPORTS OUTPUT\n"); return 2; },
+    };
+    match run(&args) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid column proof inputs\n"); 1 },
+    }
+}

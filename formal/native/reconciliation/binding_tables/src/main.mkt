@@ -1,0 +1,478 @@
+// The host authenticates the archives. Convert their checked program
+// definitions and request order into local Lean sources.
+use std::byte_fields::line;
+use std::byte_fields::separated;
+use std::byte_index::Key;
+use std::byte_index::lookup;
+use std::byte_index::sort_unique;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json::count;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_text::compact;
+use std::source_text::replace_unique;
+use std::source_text::replace_all;
+use std::fs::read;
+
+fn input(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let mut path = [0u8;4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 64 * 1024 * 1024) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn json_input(i: usize) -> Option<Vec<u8>> uses env, fs, alloc {
+    let data = input(i)?;
+    compact(&data)
+}
+
+fn after(data: &[u8], start: usize, token: &[u8]) -> Option<usize>
+    ensures match result { Some(p) => start <= p && p <= data.len(), None => true, }
+{
+    if start > data.len() || token.len() > data.len() - start { return None; }
+    let stop = start + token.len();
+    if !equal(&data[start..stop], &token) { return None; }
+    Some(stop)
+}
+
+fn ident(s: &[u8]) -> bool {
+    if s.len() == 0 { return false; }
+    for i in 0usize..s.len() {
+        let c = s[i];
+        if !(c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_key(keys: &mut Vec<Key>, a: usize, b: usize, value: usize) -> bool uses alloc {
+    let ok = vec_try_reserve(&mut keys, 1);
+    if !ok { return false; }
+    vec_push(&mut keys, Key { start: a, end: b, value: value });
+    true
+}
+
+fn contains(text: &[u8], keys: &[Key], bytes: &[u8]) -> bool {
+    for i in 0usize..keys.len() {
+        let a = keys[i].start;
+        let b = keys[i].end;
+        if a <= b && b <= text.len() && equal(&text[a..b], &bytes) { return true; }
+    }
+    false
+}
+
+struct Programs {
+    formulas: Vec<Key>,
+    rows: Vec<Key>,
+}
+
+// Store the argument list as a byte range. The formula table maps each
+// identifier to its defining expression, independent of declaration order.
+fn programs(src: &[u8]) -> Option<Programs> uses alloc {
+    let mut rows: Vec<Key> = vec_new();
+    let mut formulas: Vec<Key> = vec_new();
+    let mut p = 0usize;
+    while p < src.len()
+        decreases src.len() - p
+    {
+        let row = line(&src, p)?;
+        if after(&src, p, b"def u") != None {
+            let stop = find(&src, b" : Formula := .", p);
+            if stop < row.end && stop > p && stop - p > 5 {
+                let rhs = after(&src, stop, b" : Formula := .")?;
+                let id = parse_u64(&src[p+5..stop])?;
+                let ok = push_key(&mut formulas, p+4, stop, rhs);
+                if !ok { return None; }
+            }
+        } else if after(&src, p, b"  ([") != None {
+            let close = find(&src, b"]", p);
+            let a = after(&src, close, b"],[")?;
+            let b = find(&src, b"])", a);
+            if a > b || b >= row.end { return None; }
+            let ok = push_key(&mut rows, a, b, 0);
+            if !ok { return None; }
+        }
+        p = row.next;
+    }
+    let unique = sort_unique(&src, &mut formulas);
+    if !unique || rows.len() != 4817 { return None; }
+    Some(Programs { formulas: formulas, rows: rows })
+}
+
+fn code_at(src: &[u8], table: &Programs, program: usize, position: u64) -> Option<usize> {
+    if program >= table.rows.len() { return None; }
+    let mut p = table.rows[program].start;
+    let limit = table.rows[program].end;
+    if limit > src.len() { return None; }
+    let mut left = position;
+    while p < limit
+        decreases left
+    {
+        let s = separated(&src[0..limit], p, 44)?;
+        if left == 0 { return lookup(&src, &table.formulas, &src[p..s.end]); }
+        p = s.next;
+        left -= 1;
+    }
+    None
+}
+
+// Only the four forms with a bounded integer interpretation may appear
+// in a narrowing request. A dimension or unknown helper remains open.
+fn code(src: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    if p >= src.len() { return None; }
+    let start = if src[p] == 98 {
+        after(&src, p, b"base a")?
+    } else if src[p] == 104 {
+        after(&src, p, b"helper ExecutionHelpers.rule")?
+    } else if src[p] == 119 {
+        after(&src, p, b"writes ExecutionWrites.t")?
+    } else {
+        after(&src, p, b"scalar Scalar.Corpus.shape")?
+    };
+    if start >= src.len() { return None; }
+    let mut i = start;
+    while i < src.len() && src[i] >= 48 && src[i] <= 57
+        invariant start <= i && i <= src.len()
+        decreases src.len() - i
+    {
+        i += 1;
+    }
+    if i == start { return None; }
+    let mut out = writer();
+    put(&mut out, &src[p..p+1]);
+    put(&mut out, &src[start..i]);
+    finish(out)
+}
+
+fn scalar_term(source: &[u8], digits: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut name = writer();
+    put(&mut name, b"def shape");
+    put(&mut name, &digits);
+    put(&mut name, b" : Shape := \xE2\x9F\xA8.");
+    let prefix = finish(name)?;
+    let mut p = 0usize;
+    while p < source.len()
+        decreases source.len() - p
+    {
+        let row = line(&source, p)?;
+        if after(&source, p, &prefix) != None {
+            let a = after(&source, p, &prefix)?;
+            let b = find(&source, b", fun e allowed => number ", a);
+            if a >= b || b >= row.end || !ident(&source[a..b]) { return None; }
+            let begin = after(&source, b, b", fun e allowed => number ")?;
+            if row.end < 15 { return None; }
+            let stop = row.end - 15;
+            if begin >= stop || after(&source, stop, b" (by decide)\xE2\x9F\xA9") == None { return None; }
+            let mut term = writer();
+            put(&mut term, &source[begin..stop]);
+            return finish(term);
+        }
+        p = row.next;
+    }
+    None
+}
+
+fn witness(templates: &[u8], scalar: &[u8], kind: &[u8], key: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if key.len() < 2 { return None; }
+    let mut body = if key[0] == 115 {
+        let term = scalar_term(&scalar, &key[1..key.len()])?;
+        let mut at = field(&templates, 0, b"s");
+        if find(&term, b"allowed", 0) < term.len() { at = field(&templates, 0, b"allowed"); }
+        let format = string(&templates, at)?;
+        replace_unique(&format, b"@TERM@", &term)?
+    } else if key[0] == 119 {
+        string(&templates, field(&templates, 0, b"w"))?
+    } else {
+        string(&templates, field(&templates, 0, &key))?
+    };
+    body = replace_all(&body, b"@NUM@", &key[1..key.len()])?;
+    replace_all(&body, b"@KIND@", &kind)
+}
+
+fn batch(out: &mut Writer, names: &mut Writer, n: usize) uses alloc {
+    if n % 40 == 0 {
+        if n > 0 {
+            put(&mut out, b"]\n");
+            put(&mut names, b",");
+        }
+        put(&mut names, b"batch");
+        number(&mut names, n as u64);
+        put(&mut out, b"def batch");
+        number(&mut out, n as u64);
+        put(&mut out, b" : List Claim := [");
+    } else {
+        put(&mut out, b",\n");
+    }
+}
+
+fn claim(out: &mut Writer, site: u64, program: u64, slot: u64, kind: &[u8], key: &[u8]) uses alloc {
+    put(&mut out, b"\xE2\x9F\xA8");
+    number(&mut out, site);
+    put(&mut out, b",");
+    number(&mut out, program);
+    put(&mut out, b",");
+    number(&mut out, slot);
+    put(&mut out, b",.");
+    put(&mut out, &kind);
+    put(&mut out, b",proof_");
+    put(&mut out, &kind);
+    put(&mut out, b"_");
+    put(&mut out, &key);
+    put(&mut out, b"\xE2\x9F\xA9");
+}
+
+fn witnesses(keys: &[u8], templates: &[u8], scalar: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut unique: Vec<Key> = vec_new();
+    let mut codes: Vec<Key> = vec_new();
+    let mut p = 0usize;
+    while p < keys.len()
+        decreases keys.len() - p
+    {
+        let row = line(&keys, p)?;
+        let split = find(&keys, b" ", p);
+        if split >= row.end { return None; }
+        if !contains(&keys, &unique, &keys[p..row.end]) {
+            let ok = push_key(&mut unique, p, row.end, split);
+            if !ok { return None; }
+        }
+        if !contains(&keys, &codes, &keys[split+1..row.end]) {
+            let ok = push_key(&mut codes, split+1, row.end, 0);
+            if !ok { return None; }
+        }
+        p = row.next;
+    }
+    let sorted = sort_unique(&keys, &mut unique);
+    if !sorted || codes.len() != 38 { return None; }
+    let mut out = writer();
+    for i in 0usize..unique.len() {
+        if i >= unique.len() { return None; }
+        let a = unique[i].start;
+        let b = unique[i].end;
+        let split = unique[i].value;
+        if a >= split || split >= b || b > keys.len() { return None; }
+        let body = witness(&templates, &scalar, &keys[a..split], &keys[split+1..b])?;
+        put(&mut out, &body);
+        put(&mut out, b"\n");
+    }
+    finish(out)
+}
+
+fn argument_rows(requests: &[u8], source: &[u8], scalar: &[u8], templates: &[u8], skeleton: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let table = programs(&source)?;
+    let offsets = array_offsets(&requests, 0)?;
+    if offsets.len() != 721 { return None; }
+    let mut keys = writer();
+    let mut claims = writer();
+    let mut names = writer();
+    let mut sites: Vec<Key> = vec_new();
+    let mut progs: Vec<Key> = vec_new();
+    let mut positions: Vec<Key> = vec_new();
+    for i in 0usize..offsets.len() {
+        if i >= offsets.len() { return None; }
+        let row = offsets[i];
+        if count(&requests, row)? != 4 { return None; }
+        let a = item(&requests, row, 0);
+        let b = item(&requests, row, 1);
+        let c = item(&requests, row, 2);
+        let site = unsigned(&requests, a)?;
+        let program = unsigned(&requests, b)?;
+        let slot = unsigned(&requests, c)?;
+        if site >= 11235 || program >= 4817 { return None; }
+        let kind = string(&requests, item(&requests, row, 3))?;
+        if !ident(&kind) { return None; }
+        let at = code_at(&source, &table, program as usize, slot)?;
+        let key = code(&source, at)?;
+        let stop = end(&requests, c);
+        let ok = push_key(&mut positions, a, stop, 0);
+        if !ok || a >= b || b >= c || c >= requests.len() { return None; }
+        if !contains(&requests, &sites, &requests[a..b]) {
+            let added = push_key(&mut sites, a, b, 0);
+            if !added { return None; }
+        }
+        if !contains(&requests, &progs, &requests[b..c]) {
+            let added = push_key(&mut progs, b, c, 0);
+            if !added { return None; }
+        }
+        put(&mut keys, &kind);
+        put(&mut keys, b" ");
+        put(&mut keys, &key);
+        put(&mut keys, b"\n");
+        batch(&mut claims, &mut names, i);
+        claim(&mut claims, site, program, slot, &kind, &key);
+    }
+    let distinct = sort_unique(&requests, &mut positions);
+    if !distinct || sites.len() != 662 || progs.len() != 216 { return None; }
+    let list = finish(names)?;
+    put(&mut claims, b"]\ndef claims := [");
+    put(&mut claims, &list);
+    put(&mut claims, b"].flatten");
+    let rows = finish(claims)?;
+    let pairs = finish(keys)?;
+    let rules = witnesses(&pairs, &templates, &scalar)?;
+    let expanded = replace_unique(&skeleton, b"@WITNESSES@", &rules)?;
+    replace_unique(&expanded, b"@CLAIMS@", &rows)
+}
+
+// Resolve constraint names against the independent policy and enum
+// inventory. Save each occurrence before checking the two read sequences.
+fn choice(policy: &[u8], key: &[u8]) -> Option<usize> uses alloc {
+    let rules = field(&policy, 0, b"rules");
+    let mut at = field(&policy, rules, &key);
+    if at == policy.len() { at = field(&policy, 0, b"fallback"); }
+    let target = string(&policy, at)?;
+    let values = array_offsets(&policy, field(&policy, 0, b"values"))?;
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let name = string(&policy, values[i])?;
+        if equal(&name, &target) { return Some(i); }
+    }
+    None
+}
+
+struct Reads {
+    keys: Vec<Key>,
+    rewritten: Vec<u8>,
+    rows: Vec<u8>,
+}
+
+fn resolve(policy: &[u8], src: &[u8]) -> Option<Reads> uses alloc {
+    let mut keys: Vec<Key> = vec_new();
+    let mut out = writer();
+    let mut rows = writer();
+    put(&mut rows, b"[");
+    let mut pos = 0usize;
+    while pos < src.len()
+        decreases src.len() - pos
+    {
+        let start = find(&src, b"(\"zUnpredictable_", pos);
+        if start >= src.len() {
+            put(&mut out, &src[pos..src.len()]);
+            break;
+        }
+        if start < pos || src.len() - start < 17 { return None; }
+        let key = start + 3;
+        let quote = find(&src, b"\"", key);
+        if quote <= start+17 || quote >= src.len() || !ident(&src[key..quote]) { return None; }
+        put(&mut out, &src[pos..quote]);
+        if after(&src, quote, b"\",0)") == None {
+            pos = quote;
+        } else {
+            let index = choice(&policy, &src[key..quote])?;
+            if keys.len() > 0 { put(&mut rows, b","); }
+            let ok = push_key(&mut keys, key, quote, index);
+            if !ok || quote > src.len() || src.len() - quote < 4 { return None; }
+            put(&mut rows, b"[\"");
+            put(&mut rows, &src[key..quote]);
+            put(&mut rows, b"\",");
+            number(&mut rows, index as u64);
+            put(&mut rows, b"]");
+            put(&mut out, b"\",");
+            number(&mut out, index as u64);
+            put(&mut out, b")");
+            pos = quote + 4;
+        }
+    }
+    put(&mut rows, b"]");
+    Some(Reads { keys: keys, rewritten: finish(out)?, rows: finish(rows)? })
+}
+
+fn same_key(left: &[u8], a: &Key, right: &[u8], b: &Key) -> bool {
+    if a.start >= a.end || a.end > left.len() || b.start >= b.end || b.end > right.len() { return false; }
+    equal(&left[a.start..a.end], &right[b.start..b.end])
+}
+
+fn consistent(decoder: &[u8], reads: &[Key], executions: &[u8], bank: &[Key]) -> bool {
+    if reads.len() != 7 || bank.len() != 10 { return false; }
+    let mut n = 0usize;
+    for i in 0usize..7 {
+        let mut last = true;
+        for j in i+1..7 {
+            if same_key(&decoder, &reads[i], &decoder, &reads[j]) { last = false; }
+        }
+        if last && reads[i].value == 2 {
+            if n >= 6 { return false; }
+            n += 1;
+        }
+    }
+    if n != 6 { return false; }
+    for i in 0usize..5 {
+        if !same_key(&executions, &bank[i], &executions, &bank[i+5]) { return false; }
+        for j in 0usize..i {
+            if same_key(&executions, &bank[i], &executions, &bank[j]) { return false; }
+        }
+        let mut found = false;
+        for j in 0usize..7 {
+            if same_key(&executions, &bank[i], &decoder, &reads[j]) && bank[i].value == reads[j].value {
+                found = true;
+            }
+        }
+        if !found { return false; }
+    }
+    true
+}
+
+fn integrated(policy: &[u8], decoder: &[u8], execution: &[u8], edit: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let dec = resolve(&policy, &decoder)?;
+    let exe = resolve(&policy, &execution)?;
+    if !consistent(&decoder, &dec.keys, &execution, &exe.keys) { return None; }
+    let before = string(&edit, item(&edit, 0, 0))?;
+    let replacement = string(&edit, item(&edit, 0, 1))?;
+    let fixed = replace_unique(&exe.rewritten, &before, &replacement)?;
+    let mut out = writer();
+    put(&mut out, b"{\"ExecutionRepliesRows\":");
+    put(&mut out, &exe.rows);
+    put(&mut out, b",\"ObservationRows\":");
+    put(&mut out, &dec.rows);
+    put(&mut out, b"}\n");
+    number(&mut out, dec.rewritten.len() as u64);
+    put(&mut out, b"\n");
+    put(&mut out, &dec.rewritten);
+    put(&mut out, &fixed);
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs {
+    if equal(&mode, b"policy") {
+        let policy = json_input(2)?;
+        let decoder = input(3)?;
+        let execution = input(4)?;
+        let edit = json_input(5)?;
+        return integrated(&policy, &decoder, &execution, &edit);
+    }
+    if equal(&mode, b"arguments") {
+        let requests = json_input(2)?;
+        let programs = input(3)?;
+        let scalar = input(4)?;
+        let templates = json_input(5)?;
+        let skeleton = input(6)?;
+        return argument_rows(&requests, &programs, &scalar, &templates, &skeleton);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc, env, fs, io {
+    let mut mode = [0u8; 32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid binding table or proof source\n"); 1 },
+    }
+}

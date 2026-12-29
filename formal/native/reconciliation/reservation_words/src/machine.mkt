@@ -1,0 +1,1036 @@
+use instruction::decode;
+use std::decimal::parse_i64;
+use std::json::end;
+// Affine execution over two inclusive length endpoints. A branch must be
+// uniform over the entire interval. Unknown bytes and register contents
+// cannot supply addresses, branch predicates or arithmetic operands.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::bytes::find;
+use std::source_text::replace_span;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::item;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_string::encode_ascii;
+
+const TOP: u64 = 0x1fffff000;
+const OUTER: u64 = 0x1ffffed00;
+const LOCAL: u64 = 0x1ffffebe0;
+const RESULT: u64 = 0x1ffffeea0;
+const LIMIT: u64 = 65535;
+const SUCCESS: usize = 8;
+const MODULUS: i128 = 18446744073709551616;
+
+#[derive(Copy)]
+enum Fault {
+    Unknown, Constant, Product, Wrap, Equality, Condition, Varying, Flags,
+    Capacity, Bounds, Lane, Depth, Uninitialized, Access, VectorStore,
+    Load, Store, Extra, Size, AllocatorStack, Free, ReleaseStack, Header(usize),
+    Unexpected, FailureAddress, FailureVector, ScratchSave, Arguments,
+    Multiple, Bank, Ledger, BoundedSave, Missing, Restore, Edge, Allocations,
+    Releases, Reload, ReloadError, Memory, Cmn, Sum, Limb, Operation, Pc, Fuel,
+    Decode(usize,usize), MissingPc(u64), Unsupported(usize,usize),
+}
+
+fn message(f: Fault) -> Option<Vec<u8>> uses alloc {
+    match f {
+        Fault::Unknown => copy(b"read clobbered register"),
+        Fault::Constant => copy(b"nonconstant operand"),
+        Fault::Product => copy(b"nonlinear product"),
+        Fault::Wrap => copy(b"nonuniform wrap"),
+        Fault::Equality => copy(b"ambiguous equality"),
+        Fault::Condition => copy(b"unsupported condition"),
+        Fault::Varying => copy(b"nonuniform comparison"),
+        Fault::Flags => copy(b"unavailable flags"),
+        Fault::Capacity => copy(b"split length at capacity boundaries"),
+        Fault::Bounds => copy(b"length bounds"),
+        Fault::Lane => copy(b"failure lane"),
+        Fault::Depth => copy(b"invalid stack depth"),
+        Fault::Uninitialized => copy(b"uninitialized stack load"),
+        Fault::Access => copy(b"stack access"),
+        Fault::VectorStore => copy(b"clobbered vector store"),
+        Fault::Load => copy(b"unsupported load"),
+        Fault::Store => copy(b"unsupported store"),
+        Fault::Extra => copy(b"extra allocation"),
+        Fault::Size => copy(b"allocation size"),
+        Fault::AllocatorStack => copy(b"allocator stack"),
+        Fault::Free => copy(b"wrong release"),
+        Fault::ReleaseStack => copy(b"release stack"),
+        Fault::Header(i) => {
+            let n = digits(i as u64)?;
+            concat(b"column header ",&n)
+        },
+        Fault::Unexpected => copy(b"unexpected failure"),
+        Fault::FailureAddress => copy(b"failure address"),
+        Fault::FailureVector => copy(b"failure Q0"),
+        Fault::ScratchSave => copy(b"scratch save"),
+        Fault::Arguments => copy(b"reservation arguments"),
+        Fault::Multiple => copy(b"multiple reservations"),
+        Fault::Bank => copy(b"caller bank"),
+        Fault::Ledger => copy(b"opening ledger"),
+        Fault::BoundedSave => copy(b"bounded save"),
+        Fault::Missing => copy(b"missing reservation"),
+        Fault::Restore => copy(b"restored bank"),
+        Fault::Edge => copy(b"caller edge"),
+        Fault::Allocations => copy(b"allocation count"),
+        Fault::Releases => copy(b"release count"),
+        Fault::Reload => copy(b"success reload"),
+        Fault::ReloadError => copy(b"reloaded error"),
+        Fault::Memory => copy(b"changed caller memory"),
+        Fault::Cmn => copy(b"unsupported CMN"),
+        Fault::Sum => copy(b"unsupported zero sum"),
+        Fault::Limb => copy(b"missing low limb"),
+        Fault::Operation => copy(b"unsupported operation"),
+        Fault::Pc => copy(b"unexpected reservation PC"),
+        Fault::Fuel => copy(b"reservation instruction bound"),
+        _ => None,
+    }
+}
+
+#[derive(Copy)]
+struct Word {
+    left: u64,
+    right: u64,
+    valid: bool,
+}
+
+fn invalid() -> Word { Word { left:0, right:0, valid:false } }
+
+fn constant(n: u64) -> Word { Word { left:n, right:n, valid:true } }
+
+fn known(v: Word) -> Result<Word,Fault> {
+    if !v.valid { return Err(Fault::Unknown); }
+    Ok(v)
+}
+
+fn fixed(v: Word) -> Result<u64,Fault> {
+    let x = known(v)?;
+    if x.left != x.right { return Err(Fault::Constant); }
+    Ok(x.left)
+}
+
+fn same(a: Word, b: Word) -> bool {
+    a.valid == b.valid && (!a.valid || (a.left == b.left && a.right == b.right))
+}
+
+#[derive(Copy)]
+struct Flags {
+    left: i128,
+    right: i128,
+    ready: bool,
+}
+
+fn condition(flags: Flags, code: u64) -> Result<bool,Fault> {
+    if !flags.ready { return Err(Fault::Flags); }
+    let lo = if flags.left < flags.right { flags.left } else { flags.right };
+    let hi = if flags.left > flags.right { flags.left } else { flags.right };
+    if code == 0 || code == 1 {
+        if (lo != 0 || hi != 0) && lo <= 0 && hi >= 0 { return Err(Fault::Equality); }
+        return Ok((lo == 0) == (code == 0));
+    }
+    if code != 2 && code != 3 && code != 8 && code != 9 { return Err(Fault::Condition); }
+    let cutoff = if code <= 3 { 0i128 } else { 1i128 };
+    if lo < cutoff && hi >= cutoff { return Err(Fault::Varying); }
+    Ok((lo >= cutoff) == (code == 2 || code == 8))
+}
+
+struct Arithmetic {
+    low: Word,
+    high: i128,
+}
+
+// The quotient of each endpoint by 2^64 must be the same. In particular,
+// subtraction below zero has quotient -1 and a positive wrapped residue.
+fn arithmetic(op: u8, x: Word, y: Word) -> Result<Arithmetic,Fault> {
+    let a = known(x)?;
+    let b = known(y)?;
+    let mut low = invalid();
+    let mut left = 0i128;
+    let mut right = 0i128;
+    if op == 2 {
+        if a.left != a.right && b.left != b.right { return Err(Fault::Product); }
+        let x0 = (a.left as u128) *% (b.left as u128);
+        let x1 = (a.right as u128) *% (b.right as u128);
+        left = (x0 >> 64) as% i128;
+        right = (x1 >> 64) as% i128;
+        low = Word { left:x0 as% u64, right:x1 as% u64, valid:true };
+    } else if op == 1 {
+        if a.left < b.left { left = -1; }
+        if a.right < b.right { right = -1; }
+        low = Word { left:a.left -% b.left, right:a.right -% b.right, valid:true };
+    } else {
+        if a.left > u64::MAX-b.left { left = 1; }
+        if a.right > u64::MAX-b.right { right = 1; }
+        low = Word { left:a.left +% b.left, right:a.right +% b.right, valid:true };
+    }
+    if left != right { return Err(Fault::Wrap); }
+    Ok(Arithmetic { low:low, high:left })
+}
+
+struct State {
+    cap: Word,
+    fail: usize,
+    x: [Word;32],
+    initial: [Word;32],
+    saved: [Word;32],
+    entered: bool,
+    q0: [Word;32],
+    q1: [Word;32],
+    mem: [Word;150],
+    opening: [Word;150],
+    flags: Flags,
+    pc: u64,
+    peak: u64,
+    calls: [Word;8],
+    requests: usize,
+    released: usize,
+    cut: bool,
+}
+
+fn initial(base: u64, lo: u64, hi: u64, fail: usize) -> Result<State,Fault> {
+    if lo > hi { return Err(Fault::Bounds); }
+    if (lo == 0 && hi > 0) || (lo < LIMIT && hi >= LIMIT) { return Err(Fault::Capacity); }
+    if fail > SUCCESS || (fail < SUCCESS && lo == 0) { return Err(Fault::Lane); }
+    let none = invalid();
+    let mut x = [none;32];
+    for i in 0usize..31usize {
+        x[i] = constant(0x9e3779b97f4a7c15u64 *% ((i as u64)+1));
+    }
+    x[1] = Word { left:lo, right:hi, valid:true };
+    x[31] = constant(TOP);
+    let cap = if lo >= LIMIT { constant(LIMIT) } else { x[1] };
+    Ok(State { cap:cap, fail:fail, x:x, initial:x, saved:[none;32], entered:false,
+        q0:[none;32], q1:[none;32], mem:[none;150], opening:[none;150],
+        flags:Flags { left:0, right:0, ready:false }, pc:base, peak:0,
+        calls:[none;8], requests:0, released:0, cut:false })
+}
+
+
+fn sp(s: &State) -> Result<u64,Fault> { fixed(s.x[31]) }
+
+fn reg(s: &State, i: usize) -> Result<Word,Fault> {
+    if i == 31 { return Ok(constant(0)); }
+    if i >= 32 { return Err(Fault::Operation); }
+    known(s.x[i])
+}
+
+fn stack(s: &mut State, old_sp: u64) -> Result<(),Fault> {
+    let p = sp(&s)?;
+    if p < TOP-1200 || p > TOP || p%16 != 0 { return Err(Fault::Depth); }
+    if TOP-p > s.peak { s.peak = TOP-p; }
+    if p > old_sp {
+        for i in 0usize..150usize {
+            let address = TOP-1200+(i as u64)*8;
+            if old_sp <= address && address < p { s.mem[i] = invalid(); }
+        }
+    }
+    Ok(())
+}
+
+fn slot(addr: u64) -> Result<usize,Fault> {
+    if addr < TOP-1200 || addr >= TOP || addr%8 != 0 { return Err(Fault::Access); }
+    Ok(((addr-(TOP-1200))/8) as usize)
+}
+
+fn read(s: &State, addr: u64) -> Result<Word,Fault> {
+    if addr < sp(&s)? || addr >= TOP { return Err(Fault::Uninitialized); }
+    let i = slot(addr)?;
+    if i >= 150 || !s.mem[i].valid { return Err(Fault::Uninitialized); }
+    Ok(s.mem[i])
+}
+
+fn transfer(s: &mut State, load: bool, t: usize, addr: u64, size: u64) -> Result<(),Fault> {
+    if t >= 32 || addr%8 != 0 || addr < sp(&s)? || addr >= TOP || size > TOP-addr {
+        return Err(Fault::Access);
+    }
+    let i = slot(addr)?;
+    if i >= 150 { return Err(Fault::Access); }
+    if size == 16 {
+        if i >= 149 || addr > u64::MAX-8 { return Err(Fault::Access); }
+        if load {
+            let low = read(&s,addr)?;
+            let high = read(&s,addr+8)?;
+            s.q0[t] = low;
+            s.q1[t] = high;
+        } else {
+            if !s.q0[t].valid || !s.q1[t].valid { return Err(Fault::VectorStore); }
+            s.mem[i] = s.q0[t];
+            s.mem[i+1] = s.q1[t];
+        }
+    } else if load {
+        let value = read(&s,addr)?;
+        if t == 31 || (size != 4 && size != 8) { return Err(Fault::Load); }
+        s.x[t] = if size == 8 { value } else { constant(fixed(value)? & 0xffffffff) };
+    } else {
+        if size != 8 { return Err(Fault::Store); }
+        let value = reg(&s,t)?;
+        s.mem[i] = value;
+    }
+    Ok(())
+}
+
+fn width(i: usize) -> u64 { if i == 0 || i == 7 { 1 } else { 8 } }
+
+fn pointer(i: usize) -> u64 {
+    0x110000000 + ((5 *% (i as u64))%8)*0x100000
+}
+
+fn external(s: &mut State, malloc: bool) -> Result<(),Fault> {
+    let next = fixed(reg(&s,30)?)?;
+    let arg = reg(&s,0)?;
+    s.pc = next;
+    for i in 0usize..19usize { s.x[i] = invalid(); }
+    s.x[30] = invalid();
+    s.flags.ready = false;
+    for i in 0usize..32usize { s.q0[i] = invalid(); s.q1[i] = invalid(); }
+    if malloc {
+        let i = s.requests;
+        if i >= 8 || i > s.fail { return Err(Fault::Extra); }
+        let desired = arithmetic(2,s.cap,constant(width(i)))?;
+        if s.cap.left == 0 || !same(arg,desired.low) { return Err(Fault::Size); }
+        let frame = if i == 4 { 144u64 } else { 80u64 };
+        if sp(&s)? != LOCAL-frame { return Err(Fault::AllocatorStack); }
+        s.calls[i] = arg;
+        s.requests = i+1;
+        s.x[0] = if i == s.fail { constant(0) } else { constant(pointer(i)) };
+    } else {
+        let i = s.released;
+        if !s.cut || i >= s.fail || i >= 8 || !same(arg,constant(pointer(i))) { return Err(Fault::Free); }
+        if sp(&s)? != LOCAL-32 { return Err(Fault::ReleaseStack); }
+        s.released = i+1;
+    }
+    Ok(())
+}
+
+fn headers(s: &State, addr: u64, count: usize) -> Result<(),Fault> {
+    if addr > u64::MAX-192 { return Err(Fault::Access); }
+    for i in 0usize..8usize {
+        let a = addr + 24*(i as u64);
+        let capacity = if i < count { s.cap } else { constant(0) };
+        let ptr = if i < count { pointer(i) } else { width(i) };
+        let cap = read(&s,a)?;
+        let p = read(&s,a+8)?;
+        let length = read(&s,a+16)?;
+        if !same(cap,capacity) || !same(p,constant(ptr)) || !same(length,constant(0)) { return Err(Fault::Header(i)); }
+    }
+    Ok(())
+}
+
+fn ledger(s: &State) -> Result<(),Fault> {
+    let regs = [28usize,27,26,25,24,23,22,21,20,19,29,30];
+    for i in 0usize..12usize {
+        let r = regs[i];
+        if !same(read(&s,OUTER+128+8*(i as u64))?,constant(0)) { return Err(Fault::Ledger); }
+        if r >= 32 || !same(read(&s,OUTER+672+8*(i as u64))?,s.initial[r]) { return Err(Fault::BoundedSave); }
+    }
+    Ok(())
+}
+
+fn saved(s: &State) -> bool {
+    for i in 19usize..32usize {
+        if !same(s.saved[i],s.x[i]) { return false; }
+    }
+    true
+}
+
+fn enter(s: &mut State, base: u64) -> Result<(),Fault> {
+    if sp(&s)? != OUTER || !same(reg(&s,0)?,constant(RESULT)) || !same(reg(&s,1)?,s.cap) {
+        return Err(Fault::Arguments);
+    }
+    if s.entered { return Err(Fault::Multiple); }
+    if base > u64::MAX-84 { return Err(Fault::Pc); }
+    s.entered = true;
+    s.saved = s.initial;
+    s.saved[19] = constant(OUTER+224);
+    s.saved[20] = s.initial[8];
+    s.saved[21] = s.initial[0];
+    s.saved[25] = s.initial[1];
+    s.saved[29] = constant(TOP-16);
+    s.saved[30] = constant(base+84);
+    s.saved[31] = constant(OUTER);
+    if !saved(&s) { return Err(Fault::Bank); }
+    s.opening = s.mem;
+    ledger(&s)
+}
+
+fn failure(s: &mut State) -> Result<(),Fault> {
+    let k = s.fail;
+    if !s.entered || k >= 8 || s.cut || sp(&s)? != LOCAL { return Err(Fault::Unexpected); }
+    s.cut = true;
+    ledger(&s)?;
+    headers(&s,LOCAL+8,k)?;
+    if s.requests != k+1 || !same(reg(&s,0)?,constant(RESULT)) { return Err(Fault::FailureAddress); }
+    if !same(s.q0[0],constant(width(k))) || !same(s.q1[0],s.calls[k]) { return Err(Fault::FailureVector); }
+    let regs = [28usize,27,22,21,20,19,29,30];
+    for i in 0usize..8usize {
+        let r = regs[i];
+        if r >= 32 || !same(read(&s,LOCAL+224+8*(i as u64))?,s.saved[r]) { return Err(Fault::ScratchSave); }
+    }
+    Ok(())
+}
+
+
+// Operand fields retain the native decoder's absolute branch addresses.
+// Negative transfer offsets occupy the same 64-bit slot as immediates.
+struct Command {
+    name: Vec<u8>,
+    fields: [u64;5],
+    mode: u8,
+}
+
+fn instruction(pc: u64, word: u64) -> Option<Command> uses alloc {
+    let raw = decode(pc,word)?;
+    let mut values = [0u64;5];
+    if raw.len() == 0 { return None; }
+    if raw[0] == 34 {
+        let error = string(&raw,0)?;
+        return Some(Command { name:error, fields:values, mode:255 });
+    }
+    let args = array_offsets(&raw,0)?;
+    if args.len() < 2 || args.len() > 7 { return None; }
+    let name = string(&raw,args[0])?;
+    let mut mode = 0u8;
+    for i in 1usize..args.len() {
+        if i >= args.len() || i == 0 { return None; }
+        let pos = args[i];
+        if i == 6 {
+            let text = string(&raw,pos)?;
+            if equal(&text,b"pre") { mode = 1; }
+            else if equal(&text,b"post") { mode = 2; }
+            else if !equal(&text,b"plain") { return None; }
+        } else {
+            if i > 5 || pos >= raw.len() { return None; }
+            if raw[pos] == 45 {
+                let finish = end(&raw,pos);
+                if finish <= pos || finish > raw.len() { return None; }
+                let v = parse_i64(&raw[pos..finish])?;
+                values[i-1] = v as% u64;
+            } else { values[i-1] = unsigned(&raw,pos)?; }
+        }
+    }
+    Some(Command { name:name, fields:values, mode:mode })
+}
+
+struct Block {
+    name: Vec<u8>,
+    base: u64,
+    body: Vec<Command>,
+}
+
+struct Program {
+    blocks: Vec<Block>,
+    first: u64,
+    malloc: u64,
+    free: u64,
+}
+
+fn routine(data: &[u8], name: &[u8], blocks: &mut Vec<Block>) -> Option<()> uses alloc {
+    let entry = field(&data,0,&name);
+    if entry >= data.len() { return Some(()); }
+    let base = unsigned(&data,item(&data,entry,0))?;
+    let raw = array_offsets(&data,item(&data,entry,1))?;
+    let mut ops: Vec<Command> = vec_new();
+    for i in 0usize..raw.len() {
+        if equal(&name,b"bounded") && i >= 25 { break; }
+        if i >= raw.len() || i as u64 > (u64::MAX-base)/4 { return None; }
+        let word = unsigned(&data,raw[i])?;
+        let op = instruction(base+4*(i as u64),word)?;
+        let space = vec_try_reserve(&mut ops,1);
+        if !space { return None; }
+        vec_push(&mut ops,op);
+    }
+    let id = copy(&name)?;
+    let space = vec_try_reserve(&mut blocks,1);
+    if !space { return None; }
+    vec_push(&mut blocks,Block { name:id, base:base, body:ops });
+    Some(())
+}
+
+fn program(data: &[u8]) -> Option<Program> uses alloc {
+    let first = unsigned(&data,item(&data,field(&data,0,b"bounded"),0))?;
+    let malloc = unsigned(&data,item(&data,field(&data,0,b"_malloc"),0))?;
+    let free = unsigned(&data,item(&data,field(&data,0,b"_free"),0))?;
+    let mut blocks: Vec<Block> = vec_new();
+    routine(&data,b"bounded",&mut blocks)?;
+    routine(&data,b"scratch",&mut blocks)?;
+    routine(&data,b"try_reserve_exact",&mut blocks)?;
+    routine(&data,b"finish_grow",&mut blocks)?;
+    routine(&data,b"drop",&mut blocks)?;
+    Some(Program { blocks:blocks, first:first, malloc:malloc, free:free })
+}
+
+fn locate(p: &Program, pc: u64) -> Result<(usize,usize),Fault> {
+    for i in 0usize..p.blocks.len() {
+        let base = p.blocks[i].base;
+        if pc >= base && (pc-base)%4 == 0 {
+            let index = ((pc-base)/4) as usize;
+            if index < p.blocks[i].body.len() { return Ok((i,index)); }
+        }
+    }
+    Err(Fault::MissingPc(pc))
+}
+
+fn branch(s: &mut State, cmd: &Command) -> Result<bool,Fault> {
+    let a = cmd.fields;
+    if equal(&cmd.name,b"b") || equal(&cmd.name,b"bl") {
+        if equal(&cmd.name,b"bl") { s.x[30] = constant(s.pc); }
+        s.pc = a[0];
+    } else if equal(&cmd.name,b"ret") {
+        let target = fixed(reg(&s,a[0] as usize)?)?;
+        s.pc = target;
+    } else if equal(&cmd.name,b"cond") {
+        if condition(s.flags,a[0])? { s.pc = a[1]; }
+    } else if equal(&cmd.name,b"cbz") || equal(&cmd.name,b"cbnz") {
+        let mut v = reg(&s,a[0] as usize)?;
+        if a[1] == 32 { v = constant(fixed(v)? & 0xffffffff); }
+        let flags = Flags { left:v.left as i128, right:v.right as i128, ready:true };
+        let code = if equal(&cmd.name,b"cbnz") { 1u64 } else { 0u64 };
+        if condition(flags,code)? { s.pc = a[2]; }
+    } else if equal(&cmd.name,b"tbnz") {
+        let value = fixed(reg(&s,a[0] as usize)?)?;
+        if a[1] > 31 { return Err(Fault::Operation); }
+        if (value & (1u64 <<% (a[1] as u32))) != 0 { s.pc = a[2]; }
+    } else { return Ok(false); }
+    Ok(true)
+}
+
+fn add_offset(base: u64, bits: u64) -> Result<u64,Fault> {
+    let addr = (base as i128) + ((bits as% i64) as i128);
+    if addr < 0 || addr > 18446744073709551615 { return Err(Fault::Access); }
+    Ok(addr as u64)
+}
+
+fn memory(s: &mut State, cmd: &Command) -> Result<bool,Fault> {
+    let a = cmd.fields;
+    let d = a[0] as usize;
+    let b = a[1] as usize;
+    if equal(&cmd.name,b"ldp") || equal(&cmd.name,b"stp") {
+        let n = a[2] as usize;
+        if n >= 32 || a[4] > 16 { return Err(Fault::Operation); }
+        let base = fixed(s.x[n])?;
+        let offset = add_offset(base,a[3])?;
+        let addr = if cmd.mode == 2 { base } else { offset };
+        if cmd.mode == 1 { s.x[n] = constant(offset); }
+        let load = equal(&cmd.name,b"ldp");
+        transfer(&mut s,load,d,addr,a[4])?;
+        if addr > u64::MAX-a[4] { return Err(Fault::Access); }
+        transfer(&mut s,load,b,addr+a[4],a[4])?;
+        if cmd.mode == 2 { s.x[n] = constant(offset); }
+    } else if equal(&cmd.name,b"ldr") || equal(&cmd.name,b"str") {
+        if b >= 32 { return Err(Fault::Operation); }
+        let addr = add_offset(fixed(s.x[b])?,a[2])?;
+        transfer(&mut s,equal(&cmd.name,b"ldr"),d,addr,a[3])?;
+    } else if equal(&cmd.name,b"strx") {
+        if b >= 32 { return Err(Fault::Operation); }
+        let base = fixed(s.x[b])?;
+        let off = fixed(reg(&s,a[2] as usize)?)?;
+        if base > u64::MAX-off { return Err(Fault::Access); }
+        transfer(&mut s,false,d,base+off,8)?;
+    } else { return Ok(false); }
+    Ok(true)
+}
+
+fn step(s: &mut State, cmd: &Command) -> Result<(),Fault> {
+    if s.pc > u64::MAX-4 { return Err(Fault::Pc); }
+    s.pc += 4;
+    let jump = branch(&mut s,&cmd)?;
+    if jump { return Ok(()); }
+    let moved = memory(&mut s,&cmd)?;
+    if moved { return Ok(()); }
+    let a = cmd.fields;
+    let d = a[0] as usize;
+    let n = a[1] as usize;
+    let m = a[2] as usize;
+    if d >= 32 { return Err(Fault::Operation); }
+    if equal(&cmd.name,b"mov") && d != 31 {
+        if n >= 32 { return Err(Fault::Operation); }
+        // A dead volatile register may be copied until overwritten.
+        s.x[d] = if n == 31 { constant(0) } else { s.x[n] };
+    } else if equal(&cmd.name,b"imm") && d != 31 {
+        s.x[d] = constant(a[1]);
+    } else if equal(&cmd.name,b"addi") || equal(&cmd.name,b"subi") {
+        if n >= 32 { return Err(Fault::Operation); }
+        let kind = if equal(&cmd.name,b"addi") { 0u8 } else { 1u8 };
+        let calc = arithmetic(kind,s.x[n],constant(a[2]))?;
+        s.x[d] = calc.low;
+    } else if equal(&cmd.name,b"cmp") || equal(&cmd.name,b"cmpi") || equal(&cmd.name,b"cmni") {
+        let reg_cmp = equal(&cmd.name,b"cmp");
+        let x = if reg_cmp { reg(&s,d)? } else { known(s.x[d])? };
+        let mut y = if reg_cmp { reg(&s,n)? } else { constant(a[1]) };
+        if equal(&cmd.name,b"cmni") {
+            if a[1] != 1 { return Err(Fault::Cmn); }
+            y = constant(u64::MAX);
+        }
+        s.flags = Flags { left:(x.left as i128)-(y.left as i128),
+            right:(x.right as i128)-(y.right as i128), ready:true };
+    } else if equal(&cmd.name,b"csel") && d != 31 {
+        let selected = if condition(s.flags,a[3])? { n } else { m };
+        let value = reg(&s,selected)?;
+        s.x[d] = value;
+    } else if d != 31 && (equal(&cmd.name,b"sub") || equal(&cmd.name,b"adds") ||
+            equal(&cmd.name,b"mul") || equal(&cmd.name,b"umulh")) {
+        let x = reg(&s,n)?;
+        let y = reg(&s,m)?;
+        let kind = if equal(&cmd.name,b"adds") { 0u8 } else if equal(&cmd.name,b"sub") { 1u8 } else { 2u8 };
+        let calc = arithmetic(kind,x,y)?;
+        if equal(&cmd.name,b"umulh") {
+            if calc.high < 0 || calc.high > 18446744073709551615 { return Err(Fault::Wrap); }
+            s.x[d] = constant(calc.high as u64);
+        } else { s.x[d] = calc.low; }
+        if kind == 0 {
+            let left = (x.left as i128)+(y.left as i128);
+            let right = (x.right as i128)+(y.right as i128);
+            if left <= 0 || right <= 0 { return Err(Fault::Sum); }
+            s.flags = Flags { left:left-MODULUS, right:right-MODULUS, ready:true };
+        }
+    } else if equal(&cmd.name,b"zero") {
+        s.q0[d] = constant(0);
+        s.q1[d] = constant(0);
+    } else if equal(&cmd.name,b"fmov") {
+        let value = reg(&s,n)?;
+        s.q0[d] = value;
+        s.q1[d] = constant(0);
+    } else if equal(&cmd.name,b"ins") {
+        if !s.q0[d].valid { return Err(Fault::Limb); }
+        let value = reg(&s,n)?;
+        s.q1[d] = value;
+    } else { return Err(Fault::Operation); }
+    Ok(())
+}
+
+fn check_exit(s: &State, edge: usize) -> Result<usize,Fault> {
+    if !s.entered { return Err(Fault::Missing); }
+    if sp(&s)? != OUTER || !saved(&s) { return Err(Fault::Restore); }
+    ledger(&s)?;
+    let k = s.fail;
+    let failure = k != SUCCESS;
+    let expected = if failure { 270usize } else { 25usize };
+    if s.cut != failure || edge != expected || k > 8 { return Err(Fault::Edge); }
+    let count = if s.cap.left == 0 { 0usize } else { 8usize };
+    let attempts = if failure { k+1 } else { count };
+    let releases = if failure { k } else { 0usize };
+    if s.requests != attempts { return Err(Fault::Allocations); }
+    if s.released != releases { return Err(Fault::Releases); }
+    if !failure {
+        headers(&s,RESULT,count)?;
+        if !same(reg(&s,8)?,s.cap) || !same(s.q0[0],read(&s,RESULT+8)?) || !same(s.q1[0],constant(0)) {
+            return Err(Fault::Reload);
+        }
+    } else {
+        if k >= 8 || !same(read(&s,RESULT)?,reg(&s,8)?) || !same(reg(&s,8)?,constant(u64::MAX)) ||
+                !same(s.q0[0],read(&s,RESULT+8)?) || !same(s.q1[0],read(&s,RESULT+16)?) ||
+                !same(s.q0[0],constant(width(k))) || !same(s.q1[0],s.calls[k]) {
+            return Err(Fault::ReloadError);
+        }
+    }
+    let end = if failure { RESULT+24 } else { RESULT+192 };
+    for i in 0usize..150usize {
+        let addr = TOP-1200+(i as u64)*8;
+        if (addr < RESULT || addr >= end) && !same(s.mem[i],s.opening[i]) { return Err(Fault::Memory); }
+    }
+    Ok(if failure { k } else { count })
+}
+
+fn complete(s: &State, edge: usize, steps: usize, out: &mut Writer) -> Result<(),Fault> uses alloc {
+    let live = check_exit(&s,edge)?;
+    let mut left = 0u64;
+    let mut right = 0u64;
+    for i in 0usize..live {
+        if i >= 8 || left > u64::MAX-s.calls[i].left || right > u64::MAX-s.calls[i].right {
+            return Err(Fault::Size);
+        }
+        left += s.calls[i].left;
+        right += s.calls[i].right;
+    }
+    put(&mut out,b"],\"edge\":");
+    number(&mut out,edge as u64);
+    put(&mut out,b",\"instructions\":");
+    number(&mut out,steps as u64);
+    put(&mut out,b",\"peak\":");
+    number(&mut out,s.peak);
+    put(&mut out,b",\"bytes\":[");
+    number(&mut out,left);
+    put(&mut out,b",");
+    number(&mut out,right);
+    put(&mut out,b"],\"requests\":");
+    number(&mut out,s.requests as u64);
+    put(&mut out,b",\"releases\":");
+    number(&mut out,s.released as u64);
+    put(&mut out,b"}");
+    Ok(())
+}
+
+fn simulate(p: &Program, lo: u64, hi: u64, lane: usize, out: &mut Writer)
+    -> Result<(),Fault> uses alloc
+{
+    let mut s = initial(p.first,lo,hi,lane)?;
+    if p.first > u64::MAX-1080 { return Err(Fault::Pc); }
+    put(&mut out,b"{\"trace\":[");
+    let mut count = 0usize;
+    for tick in 0usize..1024usize {
+        if s.pc == p.first+100 || s.pc == p.first+1080 {
+            let edge = if s.pc == p.first+100 { 25usize } else { 270usize };
+            let checked = complete(&s,edge,count,&mut out)?;
+            return Ok(());
+        }
+        if s.pc == p.malloc || s.pc == p.free {
+            let allocates = s.pc == p.malloc;
+            external(&mut s,allocates)?;
+            continue;
+        }
+        let (block,index) = locate(&p,s.pc)?;
+        if block >= p.blocks.len() || index >= p.blocks[block].body.len() { return Err(Fault::Pc); }
+        if count > 0 { put(&mut out,b","); }
+        put(&mut out,b"[\"");
+        put(&mut out,&p.blocks[block].name);
+        put(&mut out,b"\",");
+        number(&mut out,index as u64);
+        put(&mut out,b"]");
+        if count > tick { return Err(Fault::Fuel); }
+        count += 1;
+        if equal(&p.blocks[block].name,b"scratch") {
+            if index == 0 { enter(&mut s,p.first)?; }
+            if index == 149 { failure(&mut s)?; }
+        }
+        let before = sp(&s)?;
+        if p.blocks[block].body[index].mode == 255 { return Err(Fault::Decode(block,index)); }
+        let advanced = step(&mut s,&p.blocks[block].body[index]);
+        match advanced {
+            Ok(_) => {},
+            Err(Fault::Operation) => { return Err(Fault::Unsupported(block,index)); },
+            Err(why) => { return Err(why); },
+        }
+        if sp(&s)? != before { stack(&mut s,before)?; }
+    }
+    Err(Fault::Fuel)
+}
+
+
+fn error(p: &Program, failure: Fault) -> Option<Vec<u8>> uses alloc {
+    match failure {
+        Fault::Decode(i,j) => {
+            if i >= p.blocks.len() || j >= p.blocks[i].body.len() { return None; }
+            copy(&p.blocks[i].body[j].name)
+        },
+        Fault::MissingPc(pc) => {
+            let mut out = writer();
+            put(&mut out,b"unexpected reservation PC 0x");
+            hexadecimal(&mut out,pc,1);
+            finish(out)
+        },
+        Fault::Unsupported(i,j) => {
+            if i >= p.blocks.len() || j >= p.blocks[i].body.len() { return None; }
+            let base = p.blocks[i].base;
+            if (j as u64) > (u64::MAX-base)/4 { return None; }
+            let mut out = writer();
+            put(&mut out,b"unsupported operation at 0x");
+            hexadecimal(&mut out,base+4*(j as u64),1);
+            put(&mut out,b": ('");
+            put(&mut out,&p.blocks[i].body[j].name);
+            put(&mut out,b"'");
+            let values = p.blocks[i].body[j].fields;
+            let mut n = 3usize;
+            if equal(&p.blocks[i].body[j].name,b"csel") { n = 4; }
+            if equal(&p.blocks[i].body[j].name,b"mov") || equal(&p.blocks[i].body[j].name,b"imm") { n = 2; }
+            for k in 0usize..n {
+                if k >= values.len() { return None; }
+                put(&mut out,b", ");
+                number(&mut out,values[k]);
+            }
+            put(&mut out,b")");
+            finish(out)
+        },
+        _ => message(failure),
+    }
+}
+
+fn trial(p: &Program, args: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let vals = array_offsets(&args,pos)?;
+    if vals.len() != 3 { return None; }
+    let lo = match unsigned(&args,vals[0]) {
+        Some(v) => v,
+        None => { return copy(b"\"length bounds\""); },
+    };
+    let hi = match unsigned(&args,vals[1]) {
+        Some(v) => v,
+        None => { return copy(b"\"length bounds\""); },
+    };
+    let mut lane = SUCCESS;
+    if !is_value(&args,vals[2],b"null") {
+        lane = match unsigned(&args,vals[2]) {
+            Some(n) => n as usize,
+            None => { return copy(b"\"failure lane\""); },
+        };
+        if lane >= SUCCESS { return copy(b"\"failure lane\""); }
+    }
+    let mut out = writer();
+    let verdict = simulate(&p,lo,hi,lane,&mut out);
+    match verdict {
+        Ok(_) => finish(out),
+        Err(why) => {
+            let detail = error(&p,why)?;
+            encode_ascii(&detail)
+        },
+    }
+}
+
+pub fn execute(image: &[u8], cases: &[u8]) -> Option<Vec<u8>> {
+    let p = program(&image)?;
+    let rows = array_offsets(&cases,0)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let report = trial(&p,&cases,rows[i])?;
+        put(&mut out,&report);
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() == 0 { return None; }
+    Some(data)
+}
+
+// Check all six predicates against pointwise integer comparisons. Opposite
+// endpoint signs can hide an interior zero from an equality test.
+fn check_conditions() -> Option<(usize,usize)> {
+    let codes = [0u64,1,2,3,8,9];
+    let mut uniform = 0usize;
+    let mut rejected = 0usize;
+    for i in 0usize..9usize {
+        for j in 0usize..9usize {
+            let a = (i as i128)-4;
+            let b = (j as i128)-4;
+            let lo = if a < b { a } else { b };
+            let hi = if a > b { a } else { b };
+            for k in 0usize..6usize {
+                let mut yes = false;
+                let mut no = false;
+                for t in 0usize..9usize {
+                    let d = (t as i128)-4;
+                    if d < lo || d > hi { continue; }
+                    let truth = [d == 0, d != 0, d >= 0, d < 0, d > 0, d <= 0];
+                    if k >= 6 { return None; }
+                    if truth[k] { yes = true; } else { no = true; }
+                }
+                if k >= 6 || uniform >= 486 || rejected >= 486 { return None; }
+                let flags = Flags { left:a, right:b, ready:true };
+                match condition(flags,codes[k]) {
+                    Ok(answer) => {
+                        if yes == no || answer != yes { return None; }
+                        uniform += 1;
+                    },
+                    Err(Fault::Equality) => {
+                        if k >= 2 || !yes || !no { return None; }
+                        rejected += 1;
+                    },
+                    Err(Fault::Varying) => {
+                        if k < 2 || !yes || !no { return None; }
+                        rejected += 1;
+                    },
+                    _ => { return None; },
+                }
+            }
+        }
+    }
+    Some((uniform,rejected))
+}
+
+fn check_arithmetic() -> Option<()> {
+    let w = Word { left:1, right:u64::MAX, valid:true };
+    let down = Word { left:u64::MAX, right:1, valid:true };
+    match fixed(w) { Err(Fault::Constant) => {}, _ => { return None; }, }
+    match known(invalid()) { Err(Fault::Unknown) => {}, _ => { return None; }, }
+    match arithmetic(2,w,down) { Err(Fault::Product) => {}, _ => { return None; }, }
+    match arithmetic(0,w,constant(1)) { Err(Fault::Wrap) => {}, _ => { return None; }, }
+    match arithmetic(1,constant(7),w) { Err(Fault::Wrap) => {}, _ => { return None; }, }
+    match arithmetic(2,constant(8),w) { Err(Fault::Wrap) => {}, _ => { return None; }, }
+    let tail = Word { left:u64::MAX, right:u64::MAX-1, valid:true };
+    match arithmetic(0,tail,constant(2)) {
+        Ok(r) => { if r.low.left != 1 || r.low.right != 0 || r.high != 1 { return None; } },
+        _ => { return None; },
+    }
+    match arithmetic(1,constant(0),w) {
+        Ok(r) => { if !same(r.low,down) || r.high != -1 { return None; } },
+        _ => { return None; },
+    }
+    let decreasing = Word { left:65535, right:1, valid:true };
+    match arithmetic(2,constant(8),decreasing) {
+        Ok(r) => { if r.low.left != 524280 || r.low.right != 8 || r.high != 0 { return None; } },
+        _ => { return None; },
+    }
+    Some(())
+}
+
+fn successful(p: &Program, lo: u64, hi: u64, lane: usize) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    let verdict = simulate(&p,lo,hi,lane,&mut out);
+    match verdict {
+        Ok(_) => finish(out),
+        Err(why) => {
+            let reason = error(&p,why)?;
+            eprint_bytes(&reason);
+            eprint_bytes(b"\n");
+            None
+        },
+    }
+}
+
+// All fields except allocation endpoints must be byte-identical. Both
+// unsigned products below fit exactly because each factor is a u64.
+fn singleton(interval: &[u8], concrete: &[u8], lo: u64, hi: u64, n: u64) -> Option<()> {
+    let a = field(&interval,0,b"bytes");
+    let b = field(&concrete,0,b"bytes");
+    let x = end(&interval,a);
+    let y = end(&concrete,b);
+    if a >= x || b >= y || x > interval.len() || y > concrete.len() ||
+            !equal(&interval[0..a],&concrete[0..b]) ||
+            !equal(&interval[x..interval.len()],&concrete[y..concrete.len()]) { return None; }
+    let left = unsigned(&interval,item(&interval,a,0))?;
+    let right = unsigned(&interval,item(&interval,a,1))?;
+    let amount = unsigned(&concrete,item(&concrete,b,0))?;
+    if amount != unsigned(&concrete,item(&concrete,b,1))? ||
+            n < lo || n > hi || amount < left || right < left { return None; }
+    let span = if lo == hi { 1u64 } else { hi-lo };
+    if ((amount-left) as u128) *% (span as u128) != ((right-left) as u128) *% ((n-lo) as u128) {
+        return None;
+    }
+    Some(())
+}
+
+fn singletons(p: &Program) -> Option<usize> uses alloc,io {
+    let sizes = [0u64,1,2,3,7,32767,65533,65534,65535,65536,1000000,
+        9223372036854775807,9223372036854775808,u64::MAX-1,u64::MAX];
+    let bounds = [(0u64,0u64),(1u64,65534u64),(65535u64,u64::MAX)];
+    let mut checked = 0usize;
+    for i in 0usize..3usize {
+        let (lo,hi) = bounds[i];
+        for lane in 0usize..9usize {
+            if lo == 0 && lane != SUCCESS { continue; }
+            let interval = successful(&p,lo,hi,lane)?;
+            for j in 0usize..15usize {
+                let n = sizes[j];
+                if n < lo || n > hi { continue; }
+                let concrete = successful(&p,n,n,lane)?;
+                singleton(&interval,&concrete,lo,hi,n)?;
+                if checked >= 127 { return None; }
+                checked += 1;
+            }
+        }
+    }
+    if checked != 127 { return None; }
+    Some(checked)
+}
+
+fn rejects(p: &Program, args: &[u8], wanted: &[u8]) -> Option<()> uses alloc {
+    let found = trial(&p,&args,0)?;
+    let expected = encode_ascii(&wanted)?;
+    if !equal(&found,&expected) { return None; }
+    Some(())
+}
+
+pub fn tests(image: &[u8]) -> Option<Vec<u8>> {
+    if image.len() == 0 { return None; }
+    let p = program(&image)?;
+    let (yes,no) = check_conditions()?;
+    check_arithmetic()?;
+    rejects(&p,b"[0,1,null]",b"split length at capacity boundaries")?;
+    rejects(&p,b"[65534,65535,null]",b"split length at capacity boundaries")?;
+    rejects(&p,b"[0,0,0]",b"failure lane")?;
+    rejects(&p,b"[1,1,8]",b"failure lane")?;
+    rejects(&p,b"[1,18446744073709551616,null]",b"length bounds")?;
+    let count = singletons(&p)?;
+    let mut out = writer();
+    put(&mut out,b"Uniform and rejected comparisons ");
+    number(&mut out,yes as u64);
+    put(&mut out,b" ");
+    number(&mut out,no as u64);
+    put(&mut out,b"\nConcrete paths ");
+    number(&mut out,count as u64);
+    finish(out)
+}
+
+fn problem(why: &[u8], label: &[u8]) -> Option<()> uses io {
+    eprint_bytes(&why);
+    eprint_bytes(&label);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn change(p: &Program, image: &[u8], rules: &[u8], pos: usize, label: &[u8]) -> Option<()> uses alloc,io {
+    let edits = array_offsets(&rules,pos)?;
+    if edits.len() != 7 { return None; }
+    let name = string(&rules,edits[0])?;
+    let index = unsigned(&rules,edits[1])?;
+    let before = unsigned(&rules,edits[2])?;
+    let after = unsigned(&rules,edits[3])?;
+    let args = edits[4];
+    let why = string(&rules,edits[6])?;
+    let baseline = trial(&p,&rules,args)?;
+    let trace = field(&baseline,0,b"trace");
+    if trace >= baseline.len() { return problem(b"invalid original path ",&label); }
+    let mut out = writer();
+    put(&mut out,b"[\"");
+    put(&mut out,&name);
+    put(&mut out,b"\",");
+    number(&mut out,index);
+    put(&mut out,b"]");
+    let site = finish(out)?;
+    if find(&baseline,&site,trace) >= baseline.len() { return problem(b"unreached mutation ",&label); }
+
+    let block = field(&image,0,&name);
+    let start = unsigned(&image,item(&image,block,0))?;
+    let words = item(&image,block,1);
+    let pc = item(&image,words,index as usize);
+    if before == after || unsigned(&image,pc)? != before { return problem(b"stale mutation ",&label); }
+    if index > (u64::MAX-start)/4 { return None; }
+    let cmd = instruction(start+index*4,after)?;
+    if cmd.mode == 255 { return problem(b"malformed replacement ",&label); }
+    let replacement = digits(after)?;
+    let altered = replace_span(&image,pc,end(&image,pc),&replacement)?;
+    let candidate = program(&altered)?;
+    let observed = trial(&candidate,&rules,args)?;
+    if observed.len() == 0 || observed[0] != 34 { return problem(b"accepted changed reservation ",&label); }
+    let diagnostic = string(&observed,0)?;
+    if !equal(&diagnostic,&why) {
+        eprint_bytes(b"wrong rejection for ");
+        eprint_bytes(&label);
+        return problem(b": ",&diagnostic);
+    }
+    Some(())
+}
+
+pub fn controls(image: &[u8], rules: &[u8]) -> Option<Vec<u8>> {
+    if rules.len() == 0 { return None; }
+    let p = program(&image)?;
+    let edits = array_offsets(&rules,0)?;
+    let mut labels = writer();
+    put(&mut labels,b"[");
+    for i in 0usize..edits.len() {
+        if i >= edits.len() { return None; }
+        let pos = edits[i];
+        let label = string(&rules,item(&rules,pos,5))?;
+        let quoted = encode_ascii(&label)?;
+        change(&p,&image,&rules,pos,&label)?;
+        for j in 0usize..i {
+            if j >= edits.len() { return None; }
+            let other = string(&rules,item(&rules,edits[j],5))?;
+            if equal(&label,&other) { eprint_bytes(b"duplicate reservation label\n"); return None; }
+        }
+        if i > 0 { put(&mut labels,b","); }
+        put(&mut labels,&quoted);
+    }
+    put(&mut labels,b"]");
+    finish(labels)
+}

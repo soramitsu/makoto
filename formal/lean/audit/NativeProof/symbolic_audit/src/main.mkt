@@ -1,0 +1,192 @@
+// sites.json is a hand-written interpretation of the program. Its
+// witness expressions and input domains are independent of the receipt.
+use std::bytes::equal;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json::field;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::file_args::read_argument;
+use std::file_args::path_argument;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+use std::byte_fields::line;
+
+struct Reached {
+    head: Vec<u8>,
+    claim: Vec<u8>,
+    goal: Vec<u8>,
+    tactic: Vec<u8>,
+    third: Vec<u8>,
+}
+
+fn document(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = std::json_text::compact(&raw)?;
+    if !std::json_object::unique_names(&doc) { return None; }
+    Some(doc)
+}
+
+// Recover precisely the local binders that follow the original inputs.
+fn locals(head: &[u8], prefix: &[u8], expected: usize) -> Option<Vec<u8>> uses alloc {
+    if head.len() <= prefix.len() || !starts_with(&head,&prefix) || !ends_with(&head,b",") { return None; }
+    let args = copy(&head[prefix.len()..head.len()-1])?;
+    let mut cursor = 0usize;
+    for i in 0usize..expected {
+        if cursor >= args.len() || args.len()-cursor < 2 || args[cursor] != 32 || args[cursor+1] != 40 { return None; }
+        let name = std::byte_fields::identifier(&args,cursor+2)?;
+        if name.start != cursor+2 || name.end >= args.len() { return None; }
+        let j = name.end;
+        if args.len()-j >= 7 && starts_with(&args[j..args.len()],b" : Int)") {
+            cursor = j+7;
+        } else if args.len()-j >= 8 && starts_with(&args[j..args.len()],b" : Bool)") {
+            cursor = j+8;
+        } else { return None; }
+    }
+    if cursor != args.len() { return None; }
+    Some(args)
+}
+
+fn premise(row: &[u8], index: usize) -> Option<Vec<u8>> uses alloc {
+    let id = std::decimal::digits(index as u64)?;
+    let prefix = render_one(b"  (h@0@ : ",&id)?;
+    if !starts_with(&row,&prefix) || !ends_with(&row,b") \xe2\x86\x92") { return None; }
+    if row.len() <= 5 || prefix.len() >= row.len()-5 { return None; }
+    copy(&row[prefix.len()..row.len()-5])
+}
+
+fn reached(text: &[u8], sites: &[u8], pos: usize, guarded: bool) -> Option<Reached> uses alloc {
+    let first = line(&text,0)?;
+    let head = copy(&text[first.start..first.end])?;
+    let prefix = if guarded { copy(b"\xe2\x88\x80 (x0_x : Int) (x0_active : Bool)")? } else { copy(b"\xe2\x88\x80 (x0_x : Int)")? };
+    let domain = string(&sites,field(&sites,pos,b"domain"))?;
+    let entries = field(&sites,pos,b"locals");
+    let args = locals(&head,&prefix,count(&sites,entries)?)?;
+    let mut goal = writer();
+    let mut tactic = writer();
+    put(&mut goal,&prefix);
+    put(&mut goal,b", (");
+    put(&mut goal,&domain);
+    put(&mut goal,b") \xe2\x86\x92\n  ");
+    put(&mut tactic,b"  intro x0_x");
+    if guarded { put(&mut tactic,b" x0_active"); }
+    put(&mut tactic,b" _\n");
+    if args.len() > 0 {
+        let witnesses = std::json_array::join_strings(&sites,entries,b", ")?;
+        put(&mut goal,b"\xe2\x88\x83");
+        put(&mut goal,&args);
+        put(&mut goal,b",\n  ");
+        put(&mut tactic,b"  refine \xe2\x9f\xa8");
+        put(&mut tactic,&witnesses);
+        put(&mut tactic,b", ?_\xe2\x9f\xa9\n");
+    }
+    put(&mut tactic,b"  grind");
+    let mut cursor = first.next;
+    let mut third: Vec<u8> = vec_new();
+    let mut index = 0usize;
+    while cursor < text.len()
+        invariant index <= cursor
+        decreases text.len()-cursor
+    {
+        let s = line(&text,cursor)?;
+        let row = copy(&text[s.start..s.end])?;
+        if s.next == text.len() {
+            if index < 2 { return None; }
+            let claim = std::unicode::trim(&row)?;
+            put(&mut goal,b"(");
+            put(&mut goal,&claim);
+            put(&mut goal,b")");
+            return Some(Reached { head:head,claim:claim,goal:finish(goal)?,tactic:finish(tactic)?,third:third });
+        }
+        let term = premise(&row,index+1)?;
+        put(&mut goal,b"(");
+        put(&mut goal,&term);
+        put(&mut goal,b") \xe2\x88\xa7\n  ");
+        if index == 2 { third = row; }
+        index += 1;
+        cursor = s.next;
+    }
+    None
+}
+
+fn check_evidence(d: &[u8], row: usize, dir: &[u8], symbolic: bool) -> Option<()> uses alloc,fs {
+    let digest = string(&d,field(&d,row,b"evidence"))?;
+    let raw = std::makoto_digest::load_v1(b"evidence",&dir,&digest,16777216)?;
+    let cert = document(&raw)?;
+    let profile = string(&cert,field(&cert,0,b"profile"))?;
+    let prepared = field(&cert,0,b"prepared");
+    if symbolic {
+        if !equal(&profile,b"makoto-linear/4-symbolic-models/1") || !is_value(&cert,prepared,b"true") { return None; }
+    } else if !equal(&profile,b"makoto-linear/4") || prepared != cert.len() { return None; }
+    Some(())
+}
+
+fn generate() -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(1,16777216)?;
+    let d = document(&raw)?;
+    let dir = path_argument(2)?;
+    let inputs = read_argument(3,16777216)?;
+    let inventory = document(&inputs)?;
+    let table = read_argument(4,16777216)?;
+    let sites = document(&table)?;
+    let template = read_argument(5,16777216)?;
+    let changed = read_argument(6,16777216)?;
+    if !is_value(&d,field(&d,0,b"assumptions"),b"[]") { return None; }
+    let profile = string(&d,field(&d,field(&d,0,b"toolchain"),b"saniwa_profile"))?;
+    if !equal(&profile,b"makoto-linear/4") { return None; }
+    let obligations = array_offsets(&d,field(&d,0,b"obligations"))?;
+    let statements = array_offsets(&inventory,field(&inventory,0,b"statements"))?;
+    let cases = array_offsets(&sites,0)?;
+    if cases.len() != 13 || cases.len() != obligations.len() || cases.len() != statements.len() { return None; }
+    let mut out = writer();
+    put(&mut out,b"import Makoto.V2\nimport Makoto.Proof.Seq\nimport audit.NativeProof.AxiomCheck\n\nnamespace SymbolicReceipt\n");
+    let mut control = false;
+    for i in 0usize..cases.len() {
+        if i >= cases.len() || i >= obligations.len() || i >= statements.len() { return None; }
+        let site = cases[i];
+        let row = obligations[i];
+        let pair = array_offsets(&inventory,statements[i])?;
+        if pair.len() != 2 { return None; }
+        let name = string(&inventory,pair[0])?;
+        let id = string(&d,field(&d,row,b"id"))?;
+        let expected_id = string(&sites,field(&sites,site,b"site"))?;
+        if !equal(&id,&name) || !equal(&name,&expected_id) { return None; }
+        let symbolic = boolean(&sites,field(&sites,site,b"symbolic"))?;
+        check_evidence(&d,row,&dir,symbolic)?;
+        let stmt = string(&inventory,pair[1])?;
+        let guarded = starts_with(&name,b"window::guarded#");
+        let ok = reached(&stmt,&sites,site,guarded)?;
+        let expected = string(&sites,field(&sites,site,b"claim"))?;
+        let args = [copy(&name)?,std::decimal::digits(i as u64)?,copy(&ok.head)?,copy(&ok.claim)?,expected,
+            copy(&stmt)?,copy(&ok.goal)?,copy(&ok.tactic)?];
+        let item = render(&template,&args)?;
+        put(&mut out,b"\n");
+        put(&mut out,&item);
+        if equal(&name,b"window::wrapper#s1.postcondition.1") {
+            if control || ok.third.len() == 0 || std::bytes::occurrences(&stmt,&ok.third) != 1 { return None; }
+            let bad = std::source_text::replace_all(&stmt,&ok.third,b"  (h3 : False) \xe2\x86\x92")?;
+            let impossible = reached(&bad,&sites,site,guarded)?;
+            let edit = render_two(&changed,&bad,&impossible.goal)?;
+            put(&mut out,b"\n");
+            put(&mut out,&edit);
+            control = true;
+        }
+    }
+    if !control { return None; }
+    put(&mut out,b"\nend SymbolicReceipt\n");
+    finish(out)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match generate() {
+        Some(module_text) => { print_bytes(&module_text); 0 },
+        None => { eprint_bytes(b"Invalid symbolic receipt, source binders, premises or witness table\n"); 1 },
+    }
+}

@@ -1,0 +1,69 @@
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::signed_decimal::parse_integer;
+
+fn append(row: &mut Vec<BigInt>, value: BigInt) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut row,1);
+    if !room { return None; }
+    vec_push(&mut row,value);
+    Some(())
+}
+
+pub fn unit(width: usize, column: usize, n: BigInt) -> Option<Vec<BigInt>> {
+    if column > width { return None; }
+    let mut row: Vec<BigInt> = vec_new();
+    append(&mut row,n)?;
+    for i in 0usize..width {
+        let value: BigInt = if column == i { 1 } else { 0 };
+        append(&mut row,value)?;
+    }
+    if row.len() == 0 { return None; }
+    Some(row)
+}
+
+pub fn variable(row: &[BigInt]) -> bool {
+    if row.len() <= 1 { return false; }
+    for i in 1usize..row.len() {
+        if i < row.len() && row[i] != 0 { return true; }
+    }
+    false
+}
+
+pub fn scalar(d: &[u8], p: usize) -> Option<BigInt> {
+    if p >= d.len() { return None; }
+    if d[p] == 34 {
+        let s = std::json_value::string(&d,p)?;
+        return parse_integer(&s);
+    }
+    let stop = std::json::end(&d,p);
+    if stop <= p || stop > d.len() { return None; }
+    parse_integer(&d[p..stop])
+}
+
+pub fn decode(d: &[u8], p: usize) -> Option<Vec<BigInt>> {
+    if p >= d.len() { return None; }
+    let items = std::json_value::array_offsets(&d,p)?;
+    let mut row: Vec<BigInt> = vec_new();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let n = scalar(&d,items[i])?;
+        append(&mut row,n)?;
+    }
+    if row.len() == 0 { return None; }
+    Some(row)
+}
+
+pub fn encode(row: &[BigInt]) -> Option<Vec<u8>> {
+    if row.len() == 0 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..row.len() {
+        if i >= row.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let text = std::signed_decimal::format_integer(row[i])?;
+        put(&mut out,&text);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

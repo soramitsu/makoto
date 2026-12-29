@@ -1,0 +1,974 @@
+// Keep three separate checks. Validate the linked declarations and bodies,
+// print instructions from the actual decoded blocks, and force every
+// executable omission to affect the printer even without its shape guard.
+mod schema;
+mod rows;
+mod emit;
+mod history_steps;
+mod operations;
+mod read_trace;
+mod search;
+use search::scan;
+use schema::inventory;
+use schema::history;
+use schema::reads;
+use read_trace::read_path;
+use schema::operation_targets;
+use operations::render_operation;
+use schema::signed_function;
+use rows::executable;
+use rows::sites;
+use rows::model_body;
+use rows::control;
+use emit::instructions;
+use emit::constructor;
+use history_steps::project;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json::end;
+use std::json::member;
+use std::json_text::compact;
+use std::json_order::sorted_ascii;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::at_path;
+use std::json_edit::remove_item;
+use std::json_edit::replace_value;
+use std::source_text::replace_unique;
+use std::source_text::words;
+use std::sha256::hex;
+
+fn token(d: &[u8], p: usize) -> Option<Vec<u8>> uses alloc {
+    let q = end(&d,p);
+    if q <= p || q > d.len() { return None; }
+    copy(&d[p..q])
+}
+
+fn pinned(index: usize, expected: &[u8]) -> Option<Vec<u8>> uses env,fs,alloc {
+    let data = read_argument(index,131072)?;
+    let digest = hex(&data);
+    if !equal(&digest,&expected) { return None; }
+    Some(data)
+}
+
+fn table(program: &[u8], strict: bool) -> Option<Vec<u8>> uses env,fs,alloc {
+    let names = pinned(3,b"2f953192d4f8ee57c135449cbecc68cec09801ff679fede4af37575d1a4cf251")?;
+    let model = pinned(4,b"c8561243a8468165fd132775f4d451f8697f1da159ef652039d6bc4ef5a83a58")?;
+    inventory(&program,&names,&model,strict)
+}
+
+fn store(program: &[u8], fresh: bool, edits: bool) -> Option<Vec<u8>> uses env,fs,alloc {
+    let start = if fresh { 5usize } else { 3usize };
+    let names = pinned(start,b"db961c4c14b7aefeb844bc73039f683788096f795ebb5f82504fe325226f7f5e")?;
+    let model = pinned(start+1,b"7055518b8c7cadff636e1f3191edd834d3fa4be90ff38da12f38d173e0d02023")?;
+    history(&program,&names,&model,fresh,edits)
+}
+
+fn mismatch(err: &mut Writer, doc: &[u8], p: usize, prior: bool) -> Option<()> uses alloc {
+    let name = field(&doc,p,b"name");
+    let module = string(&doc,field(&doc,name,b"module"))?;
+    let fn_name = string(&doc,field(&doc,name,b"name"))?;
+    if prior { put(&mut err,b"changed history body in "); }
+    else { put(&mut err,b"changed update body in "); }
+    put(&mut err,&module);
+    put(&mut err,b"::");
+    put(&mut err,&fn_name);
+    Some(())
+}
+
+fn check_model(doc: &[u8], history_mode: bool, fresh: bool, err: &mut Writer)
+    -> Option<Vec<Vec<u8>>> uses alloc
+{
+    let bodies = field(&doc,item(&doc,0,1),b"bodies");
+    let methods = item(&doc,0,2);
+    let n = if history_mode { 11usize } else { 8usize };
+    let mut validated: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..n {
+        let p = item(&doc,methods,i);
+        let raw = token(&doc,field(&doc,p,b"body"))?;
+        let constructor = fresh && (if history_mode { i == 0 } else { i == 7 });
+        let actual = model_body(&raw,constructor)?;
+        let expected = token(&doc,item(&doc,bodies,i))?;
+        if !equal(&actual,&expected) {
+            mismatch(&mut err,&doc,p,history_mode)?;
+            return None;
+        }
+        add(&mut validated,actual)?;
+    }
+    Some(validated)
+}
+
+// Replace each operand in the raw input, then require the normal reader
+// to decode it successfully and the corresponding body comparison to fail.
+fn model_cases(doc: &[u8], history_mode: bool, err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let baseline = check_model(&doc,history_mode,false,&mut err)?;
+    let data = if history_mode {
+        pinned(5,b"04f5a69308fbe6c8fe252efcdef4591c4f52499e4e5d13b65112c91ffae44afe")?
+    } else { pinned(5,b"0ab3f2fdcb60b050d87b8e206f8fd6df14fd37c0e7d93e8aab32cee360543a86")? };
+    let edits = compact(&data)?;
+    let changes = array_offsets(&edits,0)?;
+    let methods = item(&doc,0,2);
+    let expected = if history_mode { 24usize } else { 9usize };
+    if changes.len() != expected { return None; }
+    for i in 0usize..changes.len() {
+        if i >= changes.len() { return None; }
+        let change = changes[i];
+        let method = unsigned(&edits,item(&edits,change,0))? as usize;
+        if method >= baseline.len() { return None; }
+        let body = token(&doc,field(&doc,item(&doc,methods,method),b"body"))?;
+        let edited = control(&body,&edits,change)?;
+        let normalized = model_body(&edited,false)?;
+        if equal(&normalized,&baseline[method]) { return None; }
+    }
+    let mut out = writer();
+    number(&mut out,changes.len() as u64);
+    put(&mut out,b"\n");
+    finish(out)
+}
+
+fn rejected_signature(d: &[u8], shape: &[u8], method: usize, at: usize, change: &[u8]) -> Option<()> uses alloc {
+    if is_value(&d,at,&change) { return None; }
+    let bad = replace_value(&d,at,&change)?;
+    if signed_function(&bad,&shape,method) { return None; }
+    Some(())
+}
+
+fn local_edits(d: &[u8], shape: &[u8], method: usize) -> Option<usize> uses alloc {
+    if !signed_function(&d,&shape,method) { return None; }
+    let slots = array_offsets(&d,field(&d,0,b"locals"))?;
+    for i in 0usize..slots.len() {
+        if i >= slots.len() { return None; }
+        let p = slots[i];
+        rejected_signature(&d,&shape,method,field(&d,p,b"ty"),b"\"Unit\"")?;
+        for j in 0usize..2 {
+            let at = if j == 0 { field(&d,p,b"ghost") } else { field(&d,p,b"mutable") };
+            if is_value(&d,at,b"true") { rejected_signature(&d,&shape,method,at,b"false")?; }
+            else { rejected_signature(&d,&shape,method,at,b"true")?; }
+        }
+    }
+    let params = field(&d,0,b"params");
+    for i in 0usize..2 {
+        let at = field(&d,item(&d,params,i),b"local");
+        if i == 0 { rejected_signature(&d,&shape,method,at,b"false")?; }
+        else { rejected_signature(&d,&shape,method,at,b"true")?; }
+    }
+    Some(slots.len())
+}
+
+fn unsupported(d: &[u8], kind: usize) -> Option<Vec<u8>> uses alloc {
+    if kind >= d.len() || d[kind] != 123 { return None; }
+    let constructor = member(&d,kind+1)?;
+    let mut w = writer();
+    put(&mut w,b"{\"Unsupported\":");
+    put_json(&mut w,&d,constructor.value)?;
+    put(&mut w,b"}");
+    finish(w)
+}
+
+// The malformed argument object has the same length as the original
+// array. Testing only the arity would accept it.
+fn ghost_object(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let n = count(&d,pos)?;
+    let mut w = writer();
+    put(&mut w,b"{");
+    for i in 0usize..n {
+        if i > 0 { put(&mut w,b","); }
+        put(&mut w,b"\"");
+        number(&mut w,i as u64);
+        put(&mut w,b"\":null");
+    }
+    put(&mut w,b"}");
+    finish(w)
+}
+
+fn rejected_raw(d: &[u8], method: usize) -> bool uses alloc {
+    match executable(&d,method) { Some(_) => false, None => true }
+}
+
+fn omissions(raw: &[u8], baseline: &[u8], method: usize) -> Option<[usize;3]> uses alloc {
+    let original = sites(&raw,true)?;
+    if original.len() > 64 { return None; }
+    let mut calls = 0usize;
+    let mut proofs = 0usize;
+    let mut statements = 0usize;
+    for i in 0usize..original.len()
+        invariant calls <= i && proofs <= i && statements <= i
+    {
+        if i >= original.len() { return None; }
+        let at = original[i];
+        let kind = at[2];
+        let proof_only = field(&raw,kind,b"Ghost");
+        if proof_only < raw.len() {
+            let changed = unsupported(&raw,kind)?;
+            let bad = replace_value(&raw,proof_only,&changed)?;
+            if !rejected_raw(&bad,method) { return None; }
+            proofs += 1;
+            continue;
+        }
+        let call = field(&raw,kind,b"Call");
+        if call < raw.len() {
+            let pos = field(&raw,call,b"ghost_args");
+            let obj = ghost_object(&raw,pos)?;
+            let bad = replace_value(&raw,pos,&obj)?;
+            if !rejected_raw(&bad,method) { return None; }
+            calls += 1;
+        }
+        let missing = remove_item(&raw,at[0],at[1])?;
+        // A raw omission must still decode. Its executable body must fail
+        // the independent inventory comparison, not the syntax reader.
+        let altered = executable(&missing,method)?;
+        if equal(&baseline,&altered) { return None; }
+        statements += 1;
+    }
+    Some([statements,calls,proofs])
+}
+
+fn instruction_edits(d: &[u8], method: usize, ids: &[u8]) -> Option<usize> uses alloc {
+    let blocks = sites(&d,false)?;
+    let reference = instructions(&d,method,&ids)?;
+    let expected = words(&reference)?;
+    for i in 0usize..blocks.len() {
+        if i >= blocks.len() { return None; }
+        let at = blocks[i];
+        let short = remove_item(&d,at[0],at[1])?;
+        let emitted = instructions(&short,method,&ids)?;
+        let changed = words(&emitted)?;
+        if equal(&changed,&expected) { return None; }
+        let replacement = unsupported(&d,at[2])?;
+        let bad = replace_value(&d,at[2],&replacement)?;
+        match instructions(&bad,method,&ids) { Some(_) => { return None; }, None => {}, }
+    }
+    let restored = instructions(&d,method,&ids)?;
+    if !equal(&restored,&reference) { return None; }
+    Some(blocks.len())
+}
+
+struct Model {
+    ids: Vec<u8>,
+    bodies: Vec<Vec<u8>>,
+    total: usize,
+    changed: usize,
+}
+
+fn validate(doc: &[u8], controls: bool, err: &mut Writer) -> Option<Model> uses alloc {
+    let ids = token(&doc,item(&doc,0,0))?;
+    let model = item(&doc,0,1);
+    let bodies = field(&doc,model,b"bodies");
+    let sigs = field(&doc,model,b"signatures");
+    let functions = item(&doc,0,2);
+    // Columns follow the seven named methods in functions.json.
+    let locals = [23usize,16,8,7,6,8,6];
+    let statements = [25usize,17,11,5,3,4,3];
+    let calls = [4usize,5,2,1,1,1,1];
+    let erased = [5usize,4,0,10,1,5,1];
+    let mut blocks: Vec<Vec<u8>> = vec_new();
+    let mut total = 0usize;
+    let mut changed = 0usize;
+    for i in 0usize..8 {
+        let p = item(&doc,functions,i);
+        let raw = token(&doc,field(&doc,p,b"body"))?;
+        let normalized = executable(&raw,i)?;
+        let expected = token(&doc,item(&doc,bodies,i))?;
+        if !equal(&normalized,&expected) {
+            mismatch(&mut err,&doc,p,false)?;
+            return None;
+        }
+        if i == 7 { continue; }
+        if controls {
+            let data = token(&doc,p)?;
+            let shape = token(&doc,item(&doc,sigs,i))?;
+            let n = local_edits(&data,&shape,i)?;
+            let removed = omissions(&raw,&expected,i)?;
+            let rendered = instruction_edits(&normalized,i,&ids)?;
+            if i >= 7 || locals[i] != n || statements[i] != removed[0] || statements[i] != rendered
+                || calls[i] != removed[1] || erased[i] != removed[2] { return None; }
+            if total > 511 || changed > 68 || n > 23 || rendered > 25 || removed[1] > 5 || removed[2] > 10 { return None; }
+            total += 3*n + 2 + 3*rendered + removed[1] + removed[2];
+            changed += rendered;
+        }
+        let room = vec_try_reserve(&mut blocks,1);
+        if !room { return None; }
+        vec_push(&mut blocks,normalized);
+    }
+    Some(Model { ids: ids, bodies: blocks, total: total, changed: changed })
+}
+
+fn edited(d: &[u8], edits: &[u8], change: usize) -> Option<Vec<u8>> uses alloc {
+    let path = item(&edits,change,3);
+    let p = at_path(&d,0,&edits,path)?;
+    let op = item(&edits,change,2);
+    let arg = item(&edits,change,4);
+    if is_value(&edits,op,b"\"remove\"") {
+        let n = unsigned(&edits,arg)?;
+        return remove_item(&d,p,n as usize);
+    }
+    if !is_value(&edits,op,b"\"set\"") { return None; }
+    let value = token(&edits,arg)?;
+    replace_value(&d,p,&value)
+}
+
+fn add(out: &mut Vec<Vec<u8>>, text: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut out,1);
+    if !room { return None; }
+    vec_push(&mut out,text);
+    Some(())
+}
+
+// The 21 altered programs are built from the very same decoded blocks
+// and printed by the normal instruction printer. Never substitute Lean.
+fn fragments(checked: &Model, edits: &[u8], group: usize) -> Option<Vec<Vec<u8>>> uses alloc {
+    if group > 2 || checked.bodies.len() != 7 { return None; }
+    let start = group*2;
+    let stop = if group == 2 { 7usize } else { start+2 };
+    let mut parts: Vec<Vec<u8>> = vec_new();
+    if start > stop { return None; }
+    for method in start..stop {
+        if method >= checked.bodies.len() { return None; }
+        let body = instructions(&checked.bodies[method],method,&checked.ids)?;
+        add(&mut parts,body)?;
+    }
+    let mut changes = writer();
+    let mut first = true;
+    let rows = array_offsets(&edits,0)?;
+    if rows.len() != 21 { return None; }
+    for i in 0usize..21 {
+        if i >= rows.len() { return None; }
+        let change = rows[i];
+        let method = unsigned(&edits,item(&edits,change,0))? as usize;
+        if method < start || method >= stop { continue; }
+        if method >= checked.bodies.len() || method-start >= parts.len() { return None; }
+        let altered = edited(&checked.bodies[method],&edits,change)?;
+        let code = instructions(&altered,method,&checked.ids)?;
+        if equal(&code,&parts[method-start]) { return None; }
+        if group == 2 {
+            add(&mut parts,code)?;
+        } else {
+            let label = string(&edits,item(&edits,change,1))?;
+            if !first { put(&mut changes,b"\n\n"); }
+            first = false;
+            put(&mut changes,b"private def ");
+            put(&mut changes,&label);
+            if method == 3 { put(&mut changes,b" (helper : List Step)"); }
+            put(&mut changes,b" : List Step :=\n");
+            put(&mut changes,&code);
+        }
+    }
+    if group != 2 {
+        let controls = finish(changes)?;
+        add(&mut parts,controls)?;
+    }
+    Some(parts)
+}
+
+fn markers(group: usize) -> Option<Vec<u8>> uses alloc {
+    if group == 0 { return copy(b"[\"@insert@\",\"@remove@\",\"@controls@\"]"); }
+    if group == 1 { return copy(b"[\"@helper@\",\"@selected@\",\"@controls@\"]"); }
+    if group == 3 { return copy(b"[\"@table@\",\"@store@\",\"@missing@\",\"@copied@\",\"@duplicate@\",\"@reordered@\",\"@missingHistory@\",\"@lostCoerce@\",\"@copiedStore@\"]"); }
+    if group == 4 { return copy(b"[\"@clone@\",\"@from@\",\"@controls@\"]"); }
+    if group == 5 { return copy(b"[\"@push@\",\"@loop@\",\"@edits@\"]"); }
+    if group == 6 { return copy(b"[\"@depth@\",\"@link@\",\"@early@\",\"@overflow@\",\"@lost@\",\"@duplicate@\"]"); }
+    if group == 7 { return copy(b"[\"@body@\",\"@edits@\"]"); }
+    if group == 8 { return copy(b"[\"@decision@\",\"@final@\",\"@resume@\",\"@body@\",\"@edits@\"]"); }
+    if group == 9 { return copy(b"[\"@put@\",\"@delete@\",\"@edits@\"]"); }
+    if group == 10 { return copy(b"[\"@copyKey@\",\"@copyValue@\",\"@read@\",\"@badKey@\",\"@badValue@\",\"@falseMiss@\"]"); }
+    if group == 11 { return copy(b"[\"@bodies@\",\"@mutants@\"]"); }
+    copy(b"[\"@set@\",\"@replace@\",\"@erase@\",\"@copyInput@\",\"@useMoved@\",\"@noBounds@\",\"@first@\",\"@copyPair@\",\"@eraseFirst@\"]")
+}
+
+fn reason(w: &mut Writer, group: usize, marker: &[u8]) uses alloc {
+    if group == 10 && marker.len() >= 2 {
+        put(&mut w,b"missing or duplicate ");
+        put(&mut w,&marker[1..marker.len()-1]);
+        put(&mut w,b" projection");
+        return;
+    }
+    if group == 11 { put(&mut w,b"changed search proof slots"); return; }
+    if group == 0 { put(&mut w,b"missing or repeated mutation site "); }
+    else if group == 1 { put(&mut w,b"missing or repeated append site "); }
+    else if group == 3 { put(&mut w,b"expected one FreshCore marker "); }
+    else if group == 4 { put(&mut w,b"missing or repeated String site "); }
+    else if group == 5 { put(&mut w,b"missing or duplicate ByteLoop marker "); }
+    else if group == 6 { put(&mut w,b"expected a single "); }
+    else if group == 7 { put(&mut w,b"missing or repeated restore site "); }
+    else if group == 8 { put(&mut w,b"expected exactly one "); }
+    else if group == 9 { put(&mut w,b"missing or repeated edit site "); }
+    else { put(&mut w,b"expected one selected marker "); }
+    put(&mut w,&marker);
+    if group == 8 { put(&mut w,b" in UndoCore"); }
+}
+
+fn fill(source: &[u8], parts: &[Vec<u8>], group: usize, err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    let keys = markers(group)?;
+    if count(&keys,0)? != parts.len() { return None; }
+    let mut code = copy(&source)?;
+    for i in 0usize..parts.len() {
+        if i >= parts.len() { return None; }
+        let key = string(&keys,item(&keys,0,i))?;
+        code = match replace_unique(&code,&key,&parts[i]) {
+            Some(document) => document,
+            None => { reason(&mut err,group,&key); return None; },
+        };
+    }
+    Some(code)
+}
+
+fn template_checks(checked: &Model, edits: &[u8], group: usize) -> Option<usize> uses alloc {
+    let parts = fragments(&checked,&edits,group)?;
+    substitutions(&parts,group)
+}
+
+fn substitutions(parts: &[Vec<u8>], group: usize) -> Option<usize> uses alloc {
+    let keys = markers(group)?;
+    let n = count(&keys,0)?;
+    if n > 9 { return None; }
+    let mut source = writer();
+    let mut wanted = writer();
+    for i in 0usize..n {
+        if i >= parts.len() { return None; }
+        if i > 0 { put(&mut source,b"\n"); put(&mut wanted,b"\n"); }
+        let key = string(&keys,item(&keys,0,i))?;
+        put(&mut source,&key);
+        put(&mut wanted,&parts[i]);
+    }
+    let text = finish(source)?;
+    let expected = finish(wanted)?;
+    let mut clean = writer();
+    let baseline = fill(&text,&parts,group,&mut clean)?;
+    if !equal(&baseline,&expected) { return None; }
+    for i in 0usize..n {
+        let key = string(&keys,item(&keys,0,i))?;
+        if find(&baseline,&key,0) < baseline.len() { return None; }
+        let doubled = concat(&key,&key)?;
+        let mut wanted = writer();
+        reason(&mut wanted,group,&key);
+        let expected = finish(wanted)?;
+        for j in 0usize..2 {
+            let altered = if j == 0 { replace_unique(&text,&key,b"")? }
+                          else { replace_unique(&text,&key,&doubled)? };
+            let mut err = writer();
+            let answer = fill(&altered,&parts,group,&mut err);
+            match answer { Some(_) => { return None; }, None => {}, }
+            let actual = finish(err)?;
+            if !equal(&actual,&expected) { return None; }
+        }
+    }
+    Some(n*2)
+}
+
+fn report(checked: &Model, edits: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut templates = 0usize;
+    for i in 0usize..3 {
+        let n = template_checks(&checked,&edits,i)?;
+        if templates > 30 || n > 18 { return None; }
+        templates += n;
+    }
+    if templates != 30 || checked.total != 481 || checked.changed != 68 { return None; }
+    let total = checked.total + templates;
+    if checked.changed > total { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"cases\": ");
+    number(&mut out,total as u64);
+    put(&mut out,b", \"rejected\": ");
+    number(&mut out,(total-checked.changed) as u64);
+    put(&mut out,b", \"changed\": ");
+    number(&mut out,checked.changed as u64);
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn arg(name: &[u8]) -> bool uses env {
+    let mut input = [0u8;32];
+    let n = os_arg(1,&mut input);
+    n > 0 && n <= 32 && equal(&input[0..n as usize],&name)
+}
+
+fn fresh_core(program: &[u8], err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let tables = table(&program,false)?;
+    let updates = check_model(&tables,false,true,&mut err)?;
+    let past = store(&program,true,false)?;
+    let history_rows = check_model(&past,true,true,&mut err)?;
+    if updates.len() != 8 || history_rows.len() != 11 { return None; }
+    let ids = token(&past,item(&past,0,0))?;
+    let source = read_argument(7,1048576)?;
+    let data = pinned(8,b"db3fb49356bb9648d0f76f46dde66fa9a27c0b9cd63777e3a1f542a306d9291b")?;
+    let edits = compact(&data)?;
+    if count(&edits,0)? != 7 { return None; }
+    let mut parts: Vec<Vec<u8>> = vec_new();
+    add(&mut parts,constructor(&updates[7],true,&ids)?)?;
+    add(&mut parts,constructor(&history_rows[0],false,&ids)?)?;
+    for i in 0usize..7 {
+        let change = item(&edits,0,i);
+        let which = unsigned(&edits,item(&edits,change,0))? as usize;
+        if which > 1 || which >= parts.len() || updates.len() <= 7 || history_rows.len() == 0 { return None; }
+        let body = if which == 0 { edited(&updates[7],&edits,change)? }
+                   else { edited(&history_rows[0],&edits,change)? };
+        let code = constructor(&body,which == 0,&ids)?;
+        if equal(&code,&parts[which]) { return None; }
+        add(&mut parts,code)?;
+    }
+    fill(&source,&parts,3,&mut err)
+}
+
+fn history_parts(doc: &[u8], bodies: &[Vec<u8>], edits: &[u8], group: usize)
+    -> Option<Vec<Vec<u8>>> uses alloc
+{
+    if group < 4 || group > 6 || count(&edits,0)? != 17 { return None; }
+    let ids = token(&doc,item(&doc,0,0))?;
+    let methods = item(&doc,0,2);
+    let first = if group == 4 { 2usize } else if group == 5 { 3usize } else { 5usize };
+    let second = if group == 4 { 1usize } else { first+1 };
+    if first >= bodies.len() || second >= bodies.len() { return None; }
+    let mut parts: Vec<Vec<u8>> = vec_new();
+    add(&mut parts,project(&bodies[first],first,&ids)?)?;
+    add(&mut parts,project(&bodies[second],second,&ids)?)?;
+    let mut declarations = writer();
+    let mut changes = 0usize;
+    for i in 0usize..17
+        invariant changes <= i
+    {
+        let change = item(&edits,0,i);
+        let which = unsigned(&edits,item(&edits,change,0))? as usize;
+        if which != first && which != second { continue; }
+        let original = if which == first { 0usize } else { 1usize };
+        if original >= parts.len() { return None; }
+        let raw = token(&doc,field(&doc,item(&doc,methods,which),b"body"))?;
+        let changed = control(&raw,&edits,change)?;
+        let normalized = model_body(&changed,false)?;
+        let code = project(&normalized,which,&ids)?;
+        if equal(&code,&parts[original]) { return None; }
+        if group == 6 { add(&mut parts,code)?; }
+        else {
+            if changes > 0 { put(&mut declarations,b"\n\n"); }
+            let label = string(&edits,item(&edits,change,1))?;
+            put(&mut declarations,b"private def ");
+            put(&mut declarations,&label);
+            if group == 4 { put(&mut declarations,b" : List Step :=\n"); }
+            else if which == 3 { put(&mut declarations,b" := program "); }
+            else { put(&mut declarations,b" : Program :=\n  let helper := pushBody\n  "); }
+            put(&mut declarations,&code);
+        }
+        changes += 1;
+    }
+    let expected = if group == 4 { 6usize } else if group == 5 { 7usize } else { 4usize };
+    if changes != expected { return None; }
+    if group != 6 { add(&mut parts,finish(declarations)?)?; }
+    Some(parts)
+}
+
+fn history_core(program: &[u8], group: usize, err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let doc = store(&program,false,false)?;
+    let bodies = check_model(&doc,true,false,&mut err)?;
+    let changes = pinned(5,b"5246767c1d521a9589d86d06c76537f5da48487edf460fac20f613f5755cba1d")?;
+    let edits = compact(&changes)?;
+    let parts = history_parts(&doc,&bodies,&edits,group)?;
+    let source = read_argument(6,1048576)?;
+    fill(&source,&parts,group,&mut err)
+}
+
+fn run(err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let raw = read_argument(2,33554432)?;
+    let program = sorted_ascii(&raw)?;
+    if arg(b"FreshCore") { return fresh_core(&program,&mut err); }
+    if arg(b"CloneCore") { return history_core(&program,4,&mut err); }
+    if arg(b"ByteLoop") { return history_core(&program,5,&mut err); }
+    if arg(b"EditHelpers") { return history_core(&program,6,&mut err); }
+    if arg(b"RestoreCore") { return operation_core(&program,7,false,&mut err); }
+    if arg(b"UndoCore") { return operation_core(&program,8,false,&mut err); }
+    if arg(b"EditCore") || arg(b"edits") { return operation_core(&program,9,arg(b"edits"),&mut err); }
+    if arg(b"GetAllocation") { return read_core(&program,false,&mut err); }
+    if arg(b"SearchExecution") { return read_core(&program,true,&mut err); }
+    if arg(b"updates") {
+        let updates = table(&program,false)?;
+        return model_cases(&updates,false,&mut err);
+    }
+    if arg(b"history") {
+        let updates = store(&program,false,false)?;
+        return model_cases(&updates,true,&mut err);
+    }
+    let inputs = table(&program,true)?;
+    let controls = arg(b"controls");
+    let checked = validate(&inputs,controls,&mut err)?;
+    let changes = pinned(5,b"17b87e50ed357f4201f6d407d6fd27f39051e1a2ecd0af018bc67bee5a00b7b7")?;
+    let edits = compact(&changes)?;
+    if controls { return report(&checked,&edits); }
+    let mut group = 0usize;
+    if arg(b"AppendCore") { group = 1; }
+    else if arg(b"SelectedCore") { group = 2; }
+    else if !arg(b"MutationCore") { return None; }
+    let source = read_argument(6,1048576)?;
+    let parts = fragments(&checked,&edits,group)?;
+    fill(&source,&parts,group,&mut err)
+}
+
+fn main() -> u8 uses env,fs,alloc,io {
+    let mut err = writer();
+    let answer = run(&mut err);
+    match answer {
+        Some(v) => { print_bytes(&v); 0 },
+        None => {
+            match finish(err) {
+                Some(msg) => {
+                    if msg.len() == 0 { eprint_bytes(b"invalid table projection"); }
+                    else { eprint_bytes(&msg); }
+                },
+                None => {},
+            }
+            eprint_bytes(b"\n");
+            1
+        },
+    }
+}
+
+// Keep complete raw functions for these passes. In particular, a
+// control must exercise the typed projection before any instruction
+// shape comparison or erasure can discard a changed operand.
+struct Operations {
+    ids: Vec<u8>,
+    types: Vec<u8>,
+    methods: Vec<Vec<u8>>,
+    changes: Vec<u8>,
+}
+
+fn operation_inputs(program: &[u8], edits: bool) -> Option<Operations> uses env,fs,alloc {
+    let doc = store(&program,false,edits)?;
+    let ids = token(&doc,item(&doc,0,0))?;
+    let model = token(&doc,item(&doc,0,1))?;
+    let box_fn = operation_targets(&program,&ids,&model,edits)?;
+    let functions = item(&doc,0,2);
+    let mut methods: Vec<Vec<u8>> = vec_new();
+    for i in 7usize..11 {
+        add(&mut methods,token(&doc,item(&doc,functions,i))?)?;
+    }
+    add(&mut methods,box_fn)?;
+    let types = token(&model,field(&model,0,b"operationTypes"))?;
+    let edits = token(&model,field(&model,0,b"operationEdits"))?;
+    if count(&edits,0)? != 27 { return None; }
+    Some(Operations { ids: ids, types: types, methods: methods, changes: edits })
+}
+
+fn project_operation(ops: &Operations, method: usize, stage: usize, err: &mut Writer)
+    -> Option<Vec<u8>> uses alloc
+{
+    if method < 7 || method-7 >= ops.methods.len() { return None; }
+    operation(&ops.methods[method-7],&ops.ids,&ops.types,method,stage,&mut err)
+}
+
+fn refusal(ops: &Operations, d: &[u8], method: usize, message: &[u8]) -> Option<()> uses alloc {
+    let mut err = writer();
+    let answer = operation(&d,&ops.ids,&ops.types,method,0,&mut err);
+    match answer { Some(_) => { return None; }, None => {}, }
+    if message.len() > 0 {
+        let actual = finish(err)?;
+        if !equal(&actual,&message) { return None; }
+    }
+    Some(())
+}
+
+fn operation_parts(ops: &Operations, group: usize, err: &mut Writer) -> Option<Vec<Vec<u8>>> uses alloc {
+    let mut parts: Vec<Vec<u8>> = vec_new();
+    if group == 7 {
+        let code = project_operation(&ops,9,0,&mut err)?;
+        add(&mut parts,code)?;
+    } else if group == 8 {
+        for stage in 1usize..4 {
+            let code = project_operation(&ops,10,stage,&mut err)?;
+            add(&mut parts,code)?;
+        }
+        let full = project_operation(&ops,10,0,&mut err)?;
+        add(&mut parts,full)?;
+    } else if group == 9 {
+        if ops.methods.len() != 5 { return None; }
+        operation(&ops.methods[4],&ops.ids,&ops.types,18,0,&mut err)?;
+        for method in 7usize..9 {
+            let body = project_operation(&ops,method,0,&mut err)?;
+            add(&mut parts,body)?;
+        }
+    } else { return None; }
+    let mut controls = writer();
+    let mut cases = 0usize;
+    let mut rejected = 0usize;
+    for i in 0usize..27
+        invariant cases <= i && rejected <= i
+    {
+        let change = item(&ops.changes,0,i);
+        let method = unsigned(&ops.changes,item(&ops.changes,change,0))? as usize;
+        let current = if method == 9 { 7usize } else if method == 10 { 8usize } else { 9usize };
+        if current != group { continue; }
+        if method < 7 { return None; }
+        let pos = if method == 18 { 4usize } else { method-7 };
+        if pos >= ops.methods.len() { return None; }
+        let altered = control(&ops.methods[pos],&ops.changes,change)?;
+        let label = string(&ops.changes,item(&ops.changes,change,1))?;
+        if i >= 16 {
+            refusal(&ops,&altered,method,&label)?;
+            rejected += 1;
+            continue;
+        }
+        let stage = if i == 8 || i == 9 { 1usize } else { 0usize };
+        let changed = operation(&altered,&ops.ids,&ops.types,method,stage,&mut err)?;
+        let original = if method == 10 && stage == 0 { 3usize } else if method == 8 { 1usize } else { 0usize };
+        if original >= parts.len() || equal(&parts[original],&changed) { return None; }
+        if cases > 0 { put(&mut controls,b"\n\n"); }
+        put(&mut controls,b"private def ");
+        put(&mut controls,&label);
+        if group != 8 { put(&mut controls,b" : List Step"); }
+        put(&mut controls,b" :=\n");
+        put(&mut controls,&changed);
+        cases += 1;
+    }
+    let failures = if group == 7 { 0usize } else if group == 8 { 1usize } else { 10usize };
+    let paths = if group == 8 { 4usize } else { 6usize };
+    if rejected != failures || cases != paths { return None; }
+    add(&mut parts,finish(controls)?)?;
+    Some(parts)
+}
+
+fn operation_core(program: &[u8], group: usize, controls: bool, err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let ops = operation_inputs(&program,group == 9)?;
+    let parts = operation_parts(&ops,group,&mut err)?;
+    if controls { return edit_report(&ops,&parts,&mut err); }
+    let source = read_argument(5,1048576)?;
+    fill(&source,&parts,group,&mut err)
+}
+
+fn edit_failure(ops: &Operations, d: &[u8], method: usize, at: usize, change: &[u8]) -> Option<()> uses alloc {
+    if is_value(&d,at,&change) { return None; }
+    let bad = replace_value(&d,at,&change)?;
+    refusal(&ops,&bad,method,b"")
+}
+
+fn edit_locals(ops: &Operations, d: &[u8], method: usize) -> Option<usize> uses alloc {
+    let slots = array_offsets(&d,field(&d,0,b"locals"))?;
+    for i in 0usize..slots.len() {
+        if i >= slots.len() { return None; }
+        let slot = slots[i];
+        for j in 0usize..2 {
+            let p = if j == 0 { field(&d,slot,b"ghost") } else { field(&d,slot,b"mutable") };
+            if is_value(&d,p,b"true") { edit_failure(&ops,&d,method,p,b"false")?; }
+            else { edit_failure(&ops,&d,method,p,b"true")?; }
+        }
+        edit_failure(&ops,&d,method,field(&d,slot,b"ty"),b"\"Unit\"")?;
+    }
+    Some(slots.len())
+}
+
+fn wrapped_ghost(d: &[u8], kind: usize) -> Option<Vec<u8>> uses alloc {
+    let mut w = writer();
+    put(&mut w,b"{\"Ghost\":");
+    put_json(&mut w,&d,kind)?;
+    put(&mut w,b"}");
+    finish(w)
+}
+
+fn exercise(ops: &Operations, method: usize, projected: &[u8], err: &mut Writer)
+    -> Option<[usize;2]> uses alloc
+{
+    if method < 7 || method > 8 || method-7 >= ops.methods.len() { return None; }
+    let d = copy(&ops.methods[method-7])?;
+    let n = edit_locals(&ops,&d,method)?;
+    let clean = words(&projected)?;
+    let rows = sites(&d,true)?;
+    let mut statements = 0usize;
+    let mut calls = 0usize;
+    let mut updates = 0usize;
+    let mut arms = 0usize;
+    let insert = unsigned(&ops.ids,item(&ops.ids,0,16))?;
+    let remove = unsigned(&ops.ids,item(&ops.ids,0,17))?;
+    let put_id = token(&ops.ids,item(&ops.ids,0,7))?;
+    for i in 0usize..rows.len()
+        invariant statements <= i && calls <= i && updates <= i
+    {
+        if i >= rows.len() { return None; }
+        let at = rows[i];
+        let kind = at[2];
+        if field(&d,kind,b"Ghost") < d.len() { continue; }
+        statements += 1;
+        let bad = unsupported(&d,kind)?;
+        edit_failure(&ops,&d,method,kind,&bad)?;
+        let hidden = wrapped_ghost(&d,kind)?;
+        edit_failure(&ops,&d,method,kind,&hidden)?;
+        let call = field(&d,kind,b"Call");
+        let choice = field(&d,kind,b"Switch");
+        let mut update = false;
+        if call < d.len() {
+            calls += 1;
+            let id = field(&d,field(&d,call,b"callee"),b"Fn");
+            let target = unsigned(&d,id)?;
+            update = target == insert || target == remove;
+            edit_failure(&ops,&d,method,field(&d,call,b"ghost_args"),b"[null]")?;
+            edit_failure(&ops,&d,method,id,&put_id)?;
+            edit_failure(&ops,&d,method,field(&d,call,b"dst"),b"0")?;
+        } else if choice < d.len() {
+            let branches = array_offsets(&d,field(&d,choice,b"arms"))?;
+            for j in 0usize..branches.len() {
+                if j >= branches.len() || arms >= 14 { return None; }
+                edit_failure(&ops,&d,method,field(&d,branches[j],b"pattern"),b"{\"Int\":\"23\"}")?;
+                arms += 1;
+            }
+        }
+        let short = remove_item(&d,at[0],at[1])?;
+        if update {
+            // The table local's only mutable use was this update.
+            refusal(&ops,&short,method,b"unexpected edit local flags")?;
+            updates += 1;
+        } else {
+            let body = operation(&short,&ops.ids,&ops.types,method,0,&mut err)?;
+            let changed = words(&body)?;
+            if equal(&changed,&clean) { return None; }
+        }
+    }
+    let restored = operation(&d,&ops.ids,&ops.types,method,0,&mut err)?;
+    if !equal(&projected,&restored) || updates != 1 { return None; }
+    if method == 7 {
+        if n != 53 || statements != 68 || calls != 10 || arms != 14 { return None; }
+    } else if n != 40 || statements != 49 || calls != 8 || arms != 10 { return None; }
+    if n > 53 || statements > 68 || statements == 0 || calls > 10 || arms > 14 { return None; }
+    Some([3*n+3*statements+3*calls+arms,statements-1])
+}
+
+fn edit_report(ops: &Operations, parts: &[Vec<u8>], err: &mut Writer) -> Option<Vec<u8>> uses alloc {
+    if parts.len() != 3 { return None; }
+    let p = exercise(&ops,7,&parts[0],&mut err)?;
+    let d = exercise(&ops,8,&parts[1],&mut err)?;
+    let templates = substitutions(&parts,9)?;
+    if p[0] > 714 || d[0] > 714 || p[1] > 115 || d[1] > 115 || templates != 6 { return None; }
+    let total = p[0]+d[0]+templates;
+    let changed = p[1]+d[1];
+    if total != 714 || changed != 115 { return None; }
+    let mut out = writer();
+    put(&mut out,b"{\"cases\": ");
+    number(&mut out,total as u64);
+    put(&mut out,b", \"rejected\": ");
+    number(&mut out,(total-changed) as u64);
+    put(&mut out,b", \"changed\": ");
+    number(&mut out,changed as u64);
+    put(&mut out,b"}\n");
+    finish(out)
+}
+
+fn operation(d: &[u8], ids: &[u8], types: &[u8], method: usize, stage: usize, err: &mut Writer)
+    -> Option<Vec<u8>> uses alloc
+{
+    match render_operation(&d,&ids,&types,method,stage) {
+        Ok(code) => Some(code),
+        Err(message) => { put(&mut err,&message); None },
+    }
+}
+
+fn read_blocks(doc: &[u8]) -> Option<Vec<Vec<u8>>> uses alloc {
+    let arms = array_offsets(&doc,item(&doc,0,2))?;
+    let mut decoded: Vec<Vec<u8>> = vec_new();
+    for i in 0usize..arms.len() {
+        if i >= arms.len() { return None; }
+        let raw = token(&doc,arms[i])?;
+        add(&mut decoded,model_body(&raw,false)?)?;
+    }
+    Some(decoded)
+}
+
+fn dataflow(ids: &[u8], blocks: &[Vec<u8>], edits: &[u8], err: &mut Writer)
+    -> Option<Vec<Vec<u8>>> uses alloc
+{
+    if blocks.len() != 3 { return None; }
+    let mut parts: Vec<Vec<u8>> = vec_new();
+    for method in 0usize..3 {
+        if method >= blocks.len() { return None; }
+        match read_path(&blocks[method],&ids,method) {
+            Ok(code) => { add(&mut parts,code)?; },
+            Err(message) => { put(&mut err,&message); return None; },
+        }
+    }
+    for i in 0usize..11 {
+        let edit = item(&edits,0,i);
+        let method = unsigned(&edits,item(&edits,edit,0))? as usize;
+        if method >= blocks.len() || method >= parts.len() { return None; }
+        let changed = control(&blocks[method],&edits,edit)?;
+        match read_path(&changed,&ids,method) {
+            Ok(code) => {
+                if i < 8 || equal(&code,&parts[method]) { return None; }
+                add(&mut parts,code)?;
+            },
+            Err(message) => {
+                let expected = string(&edits,item(&edits,edit,1))?;
+                if i >= 8 || !equal(&message,&expected) { put(&mut err,&message); return None; }
+            },
+        }
+    }
+    Some(parts)
+}
+
+fn read_core(program: &[u8], search: bool, err: &mut Writer) -> Option<Vec<u8>> uses env,fs,alloc {
+    let names = pinned(3,b"3885fb55394546b1dc21828abcefa3fe2817308c95746a6002699e44437a0b3c")?;
+    let model = pinned(4,b"8761476474bc490583c6654437c327ad3754fc615378e5153a234799386050d9")?;
+    let data = pinned(5,b"f6f8811b1c8c80944981d9e4916c82222c193a17bb40d584ba72029bcb7d70b5")?;
+    let edits = compact(&data)?;
+    if count(&edits,0)? != 15 { return None; }
+    let doc = reads(&program,&names,&model,search)?;
+    let ids = token(&doc,item(&doc,0,0))?;
+    let blocks = read_blocks(&doc)?;
+    let source = read_argument(6,1048576)?;
+    if search {
+        let parts = search_parts(&doc,&ids,&blocks,&edits,&mut err)?;
+        return fill(&source,&parts,11,&mut err);
+    }
+    let parts = dataflow(&ids,&blocks,&edits,&mut err)?;
+    fill(&source,&parts,10,&mut err)
+}
+
+fn search_parts(doc: &[u8], ids: &[u8], blocks: &[Vec<u8>], edits: &[u8], err: &mut Writer)
+    -> Option<Vec<Vec<u8>>> uses alloc
+{
+    let model = item(&doc,0,1);
+    let raw = item(&doc,0,2);
+    if blocks.len() != 5 || count(&doc,model)? != 5 { return None; }
+    let mut bodies = writer();
+    for i in 0usize..5 {
+        if i >= blocks.len() { return None; }
+        if !is_value(&doc,item(&doc,model,i),&blocks[i]) {
+            put(&mut err,b"changed loop body in ");
+            if i == 0 { put(&mut err,b"string::string::String::byte_len"); }
+            else if i == 1 { put(&mut err,b"string::string::String::byte_at"); }
+            else if i == 2 { put(&mut err,b"collections::bucket"); }
+            else if i == 3 { put(&mut err,b"collections::equal"); }
+            else { put(&mut err,b"collections::find"); }
+            return None;
+        }
+        if i < 2 { continue; }
+        if i > 2 { put(&mut bodies,b"\n"); }
+        let code = scan(&blocks[i],&ids,i+3,0)?;
+        put(&mut bodies,&code);
+    }
+    let mut mutants = writer();
+    for i in 11usize..15 {
+        let edit = item(&edits,0,i);
+        let method = unsigned(&edits,item(&edits,edit,0))? as usize;
+        if method < 5 || method > 7 { return None; }
+        let source = token(&doc,item(&doc,raw,method-3))?;
+        let changed = control(&source,&edits,edit)?;
+        let candidate = model_body(&changed,false)?;
+        // The changed operand must fail the same body comparison and
+        // survive the same printer used by the positive case.
+        if is_value(&doc,item(&doc,model,method-3),&candidate) { return None; }
+        if i > 11 { put(&mut mutants,b"\n"); }
+        let code = scan(&candidate,&ids,method,i-10)?;
+        put(&mut mutants,&code);
+    }
+    let mut parts: Vec<Vec<u8>> = vec_new();
+    add(&mut parts,finish(bodies)?)?;
+    add(&mut parts,finish(mutants)?)?;
+    Some(parts)
+}

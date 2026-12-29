@@ -10,20 +10,18 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import struct
-from tempfile import TemporaryDirectory
 
 import z3 as z
 
 if __package__:
     from . import image_integrity, isa_runtime as rt, isa_sail as sail, isa_sleigh as sl
-    from . import handler_binding, linked_macho, path_evidence, residual_verify
+    from . import handler_binding, path_evidence, residual_verify
 else:
     import handler_binding
     import image_integrity
     import isa_runtime as rt
     import isa_sail as sail
     import isa_sleigh as sl
-    import linked_macho
     import path_evidence
     import residual_verify
 
@@ -123,12 +121,9 @@ end NiuePay.Relocated
 
 
 def sources_for(data, sites):
-    with TemporaryDirectory() as tmp:
-        snapshot = Path(tmp) / "image"
-        snapshot.write_bytes(data)
-        words = struct.unpack_from("<989I", data, linked_macho.BATCH)
-        inputs = linked_macho.modules(snapshot, words)
-    sources = {k: inputs[k] for k in ("LinkedMach", "LinkedMachImage")}
+    words = struct.unpack_from("<989I", data, residual_verify.BATCH_OFFSET)
+    _, module = residual_verify.image_source(data, words)
+    sources = {"LinkedMach": (HERE / "LinkedMach.lean").read_bytes(), "LinkedMachImage": module}
     for name in PRINTS:
         if name not in sources:
             sources[name] = (table_source(sites) if name == "RelocatedTable" else
@@ -311,6 +306,56 @@ def audit(image, sail_path, proof, out, lean_bin, cadical=None, mutations=False)
     sites, result = inspect(data, sail_path, proof, cadical, mutations)
     lean, modules = prove(data, sites, out, lean_bin)
     return dict(result, lean=lean, modules=modules)
+
+
+class Reader:
+    """Exercise the real counter continuation and summary binding."""
+
+    def __init__(self):
+        if __package__:
+            from . import isa_layout, qualify_collected
+        else:
+            import isa_layout
+            import qualify_collected
+        self.layout = isa_layout.Reader()
+        self.attach = qualify_collected.attach_relocated
+        self.model = sl.Model()
+
+    def observe(self, command, *args):
+        if command == "init":
+            size, words, sp, x0, x3, x4, x9, x10 = args
+            self.data = bytearray(size)
+            for pc, word in words:
+                struct.pack_into("<I", self.data, pc, word)
+            self.ops = extra(bytes(self.data))
+            regs = dict(rt.mem.SAVED, sp=STACK + sp, x0=STACK + x0, x3=rt.const(x3),
+                        x4=rt.const(x4), x9=rt.const(BASE + x9), x10=rt.const(x10))
+            self.entry = rt.mem.State(regs, {}, ())
+            return len(self.ops)
+        if command == "effects":
+            for op in self.ops:
+                sl.compare(self.model, bytes(op.ins.bytes), op)
+            return
+        if command == "continuation":
+            length, reverse = args
+            ops = self.ops[:length]
+            continuation(self.entry, ops[::-1] if reverse else ops)
+            return
+        if command == "controls":
+            return controls(self.data, self.entry, self.ops, self.model)
+        if command == "memory":
+            return self.entry.memory.copy()
+        if command == "register":
+            self.entry.regs[args[0]] = rt.const(args[1])
+            return
+        if command == "instruction":
+            struct.pack_into("<I", self.data, args[0], int(args[1], 16))
+            return len(extra(bytes(self.data)))
+        if command == "addresses":
+            return self.layout.observe(command, *args)
+        if command == "summary":
+            return self.attach(*args[0])["relocated"]["reports"]
+        raise ValueError("unknown counter request")
 
 
 if __name__ == "__main__":

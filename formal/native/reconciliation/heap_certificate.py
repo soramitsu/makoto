@@ -14,6 +14,13 @@ import os
 import stat
 from pathlib import Path
 from struct import iter_unpack, pack, unpack_from
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core_binding import encoded, run_checker
+sys.path.pop(0)
 
 if __package__:
     from .path_evidence import check, read_regular
@@ -87,15 +94,19 @@ def shape(rows, prior, high):
         end = row[4]+row[5]
 
 
+def native(mode, *data):
+    return run_checker("reconciliation/heap_witnesses", [mode], data)
+
+
 def witnesses(rows, previous):
-    """Use inverse ranks so both finite coverage checks are linear."""
-    extras = [[0, 0, 0, 0, previous.get(row[3], (0,))[0]] for row in rows]
-    for k, key in ((0, 4), (2, 3)):
-        for rank, i in enumerate(sorted(range(len(rows)), key=lambda j: rows[j][key])):
-            extras[rank][k+1] = i
-            extras[i][k] = rank
-    return [int.from_bytes(pack("<9Q5H", *row, *extras[i]), "little")
-            for i, row in enumerate(rows)]
+    """Pack address and serial ranks with their checked inverses."""
+    if not rows:
+        return []
+    raw = b"".join(pack("<9Q", *row) for row in rows)
+    prior = b"".join(pack("<2Q", serial, info[0]) for serial, info in previous.items())
+    wire = native("pack", raw, prior)
+    check(len(wire) == len(rows)*(BITS//8), "invalid packed witness count")
+    return [int.from_bytes(word, "little") for word, in iter_unpack("<82s", wire)]
 
 
 def expression(words, bits=BITS):
@@ -371,7 +382,102 @@ def check_sources(sources, prints, report, output, lean_bin):
     return report
 
 
+def fixture_records(mode):
+    data = native(mode)
+    offset = 0
+    while offset < len(data):
+        check(offset+8 <= len(data), "short heap fixture length")
+        size, = unpack_from("<Q", data, offset)
+        offset += 8
+        check(offset+size <= len(data), "short heap fixture")
+        yield data[offset:offset+size]
+        offset += size
+
+
+def observe(mode, result, raw, name):
+    sources, prints, report = result
+    reply = encoded([list(sources), list(prints), prints, report])
+    print(native(mode, reply, raw, sources[name]).decode(), end="")
+
+
+def kernel_controls(timeline):
+    snapshots = records(timeline, 33)
+    before, after = next(snapshots)[1], next(snapshots)[1]
+    prior = {r[3]: (i, r) for i, r in enumerate(before)}
+
+    def packed(rows, previous):
+        return b"".join(w.to_bytes(BITS//8, "little") for w in witnesses(rows, previous))
+
+    data = native("kernel", packed(before, {}), packed(after, prior))
+    modules = os.environ.get("MAKOTO_TEST_HEAP_LEAN")
+    tools = os.environ.get("MAKOTO_TEST_LEAN_BIN")
+    if modules and tools:
+        with TemporaryDirectory() as tmp:
+            (Path(tmp)/"Probe.lean").write_bytes(data)
+            env = dict(os.environ, LEAN_PATH=str(Path(modules).resolve()))
+            lean = Path(tools).resolve()/"lean"
+            subprocess.run([lean, "-j1", "-DwarningAsError=true", "Probe.lean"],
+                           cwd=tmp, env=env, check=True)
+
+
+def controls():
+    timeline, single, first, boot, packet, *changes = fixture_records("examples")
+    replies = []
+
+    def record(operation, *args, **kwargs):
+        try:
+            operation(*args, **kwargs)
+        except ValueError as error:
+            replies.append(str(error))
+        else:
+            replies.append(None)
+
+    for raw in fixture_records("malformed"):
+        record(render, raw, 33)
+    for samples in json.loads(native("counts")):
+        record(render, single, samples)
+
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        path = root/"heap.bin"
+        path.write_bytes(timeline)
+        record(proof_inputs, path)
+        observe("timeline", proof_inputs(path, samples=33), timeline, "HeapObserved")
+        path.write_bytes(single)
+        observe("single", proof_inputs(path, samples=33), single, "HeapObserved")
+        link = root/"other"
+        link.symlink_to(path)
+        record(proof_inputs, link, samples=33)
+        path.write_bytes(first)
+        opening = root/"opening.bin"
+        instructions = root/"instructions.bin"
+        opening.write_bytes(boot)
+        instructions.write_bytes(packet)
+        initial = proof_inputs(path, samples=2, first=True)
+        observe("first", initial, packet, "HeapFirstData")
+        (root/"epoch.bin").write_bytes(bytes(76*64))
+        record(proof_inputs, path, samples=2, epoch=True)
+        for changed in changes[:-2]:
+            instructions.write_bytes(changed)
+            record(first_data, path, first, initial[2])
+        instructions.write_bytes(packet)
+        for changed in changes[-2:]:
+            opening.write_bytes(changed)
+            record(first_data, path, first, initial[2])
+    print(native("refusals", encoded(replies)).decode(), end="")
+    kernel_controls(timeline)
+
+    epoch = os.environ.get("MAKOTO_TEST_EPOCH_RUN")
+    if epoch:
+        path = Path(epoch)/"heap.bin"
+        observed = proof_inputs(path, samples=2, epoch=True)
+        observe("epoch", observed, (path.parent/"epoch.bin").read_bytes(), "HeapWatchData")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--controls"]:
+        controls()
+        raise SystemExit
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("heap", "output", "lean-bin"):
         parser.add_argument("--"+name, type=Path, required=True)

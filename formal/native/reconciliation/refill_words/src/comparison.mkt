@@ -1,0 +1,152 @@
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::json::field;
+use std::json::end;
+use std::json::is_value;
+use std::json::member;
+use std::json::count;
+use std::json::item;
+use std::json_edit::replace_value;
+use std::json_order::sorted_ascii;
+use std::json_string::encode;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn key(i: usize) -> Option<Vec<u8>> uses alloc {
+    match i {
+        0 => copy(b"seed"),
+        1 => copy(b"rows"),
+        2 => copy(b"receipts_sha256"),
+        3 => copy(b"states_sha256"),
+        4 => copy(b"final_state"),
+        5 => copy(b"draws"),
+        6 => copy(b"decisions"),
+        7 => copy(b"sums"),
+        8 => copy(b"chunks"),
+        9 => copy(b"live_bytes"),
+        10 => copy(b"column_sha256"),
+        _ => None,
+    }
+}
+
+fn same(a: &[u8], i: usize, b: &[u8], j: usize, name: &[u8]) -> bool {
+    let pos = field(&a,i,&name);
+    let stop = end(&a,pos);
+    if pos >= stop || stop > a.len() { return false; }
+    is_value(&b,field(&b,j,&name),&a[pos..stop])
+}
+
+fn position(doc: &[u8], i: usize) -> usize {
+    if i == 0 { return 0; }
+    item(&doc,field(&doc,0,b"edge_cases"),i-1)
+}
+
+// Return the first changed field by case and field index. Keep the
+// pattern and edge-count diagnostics separate from all 55 field edits.
+fn mismatch(a: &[u8], b: &[u8]) -> Option<usize> uses alloc {
+    if !same(&a,0,&b,0,b"scratch_patterns") { return Some(56); }
+    if count(&a,field(&a,0,b"edge_cases")) != Some(4) ||
+       count(&b,field(&b,0,b"edge_cases")) != Some(4) { return Some(57); }
+    for i in 0usize..5usize {
+        let left = position(&a,i);
+        let right = position(&b,i);
+        for j in 0usize..11usize {
+            let name = key(j)?;
+            if !same(&a,left,&b,right,&name) { return Some(11*i+j); }
+        }
+    }
+    Some(55)
+}
+
+fn flip(doc: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    if pos >= doc.len() { return None; }
+    if doc[pos] == 34 {
+        let mut value = string(&doc,pos)?;
+        if value.len() == 0 { return None; }
+        let digit = value[0];
+        if 48 <= digit && digit <= 57 {
+            value[0] = digit^1;
+        } else if 97 <= digit && digit <= 102 {
+            value[0] = if digit%2 == 1 { digit+1 } else { digit-1 };
+        } else { return None; }
+        let text = encode(&value)?;
+        return replace_value(&doc,pos,&text);
+    }
+    let changed = digits(unsigned(&doc,pos)?^1)?;
+    replace_value(&doc,pos,&changed)
+}
+
+fn altered(doc: &[u8], record: usize, j: usize) -> Option<Vec<u8>> uses alloc {
+    let name = key(j)?;
+    let pos = field(&doc,record,&name);
+    if pos >= doc.len() { return None; }
+    if doc[pos] == 123 {
+        let first = member(&doc,pos+1)?;
+        return flip(&doc,first.value);
+    }
+    if doc[pos] == 91 {
+        let n = count(&doc,pos)?;
+        if n == 0 { return None; }
+        let last = item(&doc,pos,n-1);
+        // In the last chunk, change the digest rather than its bounds.
+        if j == 8 { return flip(&doc,item(&doc,last,2)); }
+        return flip(&doc,last);
+    }
+    flip(&doc,pos)
+}
+
+pub fn compare_push(report: &[u8], generator: &[u8], controls: bool) -> Option<Vec<u8>> {
+    if report.len() == 0 { return None; }
+    let a = sorted_ascii(&report)?;
+    let b = sorted_ascii(&generator)?;
+    let bad = mismatch(&a,&b)?;
+    if bad == 56 { eprint_bytes(b"different scratch patterns\n"); return None; }
+    if bad == 57 { eprint_bytes(b"different edge cases\n"); return None; }
+    if bad != 55 {
+        let name = key(bad%11)?;
+        eprint_bytes(b"different generator ");
+        eprint_bytes(&name);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    if !controls { return copy(b"true"); }
+    let mut changed = 0u64;
+    for i in 0usize..5usize {
+        let record = position(&b,i);
+        for j in 0usize..11usize {
+            let candidate = altered(&b,record,j)?;
+            if mismatch(&a,&candidate)? != 11*i+j || changed >= 55 { return None; }
+            changed += 1;
+        }
+    }
+    digits(changed)
+}
+
+pub fn image_changes(machine: &[u8]) -> Option<Vec<u8>> {
+    if machine.len() <= 2 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..5usize {
+        let field_pos = match i {
+            0 => field(&machine,0,b"start"),
+            1 => field(&machine,0,b"words"),
+            2 => field(&machine,0,b"setup"),
+            3 => field(&machine,0,b"body"),
+            _ => field(&machine,0,b"table"),
+        };
+        let pos = if i == 0 { field_pos } else { item(&machine,field_pos,0) };
+        let mask = if i == 0 { 4u64 } else { 1u64 };
+        let changed = digits(unsigned(&machine,pos)? ^ mask)?;
+        let doc = replace_value(&machine,pos,&changed)?;
+        if i == 0 { put(&mut out,b"[\"invalid push input\","); }
+        else if i == 1 { put(&mut out,b",[\"changed push input\","); }
+        else { put(&mut out,b",[\"changed generator input\","); }
+        put(&mut out,&doc);
+        put(&mut out,b"]");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}

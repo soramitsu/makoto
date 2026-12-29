@@ -1,0 +1,146 @@
+use loans::raw;
+use term_bindings::bindings;
+use std::bit_fields::relative;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::decimal::digits;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_string::encode;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::little_endian::load32;
+use std::template::render;
+
+struct Entries {
+    wrapper: u64, header: u64, word: u64, rank: Vec<u8>, report: Vec<u8>,
+}
+
+fn entries(d: &[u8], model: &[u8]) -> Option<Entries> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,b"entries"))?;
+    if rows.len() != 3 { return None; }
+    let mut wrapper = 0u64;
+    let mut header = 0u64;
+    let mut word = 0u64;
+    let mut src = writer();
+    let mut report = writer();
+    put(&mut report,b"{");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let at = rows[i];
+        let name = string(&d,item(&d,at,0))?;
+        let fid = unsigned(&d,item(&d,at,1))?;
+        let pc = unsigned(&d,item(&d,at,2))?;
+        let bound = unsigned(&d,item(&d,at,3))?;
+        if pc == 0 || pc%4 != 0 || pc > 0xffffffff { return None; }
+        if equal(&name,b"inspect_header") { wrapper = pc; }
+        if equal(&name,b"inspect_header_bounded") { header = pc; }
+        if equal(&name,b"read_word") { word = pc; }
+        let values = [digits(fid)?,digits(bound)?,digits(pc)?];
+        let fact = render(&model,&values)?;
+        put(&mut src,&fact);
+        if i > 0 { put(&mut report,b","); }
+        let label = encode(&name)?;
+        put(&mut report,&label);
+        put(&mut report,b":{\"entry\":");
+        number(&mut report,pc);
+        put(&mut report,b",\"bound\":");
+        number(&mut report,bound);
+        put(&mut report,b"}");
+    }
+    if wrapper == 0 || header == 0 || word == 0 { return None; }
+    put(&mut report,b"}");
+    Some(Entries {wrapper:wrapper,header:header,word:word,rank:finish(src)?,report:finish(report)?})
+}
+
+// The independently observed calls must read the size and checksum
+// fields in that order. Recover their destination from each instruction.
+fn site_pc(start: u64, index: usize) -> Option<u64> {
+    if start > 0xffffffff || index >= 16777216 { return None; }
+    Some(start+(4*index) as u64)
+}
+
+fn word_site(d: &[u8], row: usize, offset: u64, code: &[u8], e: &Entries) -> Option<usize> {
+    let index = unsigned(&d,item(&d,row,0))? as usize;
+    if unsigned(&d,item(&d,row,1))? != offset || index >= code.len()/4 || index >= 16777216 || e.header > 0xffffffff {
+        return None;
+    }
+    let insn = load32(&code,index*4);
+    if insn >> 26 != 37 || relative(site_pc(e.header,index)?,(insn & 0x3ffffff) as u64,26,2)? != e.word {
+        return None;
+    }
+    Some(index)
+}
+
+fn refinement(d: &[u8], model: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let lines = array_offsets(&d,field(&d,0,b"lines"))?;
+    let conclusion = string(&d,field(&d,0,b"conclusion"))?;
+    if conclusion.len() == 0 { return None; }
+    let expr = concat(&conclusion,b" = true")?;
+    let values = [string(&d,field(&d,0,b"binders"))?,bindings(&d,&lines,&expr)?];
+    render(&model,&values)
+}
+
+pub fn reader(d: &[u8], code: &[u8], wrapper: &[u8], word: &[u8], machine: &[u8],
+              model: &[u8], rank: &[u8], refines: &[u8]) -> Option<Vec<u8>> {
+    let e = entries(&d,&rank)?;
+    if e.wrapper > 0xffffffff || e.header > 0xffffffff || wrapper.len() != 8 || code.len()%4 != 0 { return None; }
+    let jump = load32(&wrapper,4);
+    if jump >> 26 != 5 || relative(e.wrapper+4,(jump & 0x3ffffff) as u64,26,2)? != e.header { return None; }
+    let seen = array_offsets(&d,field(&d,0,b"seen"))?;
+    if seen.len() != code.len()/4 { return None; }
+    for i in 0usize..seen.len() {
+        if i >= seen.len() || unsigned(&d,seen[i])? != i as u64 { return None; }
+    }
+    let calls = array_offsets(&d,field(&d,0,b"calls"))?;
+    if calls.len() != 2 { return None; }
+    let first = word_site(&d,calls[0],23,&code,&e)?;
+    let second = word_site(&d,calls[1],31,&code,&e)?;
+    if first == 0 || first >= 16777216 || second < 3 || second >= 16777216 || first+2 >= second { return None; }
+    let pt = site_pc(e.header,first)?;
+    let next = site_pc(e.header,second)?;
+    let index = first+2;
+    let original = load32(&code,index*4) as u64;
+    let control = field(&d,0,b"control");
+    let replacement = unsigned(&d,field(&d,control,b"replacement"))?;
+    if replacement%16 != 3 || replacement/16 != original/16 { return None; }
+    if !is_value(&d,field(&d,control,b"size"),b"3") || !is_value(&d,field(&d,control,b"maximum"),b"3") { return None; }
+    if original%16 != 9 || unsigned(&d,field(&d,control,b"word"))? != original ||
+       unsigned(&d,field(&d,control,b"pc"))? != site_pc(e.header,index)? || !is_value(&d,field(&d,control,b"returned_tags"),b"[1,0]") {
+        return None;
+    }
+    let values = [
+        raw(&wrapper)?,raw(&code)?,raw(&word)?,copy(&machine)?,
+        digits(e.wrapper)?,digits(e.header)?,digits(e.word)?,digits(first as u64)?,digits(second as u64)?,
+        digits((first-1) as u64)?,digits((first+1) as u64)?,digits(site_pc(e.header,first+3)?)?,digits(site_pc(e.header,second-3)?)?,
+        copy(&e.rank)?,digits(index as u64)?,digits(replacement)?,digits(original)?,
+    ];
+    let walk = render(&model,&values)?;
+    let body = refinement(&d,&refines)?;
+    let theorem = encode(&body)?;
+    let source = encode(&walk)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    put(&mut out,&theorem);
+    put(&mut out,b",");
+    put(&mut out,&source);
+    put(&mut out,b",{\"entries\":");
+    put(&mut out,&e.report);
+    put(&mut out,b",\"reachable_header_words\":");
+    number(&mut out,seen.len() as u64);
+    put(&mut out,b",\"symbolic_path_guards\":");
+    number(&mut out,unsigned(&d,field(&d,0,b"guards"))?);
+    put(&mut out,b",\"helper_calls\":[[");
+    number(&mut out,pt);
+    put(&mut out,b",23],[");
+    number(&mut out,next);
+    put(&mut out,b",31]]}]");
+    finish(out)
+}

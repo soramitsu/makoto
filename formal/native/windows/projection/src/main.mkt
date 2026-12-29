@@ -1,0 +1,980 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::canonical_u64;
+use std::file_args::read_argument;
+use std::json::count;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+// Produce candidates for Windows.Source and Windows.Writer. The host
+// supplies canonical Core bytes. Lean decodes those bytes independently
+// and checks the projection, including every erased declaration.
+fn check(err: &mut Writer, ok: bool, reason: &[u8]) -> Option<()> uses alloc {
+    if ok { return Some(()); }
+    put(&mut err, &reason);
+    None
+}
+
+fn shape(d: &[u8], p: usize, keys: &[u8], exact: bool) -> bool {
+    if p >= d.len() || d[p] != 123 { return false; }
+    let mut remaining = match count(&d, p) { Some(n) => n, None => { return false; }, };
+    let mut start = 0usize;
+    while start < keys.len()
+        decreases keys.len()-start
+    {
+        let stop = find(&keys, b" ", start);
+        if stop <= start || stop > keys.len() { return false; }
+        if field(&d, p, &keys[start..stop]) < d.len() {
+            if remaining == 0 { return false; }
+            remaining -= 1;
+        } else if exact { return false; }
+        if stop == keys.len() { break; }
+        start = stop + 1;
+    }
+    remaining == 0
+}
+
+fn fields(err: &mut Writer, d: &[u8], p: usize, keys: &[u8]) -> Option<()> uses alloc {
+    check(&mut err, shape(&d, p, &keys, true), b"fields")
+}
+
+fn variant(err: &mut Writer, d: &[u8], p: usize) -> Option<()> uses alloc {
+    let n = match count(&d, p) { Some(v) => v, None => 0usize, };
+    check(&mut err, p < d.len() && d[p] == 123 && n == 1, b"variant")
+}
+
+fn array(d: &[u8], p: usize) -> bool {
+    p < d.len() && d[p] == 91
+}
+
+fn integer(d: &[u8], p: usize) -> Option<usize> {
+    let n = unsigned(&d, p)?;
+    Some(n as usize)
+}
+
+fn index(err: &mut Writer, d: &[u8], p: usize, limit: usize) -> Option<usize> uses alloc {
+    let n = match integer(&d, p) { Some(v) => v, None => limit, };
+    check(&mut err, n < limit, b"index")?;
+    Some(n)
+}
+
+fn num(out: &mut Writer, n: usize) uses alloc {
+    number(&mut out, n as u64);
+}
+
+fn separator(out: &mut Writer, i: usize) uses alloc {
+    if i != 0 { put(&mut out, b", "); }
+}
+
+// The low four bits select a scalar type. A container adds an outer
+// tag and, for an array, the 32-bit element count above the low byte.
+const GHOST: u64 = 0;
+const BYTE: u64 = 1;
+const WORD: u64 = 2;
+const DWORD: u64 = 3;
+const QUAD: u64 = 4;
+const SIZE: u64 = 5;
+const INT: u64 = 6;
+const LONG: u64 = 7;
+const FLAG: u64 = 8;
+const UNIT: u64 = 9;
+const OPTION: u64 = 16;
+const SLICE: u64 = 32;
+const ARRAY: u64 = 48;
+
+fn scalar(d: &[u8], p: usize) -> Option<u64> {
+    if is_value(&d, p, b"\"U8\"") { return Some(BYTE); }
+    if is_value(&d, p, b"\"U16\"") { return Some(WORD); }
+    if is_value(&d, p, b"\"U32\"") { return Some(DWORD); }
+    if is_value(&d, p, b"\"U64\"") { return Some(QUAD); }
+    if is_value(&d, p, b"\"Usize\"") { return Some(SIZE); }
+    if is_value(&d, p, b"\"I32\"") { return Some(INT); }
+    if is_value(&d, p, b"\"I64\"") { return Some(LONG); }
+    None
+}
+
+fn is_integer(ty: u64) -> bool { ty >= BYTE && ty <= LONG }
+fn is_slice(ty: u64) -> bool { ty >= SLICE && ty < ARRAY }
+fn is_buffer(ty: u64) -> bool { ty >= SLICE }
+fn is_option(ty: u64) -> bool { ty >= OPTION && ty < SLICE }
+
+fn typ(d: &[u8], p: usize) -> Option<u64> {
+    if is_value(&d, p, b"\"Bool\"") { return Some(FLAG); }
+    if is_value(&d, p, b"\"Unit\"") { return Some(UNIT); }
+    if shape(&d, p, b"Int", true) { return scalar(&d, field(&d, p, b"Int")); }
+    let mut base = 0u64;
+    let mut inner = 0usize;
+    if shape(&d, p, b"Slice", true) {
+        base = SLICE;
+        inner = field(&d, p, b"Slice");
+    } else if shape(&d, p, b"Option", true) {
+        base = OPTION;
+        inner = field(&d, p, b"Option");
+    } else if shape(&d, p, b"Array", true) {
+        let pair = field(&d, p, b"Array");
+        if !array(&d, pair) || count(&d, pair)? != 2 { return None; }
+        let n = unsigned(&d, item(&d, pair, 1))?;
+        if n >= 4294967296 { return None; }
+        base = ARRAY + 256 * n;
+        inner = item(&d, pair, 0);
+    } else { return None; }
+    if !shape(&d, inner, b"Int", true) { return None; }
+    let elem = scalar(&d, field(&d, inner, b"Int"))?;
+    if elem > LONG || base > 1099511627776 { return None; }
+    Some(base + elem)
+}
+
+const VALUE: u8 = 1;
+const REF: u8 = 2;
+const MUT: u8 = 3;
+const READ: u8 = 1;
+const PRINT_INT: u8 = 2;
+const PRINT_UINT: u8 = 3;
+const PRINT_BOOL: u8 = 4;
+const PRINT_STR: u8 = 5;
+const PRINTLN: u8 = 6;
+
+struct Slot { ty: u64, mode: u8, writable: bool, temp: bool }
+struct Signature {
+    locals: Vec<Slot>, params: usize, returns: u64, io: bool, test: bool,
+    intrinsic: u8, body: usize, writes: bool
+}
+
+fn builtin(d: &[u8], p: usize, name: usize) -> Option<u8> {
+    if !shape(&d, name, b"module name", true) ||
+        !is_value(&d, field(&d, name, b"module"), b"\"@builtin\"") { return None; }
+    let n = field(&d, name, b"name");
+    if is_value(&d, p, b"\"ReadByte\"") && is_value(&d, n, b"\"read_byte\"") { return Some(READ); }
+    if is_value(&d, p, b"\"PrintInt\"") && is_value(&d, n, b"\"print_int\"") { return Some(PRINT_INT); }
+    if is_value(&d, p, b"\"PrintUint\"") && is_value(&d, n, b"\"print_uint\"") { return Some(PRINT_UINT); }
+    if is_value(&d, p, b"\"PrintBool\"") && is_value(&d, n, b"\"print_bool\"") { return Some(PRINT_BOOL); }
+    if is_value(&d, p, b"\"PrintStr\"") && is_value(&d, n, b"\"print_str\"") { return Some(PRINT_STR); }
+    if is_value(&d, p, b"\"Println\"") && is_value(&d, n, b"\"println\"") { return Some(PRINTLN); }
+    None
+}
+
+fn argument(op: u8) -> u64 {
+    if op == PRINT_INT { LONG } else if op == PRINT_UINT { QUAD }
+    else if op == PRINT_BOOL { FLAG } else { UNIT }
+}
+
+fn parameter(d: &[u8], p: usize) -> u8 {
+    if is_value(&d, p, b"\"Value\"") { return VALUE; }
+    if is_value(&d, p, b"\"Ref\"") { return REF; }
+    if is_value(&d, p, b"\"RefMut\"") { return MUT; }
+    0
+}
+
+fn signature(err: &mut Writer, d: &[u8], p: usize, writes: bool) -> Option<Signature> uses alloc {
+    check(&mut err, shape(&d, p, b"name params locals effects ret intrinsic body test span requires ensures decreases public", false), b"function fields")?;
+    let test = match boolean(&d, field(&d, p, b"test")) {
+        Some(b) => b, None => { put(&mut err, b"test flag"); return None; },
+    };
+    check(&mut err, writes || !test, b"test function")?;
+    let params = array_offsets(&d, field(&d, p, b"params"))?;
+    let locals = array_offsets(&d, field(&d, p, b"locals"))?;
+    let intrinsic = field(&d, p, b"intrinsic");
+    let mut op = 0u8;
+    if !is_value(&d, intrinsic, b"null") {
+        check(&mut err, !test, b"test intrinsic")?;
+        op = match builtin(&d, intrinsic, field(&d, p, b"name")) {
+            Some(b) => b, None => { put(&mut err, b"intrinsic"); return None; },
+        };
+    }
+    let mut slots: Vec<Slot> = vec_new();
+    for i in 0usize..locals.len() {
+        if i >= locals.len() { return None; }
+        let local = locals[i];
+        check(&mut err, shape(&d, local, b"ty ghost mutable origin span", false), b"local fields")?;
+        if test { continue; }
+        let erased = boolean(&d, field(&d, local, b"ghost"))?;
+        check(&mut err, !erased || (writes && op == 0), b"ghost local")?;
+        let mut ty = GHOST;
+        if !erased {
+            ty = typ(&d, field(&d, local, b"ty"))?;
+            let valid = if writes { ty != UNIT }
+                else { ty == BYTE || ty == SIZE || ty == FLAG || ty == SLICE+BYTE || ty == OPTION+BYTE };
+            check(&mut err, op != 0 || valid, b"local type")?;
+        }
+        let mutable = boolean(&d, field(&d, local, b"mutable"))?;
+        let mut mode = 0u8;
+        if i < params.len() {
+            let param = params[i];
+            fields(&mut err, &d, param, b"local mode")?;
+            check(&mut err, integer(&d, field(&d, param, b"local"))? == i, b"parameter order")?;
+            mode = parameter(&d, field(&d, param, b"mode"));
+            if writes && op == 0 { check(&mut err, !mutable, b"parameter")?; }
+            else { check(&mut err, !mutable, b"mutable parameter slot")?; }
+            if op == 0 {
+                let valid = if writes {
+                    if is_slice(ty) { mode == MUT || mode == REF } else { mode == MUT || mode == VALUE }
+                } else {
+                    (ty == SLICE+BYTE && mode == MUT) || ((ty == SIZE || ty == BYTE) && mode == VALUE)
+                };
+                check(&mut err, valid && !erased, b"parameter")?;
+            }
+        } else { check(&mut err, !is_slice(ty), b"nonparameter slice")?; }
+        let origin = field(&d, local, b"origin");
+        let temp = !mutable && shape(&d, origin, b"Temp", true) &&
+            match unsigned(&d, field(&d, origin, b"Temp")) { Some(_) => true, None => false, };
+        let room = vec_try_reserve(&mut slots, 1);
+        if !room { return None; }
+        vec_push(&mut slots, Slot { ty: ty, mode: mode, writable: mutable || mode == MUT, temp: temp });
+    }
+    let effects = field(&d, p, b"effects");
+    let io = is_value(&d, effects, b"[\"Io\"]");
+    let body = field(&d, p, b"body");
+    let mut ret = UNIT;
+    if !test {
+        ret = typ(&d, field(&d, p, b"ret"))?;
+        check(&mut err, params.len() <= slots.len(), b"index")?;
+        if op != 0 {
+            let ty = argument(op);
+            let wanted = if ty == UNIT { 0usize } else { 1usize };
+            let rv = if op == READ { OPTION+BYTE } else { UNIT };
+            check(&mut err, io && is_value(&d, body, b"null") && params.len() == wanted &&
+                slots.len() == wanted && ret == rv && (wanted == 0 ||
+                    (slots.len() == 1 && slots[0].ty == ty && slots[0].mode == VALUE)), b"intrinsic")?;
+            check(&mut err, !writes || op != READ, b"writer intrinsic")?;
+        } else {
+            check(&mut err, array(&d, body) && (io || is_value(&d, effects, b"[]")) &&
+                (if writes { !is_slice(ret) } else { ret == BYTE }), b"signature")?;
+        }
+    }
+    Some(Signature { locals: slots, params: params.len(), returns: ret, io: io,
+        test: test, intrinsic: op, body: body, writes: writes })
+}
+
+struct Guard { index: usize, root: usize }
+struct Context {
+    out: Writer, err: Writer, bound: Vec<u8>, checked: Vec<Guard>
+}
+
+fn local(err: &mut Writer, f: &Signature, i: usize) -> Option<u64> uses alloc {
+    if i >= f.locals.len() { put(&mut err, b"index"); return None; }
+    let ty = f.locals[i].ty;
+    check(&mut err, ty != GHOST, b"ghost local in execution")?;
+    Some(ty)
+}
+
+fn binding(c: &mut Context, f: &Signature, i: usize, single: bool) -> Option<u64> uses alloc {
+    let ty = local(&mut c.err, &f, i)?;
+    check(&mut c.err, i >= f.params, b"binding over parameter")?;
+    // A checked temporary has only one binding site in the whole function.
+    // The separate checked stack limits the scope of its bounds evidence.
+    if !f.writes {
+        if i >= c.bound.len() { return None; }
+        let seen = c.bound[i];
+        check(&mut c.err, seen != 2 && (!single || seen == 0), b"reused temporary")?;
+        c.bound[i] = if single { 2 } else { 1 };
+    }
+    Some(ty)
+}
+
+fn writable(err: &mut Writer, f: &Signature, i: usize) -> Option<()> uses alloc {
+    check(&mut err, i < f.locals.len() && f.locals[i].writable, b"write through immutable root")
+}
+
+fn machine(out: &mut Writer, ty: u64) uses alloc {
+    if ty == BYTE { put(&mut out, b"(.u 8)"); }
+    else if ty == WORD { put(&mut out, b"(.u 16)"); }
+    else if ty == DWORD { put(&mut out, b"(.u 32)"); }
+    else if ty == INT { put(&mut out, b"(.i 32)"); }
+    else if ty == LONG { put(&mut out, b"(.i 64)"); }
+    else { put(&mut out, b"(.u 64)"); }
+}
+
+fn in_range(ty: u64, negative: bool, n: u64) -> bool {
+    if negative {
+        return n != 0 && ((ty == INT && n <= 2147483648) || (ty == LONG && n <= 9223372036854775808));
+    }
+    if ty == BYTE { return n < 256; }
+    if ty == WORD { return n < 65536; }
+    if ty == DWORD { return n < 4294967296; }
+    if ty == INT { return n < 2147483648; }
+    if ty == LONG { return n < 9223372036854775808; }
+    ty == QUAD || ty == SIZE
+}
+
+fn operand(out: &mut Writer, err: &mut Writer, d: &[u8], p: usize, f: &Signature) -> Option<u64> uses alloc {
+    variant(&mut err, &d, p)?;
+    let copy = field(&d, p, b"Copy");
+    if copy < d.len() {
+        let i = index(&mut err, &d, copy, f.locals.len())?;
+        let ty = local(&mut err, &f, i)?;
+        check(&mut err, !is_slice(ty), b"slice copy")?;
+        put(&mut out, b"(.copy ");
+        num(&mut out, i);
+        put(&mut out, b")");
+        return Some(ty);
+    }
+    let v = field(&d, p, b"Const");
+    variant(&mut err, &d, v)?;
+    let flag = field(&d, v, b"Bool");
+    if flag < d.len() && f.writes {
+        let val = boolean(&d, flag)?;
+        if val { put(&mut out, b"(.flag true)"); } else { put(&mut out, b"(.flag false)"); }
+        return Some(FLAG);
+    }
+    let literal = field(&d, v, b"Int");
+    fields(&mut err, &d, literal, b"ty value")?;
+    let ty = scalar(&d, field(&d, literal, b"ty"))?;
+    let raw = string(&d, field(&d, literal, b"value"))?;
+    if raw.len() == 0 || raw.len() > 20 { put(&mut err, b"integer"); return None; }
+    let negative = raw[0] == 45;
+    let magnitude = if negative { 1usize } else { 0usize };
+    if magnitude > raw.len() { return None; }
+    let n = match canonical_u64(&raw[magnitude..raw.len()]) {
+        Some(v) => v, None => {
+            if f.writes { put(&mut err, b"integer range"); }
+            else { put(&mut err, b"integer"); }
+            return None;
+        },
+    };
+    if f.writes {
+        check(&mut err, in_range(ty, negative, n), b"integer range")?;
+        if negative { put(&mut out, b"(.num (-"); } else { put(&mut out, b"(.num "); }
+    } else {
+        check(&mut err, (ty == BYTE || ty == SIZE) && in_range(ty, negative, n), b"integer")?;
+        put(&mut out, b"(.lit ");
+    }
+    number(&mut out, n);
+    if negative { put(&mut out, b")"); }
+    put(&mut out, b")");
+    Some(ty)
+}
+
+fn atom(c: &mut Context, d: &[u8], p: usize, f: &Signature, expected: u64) -> Option<()> uses alloc {
+    let ty = operand(&mut c.out, &mut c.err, &d, p, &f)?;
+    if f.writes { check(&mut c.err, ty == expected, b"operand type") }
+    else if field(&d, p, b"Const") < d.len() { check(&mut c.err, ty == expected, b"integer") }
+    else { check(&mut c.err, ty == expected, b"local type") }
+}
+
+struct Place { root: usize, projected: bool, idx: usize, ty: u64 }
+
+fn place(c: &mut Context, d: &[u8], p: usize, f: &Signature) -> Option<Place> uses alloc {
+    fields(&mut c.err, &d, p, b"local proj")?;
+    let root = index(&mut c.err, &d, field(&d, p, b"local"), f.locals.len())?;
+    let ty = local(&mut c.err, &f, root)?;
+    check(&mut c.err, f.writes || ty == SLICE+BYTE, b"local type")?;
+    let proj = field(&d, p, b"proj");
+    if is_value(&d, proj, b"[]") { return Some(Place { root: root, projected: false, idx: 0, ty: ty }); }
+    let one = item(&d, proj, 0);
+    check(&mut c.err, array(&d, proj) && count(&d, proj)? == 1 && shape(&d, one, b"Index", true), b"projection")?;
+    let idx = index(&mut c.err, &d, field(&d, one, b"Index"), f.locals.len())?;
+    let key = local(&mut c.err, &f, idx)?;
+    if f.writes { check(&mut c.err, is_buffer(ty) && key == SIZE, b"indexed place")?; }
+    else { check(&mut c.err, key == SIZE, b"local type")?; }
+    if !f.writes {
+        let mut found = false;
+        for i in 0usize..c.checked.len() {
+            if i < c.checked.len() && c.checked[i].index == idx && c.checked[i].root == root { found = true; }
+        }
+        check(&mut c.err, found, b"unmatched bounds check")?;
+    }
+    Some(Place { root: root, projected: true, idx: idx, ty: ty % 16 })
+}
+
+fn buffer(c: &mut Context, d: &[u8], p: usize, f: &Signature) -> Option<usize> uses alloc {
+    let ptr = place(&mut c, &d, p, &f)?;
+    check(&mut c.err, !ptr.projected && is_buffer(ptr.ty), b"buffer")?;
+    Some(ptr.root)
+}
+
+fn option(out: &mut Writer, present: bool, i: usize) uses alloc {
+    if !present { put(&mut out, b"none"); return; }
+    put(&mut out, b"(some ");
+    num(&mut out, i);
+    put(&mut out, b")");
+}
+
+fn location(c: &mut Context, f: &Signature, ptr: &Place) -> Option<()> uses alloc {
+    num(&mut c.out, ptr.root);
+    put(&mut c.out, b" ");
+    if f.writes {
+        check(&mut c.err, !is_slice(ptr.ty), b"whole slice assignment")?;
+        option(&mut c.out, ptr.projected, ptr.idx);
+    } else {
+        check(&mut c.err, ptr.projected, b"projection")?;
+        num(&mut c.out, ptr.idx);
+    }
+    Some(())
+}
+
+fn binary(c: &mut Context, d: &[u8], p: usize, f: &Signature, expected: u64) -> Option<()> uses alloc {
+    fields(&mut c.err, &d, p, b"op lhs rhs")?;
+    let op = field(&d, p, b"op");
+    let mut left = writer();
+    let ty = operand(&mut left, &mut c.err, &d, field(&d, p, b"lhs"), &f)?;
+    let lhs = finish(left)?;
+    let eq = is_value(&d, op, b"\"Eq\"");
+    let lt = is_value(&d, op, b"\"Lt\"");
+    let gt = is_value(&d, op, b"\"Gt\"");
+    let sub = is_value(&d, op, b"\"Sub\"");
+    put(&mut c.out, b".binary .");
+    let mut right = ty;
+    if f.writes {
+        let wanted = if eq || lt || gt { FLAG } else { ty };
+        check(&mut c.err, is_integer(ty) && expected == wanted, b"binary type")?;
+        if eq { put(&mut c.out, b"eq"); }
+        else if lt { put(&mut c.out, b"lt"); }
+        else if gt { put(&mut c.out, b"gt"); }
+        else if sub { put(&mut c.out, b"sub"); }
+        else if is_value(&d, op, b"\"Add\"") { put(&mut c.out, b"add"); }
+        else if is_value(&d, op, b"\"Div\"") { put(&mut c.out, b"div"); }
+        else if is_value(&d, op, b"\"Rem\"") { put(&mut c.out, b"rem"); }
+        else {
+            check(&mut c.err, ty != INT && ty != LONG, b"signed bit operation")?;
+            if is_value(&d, op, b"\"BitAnd\"") { put(&mut c.out, b"band"); }
+            else if is_value(&d, op, b"\"BitOr\"") { put(&mut c.out, b"bor"); }
+            else if is_value(&d, op, b"\"BitXor\"") { put(&mut c.out, b"bxor"); }
+            else if is_value(&d, op, b"\"Shl\"") { put(&mut c.out, b"shl"); right = DWORD; }
+            else if is_value(&d, op, b"\"Shr\"") { put(&mut c.out, b"shr"); right = DWORD; }
+            else { put(&mut c.err, b"binary operator"); return None; }
+        }
+        put(&mut c.out, b" ");
+        machine(&mut c.out, ty);
+    } else if eq {
+        check(&mut c.err, expected == FLAG && (ty == BYTE || ty == SIZE), b"comparison")?;
+        put(&mut c.out, b"eq");
+    } else {
+        let wanted = if sub { SIZE } else { BYTE };
+        check(&mut c.err, expected == wanted, b"arithmetic type")?;
+        check(&mut c.err, ty == wanted, b"local type")?;
+        if sub { put(&mut c.out, b"sub"); }
+        else if is_value(&d, op, b"\"Add\"") { put(&mut c.out, b"add8"); }
+        else if is_value(&d, op, b"\"AddWrap\"") { put(&mut c.out, b"addWrap8"); }
+        else if is_value(&d, op, b"\"SubWrap\"") { put(&mut c.out, b"subWrap8"); }
+        else if is_value(&d, op, b"\"BitAnd\"") { put(&mut c.out, b"and8"); }
+        else if is_value(&d, op, b"\"BitOr\"") { put(&mut c.out, b"or8"); }
+        else if is_value(&d, op, b"\"BitXor\"") { put(&mut c.out, b"xor8"); }
+        else { put(&mut c.err, b"binary operator"); return None; }
+    }
+    put(&mut c.out, b" ");
+    put(&mut c.out, &lhs);
+    put(&mut c.out, b" ");
+    atom(&mut c, &d, field(&d, p, b"rhs"), &f, right)
+}
+
+fn rhs(c: &mut Context, d: &[u8], p: usize, f: &Signature, ty: u64) -> Option<()> uses alloc {
+    if f.writes && is_value(&d, p, b"\"None\"") {
+        check(&mut c.err, is_option(ty), b"None type")?;
+        put(&mut c.out, b".use .absent");
+        return Some(());
+    }
+    variant(&mut c.err, &d, p)?;
+    let value = field(&d, p, b"Use");
+    if value < d.len() {
+        check(&mut c.err, f.writes || ty == BYTE || ty == SIZE, b"copy type")?;
+        put(&mut c.out, b".use ");
+        return atom(&mut c, &d, value, &f, ty);
+    }
+    let load = field(&d, p, b"Load");
+    if load < d.len() {
+        let ptr = place(&mut c, &d, load, &f)?;
+        check(&mut c.err, ty == ptr.ty, b"load type")?;
+        put(&mut c.out, b".load ");
+        return location(&mut c, &f, &ptr);
+    }
+    let cast = field(&d, p, b"Cast");
+    if cast < d.len() {
+        fields(&mut c.err, &d, cast, b"arg to wrapping")?;
+        let to = match scalar(&d, field(&d, cast, b"to")) {
+            Some(v) => v, None => { put(&mut c.err, b"cast"); return None; },
+        };
+        check(&mut c.err, ty == to && is_value(&d, field(&d, cast, b"wrapping"), b"false"), b"cast")?;
+        let arg = field(&d, cast, b"arg");
+        if !f.writes {
+            check(&mut c.err, ty == BYTE, b"cast")?;
+            put(&mut c.out, b".cast8 ");
+            return atom(&mut c, &d, arg, &f, SIZE);
+        }
+        put(&mut c.out, b".cast ");
+        machine(&mut c.out, ty);
+        put(&mut c.out, b" ");
+        let from = operand(&mut c.out, &mut c.err, &d, arg, &f)?;
+        return check(&mut c.err, is_integer(from), b"cast");
+    }
+    let op = field(&d, p, b"Binary");
+    if op < d.len() { return binary(&mut c, &d, op, &f, ty); }
+    if !f.writes { return None; }
+    let present = field(&d, p, b"Some");
+    if present < d.len() {
+        check(&mut c.err, is_option(ty), b"Some type")?;
+        put(&mut c.out, b".someVal ");
+        return atom(&mut c, &d, present, &f, ty%16);
+    }
+    let length = field(&d, p, b"Len");
+    if length < d.len() {
+        check(&mut c.err, ty == SIZE, b"length type")?;
+        let slot = buffer(&mut c, &d, length, &f)?;
+        put(&mut c.out, b".len ");
+        num(&mut c.out, slot);
+        return Some(());
+    }
+    let list = field(&d, p, b"Array");
+    if list < d.len() {
+        let items = array_offsets(&d, list)?;
+        check(&mut c.err, ty >= ARRAY && items.len() as u64 == ty/256, b"array")?;
+        put(&mut c.out, b".array [");
+        for i in 0usize..items.len() {
+            if i >= items.len() { return None; }
+            separator(&mut c.out, i);
+            atom(&mut c, &d, items[i], &f, ty%16)?;
+        }
+        put(&mut c.out, b"]");
+        return Some(());
+    }
+    let repeated = field(&d, p, b"Repeat");
+    fields(&mut c.err, &d, repeated, b"elem len")?;
+    let n = unsigned(&d, field(&d, repeated, b"len"))?;
+    check(&mut c.err, ty >= ARRAY && n == ty/256, b"repeat")?;
+    put(&mut c.out, b".repeatVal ");
+    number(&mut c.out, n);
+    put(&mut c.out, b" ");
+    atom(&mut c, &d, field(&d, repeated, b"elem"), &f, ty%16)
+}
+
+fn print_call(c: &mut Context, d: &[u8], f: &Signature, op: u8, args: &[usize]) -> Option<()> uses alloc {
+    if op == PRINTLN {
+        check(&mut c.err, args.len() == 0, b"println arguments")?;
+        put(&mut c.out, b".bytes [10]");
+        return Some(());
+    }
+    if args.len() != 1 { return None; }
+    let arg = args[0];
+    variant(&mut c.err, &d, arg)?;
+    let v = field(&d, arg, b"Value");
+    if op == PRINT_STR {
+        variant(&mut c.err, &d, v)?;
+        let literal = field(&d, v, b"Const");
+        variant(&mut c.err, &d, literal)?;
+        let bytes = array_offsets(&d, field(&d, literal, b"Bytes"))?;
+        put(&mut c.out, b".bytes [");
+        for i in 0usize..bytes.len() {
+            if i >= bytes.len() { return None; }
+            let n = match unsigned(&d, bytes[i]) {
+                Some(v) => v, None => { put(&mut c.err, b"string"); return None; },
+            };
+            check(&mut c.err, n <= 255, b"string")?;
+            separator(&mut c.out, i);
+            number(&mut c.out, n);
+        }
+        put(&mut c.out, b"]");
+        return Some(());
+    }
+    if op == PRINT_INT { put(&mut c.out, b".print .signed "); }
+    else if op == PRINT_UINT { put(&mut c.out, b".print .unsigned "); }
+    else if op == PRINT_BOOL { put(&mut c.out, b".print .boolean "); }
+    else { return None; }
+    atom(&mut c, &d, v, &f, argument(op))
+}
+
+fn flags(n: usize) -> Option<Vec<u8>> uses alloc {
+    let mut items: Vec<u8> = vec_new();
+    let ok = vec_try_reserve(&mut items, n);
+    if !ok { return None; }
+    for i in 0usize..n {
+        if items.len() >= vec_capacity(&items) { return None; }
+        vec_push(&mut items, 0);
+    }
+    Some(items)
+}
+
+// Access flags are fresh at each call. A by-value copy counts as a
+// shared access in Windows.Writer, regardless of its argument order.
+fn arguments(c: &mut Context, d: &[u8], f: &Signature, dest: &Signature, args: &[usize]) -> Option<()> uses alloc {
+    if args.len() != dest.params { put(&mut c.err, b"argument count"); return None; }
+    let mut access = flags(f.locals.len())?;
+    put(&mut c.out, b" [");
+    for i in 0usize..args.len() {
+        if i >= args.len() || i >= dest.locals.len() { return None; }
+        let arg = args[i];
+        variant(&mut c.err, &d, arg)?;
+        separator(&mut c.out, i);
+        let ty = dest.locals[i].ty;
+        let mode = dest.locals[i].mode;
+        if mode == VALUE {
+            let v = field(&d, arg, b"Value");
+            check(&mut c.err, v < d.len(), b"value argument")?;
+            put(&mut c.out, b".value ");
+            atom(&mut c, &d, v, &f, ty)?;
+            let copy = field(&d, v, b"Copy");
+            if f.writes && copy < d.len() {
+                let root = integer(&d, copy)?;
+                if root >= access.len() { return None; }
+                check(&mut c.err, access[root] != MUT, b"copy from exclusive root")?;
+                access[root] = REF;
+            }
+            continue;
+        }
+        let scratch = field(&d, arg, b"Scratch");
+        if !f.writes && scratch < d.len() {
+            check(&mut c.err, f.io, b"scratch effect")?;
+            let n = match unsigned(&d, scratch) {
+                Some(v) => v, None => { put(&mut c.err, b"scratch size"); return None; },
+            };
+            // Same maximum scratch allocation as makoto-core/src/exec.rs.
+            check(&mut c.err, n >= 1 && n <= 67108864, b"scratch size")?;
+            put(&mut c.out, b".scratch ");
+            number(&mut c.out, n);
+            continue;
+        }
+        let p = if mode == MUT { field(&d, arg, b"Mut") } else { field(&d, arg, b"Shared") };
+        if f.writes { check(&mut c.err, p < d.len(), b"argument mode")?; }
+        else {
+            check(&mut c.err, p < d.len(), b"mutable argument")?;
+            check(&mut c.err, is_value(&d, field(&d, p, b"proj"), b"[]"), b"projected slice")?;
+        }
+        let ptr = place(&mut c, &d, p, &f)?;
+        let root = ptr.root;
+        if root >= access.len() { return None; }
+        if f.writes {
+            check(&mut c.err, !ptr.projected && access[root] != MUT, b"overlapping or projected loan")?;
+        } else { check(&mut c.err, access[root] != MUT, b"overlapping loans")?; }
+        if mode == MUT {
+            if f.writes { writable(&mut c.err, &f, root)?; }
+            check(&mut c.err, access[root] == 0, b"overlapping exclusive loan")?;
+            put(&mut c.out, b".mut ");
+        } else { put(&mut c.out, b".shared "); }
+        access[root] = mode;
+        if is_slice(ty) {
+            check(&mut c.err, is_buffer(ptr.ty) && ty%16 == ptr.ty%16, b"slice argument")?;
+        } else { check(&mut c.err, ty == ptr.ty, b"reference type")?; }
+        num(&mut c.out, root);
+    }
+    put(&mut c.out, b"]");
+    Some(())
+}
+
+fn invoke(c: &mut Context, d: &[u8], v: usize, f: &Signature, fns: &[Signature]) -> Option<()> uses alloc {
+    fields(&mut c.err, &d, v, b"callee args dst ghost_args")?;
+    let callee = field(&d, v, b"callee");
+    check(&mut c.err, shape(&d, callee, b"Fn", true), b"callee")?;
+    let no_ghosts = is_value(&d, field(&d, v, b"ghost_args"), b"[]");
+    if f.writes { check(&mut c.err, no_ghosts, b"call")?; }
+    else { check(&mut c.err, no_ghosts, b"callee")?; }
+    let target = index(&mut c.err, &d, field(&d, callee, b"Fn"), fns.len())?;
+    if target >= fns.len() { return None; }
+    check(&mut c.err, !fns[target].test, b"call")?;
+    if f.writes { check(&mut c.err, !fns[target].io || f.io, b"callee effects")?; }
+    else { check(&mut c.err, !fns[target].io || f.io, b"call effect")?; }
+    let args = array_offsets(&d, field(&d, v, b"args"))?;
+    let dst = field(&d, v, b"dst");
+    let present = !is_value(&d, dst, b"null");
+    let mut slot = 0usize;
+    let mut ty = UNIT;
+    if present {
+        slot = index(&mut c.err, &d, dst, f.locals.len())?;
+        ty = binding(&mut c, &f, slot, true)?;
+    }
+    if f.writes { check(&mut c.err, ty == fns[target].returns, b"call result")?; }
+    else { check(&mut c.err, ty == fns[target].returns && present, b"local type")?; }
+    let op = fns[target].intrinsic;
+    if op != 0 {
+        if f.writes { return print_call(&mut c, &d, &f, op, &args); }
+        check(&mut c.err, op == READ && args.len() == 0, b"intrinsic call")?;
+        put(&mut c.out, b".read ");
+        num(&mut c.out, slot);
+        return Some(());
+    }
+    put(&mut c.out, b".call ");
+    if f.writes { option(&mut c.out, present, slot); } else { num(&mut c.out, slot); }
+    put(&mut c.out, b" ");
+    num(&mut c.out, target);
+    arguments(&mut c, &d, &f, &fns[target], &args)
+}
+
+fn erased(c: &mut Context, d: &[u8], v: usize, f: &Signature) -> Option<()> uses alloc {
+    variant(&mut c.err, &d, v)?;
+    let bind = field(&d, v, b"Let");
+    if bind < d.len() {
+        fields(&mut c.err, &d, bind, b"dst value")?;
+        let i = index(&mut c.err, &d, field(&d, bind, b"dst"), f.locals.len())?;
+        return check(&mut c.err, i < f.locals.len() && f.locals[i].ty == GHOST, b"ghost destination");
+    }
+    let call = field(&d, v, b"LemmaCall");
+    fields(&mut c.err, &d, call, b"lemma args")?;
+    let lemma_id = unsigned(&d, field(&d, call, b"lemma"))?;
+    check(&mut c.err, array(&d, field(&d, call, b"args")), b"lemma call")
+}
+
+fn let_value(c: &mut Context, d: &[u8], v: usize, f: &Signature) -> Option<()> uses alloc {
+    fields(&mut c.err, &d, v, b"dst rv")?;
+    let dst = index(&mut c.err, &d, field(&d, v, b"dst"), f.locals.len())?;
+    let ty = binding(&mut c, &f, dst, false)?;
+    put(&mut c.out, b".bind ");
+    num(&mut c.out, dst);
+    put(&mut c.out, b" (");
+    rhs(&mut c, &d, field(&d, v, b"rv"), &f, ty)?;
+    put(&mut c.out, b")");
+    Some(())
+}
+
+fn bounds(c: &mut Context, d: &[u8], v: usize, f: &Signature) -> Option<()> uses alloc {
+    fields(&mut c.err, &d, v, b"dst index place")?;
+    let dst = index(&mut c.err, &d, field(&d, v, b"dst"), f.locals.len())?;
+    let ty = binding(&mut c, &f, dst, true)?;
+    if f.writes { check(&mut c.err, ty == SIZE, b"checked index")?; }
+    else { check(&mut c.err, ty == SIZE, b"local type")?; }
+    let root = buffer(&mut c, &d, field(&d, v, b"place"), &f)?;
+    if !f.writes {
+        check(&mut c.err, dst < f.locals.len() && f.locals[dst].temp, b"checked index declaration")?;
+        let room = vec_try_reserve(&mut c.checked, 1);
+        if !room { return None; }
+        vec_push(&mut c.checked, Guard { index: dst, root: root });
+    }
+    put(&mut c.out, b".check ");
+    num(&mut c.out, dst);
+    put(&mut c.out, b" ");
+    num(&mut c.out, root);
+    put(&mut c.out, b" ");
+    atom(&mut c, &d, field(&d, v, b"index"), &f, SIZE)
+}
+
+fn assign(c: &mut Context, d: &[u8], v: usize, f: &Signature) -> Option<()> uses alloc {
+    fields(&mut c.err, &d, v, b"place src")?;
+    let ptr = place(&mut c, &d, field(&d, v, b"place"), &f)?;
+    if f.writes {
+        writable(&mut c.err, &f, ptr.root)?;
+        put(&mut c.out, b".assign ");
+    } else { put(&mut c.out, b".store "); }
+    location(&mut c, &f, &ptr)?;
+    put(&mut c.out, b" ");
+    atom(&mut c, &d, field(&d, v, b"src"), &f, ptr.ty)
+}
+
+const BLOCK: u8 = 1;
+const CLOSE: u8 = 2;
+const STATEMENT: u8 = 3;
+const CONDITION: u8 = 4;
+
+struct Event { kind: u8, at: usize }
+
+fn schedule(stack: &mut Vec<Event>, kind: u8, at: usize) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut stack, 1);
+    if !room { return None; }
+    vec_push(&mut stack, Event { kind: kind, at: at });
+    Some(())
+}
+
+fn switch_arms(c: &mut Context, d: &[u8], v: usize, f: &Signature, stack: &mut Vec<Event>) -> Option<()> uses alloc {
+    fields(&mut c.err, &d, v, b"scrutinee arms")?;
+    let arms = field(&d, v, b"arms");
+    if !array(&d, arms) || count(&d, arms)? != 2 { return None; }
+    let first = item(&d, arms, 0);
+    let second = item(&d, arms, 1);
+    fields(&mut c.err, &d, first, b"pattern body")?;
+    fields(&mut c.err, &d, second, b"pattern body")?;
+    let pattern = field(&d, first, b"pattern");
+    variant(&mut c.err, &d, pattern)?;
+    check(&mut c.err, shape(&d, pattern, b"Some", true) &&
+        is_value(&d, field(&d, second, b"pattern"), b"\"None\""), b"switch")?;
+    let binder = index(&mut c.err, &d, field(&d, pattern, b"Some"), f.locals.len())?;
+    let ty = binding(&mut c, &f, binder, false)?;
+    if f.writes { check(&mut c.err, is_integer(ty), b"switch")?; }
+    else { check(&mut c.err, ty == BYTE, b"local type")?; }
+    put(&mut c.out, b".switch ");
+    let arg = operand(&mut c.out, &mut c.err, &d, field(&d, v, b"scrutinee"), &f)?;
+    if f.writes { check(&mut c.err, is_option(arg) && arg%16 == ty, b"switch")?; }
+    else { check(&mut c.err, arg == OPTION+BYTE, b"local type")?; }
+    put(&mut c.out, b" ");
+    num(&mut c.out, binder);
+    schedule(&mut stack, BLOCK, field(&d, second, b"body"))?;
+    schedule(&mut stack, BLOCK, field(&d, first, b"body"))
+}
+
+fn statement(c: &mut Context, d: &[u8], p: usize, f: &Signature, fns: &[Signature],
+             stack: &mut Vec<Event>) -> Option<()> uses alloc {
+    let bind = field(&d, p, b"Let");
+    if bind < d.len() { return let_value(&mut c, &d, bind, &f); }
+    let guard = field(&d, p, b"BoundsCheck");
+    if guard < d.len() { return bounds(&mut c, &d, guard, &f); }
+    let store = field(&d, p, b"Assign");
+    if store < d.len() { return assign(&mut c, &d, store, &f); }
+    let call = field(&d, p, b"Call");
+    if call < d.len() { return invoke(&mut c, &d, call, &f, &fns); }
+    let branch = field(&d, p, b"If");
+    if branch < d.len() {
+        fields(&mut c.err, &d, branch, b"cond then_block else_block")?;
+        put(&mut c.out, b".branch ");
+        atom(&mut c, &d, field(&d, branch, b"cond"), &f, FLAG)?;
+        schedule(&mut stack, BLOCK, field(&d, branch, b"else_block"))?;
+        return schedule(&mut stack, BLOCK, field(&d, branch, b"then_block"));
+    }
+    let loop_node = field(&d, p, b"While");
+    if f.writes && loop_node < d.len() {
+        fields(&mut c.err, &d, loop_node, b"head cond body invariants decreases")?;
+        check(&mut c.err, array(&d, field(&d, loop_node, b"invariants")) &&
+            array(&d, field(&d, loop_node, b"decreases")), b"loop specification")?;
+        put(&mut c.out, b".loop");
+        schedule(&mut stack, BLOCK, field(&d, loop_node, b"body"))?;
+        schedule(&mut stack, CONDITION, field(&d, loop_node, b"cond"))?;
+        return schedule(&mut stack, BLOCK, field(&d, loop_node, b"head"));
+    }
+    let switch = field(&d, p, b"Switch");
+    if switch < d.len() { return switch_arms(&mut c, &d, switch, &f, &mut stack); }
+    let ret = field(&d, p, b"Return");
+    if ret < d.len() {
+        fields(&mut c.err, &d, ret, b"value")?;
+        let value = field(&d, ret, b"value");
+        put(&mut c.out, b".ret ");
+        if f.writes && is_value(&d, value, b"null") {
+            check(&mut c.err, f.returns == UNIT, b"empty return")?;
+            put(&mut c.out, b".unit");
+            return Some(());
+        }
+        return atom(&mut c, &d, value, &f, f.returns);
+    }
+    put(&mut c.err, b"statement");
+    None
+}
+
+// Traverse the statement tree in source order using an explicit stack.
+// CLOSE restores the surrounding bounds facts. It deliberately leaves
+// single-site binding marks intact across both arms and continuations.
+fn body(c: &mut Context, d: &[u8], f: &Signature, fns: &[Signature]) -> Option<()> uses alloc {
+    c.bound = flags(f.locals.len())?;
+    c.checked = vec_new();
+    let mut stack: Vec<Event> = vec_new();
+    schedule(&mut stack, BLOCK, f.body)?;
+    let mut comma = false;
+    for step in 0usize..d.len() {
+        if stack.len() == 0 { return Some(()); }
+        let last = stack.len()-1;
+        let task = vec_remove(&mut stack, last);
+        let p = task.at;
+        if task.kind == BLOCK {
+            put(&mut c.out, b" [");
+            comma = false;
+            schedule(&mut stack, CLOSE, c.checked.len())?;
+            let statements = array_offsets(&d, p)?;
+            for i in 0usize..statements.len() {
+                if i >= statements.len() { return None; }
+                schedule(&mut stack, STATEMENT, statements[statements.len()-1-i])?;
+            }
+        } else if task.kind == CLOSE {
+            put(&mut c.out, b"]");
+            comma = true;
+            let depth = c.checked.len();
+            if p > depth { return None; }
+            for i in p..depth {
+                if c.checked.len() <= p { return None; }
+                let index = c.checked.len()-1;
+                let removed = vec_remove(&mut c.checked, index);
+            }
+        } else if task.kind == CONDITION {
+            put(&mut c.out, b" ");
+            atom(&mut c, &d, p, &f, FLAG)?;
+        } else {
+            check(&mut c.err, shape(&d, p, b"kind site span", false), b"statement fields")?;
+            let kind = field(&d, p, b"kind");
+            variant(&mut c.err, &d, kind)?;
+            let omit = field(&d, kind, b"Ghost");
+            if omit < d.len() && f.writes {
+                erased(&mut c, &d, omit, &f)?;
+                continue;
+            }
+            if comma { put(&mut c.out, b", "); }
+            statement(&mut c, &d, kind, &f, &fns, &mut stack)?;
+            comma = true;
+        }
+    }
+    None
+}
+
+fn translate(c: &mut Context, d: &[u8], writes: bool) -> Option<()> uses alloc {
+    let consts = field(&d, 0, b"consts");
+    let types = field(&d, 0, b"types");
+    check(&mut c.err, shape(&d, 0, b"consts entry examples files fns lemmas package spec_fns types", false)
+        && (consts == d.len() || is_value(&d, consts, b"[]"))
+        && (types == d.len() || is_value(&d, types, b"[]")), b"program fields")?;
+    let entries = array_offsets(&d, field(&d, 0, b"fns"))?;
+    let entry = index(&mut c.err, &d, field(&d, 0, b"entry"), entries.len())?;
+    if entry >= entries.len() { return None; }
+    let start = entries[entry];
+    check(&mut c.err, is_value(&d, field(&d, start, b"intrinsic"), b"null") &&
+        is_value(&d, field(&d, start, b"params"), b"[]") &&
+        is_value(&d, field(&d, start, b"name"), b"{\"module\":\"main\",\"name\":\"main\"}"), b"entry")?;
+    let mut fns: Vec<Signature> = vec_new();
+    for i in 0usize..entries.len() {
+        if i >= entries.len() { return None; }
+        let f = signature(&mut c.err, &d, entries[i], writes)?;
+        if i == entry {
+            check(&mut c.err, !f.test && (f.returns == BYTE || f.returns == UNIT), b"entry")?;
+        }
+        let room = vec_try_reserve(&mut fns, 1);
+        if !room { return None; }
+        vec_push(&mut fns, f);
+    }
+    put(&mut c.out, b"⟨[");
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        separator(&mut c.out, i);
+        if fns[i].test || fns[i].intrinsic != 0 {
+            put(&mut c.out, b"none");
+        } else {
+            put(&mut c.out, b"some ⟨");
+            num(&mut c.out, fns[i].locals.len());
+            put(&mut c.out, b",");
+            body(&mut c, &d, &fns[i], &fns)?;
+            put(&mut c.out, b"⟩");
+        }
+    }
+    put(&mut c.out, b"], ");
+    num(&mut c.out, entry);
+    put(&mut c.out, b"⟩");
+    Some(())
+}
+
+fn run(c: &mut Context) -> Option<()> uses env, fs, alloc {
+    let mut extra = [0u8; 1];
+    let last = os_arg(3, &mut extra);
+    if last != -2 { return None; }
+    let mode = read_argument(1, 16)?;
+    let writes = equal(&mode, b"writer");
+    if !writes && !equal(&mode, b"reader") { return None; }
+    let raw = read_argument(2, 67108864)?;
+    let d = compact(&raw)?;
+    check(&mut c.err, equal(&d, &raw), b"encoding")?;
+    translate(&mut c, &d, writes)
+}
+
+fn main() -> u8 uses env, fs, io, alloc {
+    let mut c = Context { out: writer(), err: writer(), bound: vec_new(), checked: vec_new() };
+    let ok = run(&mut c);
+    match ok {
+        Some(_) => {
+            let bytes = mem_replace(&mut c.out, writer());
+            match finish(bytes) {
+                Some(term) => { print_bytes(&term); 0 },
+                None => { eprint_bytes(b"cannot render Windows Core projection\n"); 1 },
+            }
+        },
+        None => {
+            eprint_bytes(b"unsupported Core ");
+            let error = mem_replace(&mut c.err, writer());
+            match finish(error) {
+                Some(reason) => {
+                    if reason.len() == 0 { eprint_bytes(b"input"); }
+                    else { eprint_bytes(&reason); }
+                },
+                None => { eprint_bytes(b"projection"); },
+            }
+            eprint_bytes(b"\n");
+            1
+        },
+    }
+}

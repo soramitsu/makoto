@@ -1,0 +1,276 @@
+use storage::read;
+use storage::write;
+use storage::document;
+use storage::digest;
+use storage::join;
+use storage::sorted;
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::take;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json::field;
+use std::json::item;
+use std::json_value::encoded;
+use std::json_value::string;
+use std::json_value::array_offsets;
+use std::json_value::member_offsets;
+use std::json_value::same_encoded;
+use std::json_members::add;
+use std::json_order::sorted_utf8;
+use std::json_pointer::resolve;
+use std::frequency::Entry;
+use std::frequency::record;
+
+struct Work {
+    propositions: Writer,
+    targets: Writer,
+    first: Vec<u8>,
+    definitions: Vec<u8>,
+    checks: Vec<u8>,
+    summaries: Vec<u8>,
+}
+
+struct Ledger {
+    original: Vec<u8>,
+    generated: Vec<u8>,
+    manifest: Vec<u8>,
+    directory: Vec<u8>,
+    observed: Vec<u8>,
+    matrices: Vec<u8>,
+}
+
+struct Summary {
+    evidence: Vec<u8>,
+    classes: Vec<Entry>,
+    selectors: Vec<Entry>,
+    statement_bytes: u64,
+    prepared: u64,
+    branches: u64,
+}
+
+fn claim(w: &mut Work, package: &[u8], index: usize, statement: &[u8]) -> Option<()> uses alloc {
+    if w.first.len() == 0 {
+        w.first = copy(&statement)?;
+    } else { put(&mut w.targets,b" "); }
+    put(&mut w.targets,&package);
+    put(&mut w.targets,b"Claim");
+    number(&mut w.targets,index as u64);
+    put(&mut w.propositions,b"theorem ");
+    put(&mut w.propositions,&package);
+    put(&mut w.propositions,b"Claim");
+    number(&mut w.propositions,index as u64);
+    put(&mut w.propositions,b" : ");
+    put(&mut w.propositions,&statement);
+    put(&mut w.propositions,b" := by\n  intros\n  first\n  | omega\n  | subst_vars\n    omega\n");
+    put(&mut w.propositions,b"  | subst_vars\n    simp at *\n    omega\n  | subst_vars\n");
+    put(&mut w.propositions,b"    simp [Makoto.Seq.len,Makoto.V2.list_slice] at *\n    omega\n\n");
+    Some(())
+}
+
+fn opposite(w: &mut Work) -> Option<()> uses alloc {
+    let mark = std::source_text::find_last(&w.first,b" < ");
+    if mark >= w.first.len() || w.first.len()-mark < 4 { return None; }
+    put(&mut w.targets,b" oppositeBound");
+    put(&mut w.propositions,b"theorem oppositeBound : ¬ (");
+    put(&mut w.propositions,&w.first[0..mark]);
+    put(&mut w.propositions,b" > ");
+    put(&mut w.propositions,&w.first[mark+3..w.first.len()]);
+    put(&mut w.propositions,b") := by\n  intro supposed\n  specialize supposed [0] 0 0 [0]\n");
+    put(&mut w.propositions,b"  simp [Makoto.Seq.len, Makoto.Seq.get] at supposed\n");
+    put(&mut w.propositions,b"  obtain ⟨w,lo,hi,bad⟩ := supposed (by\n    intro i low high\n");
+    put(&mut w.propositions,b"    have : i = 0 := by omega\n    subst i\n    decide)\n");
+    put(&mut w.propositions,b"  have : w = 0 := by omega\n  subst w\n  simp at bad\n\n");
+    Some(())
+}
+
+fn frequencies(items: &[Entry]) -> Option<Vec<u8>> uses alloc {
+    let mut fields: Vec<u8> = vec_new();
+    for i in 0usize..items.len() {
+        if i >= items.len() { return None; }
+        let count = std::decimal::digits(items[i].count)?;
+        add(&mut fields,&items[i].key,&count,false)?;
+    }
+    sorted(&fields)
+}
+
+fn extra(goal: &[u8], certificate: &[u8], route: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let label = std::json_string::encode(&route)?;
+    let extended = std::json_edit::set_member(&goal,0,b"selector",&label)?;
+    let prepared = field(&certificate,0,b"prepared");
+    let flag = if prepared >= certificate.len() { copy(b"false")? } else {
+        std::json_value::boolean(&certificate,prepared)?;
+        encoded(&certificate,prepared)?
+    };
+    let tagged = std::json_edit::set_member(&extended,0,b"prepared",&flag)?;
+    sorted_utf8(&tagged)
+}
+
+fn compare_row(s: &mut Summary, l: &Ledger, at: usize, fresh: usize, obligation: usize,
+               row: usize, numeric: usize) -> Option<Vec<u8>> uses fs,alloc {
+    let key = string(&l.manifest,field(&l.manifest,obligation,b"evidence"))?;
+    let name = if starts_with(&key,b"sha256:") && key.len() == 71 { copy(&key[7..71])? }
+        else if key.len() == 64 { copy(&key)? } else { return None; };
+    let expected = std::hex::decode(&name)?;
+    if expected.len() != 32 { return None; }
+    let raw = read(&l.directory,&name)?;
+    let cert = std::json_object::checked(&raw)?;
+    digest(&mut s.evidence,&name,&raw)?;
+    let id = field(&l.original,at,b"id");
+    let kind = field(&l.original,at,b"class");
+    let row_id = item(&l.observed,row,0);
+    let row_class = item(&l.observed,row,1);
+    let row_selector = item(&l.observed,row,2);
+    if !same_encoded(&l.original,id,&l.observed,row_id) ||
+        !same_encoded(&l.original,kind,&l.observed,row_class) ||
+        !same_encoded(&l.original,id,&l.manifest,field(&l.manifest,obligation,b"id")) ||
+        !same_encoded(&l.original,id,&cert,field(&cert,0,b"id")) ||
+        !same_encoded(&l.original,field(&l.original,at,b"digest"),&cert,field(&cert,0,b"goal")) ||
+        !same_encoded(&cert,field(&cert,0,b"goal"),&l.manifest,field(&l.manifest,obligation,b"goal")) ||
+        !same_encoded(&cert,field(&cert,0,b"translation"),&l.observed,row_selector) { return None; }
+    let route = string(&l.observed,row_selector)?;
+    let original = encoded(&l.original,at)?;
+    let augmented = extra(&original,&cert,&route)?;
+    if !same_encoded(&l.generated,fresh,&augmented,0) { return None; }
+    let matrix = std::json_array::subarray(&l.observed,row,3,5)?;
+    if std::json::count(&l.observed,row)? != 5 || !same_encoded(&l.matrices,numeric,&matrix,0) { return None; }
+    let class = string(&l.original,kind)?;
+    let st = string(&l.original,field(&l.original,at,b"statement"))?;
+    let count = std::json::count(&l.matrices,item(&l.matrices,numeric,1))?;
+    if count as u64 > u64::MAX-s.branches || st.len() as u64 > u64::MAX-s.statement_bytes { return None; }
+    s.branches += count as u64;
+    s.statement_bytes += st.len() as u64;
+    if std::json_value::boolean(&l.generated,field(&l.generated,fresh,b"prepared"))? {
+        if s.prepared == u64::MAX { return None; }
+        s.prepared += 1;
+    }
+    record(&mut s.classes,&class)?;
+    record(&mut s.selectors,&route)?;
+    Some(st)
+}
+
+fn controls(w: &mut Work, folder: &[u8], captured: &[u8], pos: usize,
+            matrices: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let mut files: Vec<u8> = vec_new();
+    let mut hashes: Vec<u8> = vec_new();
+    let members = member_offsets(&captured,pos)?;
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let key = string(&captured,members[i].key)?;
+        if !starts_with(&key,b"mutations/") { continue; }
+        let data = string(&captured,members[i].value)?;
+        digest(&mut hashes,&key,&data)?;
+        add(&mut files,&key,&data,true)?;
+    }
+    let core = document(&folder,b"core.json")?;
+    let at = resolve(&core,0,b"/fns/9/locals/0/origin/Source/name")?;
+    let renamed = std::json_edit::replace_value(&core,at,b"\"seed\"")?;
+    digest(&mut hashes,b"renamed.json",&renamed)?;
+    digest(&mut hashes,b"matrices.json",&matrices)?;
+    add(&mut files,b"renamed.json",&renamed,true)?;
+    add(&mut files,b"matrices.json",&matrices,true)?;
+    let group = std::json_members::ordered_object(&files)?;
+    add(&mut w.checks,&name,&group,false)?;
+    sorted(&hashes)
+}
+
+fn ledger(w: &mut Work, l: &Ledger, name: &[u8], n: usize, mutations: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let expected = std::json_edit::remove_member(&l.original,0,b"goals")?;
+    let found = std::json_edit::remove_member(&l.generated,0,b"goals")?;
+    if !equal(&expected,&found) { return None; }
+    let before = array_offsets(&l.original,field(&l.original,0,b"goals"))?;
+    let after = array_offsets(&l.generated,field(&l.generated,0,b"goals"))?;
+    let obligations = array_offsets(&l.manifest,field(&l.manifest,0,b"obligations"))?;
+    let rows = array_offsets(&l.observed,0)?;
+    let numeric = array_offsets(&l.matrices,0)?;
+    if before.len() != n || after.len() != n || obligations.len() != n ||
+        rows.len() != n || numeric.len() != n { return None; }
+    let mut s = Summary { evidence:vec_new(), classes:vec_new(), selectors:vec_new(),
+                          statement_bytes:0, prepared:0, branches:0 };
+    for i in 0usize..n {
+        if i >= before.len() || i >= after.len() || i >= obligations.len() ||
+            i >= rows.len() || i >= numeric.len() { return None; }
+        let st = compare_row(&mut s,&l,before[i],after[i],obligations[i],rows[i],numeric[i])?;
+        claim(&mut w,&name,i,&st)?;
+    }
+    let files = sorted(&s.evidence)?;
+    let actual = std::file_manifest::tree(&l.directory,4096,1,67108864)?;
+    if !equal(&files,&actual) { return None; }
+    let classes = frequencies(&s.classes)?;
+    let selectors = frequencies(&s.selectors)?;
+    let goals = std::decimal::digits(n as u64)?;
+    let statements = std::decimal::digits(s.statement_bytes)?;
+    let prepared = std::decimal::digits(s.prepared)?;
+    let branches = std::decimal::digits(s.branches)?;
+    let mut result_fields: Vec<u8> = vec_new();
+    digest(&mut result_fields,b"inventory",&l.generated)?;
+    digest(&mut result_fields,b"definitions",&w.definitions)?;
+    add(&mut result_fields,b"evidence",&files,false)?;
+    add(&mut result_fields,b"goals",&goals,false)?;
+    add(&mut result_fields,b"statements",&statements,false)?;
+    add(&mut result_fields,b"classes",&classes,false)?;
+    add(&mut result_fields,b"selectors",&selectors,false)?;
+    add(&mut result_fields,b"prepared",&prepared,false)?;
+    add(&mut result_fields,b"branches",&branches,false)?;
+    add(&mut result_fields,b"edits",&mutations,false)?;
+    sorted(&result_fields)
+}
+
+fn package(w: &mut Work, dispatch: &[u8], generated: &[u8], inputs: &[u8],
+           captured: &[u8], key: &[u8], name: &[u8], count: usize) -> Option<()> uses fs,alloc {
+    let folder = join(&dispatch,&key)?;
+    let destination = join(&generated,&name)?;
+    let defs = read(&destination,b"definitions.txt")?;
+    let original = read(&folder,b"definitions.txt")?;
+    if !equal(&defs,&original) || !equal(&defs,&w.definitions) { return None; }
+    let raw = read(&destination,b"inventory.json")?;
+    let checked = std::json_object::checked(&raw)?;
+    let fresh = sorted_utf8(&checked)?;
+    if !equal(&fresh,&raw) { return None; }
+    let old_goals = document(&folder,b"inventory.json")?;
+    let manifest = document(&folder,b"arith.ofuda")?;
+    let directory = join(&folder,b"arith.evidence")?;
+    let files = field(&captured,field(&captured,0,b"files"),&name);
+    let rows = string(&captured,field(&captured,files,b"rows.json"))?;
+    let observed = std::json_object::checked(&rows)?;
+    let input_file = concat(&name,b".json")?;
+    let independent = document(&inputs,&input_file)?;
+    let matrices = encoded(&independent,field(&independent,0,b"matrices"))?;
+    let edits = controls(&mut w,&folder,&captured,files,&matrices,&name)?;
+    let l = Ledger { original:old_goals, generated:fresh, manifest:manifest,
+                     directory:directory, observed:observed, matrices:matrices };
+    let report = ledger(&mut w,&l,&name,count,&edits)?;
+    add(&mut w.summaries,&name,&report,false)
+}
+
+pub fn compare(dispatch: &[u8], generated: &[u8], inputs: &[u8], output: &[u8]) -> Option<Vec<u8>> {
+    if output.len() == 0 { return None; }
+    let raw = read(&inputs,b"capture.json")?;
+    let captured = std::json_object::checked(&raw)?;
+    let defs = read(&generated,b"combined/definitions.txt")?;
+    let mut w = Work { propositions:writer(), targets:writer(), first:vec_new(),
+                       definitions:defs, checks:vec_new(), summaries:vec_new() };
+    put(&mut w.propositions,b"import Makoto.V2\n");
+    put(&mut w.propositions,&w.definitions);
+    put(&mut w.propositions,b"\nset_option maxHeartbeats 3000000\n\n");
+    package(&mut w,&dispatch,&generated,&inputs,&captured,b"combined",b"combined",24)?;
+    package(&mut w,&dispatch,&generated,&inputs,&captured,b"nested",b"nested",27)?;
+    package(&mut w,&dispatch,&generated,&inputs,&captured,b"canonical/release",b"release",29)?;
+    opposite(&mut w)?;
+    let src = take(&mut w.propositions)?;
+    let targets = take(&mut w.targets)?;
+    let checks = std::json_members::ordered_object(&w.checks)?;
+    let summaries = sorted(&w.summaries)?;
+    let mut source: Vec<u8> = vec_new();
+    add(&mut source,b"CounterOriginal",&src,true)?;
+    let single = sorted(&source)?;
+    write(&output,b"module",&single)?;
+    write(&output,b"CounterOriginal.lean",&src)?;
+    write(&output,b"targets",&targets)?;
+    write(&output,b"checks",&checks)?;
+    Some(summaries)
+}

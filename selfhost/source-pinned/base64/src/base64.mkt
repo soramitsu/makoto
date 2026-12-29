@@ -1,0 +1,321 @@
+pub fn encoded_len(size: usize, profile: Profile) -> Option<usize> {
+    let groups = size / 3;
+    let rest = size % 3;
+    let tail: usize = if rest == 0 {
+        0
+    } else if profile == Profile::Standard {
+        4
+    } else {
+        rest + 1
+    };
+    if groups > (usize::MAX - tail) / 4 {
+        return None;
+    }
+    Some(groups * 4 + tail)
+}
+
+fn sextet(c: u8, profile: Profile) -> u8
+    ensures result == code(c, profile)
+{
+    if 65 <= c && c <= 90 {
+        c - 65
+    } else if 97 <= c && c <= 122 {
+        c - 71
+    } else if 48 <= c && c <= 57 {
+        c + 4
+    } else if profile != Profile::UrlSafeNoPad {
+        if c == 43 { 62 } else if c == 47 { 63 } else { 64 }
+    } else {
+        if c == 45 { 62 } else if c == 95 { 63 } else { 64 }
+    }
+}
+
+pub fn encode(input: &[u8], output: &mut [u8], profile: Profile) -> Option<usize> {
+    let size = match encoded_len(input.len(), profile) {
+        Some(n) => n,
+        None => {
+            return None;
+        }
+    };
+    if size > output.len() {
+        return None;
+    }
+    let digits = if profile != Profile::UrlSafeNoPad {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    } else {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    };
+    let mut k: usize = 0;
+    while k < size
+        invariant k <= size
+        invariant forall |i in 0..k| output[i] == encoded_byte(input, profile, i)
+        invariant forall |i in size..output.len()| output[i] == old(output)[i]
+        decreases size - k
+    {
+        output[k] = encode_digit(&input, profile, &digits, k);
+        k += 1;
+    }
+    Some(size)
+}
+
+fn encode_digit(input: &[u8], profile: Profile, digits: &[u8; 64], k: usize) -> u8
+    requires digits == alphabet(profile)
+    ensures result == encoded_byte(input, profile, k as int)
+{
+    let i = (k / 4) * 3;
+    let pos = k % 4;
+    let a = if i < input.len() { input[i] } else { 0u8 };
+    let b = if i + 1 < input.len() { input[i + 1] } else { 0u8 };
+    let c = if i + 2 < input.len() { input[i + 2] } else { 0u8 };
+    if pos == 0 {
+        digits[(a >> 2) as usize]
+    } else if pos == 1 {
+        digits[(((a & 3) << 4) | (b >> 4)) as usize]
+    } else if pos == 2 {
+        if i + 1 >= input.len() { 61u8 } else { digits[(((b & 15) << 2) | (c >> 6)) as usize] }
+    } else {
+        if i + 2 >= input.len() { 61u8 } else { digits[(c & 63) as usize] }
+    }
+}
+
+fn symbols_in(input: &[u8], profile: Profile) -> usize
+    ensures result == symbol_count(input, profile)
+    ensures result <= input.len()
+{
+    let n = input.len();
+    if profile == Profile::Standard && n > 0 && input[n - 1] == 61 {
+        if n > 1 && input[n - 2] == 61 { n - 2 } else { n - 1 }
+    } else {
+        n
+    }
+}
+
+fn valid_code(value: u8, tail: usize, last: bool) -> bool
+    ensures result == admissible(value, tail as int, last)
+{
+    value < 64 && !(last && ((tail == 2 && (value & 15) != 0) || (tail == 3 && (value & 3) != 0)))
+}
+
+fn valid_symbols(input: &[u8], profile: Profile, symbols: usize) -> bool
+    requires symbols <= input.len()
+    ensures result == valid_suffix(input, profile, symbols as int, symbols as int)
+{
+    let tail = symbols % 4;
+    let mut n = symbols;
+    while n > 0
+        invariant n <= symbols
+        invariant valid_suffix(input, profile, symbols as int, symbols as int)
+            == valid_suffix(input, profile, symbols as int, n as int)
+        decreases n
+    {
+        let value = sextet(input[symbols - n], profile);
+        let last = n == 1;
+        if !valid_code(value, tail, last) {
+            return false;
+        }
+        n -= 1;
+    }
+    true
+}
+
+fn decode_digit(input: &[u8], profile: Profile, k: usize) -> u8
+    requires k + k / 3 + 1 < input.len()
+    ensures result == decoded_byte(input, profile, k as int)
+{
+    let i = k + k / 3;
+    let a = sextet(input[i], profile);
+    let b = sextet(input[i + 1], profile);
+    if k % 3 == 0 {
+        ((a & 63) << 2) | (b >> 4)
+    } else if k % 3 == 1 {
+        ((a & 15) << 4) | (b >> 2)
+    } else {
+        ((a & 3) << 6) | b
+    }
+}
+
+pub fn decoded_len(input: &[u8], profile: Profile) -> Option<usize> {
+    if profile == Profile::Standard && input.len() % 4 != 0 {
+        return None;
+    }
+    let symbols = symbols_in(&input, profile);
+    let tail = symbols % 4;
+    if tail == 1 {
+        return None;
+    }
+    if !valid_symbols(&input, profile, symbols) {
+        return None;
+    }
+    Some((symbols / 4) * 3 + (if tail == 0 { 0 } else { tail - 1 }))
+}
+
+pub fn decode(input: &[u8], output: &mut [u8], profile: Profile) -> Option<usize> {
+    if profile == Profile::Standard && input.len() % 4 != 0 {
+        return None;
+    }
+    let symbols = symbols_in(&input, profile);
+    let tail = symbols % 4;
+    if tail == 1 {
+        return None;
+    }
+    let size = (symbols / 4) * 3 + (if tail == 0 { 0 } else { tail - 1 });
+    if size > output.len() {
+        return None;
+    }
+    if !valid_symbols(&input, profile, symbols) {
+        return None;
+    }
+    let mut k: usize = 0;
+    while k < size
+        invariant k <= size
+        invariant forall |i in 0..k| output[i] == decoded_byte(input, profile, i)
+        invariant forall |i in size..output.len()| output[i] == old(output)[i]
+        decreases size - k
+    {
+        output[k] = decode_digit(&input, profile, k);
+        k += 1;
+    }
+    Some(size)
+}
+
+fn check_vector(raw: &[u8], text: &[u8], profile: Profile)
+    requires raw.len() <= 12 && text.len() <= 12
+    requires valid(text, profile)
+    requires encoded_size(raw.len(), profile) == text.len()
+    requires decoded_size(text, profile) == raw.len()
+    requires forall |k in 0..text.len()| text[k] == encoded_byte(raw, profile, k)
+    requires forall |k in 0..raw.len()| raw[k] == decoded_byte(text, profile, k)
+{
+    let mut encoded = [255u8; 12];
+    let mut decoded = [255u8; 12];
+    let count = encode(&raw, &mut encoded, profile);
+    let recovered = decode(&text, &mut decoded, profile);
+    let lengths_match = count == Some(text.len()) && recovered == Some(raw.len());
+    assert lengths_match;
+    let mut i: usize = 0;
+    while i < text.len()
+        invariant i <= text.len()
+        decreases text.len() - i
+    {
+        assert encoded[i] == text[i];
+        i += 1;
+    }
+    i = 0;
+    while i < raw.len()
+        invariant i <= raw.len()
+        decreases raw.len() - i
+    {
+        assert decoded[i] == raw[i];
+        i += 1;
+    }
+}
+
+#[test]
+fn rfc4648_and_url_alphabet() {
+    let empty = b"";
+    let empty_text = b"";
+    check_vector(&empty, &empty_text, Profile::Standard);
+    let f = b"f";
+    let f_text = b"Zg==";
+    check_vector(&f, &f_text, Profile::Standard);
+    let fo = b"fo";
+    let fo_text = b"Zm8=";
+    check_vector(&fo, &fo_text, Profile::Standard);
+    let foo = b"foo";
+    let foo_text = b"Zm9v";
+    check_vector(&foo, &foo_text, Profile::Standard);
+    let foob = b"foob";
+    let foob_text = b"Zm9vYg==";
+    check_vector(&foob, &foob_text, Profile::Standard);
+    let fooba = b"fooba";
+    let fooba_text = b"Zm9vYmE=";
+    check_vector(&fooba, &fooba_text, Profile::Standard);
+    let foobar = b"foobar";
+    let foobar_text = b"Zm9vYmFy";
+    check_vector(&foobar, &foobar_text, Profile::Standard);
+    let symbols = [251u8, 255, 255, 251];
+    let standard = b"+///+w==";
+    let url = b"-___-w";
+    let unpadded = b"Zm8";
+    check_vector(&symbols, &standard, Profile::Standard);
+    check_vector(&symbols, &url, Profile::UrlSafeNoPad);
+    check_vector(&fo, &unpadded, Profile::UrlSafeNoPad);
+    check_vector(&empty, &empty_text, Profile::UrlSafeNoPad);
+    let unpadded_standard = b"+///+w";
+    let fo_standard = b"Zm8";
+    check_vector(&symbols, &unpadded_standard, Profile::StandardNoPad);
+    check_vector(&fo, &fo_standard, Profile::StandardNoPad);
+    check_vector(&foobar, &foobar_text, Profile::StandardNoPad);
+    check_vector(&empty, &empty_text, Profile::StandardNoPad);
+}
+
+fn require_refusal(text: &[u8], profile: Profile)
+    requires !valid(text, profile)
+{
+    let mut out = [163u8; 12];
+    let decoded = decode(&text, &mut out, profile);
+    assert decoded == None && out == [163u8; 12];
+}
+
+#[test]
+fn rejects_invalid_alphabets_padding_and_bits() {
+    let short = b"Z";
+    require_refusal(&short, Profile::UrlSafeNoPad);
+    let no_padding = b"Zg";
+    require_refusal(&no_padding, Profile::Standard);
+    let half_padding = b"Zg=";
+    require_refusal(&half_padding, Profile::Standard);
+    let url_padding = b"Zg==";
+    require_refusal(&url_padding, Profile::UrlSafeNoPad);
+    let internal_padding = b"Zg==Zg==";
+    require_refusal(&internal_padding, Profile::Standard);
+    let long_padding = b"Z===";
+    require_refusal(&long_padding, Profile::Standard);
+    let only_padding = b"====";
+    require_refusal(&only_padding, Profile::Standard);
+    let space = b"Zm9v AB=";
+    require_refusal(&space, Profile::Standard);
+    let plus = b"+w";
+    require_refusal(&plus, Profile::UrlSafeNoPad);
+    let dash = b"-w==";
+    require_refusal(&dash, Profile::Standard);
+    let two_symbols = b"Zh==";
+    require_refusal(&two_symbols, Profile::Standard);
+    let three_symbols = b"Zm9=";
+    require_refusal(&three_symbols, Profile::Standard);
+    let two_unpadded = b"Zh";
+    require_refusal(&two_unpadded, Profile::UrlSafeNoPad);
+    let three_unpadded = b"Zm9";
+    require_refusal(&three_unpadded, Profile::UrlSafeNoPad);
+    require_refusal(&url_padding, Profile::StandardNoPad);
+    require_refusal(&three_unpadded, Profile::StandardNoPad);
+    let url_symbol = b"-w";
+    require_refusal(&url_symbol, Profile::StandardNoPad);
+    let newline = b"Zm9v\n";
+    require_refusal(&newline, Profile::StandardNoPad);
+}
+
+#[test]
+fn decoded_lengths_are_exact() {
+    let text = b"Zm9vYg==";
+    let url = b"-___-w";
+    let bad_bits = b"Zh==";
+    let a = decoded_len(&text, Profile::Standard);
+    let b = decoded_len(&url, Profile::UrlSafeNoPad);
+    let c = decoded_len(&bad_bits, Profile::Standard);
+    let d = decoded_len(&text, Profile::UrlSafeNoPad);
+    assert a == Some(4usize) && b == Some(4usize) && c == None && d == None;
+}
+
+#[test]
+fn capacity_and_size_limits() {
+    let mut small = [73u8; 2];
+    let raw = b"foo";
+    let text = b"Zm9v";
+    let a = encode(&raw, &mut small, Profile::Standard);
+    let b = decode(&text, &mut small, Profile::Standard);
+    assert a == None && b == None && small == [73u8; 2];
+    let large_standard = encoded_len(usize::MAX, Profile::Standard);
+    let large_url = encoded_len(usize::MAX, Profile::UrlSafeNoPad);
+    assert large_standard == None && large_url == None;
+}

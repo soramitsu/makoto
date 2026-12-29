@@ -8,17 +8,18 @@ Use a Mac with a working Metal device, Xcode Metal tools, Python 3.10 or later a
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/metal-development"
-cargo build --locked --release -p makotoc
+cargo build --locked --release -p makotoc -p kamotsu
 export MAKOTOC_METAL="$CARGO_TARGET_DIR/release/makotoc"
 out="$CARGO_TARGET_DIR/pixels"
-python3 -B examples/metal-map/data.py "$out"
+"$CARGO_TARGET_DIR/release/kamotsu" --package examples/metal-map/data build
+examples/metal-map/data/target/debug/pixel_data "$out"
 "$MAKOTOC_METAL" emit-metal --release --item pixels::opaque examples/metal-map > "$out/pixels.metal"
 python3 -B tools/metal/autotune.py examples/metal-map \
     --compiler "$MAKOTOC_METAL" --item pixels::opaque \
     --inputs "$out/pixels.bin" --reference "$out/expected.bin" --out "$out/run"
 ```
 
-The example packs three channels into an opaque ARGB pixel. The independent Python encoder writes 65,539 records so the last thread can have fewer items than its neighbors. The tuner reports the selected library, threadgroup width and items per thread. Read the full launch and evidence from `result.json` in the run directory. Launch the selected library's `mk_map` with `winner.threads` threads in groups of `winner.width`.
+The example packs three channels into an opaque ARGB pixel. The [Makoto generator](../examples/metal-map/data/src/main.mkt) writes 65,539 records so the last thread can have fewer items than its neighbors. It encodes the reference directly as four bytes per pixel. [Regression tests](../crates/kamotsu/tests/services_std/generators.rs) pin both files to the original Python output. The tuner reports the selected library, threadgroup width and items per thread. Read the full launch and evidence from `result.json` in the run directory. Launch the selected library's `mk_map` with `winner.threads` threads in groups of `winner.width`.
 
 ## Choose the interface
 

@@ -1,0 +1,160 @@
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::number128;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json::is_value;
+use std::json_value::unsigned;
+use std::json_value::array_offsets;
+use std::graph::Step;
+
+struct Plan {
+    steps: Vec<Step>,
+    weights: Vec<u128>,
+    edges: Vec<[usize;2]>,
+}
+
+fn offset(pc: u64, base: u64, size: usize) -> Option<usize> {
+    if pc < base || (pc-base)%4 != 0 || (pc-base)/4 >= size as u64 { return None; }
+    Some(((pc-base)/4) as usize)
+}
+
+fn budget(calls: &[Visit], pc: u64, target: u64) -> Option<u128> {
+    for i in 0usize..calls.len() {
+        if i >= calls.len() { return None; }
+        if calls[i].pc == pc && calls[i].target == target {
+            let cap = calls[i].budget;
+            if cap == u128::MAX { return None; }
+            return Some(cap+1);
+        }
+    }
+    None
+}
+
+fn edge(plan: &mut Plan, i: usize, dest: usize) -> Option<()> uses alloc {
+    let edges_ok = vec_try_reserve(&mut plan.edges,1);
+    if !edges_ok { return None; }
+    vec_push(&mut plan.edges,[i,dest]);
+    Some(())
+}
+
+// The body of the fill loop and exceptional exits are allowed in the
+// decoded graph. Give them zero weight and no successors so any path that
+// reaches one of them outside its proved summary fails the cost check.
+fn project(plan: &mut Plan, doc: &[u8], row: usize, i: usize, size: usize, base: u64,
+           next: u64, fail: u64, calls: &[Visit]) -> Option<()> uses alloc {
+    if i >= 65536 || base > u64::MAX-262144 || next < 4 { return None; }
+    let pc = base + 4*(i as u64);
+    let kind = item(&doc,row,0);
+    let deps = item(&doc,row,1);
+    let n = count(&doc,deps)?;
+    let mut a = size;
+    let mut b = size;
+    let mut weight = 1u128;
+    if i == 21 {
+        a = 30;
+        weight = 7163;
+    } else if pc == next-4 {
+        if !is_value(&doc,kind,b"\"choose\"") || n != 2 ||
+            unsigned(&doc,item(&doc,deps,0))? != next || unsigned(&doc,item(&doc,deps,1))? != fail { return None; }
+        a = offset(next,base,size)?;
+    } else if (i > 21 && i < 30) || is_value(&doc,kind,b"\"stop\"") {
+        weight = 0;
+    } else if is_value(&doc,kind,b"\"call\"") {
+        if n != 2 { return None; }
+        weight = budget(&calls,pc,unsigned(&doc,item(&doc,deps,0))?)?;
+        a = offset(unsigned(&doc,item(&doc,deps,1))?,base,size)?;
+    } else if is_value(&doc,kind,b"\"choose\"") && n == 2 {
+        a = offset(unsigned(&doc,item(&doc,deps,0))?,base,size)?;
+        b = offset(unsigned(&doc,item(&doc,deps,1))?,base,size)?;
+    } else if is_value(&doc,kind,b"\"next\"") && n == 1 {
+        a = offset(unsigned(&doc,item(&doc,deps,0))?,base,size)?;
+    } else if !is_value(&doc,kind,b"\"return\"") || n != 0 { return None; }
+    if a != size { edge(&mut plan,i,a)?; }
+    if b != size { edge(&mut plan,i,b)?; }
+    let steps_ok = vec_try_reserve(&mut plan.steps,1);
+    if !steps_ok { return None; }
+    vec_push(&mut plan.steps,Step { first:a, second:b, serial:false });
+    let weights_ok = vec_try_reserve(&mut plan.weights,1);
+    if !weights_ok { return None; }
+    vec_push(&mut plan.weights,weight);
+    Some(())
+}
+
+fn argument(out: &mut Writer, base: u64, dest: usize, size: usize) -> Option<()> uses alloc {
+    if dest == size { return Some(()); }
+    if dest >= 65536 || base > u64::MAX-262144 { return None; }
+    put(&mut out,b" (node");
+    number(&mut out,base+4*(dest as u64));
+    put(&mut out,b" cert)");
+    Some(())
+}
+
+fn emit_node(out: &mut Writer, base: u64, branch: u64, i: usize, plan: &Plan, cost: u128) -> Option<()> uses alloc {
+    if i >= 65536 || base > u64::MAX-262144 || i >= plan.steps.len() || i >= plan.weights.len() { return None; }
+    let pc = base + 4*(i as u64);
+    let size = plan.steps.len();
+    let first = plan.steps[i].first;
+    let second = plan.steps[i].second;
+    put(&mut out,b"theorem node");
+    number(&mut out,pc);
+    put(&mut out,b" {confirmed : Prop} (cert : confirmed) : Returns Child confirmed ");
+    number(&mut out,pc);
+    put(&mut out,b" ");
+    number128(&mut out,cost);
+    put(&mut out,b" := .");
+    if i == 21 {
+        put(&mut out,b"zeroed fill");
+    } else if pc == branch {
+        put(&mut out,b"guardPassed (by decide +kernel) cert");
+    } else if plan.weights[i] > 1 {
+        put(&mut out,b"call (by decide +kernel) child");
+        number(&mut out,pc);
+    } else if second != size { put(&mut out,b"branch (by decide +kernel)"); }
+      else if first != size { put(&mut out,b"next (by decide +kernel)"); }
+      else { put(&mut out,b"ret (by decide +kernel)"); }
+    argument(&mut out,base,first,size)?;
+    argument(&mut out,base,second,size)?;
+    put(&mut out,b"\n");
+    Some(())
+}
+
+pub fn compose(doc: &[u8], size: usize, base: u64, next: u64, fail: u64, calls: &[Visit]) -> Option<Walk> {
+    let rows = array_offsets(&doc,field(&doc,0,b"graph"))?;
+    if size < 31 || size > 65536 || size != rows.len() || next < 4 { return None; }
+    let steps: Vec<Step> = vec_new();
+    let weights: Vec<u128> = vec_new();
+    let edges: Vec<[usize;2]> = vec_new();
+    let mut plan = Plan { steps:steps, weights:weights, edges:edges };
+    for i in 0usize..size {
+        if i >= rows.len() { return None; }
+        project(&mut plan,&doc,rows[i],i,size,base,next,fail,&calls)?;
+    }
+    let roots = [0usize];
+    let costs = std::graph::weighted_costs(&plan.steps,&plan.weights,&roots)?;
+    if costs.len() != size || costs[0] == 0 { return None; }
+    for j in 0usize..calls.len() {
+        if j >= calls.len() { return None; }
+        let i = offset(calls[j].pc,base,size)?;
+        if i >= costs.len() || costs[i] == 0 || i >= plan.weights.len() ||
+            plan.weights[i] <= 1 || i == 21 { return None; }
+    }
+    let order = std::graph::postorder(size,&plan.edges,&roots)?;
+    let mut out = writer();
+    for k in 0usize..order.len() {
+        if k >= order.len() || order[k] >= costs.len() { return None; }
+        let i = order[k];
+        emit_node(&mut out,base,next-4,i,&plan,costs[i])?;
+    }
+    let source = finish(out)?;
+    if costs.len() < 1 || size < 31 || costs[0] == 0 { return None; }
+    let mut decimal = writer();
+    number128(&mut decimal,costs[0]);
+    let limit = finish(decimal)?;
+    if limit.len() == 0 { return None; }
+    Some(Walk { source:source, limit:limit })
+}

@@ -1,0 +1,79 @@
+pub fn new(capacity: usize) -> Vector {
+    Vector { count: 0, capacity: capacity }
+}
+
+pub fn len(v: &Vector) -> usize {
+    v.count
+}
+
+pub fn try_extend_from_slice(v: &mut Vector, dst: &mut [u8], src: &[u8], start: usize, count: usize) -> bool {
+    if v.count > v.capacity || v.capacity > dst.len() || count > v.capacity - v.count
+        || start > src.len() || count > src.len() - start {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count
+        invariant forall |j in 0..i| dst[v.count + j] == src[start + j]
+        invariant forall |j in 0..dst.len()| (j < v.count || v.count + i <= j) ==> dst[j] == old(dst)[j]
+        decreases count - i
+    {
+        dst[v.count + i] = src[start + i];
+        i += 1;
+    }
+    v.count += count;
+    true
+}
+
+pub fn try_push(v: &mut Vector, dst: &mut [u8], byte: u8) -> bool {
+    if v.count >= v.capacity || v.capacity > dst.len() {
+        return false;
+    }
+    dst[v.count] = byte;
+    v.count += 1;
+    true
+}
+
+pub fn pop(v: &mut Vector, dst: &[u8]) -> Option<u8> {
+    if v.count == 0 || v.capacity > dst.len() || v.count > v.capacity { return None; }
+    v.count -= 1;
+    Some(dst[v.count])
+}
+
+pub fn truncate(v: &mut Vector, count: usize) {
+    if count < v.count { v.count = count; }
+}
+
+#[test]
+fn capacity_and_initialized_prefix() {
+    let mut bytes = [17u8; 5];
+    let mut v = new(3);
+    let a = try_push(&mut v, &mut bytes, 21);
+    let original = [0u8, 22, 23];
+    let b = try_extend_from_slice(&mut v, &mut bytes, &original, 1, 2);
+    let c = try_push(&mut v, &mut bytes, 24);
+    let d = try_extend_from_slice(&mut v, &mut bytes, &original, 3, 0);
+    let count = len(&v);
+    assert a && b && !c && d && count == 3 && bytes == [21u8, 22, 23, 17, 17];
+    let tail = pop(&mut v, &bytes);
+    truncate(&mut v, 8);
+    let kept = len(&v);
+    truncate(&mut v, 0);
+    let empty = pop(&mut v, &bytes);
+    assert tail == Some(23u8) && kept == 2 && empty == None;
+}
+
+#[test]
+fn failed_ranges_leave_the_vector_unchanged() {
+    let mut bytes = [19u8; 3];
+    let original = [1u8, 2];
+    let mut v = new(3);
+    let a = try_extend_from_slice(&mut v, &mut bytes, &original, 1, 2);
+    let b = try_extend_from_slice(&mut v, &mut bytes, &original, usize::MAX, 0);
+    let c = try_extend_from_slice(&mut v, &mut bytes, &original, 0, usize::MAX);
+    let mut oversized = new(4);
+    let d = try_push(&mut oversized, &mut bytes, 17);
+    let e = pop(&mut oversized, &bytes);
+    let count = len(&v);
+    assert !a && !b && !c && !d && e == None && count == 0 && bytes == [19u8; 3];
+}

@@ -1,0 +1,331 @@
+mod number;
+mod trial;
+use trial::Trial;
+use std::decimal::argument;
+use std::fs::read;
+
+const POINTS: [u64; 5] = [64, 128, 256, 512, 1024];
+
+fn read_trials(data: &[u8], scaled: bool, full: bool, rows: &mut Vec<Trial>) -> bool
+    uses alloc, io
+{
+    let h = match trial::header(&data, false) {
+        Some(v) => v,
+        None => {
+            eprint_bytes(b"invalid trial header\n");
+            return false;
+        },
+    };
+    let mut pos = h.next;
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        let row = match trial::read(&data, pos, &h) {
+            Some(v) => v,
+            None => {
+                eprint_bytes(b"invalid trial, budget or gap checkpoint\n");
+                return false;
+            },
+        };
+        if row.next <= pos {
+            return false;
+        }
+        pos = row.next;
+        let ok = vec_try_reserve(&mut rows, 1);
+        if !ok {
+            return false;
+        }
+        vec_push(&mut rows, row);
+    }
+    if !trial::check_set(&data, &rows, scaled, full) {
+        eprint_bytes(b"duplicate, mismatched or incomplete trial set\n");
+        return false;
+    }
+    true
+}
+
+fn insert(nums: &mut Vec<i128>, value: i128) -> bool
+    uses alloc
+{
+    let ok = vec_try_reserve(&mut nums, 1);
+    if !ok {
+        return false;
+    }
+    let mut i = nums.len();
+    vec_push(&mut nums, value);
+    while i > 0
+        decreases i
+    {
+        if i >= nums.len() {
+            return false;
+        }
+        let prev = nums[i - 1];
+        if value >= prev {
+            break;
+        }
+        nums[i] = prev;
+        i -= 1;
+    }
+    if i >= nums.len() {
+        return false;
+    }
+    nums[i] = value;
+    true
+}
+
+fn hits_by(nums: &[i128], limit: u64) -> usize {
+    for i in 0usize..nums.len() {
+        if nums[i] > limit as i128 {
+            return i;
+        }
+    }
+    nums.len()
+}
+
+fn comma()
+    uses io
+{
+    print_str(",");
+}
+
+fn count(x: usize)
+    uses io
+{
+    comma();
+    print_uint(x as u64);
+}
+
+// Milliseconds have at most four decimal places after averaging the
+// middle two microsecond timings. Keep a single zero for integral values.
+fn fractional(value: u128, places: u64)
+    uses io
+{
+    if places != 100 && places != 10000 {
+        return;
+    }
+    let n = places as u128;
+    print_uint((value / n) as% u64);
+    print_str(".");
+    let mut fraction = (value % n) as% u64;
+    let mut divisor = places / 10;
+    for i in 0usize..4 {
+        if divisor == 0 {
+            break;
+        }
+        print_uint(fraction / divisor);
+        fraction = fraction % divisor;
+        if fraction == 0 {
+            break;
+        }
+        divisor = divisor / 10;
+    }
+}
+
+fn milliseconds(lo: i128, hi: i128) -> bool
+    uses io
+{
+    if lo < 0 || hi < 0 || lo > 18446744073709551615i128 || hi > 18446744073709551615i128 {
+        return false;
+    }
+    fractional(((lo + hi) as u128) * 5, 10000);
+    true
+}
+
+fn percentage(lo: i128, hi: i128) -> bool
+    uses io
+{
+    let value = match number::percentage(lo, hi) {
+        Some(n) => n,
+        None => {
+            return false;
+        },
+    };
+    fractional(value as u128, 100);
+    true
+}
+
+fn label(name: usize)
+    uses io
+{
+    if name == 0 {
+        print_str("AMM");
+    } else if name == 1 {
+        print_str("L-SRTDE");
+    } else if name == 2 {
+        print_str("Makoto");
+    } else if name == 3 {
+        print_str("Random");
+    } else if name == 4 {
+        print_str("Subplex");
+    } else {
+        print_str("diag-CMA");
+    }
+}
+
+fn group(rows: &[Trial], d: u64, name: usize, t: usize, mask: u64, first: bool) -> bool
+    uses io, alloc
+{
+    if t >= 3 {
+        return false;
+    }
+    let mut hits: Vec<i128> = vec_new();
+    let mut times: Vec<i128> = vec_new();
+    let mut gaps: Vec<i128> = vec_new();
+    let mut runs: Vec<i128> = vec_new();
+    let mut budget = 0u64;
+    for i in 0usize..rows.len() {
+        let f = rows[i].function;
+        if f > 24 {
+            return false;
+        }
+        if rows[i].dimension == d && rows[i].solver == name && ((mask >> (f as u32)) & 1) == 1 {
+            budget = rows[i].budget;
+            let g = insert(&mut gaps, rows[i].gap);
+            let r = insert(&mut runs, rows[i].duration as i128);
+            if !g || !r {
+                return false;
+            }
+            let ns = rows[i].hits;
+            let us = rows[i].times;
+            if ns[t] > 0 {
+                let h = insert(&mut hits, ns[t] as i128);
+                let u = insert(&mut times, us[t] as i128);
+                if !h || !u {
+                    return false;
+                }
+            }
+        }
+    }
+    let n = gaps.len();
+    if n == 0 || n != runs.len() || hits.len() != times.len() {
+        return false;
+    }
+    if first {
+        print_str(
+            "d,solver,target,cases,budget,hits,hits64,hits128,hits256,hits512,hits1024,hits_by_d,hits10ms,hits100ms,hits1000ms,half_calls,half_ms,median_pct_closed,median_run_ms",
+        );
+        println();
+    }
+    let targets = [50u64, 90, 99];
+    print_uint(d);
+    comma();
+    label(name);
+    comma();
+    print_uint(targets[t]);
+    count(n);
+    comma();
+    print_uint(budget);
+    count(hits.len());
+    for j in 0usize..5 {
+        if budget >= POINTS[j] {
+            count(hits_by(&hits, POINTS[j]));
+        } else {
+            comma();
+        }
+    }
+    count(hits_by(&hits, d));
+    count(hits_by(&times, 10000));
+    count(hits_by(&times, 100000));
+    count(hits_by(&times, 1000000));
+    let lo = (n - 1) / 2;
+    let hi = n / 2;
+    // Use all trials as the denominator. A median conditional on hits
+    // would give a misleading value when fewer than half reach a target.
+    comma();
+    if lo < hits.len() && lo < times.len() {
+        print_uint(hits[lo] as% u64);
+        comma();
+        let ok = milliseconds(times[lo], times[lo]);
+        if !ok {
+            return false;
+        }
+    } else {
+        comma();
+    }
+    if lo >= gaps.len() || hi >= gaps.len() || lo >= runs.len() || hi >= runs.len() {
+        return false;
+    }
+    comma();
+    let pct = percentage(gaps[lo], gaps[hi]);
+    comma();
+    let ms = milliseconds(runs[lo], runs[hi]);
+    println();
+    pct && ms
+}
+
+fn summarize(rows: &[Trial], mask: u64) -> bool
+    uses io, alloc
+{
+    let mut last = 0u64;
+    for i in 0usize..rows.len() {
+        let mut d = u64::MAX;
+        for j in 0usize..rows.len() {
+            let f = rows[j].function;
+            if f > 24 {
+                return false;
+            }
+            let candidate = rows[j].dimension;
+            if candidate > last && candidate < d && ((mask >> (f as u32)) & 1) == 1 {
+                d = candidate;
+            }
+        }
+        if d == u64::MAX {
+            break;
+        }
+        for name in 0usize..6 {
+            for t in 0usize..3 {
+                let ok = group(&rows, d, name, t, mask, i == 0 && name == 0 && t == 0);
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        last = d;
+    }
+    true
+}
+
+fn main() -> u8
+    uses env, fs, io, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(1, &mut path);
+    if n <= 0 {
+        return 2;
+    }
+    let scaled = match argument(2, 1) {
+        Some(v) => v == 1,
+        None => {
+            return 2;
+        },
+    };
+    let full = match argument(3, 1) {
+        Some(v) => v == 1,
+        None => {
+            return 2;
+        },
+    };
+    let mask = match argument(4, 33554431) {
+        Some(v) => v,
+        None => {
+            return 2;
+        },
+    };
+    let data = match read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            eprint_bytes(b"cannot read trial CSV\n");
+            return 1;
+        },
+    };
+    let mut rows: Vec<Trial> = vec_new();
+    let ok = read_trials(&data, scaled, full, &mut rows);
+    if !ok {
+        return 1;
+    }
+    let done = summarize(&rows, mask);
+    if !done {
+        return 1;
+    }
+    0
+}

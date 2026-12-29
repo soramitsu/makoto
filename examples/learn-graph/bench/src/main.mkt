@@ -1,0 +1,1155 @@
+// Seeded graph workloads and independent reference outputs for the ABI benchmarks.
+use std::mt19937::below;
+use std::mt19937::next_word;
+use std::mt19937::seed;
+
+const PATHS: u8 = 112; // p
+const WALKS: u8 = 100; // d
+const FEATURES: u8 = 102; // f
+const SMALL: u8 = 115; // s
+const RELAYS: u8 = 114; // r
+const BALANCE: u8 = 104; // h
+const ROOT: u8 = 116; // t
+const ALL: u8 = 97; // a
+const AMOUNTS: u8 = 105; // i
+const VARIABLE: u8 = 118; // v
+const SINGLE: u8 = 119; // w
+const FILTER: u8 = 108; // l
+
+struct Random {
+    state: [u32; 624],
+    index: [usize; 1],
+    failed: bool,
+}
+
+fn draw(r: &mut Random, upper: usize) -> usize
+    ensures upper > 0 ==> result < upper
+{
+    let x = below(&mut r.state, &mut r.index, upper);
+    if x >= upper {
+        r.failed = true;
+        return 0;
+    }
+    x
+}
+
+fn word(r: &mut Random) -> u32 {
+    let i = r.index[0];
+    if i >= 624 {
+        r.failed = true;
+        return 0;
+    }
+    let x = next_word(&mut r.state, i);
+    r.index[0] = (i + 1) % 624;
+    x
+}
+
+// choices() uses two words per choice to form a 53-bit fraction, unlike
+// the rejection sampling used by randrange(), choice() and shuffle().
+fn choice(r: &mut Random, upper: usize) -> usize {
+    let a = word(&mut r);
+    let b = word(&mut r);
+    let fraction = ((a >> 5) as u128) * 67108864 + ((b >> 6) as u128);
+    let index = ((fraction * (upper as u128)) >> 53) as% usize;
+    if index >= upper {
+        r.failed = true;
+        return 0;
+    }
+    index
+}
+
+fn fill(r: &mut Random, out: &mut [u8], lo: usize, hi: usize) {
+    if lo >= hi || hi > 256 {
+        r.failed = true;
+        return;
+    }
+    for i in 0usize..out.len() {
+        let x = draw(&mut r, hi - lo);
+        out[i] = (lo + x) as u8;
+    }
+}
+
+fn indices(r: &mut Random, out: &mut [u32], n: usize) {
+    for i in 0usize..out.len() {
+        let x = draw(&mut r, n);
+        out[i] = x as% u32;
+    }
+}
+
+fn shuffle(r: &mut Random, src: &mut [u32], dst: &mut [u32]) {
+    let mut i = src.len();
+    while i > 1
+        invariant i <= src.len()
+        decreases i
+    {
+        let j = draw(&mut r, i);
+        i -= 1;
+        slice_swap(&mut src, i, j);
+        if dst.len() == src.len() {
+            slice_swap(&mut dst, i, j);
+        }
+    }
+}
+
+struct Shape {
+    n: usize,
+    m: usize,
+    fan: usize,
+}
+
+fn shape(kind: u8, i: usize) -> Shape {
+    let none = Shape { n: 0, m: 0, fan: 0 };
+    if kind == PATHS {
+        let n = [8usize, 16, 64, 65, 256, 1024, 4096];
+        let m = [12usize, 24, 128, 128, 512, 1024, 4096];
+        let f = [2usize, 6, 2, 32, 128, 0, 32];
+        if i >= 7 {
+            return none;
+        }
+        return Shape { n: n[i], m: m[i], fan: f[i] };
+    }
+    if kind == FEATURES {
+        let n = [8usize, 8, 8, 64, 65, 256, 1024, 4096];
+        let m = [12usize, 16, 17, 128, 128, 512, 1024, 4096];
+        let f = [2usize, 2, 2, 6, 6, 32, 0, 32];
+        if i >= 8 {
+            return none;
+        }
+        return Shape { n: n[i], m: m[i], fan: f[i] };
+    }
+    if kind == SMALL {
+        return Shape { n: 8, m: 12, fan: 1 };
+    }
+    if kind == BALANCE {
+        let n = [8usize, 8, 8, 64, 65, 256, 4096];
+        let m = [12usize, 16, 17, 128, 128, 512, 4096];
+        if i >= 7 {
+            return none;
+        }
+        return Shape { n: n[i], m: m[i], fan: 0 };
+    }
+    if kind == RELAYS || kind == WALKS {
+        let n = [9usize, 64, 65, 256, 4096];
+        if i >= 5 {
+            return none;
+        }
+        return Shape { n: n[i], m: n[i], fan: 0 };
+    }
+    if kind == FILTER {
+        let n = [1usize, 8, 63, 64, 64, 65, 4096, 4096];
+        let m = [0usize, 12, 128, 128, 4096, 128, 0, 4096];
+        if i >= 8 {
+            return none;
+        }
+        return Shape { n: n[i], m: m[i], fan: 0 };
+    }
+    let n = [1usize, 8, 8, 63, 64, 64, 65, 4096, 4096];
+    let m = [0usize, 12, 17, 128, 128, 4096, 128, 0, 4096];
+    if kind == ROOT && i == 7 {
+        return Shape { n: 4096, m: 4096, fan: 0 };
+    }
+    if i >= 9 {
+        return none;
+    }
+    Shape { n: n[i], m: m[i], fan: 0 }
+}
+
+fn key(kind: u8, s: &Shape) -> u32 {
+    let n = s.n as% u32;
+    let m = s.m as% u32;
+    let fan = s.fan as% u32;
+    if kind == PATHS {
+        return 79 +% n +% m +% fan;
+    }
+    if kind == FEATURES || kind == SMALL {
+        return 813 +% n +% m +% fan;
+    }
+    if kind == WALKS {
+        return 354 +% n;
+    }
+    if kind == RELAYS {
+        return 221 +% n;
+    }
+    if kind == BALANCE {
+        return 7000 +% n +% m;
+    }
+    if kind == FILTER {
+        if n == 0 {
+            return 1729;
+        }
+        return n *% 173 +% m;
+    }
+    if n == 0 {
+        return 314159;
+    }
+    11 +% n *% 173 +% m
+}
+
+// Walks may have 6144 edges before shuffling and cutting the list to 4096.
+struct Graph {
+    x: [u8; 4097],
+    y: [u8; 4097],
+    src: [u32; 6144],
+    dst: [u32; 6144],
+    gain: [u8; 4097],
+    loss: [u8; 4097],
+    root: usize,
+}
+
+fn blank() -> Graph {
+    Graph {
+        x: [0; 4097],
+        y: [0; 4097],
+        src: [0; 6144],
+        dst: [0; 6144],
+        gain: [0; 4097],
+        loss: [0; 4097],
+        root: 0,
+    }
+}
+
+fn other(v: usize, root: usize) -> u32 {
+    if v < root { v as% u32 } else { (v as% u32) +% 1 }
+}
+
+fn sparse(r: &mut Random, g: &mut Graph, s: &Shape, row: usize, paths: bool) {
+    let n = s.n;
+    let m = s.m;
+    if n < 2 || n > 4096 || m > 4096 || row >= 32 {
+        r.failed = true;
+        return;
+    }
+    let root = draw(&mut r, n);
+    g.root = root;
+    if paths {
+        fill(&mut r, &mut g.x[0..n], 0, 80);
+    }
+    indices(&mut r, &mut g.src[0..m], n);
+    for i in 0usize..m {
+        if i < s.fan {
+            g.dst[i] = root as u32;
+        } else {
+            let x = choice(&mut r, n - 1);
+            g.dst[i] = other(x, root);
+        }
+    }
+    let mut empty = [0u32; 0];
+    shuffle(&mut r, &mut g.dst[0..m], &mut empty);
+    if !paths {
+        let scales = [2usize, 9, 43, 256];
+        let scale = scales[row % 4];
+        fill(&mut r, &mut g.x[0..n], 0, scale);
+        fill(&mut r, &mut g.y[0..n], 0, scale);
+        fill(&mut r, &mut g.gain[0..m], 0, scale);
+        let high = if scale <= 64 { scale * 4 } else { 256usize };
+        fill(&mut r, &mut g.loss[0..m], 0, high);
+    }
+}
+
+fn ring(r: &mut Random, g: &mut Graph, n: usize, row: usize, relay: bool) -> usize {
+    if n < 2 || n > 4096 {
+        return 0;
+    }
+    let mut vertices = [0u32; 4096];
+    for j in 0usize..n {
+        vertices[j] = j as u32;
+    }
+    let mut empty = [0u32; 0];
+    shuffle(&mut r, &mut vertices[0..n], &mut empty);
+    let root = vertices[0];
+    g.root = root as usize;
+    for j in 0usize..n {
+        g.src[j] = vertices[j];
+        g.dst[j] = vertices[(j + 1) % n];
+    }
+    let mut m = n;
+    if relay {
+        if row % 4 != 0 {
+            if row % 4 == 1 {
+                g.src[0] = vertices[n - 1];
+            }
+            if row % 4 == 3 {
+                g.src[0] = vertices[n / 2];
+            }
+            g.dst[0] = root;
+        }
+    } else if row % 4 == 1 {
+        g.src[n] = vertices[n - 1];
+        g.dst[n] = root;
+        m = n + 1;
+    } else if row % 4 == 2 {
+        m = n + n / 2;
+        if m > 6144 {
+            return 0;
+        }
+        for j in n..m {
+            let a = draw(&mut r, n);
+            let b = draw(&mut r, n);
+            g.src[j] = a as u32;
+            g.dst[j] = b as u32;
+        }
+    } else if row % 4 == 3 {
+        m = n - 1;
+    }
+    if m > 6144 {
+        return 0;
+    }
+    shuffle(&mut r, &mut g.src[0..m], &mut g.dst[0..m]);
+    if relay {
+        fill(&mut r, &mut g.x[0..n], 0, 165);
+        fill(&mut r, &mut g.y[0..n], 0, 70);
+        fill(&mut r, &mut g.gain[0..n], 0, 24);
+        fill(&mut r, &mut g.loss[0..n], 0, 48);
+    } else {
+        fill(&mut r, &mut g.x[0..n], 0, 160);
+    }
+    if m > 4096 { 4096 } else { m }
+}
+
+// sample(range(n), 3) switches from a shrinking pool to index rejection
+// when n exceeds 21. Keep all three selections in their draw order.
+fn sample(r: &mut Random, n: usize) -> [u32; 3] {
+    let mut picked = [0u32; 3];
+    if n < 3 || n > 4096 {
+        r.failed = true;
+        return picked;
+    }
+    if n <= 21 {
+        let mut pool = [0u32; 21];
+        for i in 0usize..n {
+            pool[i] = i as u32;
+        }
+        for j in 0usize..3 {
+            let k = draw(&mut r, n - j);
+            picked[j] = pool[k];
+            pool[k] = pool[n - j - 1];
+        }
+    } else {
+        for j in 0usize..3 {
+            let mut tries = 128usize;
+            while tries > 0
+                decreases tries
+            {
+                let k = draw(&mut r, n);
+                let v = k as u32;
+                if (j == 0 || v != picked[0]) && (j < 2 || v != picked[1]) {
+                    picked[j] = v;
+                    break;
+                }
+                tries -= 1;
+            }
+            if tries == 0 {
+                r.failed = true;
+            }
+        }
+    }
+    picked
+}
+
+fn hidden(r: &mut Random, g: &mut Graph, n: usize, m: usize, row: usize) {
+    if n < 3 || n > 4096 || m < 3 || m > 4096 || row >= 32 {
+        r.failed = true;
+        return;
+    }
+    let triple = sample(&mut r, n);
+    g.root = triple[0] as usize;
+    g.src[0] = triple[1];
+    g.dst[0] = triple[0];
+    g.src[1] = triple[2];
+    g.dst[1] = triple[1];
+    let mut start = 2usize;
+    if row % 4 != 0 {
+        g.src[2] = if row % 4 == 1 { triple[1] } else { triple[0] };
+        g.dst[2] = if row % 4 == 3 { triple[2] } else { triple[0] };
+        start = 3;
+    }
+    for j in start..m {
+        let u = draw(&mut r, n);
+        let v = draw(&mut r, n - 1);
+        g.src[j] = u as u32;
+        g.dst[j] = other(v, g.root);
+    }
+    shuffle(&mut r, &mut g.src[0..m], &mut g.dst[0..m]);
+    let scales = [17usize, 54, 129, 256];
+    let scale = scales[row / 8];
+    fill(&mut r, &mut g.x[0..n], 0, scale);
+    fill(&mut r, &mut g.y[0..n], 0, scale);
+    fill(&mut r, &mut g.gain[0..m], 0, 25);
+    fill(&mut r, &mut g.loss[0..m], 0, 25);
+}
+
+fn repeat_edges(g: &mut Graph, filter: bool) {
+    let root = if filter { 1u32 } else { g.root as% u32 };
+    g.src[0] = 0;
+    g.src[1] = if filter { 0u32 } else { 1u32 };
+    g.src[2] = 1;
+    g.src[3] = root;
+    g.dst[0] = 1;
+    g.dst[1] = root;
+    g.dst[2] = if filter { 0u32 } else { root };
+    g.dst[3] = root;
+}
+
+fn columns(r: &mut Random, g: &mut Graph, n: usize, m: usize, row: usize, filter: bool) {
+    if n == 0 || n > 4096 || m > 4096 || row >= 32 {
+        r.failed = true;
+        return;
+    }
+    if filter {
+        let low = [0usize, 5, 0, 0];
+        let high = [5usize, 256, 8, 30];
+        let k = (row + row / 8) % 4;
+        fill(&mut r, &mut g.x[0..n], low[k], high[k]);
+    } else {
+        let root = draw(&mut r, n);
+        g.root = root;
+    }
+    indices(&mut r, &mut g.src[0..m], n);
+    indices(&mut r, &mut g.dst[0..m], n);
+    if m >= 4 {
+        repeat_edges(&mut g, filter);
+    }
+    if !filter {
+        let scales = [4usize, 12, 80, 256];
+        let scale = scales[row % 4];
+        fill(&mut r, &mut g.x[0..n], 0, scale);
+        fill(&mut r, &mut g.y[0..n], 0, scale);
+        fill(&mut r, &mut g.gain[0..m], 0, scale);
+        fill(&mut r, &mut g.loss[0..m], 0, scale);
+    }
+}
+
+fn generate(r: &mut Random, g: &mut Graph, s: &Shape, row: usize, kind: u8) -> usize {
+    if kind == WALKS || kind == RELAYS {
+        return ring(&mut r, &mut g, s.n, row, kind == RELAYS);
+    }
+    if kind == PATHS || kind == FEATURES || kind == SMALL {
+        sparse(&mut r, &mut g, &s, row, kind == PATHS);
+    } else if kind == BALANCE {
+        hidden(&mut r, &mut g, s.n, s.m, row);
+    } else {
+        columns(&mut r, &mut g, s.n, s.m, row, kind == FILTER);
+    }
+    s.m
+}
+
+// Extra selection profile, with exactly one sender into each root.
+fn profile(r: &mut Random)
+    uses io
+{
+    print_str("[");
+    for row in 0usize..64 {
+        if row > 0 {
+            print_str(", ");
+        }
+        let root = draw(&mut r, 8);
+        let first = draw(&mut r, 7);
+        let mut a = [0u32; 12];
+        let mut b = [0u32; 12];
+        a[0] = other(first, root);
+        b[0] = root as u32;
+        for e in 1usize..12 {
+            let u = draw(&mut r, 8);
+            let v = draw(&mut r, 7);
+            a[e] = u as u32;
+            b[e] = other(v, root);
+        }
+        shuffle(&mut r, &mut a, &mut b);
+        print_str("{\"nodes\": [");
+        for i in 0usize..8 {
+            let x = draw(&mut r, 45);
+            let y = draw(&mut r, 22);
+            point(i, x as u64, y as u64);
+        }
+        print_str("], \"edges\": [");
+        for j in 0usize..12 {
+            point(j, a[j] as u64, b[j] as u64);
+        }
+        print_str("], \"root\": ");
+        print_uint(root as u64);
+        print_str(", \"edge_features\": [");
+        for k in 0usize..12 {
+            let x = draw(&mut r, 20);
+            let y = draw(&mut r, 40);
+            point(k, x as u64, y as u64);
+        }
+        print_str("]}");
+    }
+    print_str("]");
+}
+
+fn point(index: usize, x: u64, y: u64)
+    uses io
+{
+    if index != 0 {
+        print_str(", ");
+    }
+    print_str("[");
+    print_uint(x);
+    print_str(", ");
+    print_uint(y);
+    print_str("]");
+}
+
+// All increments are nonnegative, so clipping intermediate sums at 255
+// gives the same byte as clipping a full-precision sum after accumulation.
+fn clip(value: u32) -> u8 {
+    if value > 255 { 255 } else { value as u8 }
+}
+
+fn paths(g: &Graph, m: usize) -> u8
+    requires m <= 4096
+{
+    let mut level = [0u32; 4096];
+    for i in 0usize..m {
+        let u = g.src[i] as usize;
+        let v = g.dst[i] as usize;
+        if u >= 4096 || v >= 4096 || level[v] > 1048576 {
+            return 0;
+        }
+        level[v] += g.x[u] as u32;
+    }
+    let mut total = 0u8;
+    for j in 0usize..m {
+        let u = g.src[j] as usize;
+        if u >= 4096 || level[u] > 1048576 {
+            return 0;
+        }
+        let reading = level[u] + (g.x[u] as u32);
+        if g.dst[j] as usize == g.root && reading > 32 {
+            total = clip((total as u32) + reading - 32);
+        }
+    }
+    total
+}
+
+// Reverse all edges and count walks back from the root. Only lengths
+// seven and eight contribute to the readout of this eight-layer network.
+fn walks(g: &Graph, n: usize, m: usize) -> u8
+    requires n <= 4096 && m <= 4096
+{
+    if g.root >= 4096 {
+        return 0;
+    }
+    let mut count = [0u8; 4096];
+    count[g.root] = 1;
+    let mut total = 0u8;
+    for layer in 0usize..8 {
+        let mut previous = [0u8; 4096];
+        for i in 0usize..m {
+            let u = g.src[i] as usize;
+            let v = g.dst[i] as usize;
+            if u >= 4096 || v >= 4096 {
+                return 0;
+            }
+            previous[u] = clip((previous[u] as u32) + (count[v] as u32));
+        }
+        count = previous;
+        if layer >= 6 {
+            for k in 0usize..n {
+                total = clip((total as u32) + (g.x[k] as u32) * (count[k] as u32));
+            }
+        }
+    }
+    total
+}
+
+fn weighted(g: &Graph, n: usize, m: usize, depth: usize) -> u8
+    requires n <= 4096 && m <= 4096
+{
+    if g.root >= 4096 {
+        return 0;
+    }
+    let mut state = [0u8; 4096];
+    for k in 0usize..n {
+        state[k] = clip((g.x[k] as u32) + 2 * (g.y[k] as u32));
+    }
+    for layer in 0usize..depth {
+        let mut sums = [0u8; 4096];
+        for i in 0usize..m {
+            let u = g.src[i] as usize;
+            let v = g.dst[i] as usize;
+            if u >= 4096 || v >= 4096 {
+                return 0;
+            }
+            let raw = (state[u] as u32) + 2 * (g.gain[i] as u32);
+            let loss = g.loss[i] as u32;
+            if raw > loss {
+                sums[v] = clip((sums[v] as u32) + raw - loss);
+            }
+        }
+        state = sums;
+    }
+    state[g.root]
+}
+
+fn propagate(g: &Graph, n: usize, m: usize, demand: bool, single: bool) -> [u8; 4096]
+    requires n <= 4096 && m <= 4096
+{
+    let mut state = [0u8; 4096];
+    for k in 0usize..n {
+        state[k] = if demand { g.y[k] } else { g.x[k] };
+    }
+    let depth = if single { 1usize } else { 2usize };
+    for layer in 0usize..depth {
+        let mut sums = [0u8; 4096];
+        for i in 0usize..m {
+            let u = g.src[i] as usize;
+            let v = g.dst[i] as usize;
+            if u >= n || v >= n {
+                return sums;
+            }
+            let extra = if single { 0u8 } else if demand { g.loss[i] } else { g.gain[i] };
+            sums[v] = clip((sums[v] as u32) + (state[u] as u32) + (extra as u32));
+        }
+        state = sums;
+    }
+    state
+}
+
+fn answer(kind: u8, g: &Graph, n: usize, m: usize, out: &mut [u8; 8200]) -> usize
+    requires n <= 4096 && m <= 4096
+{
+    if kind == PATHS {
+        out[0] = paths(&g, m);
+        return 1;
+    }
+    if kind == WALKS {
+        out[0] = walks(&g, n, m);
+        return 1;
+    }
+    if kind == FEATURES || kind == RELAYS || kind == SMALL {
+        let layers = if kind == RELAYS { 8usize } else { 2usize };
+        out[0] = weighted(&g, n, m, layers);
+        return 1;
+    }
+    let single = kind == AMOUNTS || kind == SINGLE || kind == FILTER;
+    let a = propagate(&g, n, m, false, single);
+    if kind == FILTER {
+        let mut len = 0usize;
+        for i in 0usize..n
+            invariant len <= i
+        {
+            if g.x[i] >= 5 {
+                out[len] = a[i];
+                len += 1;
+            }
+        }
+        return len;
+    }
+    let b = if single { [0u8; 4096] } else { propagate(&g, n, m, true, false) };
+    if kind == AMOUNTS || kind == ALL {
+        for i in 0usize..64 {
+            out[i] = a[i];
+            out[64 + i] = b[i];
+        }
+        return if single { 64 } else { 128 };
+    }
+    if kind == VARIABLE || kind == SINGLE {
+        // The C consumer prefixes a vector with its actual row count.
+        out[0] = n as% u8;
+        out[1] = (n / 256) as u8;
+        for j in 0usize..n {
+            if single {
+                out[8 + j] = a[j];
+            } else {
+                out[8 + 2 * j] = a[j];
+                out[9 + 2 * j] = b[j];
+            }
+        }
+        return if single { 8 + n } else { 8 + 2 * n };
+    }
+    let root = g.root;
+    if root >= 4096 {
+        return 8201;
+    }
+    if kind == BALANCE {
+        if a[root] > b[root] {
+            out[0] = a[root] - b[root];
+        }
+        return 1;
+    }
+    out[0] = a[root];
+    out[1] = b[root];
+    2
+}
+
+// The ABI bridge reads decimal lengths and then exactly the live bytes
+// of each column. Indices fit in 16 bits, including malformed endpoints.
+fn column_size(x: usize)
+    uses io
+{
+    print_uint(x as u64);
+    print_str(" ");
+}
+
+fn index_bytes(values: &[u32])
+    uses io
+{
+    if values.len() > 4097 {
+        return;
+    }
+    let mut bytes = [0u8; 8194];
+    for i in 0usize..values.len() {
+        bytes[2 * i] = values[i] as% u8;
+        bytes[2 * i + 1] = (values[i] >> 8) as% u8;
+    }
+    print_bytes(&bytes[0..2 * values.len()]);
+}
+
+struct Columns {
+    n: usize,
+    extra: usize,
+    src: usize,
+    dst: usize,
+    gain: usize,
+    loss: usize,
+}
+
+fn columns_of(n: usize, m: usize) -> Columns {
+    Columns { n: n, extra: n, src: m, dst: m, gain: m, loss: m }
+}
+
+fn send(g: &Graph, c: &Columns, answer: &[u8]) -> bool
+    uses io
+{
+    if c.n > 4097
+        || c.extra > 4097
+        || c.src > 4097
+        || c.dst > 4097
+        || c.gain > 4097
+        || c.loss > 4097 {
+        return false;
+    }
+    column_size(c.n);
+    column_size(c.extra);
+    column_size(c.src);
+    column_size(c.dst);
+    column_size(c.gain);
+    column_size(c.loss);
+    column_size(g.root);
+    print_uint(answer.len() as u64);
+    println();
+    print_bytes(&g.x[0..c.n]);
+    print_bytes(&g.y[0..c.extra]);
+    index_bytes(&g.src[0..c.src]);
+    index_bytes(&g.dst[0..c.dst]);
+    print_bytes(&g.gain[0..c.gain]);
+    print_bytes(&g.loss[0..c.loss]);
+    print_bytes(&answer);
+    true
+}
+
+fn fallback_count(kind: u8) -> usize {
+    if kind == ROOT {
+        return 9;
+    }
+    if kind == AMOUNTS {
+        return 6;
+    }
+    if kind == ALL || kind == SINGLE {
+        return 8;
+    }
+    if kind == VARIABLE {
+        return 11;
+    }
+    if kind == PATHS || kind == WALKS || kind == FILTER {
+        return 7;
+    }
+    12
+}
+
+fn result_bytes(kind: u8) -> usize {
+    if kind == ROOT {
+        return 2;
+    }
+    if kind == AMOUNTS {
+        return 64;
+    }
+    if kind == ALL {
+        return 128;
+    }
+    if kind == VARIABLE || kind == SINGLE {
+        return 8;
+    }
+    if kind == FILTER {
+        return 0;
+    }
+    1
+}
+
+// Vary each argument independently, including a late invalid endpoint
+// after a valid edge. Oversized columns exceed the declared bound by one.
+fn malformed(kind: u8, i: usize, g: &mut Graph) -> Columns {
+    let mut c = columns_of(1, 1);
+    if i == 0 {
+        return columns_of(0, 0);
+    }
+    let feature = kind == FEATURES || kind == RELAYS || kind == SMALL || kind == BALANCE;
+    let variable = kind == VARIABLE || kind == SINGLE;
+    let simple = kind == PATHS || kind == WALKS;
+    if simple {
+        if i == 1 {
+            c.dst = 0;
+        }
+        if i == 2 {
+            g.src[0] = 1;
+        }
+        if i == 3 {
+            g.dst[0] = 1;
+        }
+        if i == 4 {
+            g.root = 1;
+        }
+        if i == 5 {
+            return columns_of(4097, 1);
+        }
+        if i == 6 {
+            return columns_of(1, 4097);
+        }
+    } else if feature {
+        if i == 1 {
+            g.root = 1;
+        }
+        if i == 2 {
+            g.dst[0] = 1;
+        }
+        if i == 3 {
+            g.src[0] = 1;
+        }
+        if i == 4 {
+            return columns_of(4097, 1);
+        }
+        if i == 5 {
+            return columns_of(1, 4097);
+        }
+        if i == 6 {
+            c.n = 0;
+        }
+        if i == 7 {
+            c.extra = 0;
+        }
+        if i == 8 {
+            c.src = 0;
+        }
+        if i == 9 {
+            c.dst = 0;
+        }
+        if i == 10 {
+            c.gain = 0;
+        }
+        if i == 11 {
+            c.loss = 0;
+        }
+    } else {
+        if i == 1 {
+            g.src[0] = 1;
+        }
+        if i == 2 {
+            g.dst[0] = 1;
+        }
+        if variable {
+            if i == 3 {
+                g.dst[1] = 1;
+                g.gain[1] = 5;
+                g.loss[1] = 8;
+                return columns_of(1, 2);
+            }
+            if i == 4 {
+                c.dst = 0;
+            }
+            if i == 5 {
+                c.src = 0;
+                c.gain = 0;
+                c.loss = 0;
+            }
+            if i == 6 {
+                return columns_of(4097, 1);
+            }
+            if i == 7 {
+                return columns_of(1, 4097);
+            }
+            if i == 8 {
+                c.extra = 0;
+            }
+            if i == 9 {
+                c.gain = 0;
+            }
+            if i == 10 {
+                c.loss = 0;
+            }
+        } else if kind == FILTER {
+            if i == 3 {
+                c.dst = 0;
+            }
+            if i == 4 {
+                c.src = 0;
+            }
+            if i == 5 {
+                return columns_of(4097, 0);
+            }
+            if i == 6 {
+                return columns_of(1, 4097);
+            }
+        } else {
+            if i == 3 {
+                c.dst = 0;
+            }
+            if i == 4 {
+                if kind == ROOT {
+                    return columns_of(4097, 1);
+                }
+                return columns_of(65, 1);
+            }
+            if i == 5 {
+                return columns_of(1, 4097);
+            }
+            if i == 6 {
+                c.extra = 0;
+            }
+            if i == 7 {
+                c.loss = 0;
+            }
+            if i == 8 {
+                g.root = 1;
+            }
+        }
+    }
+    c
+}
+
+fn invalid(kind: u8) -> bool
+    uses io
+{
+    let count = fallback_count(kind);
+    let size = result_bytes(kind);
+    if size > 128 {
+        return false;
+    }
+    column_size(count);
+    print_uint(count as u64);
+    println();
+    for i in 0usize..count {
+        let mut g = blank();
+        g.x = [9; 4097];
+        g.y = [2; 4097];
+        g.gain = [4; 4097];
+        g.loss = [7; 4097];
+        if kind == PATHS || kind == WALKS {
+            g.x = [255; 4097];
+        }
+        if kind == FILTER {
+            g.x = [5; 4097];
+        }
+        if kind == FEATURES || kind == RELAYS || kind == SMALL || kind == BALANCE {
+            g.x = [5; 4097];
+            g.y = [4; 4097];
+            g.gain = [7; 4097];
+            g.loss = [1; 4097];
+        }
+        let c = malformed(kind, i, &mut g);
+        let zeros = [0u8; 128];
+        if !send(&g, &c, &zeros[0..size]) {
+            return false;
+        }
+    }
+    print_uint(count as u64);
+    println();
+    true
+}
+
+fn batches(kind: u8, s: &Shape) -> usize {
+    if s.n == 0 || s.m > 4096 || s.n > 4096 || s.fan > 4096 {
+        return 1;
+    }
+    if kind == WALKS || kind == RELAYS {
+        return 1024 / s.n;
+    }
+    if kind == BALANCE && s.m > 0 {
+        return 8192 / s.m;
+    }
+    if (kind == PATHS || kind == FEATURES || kind == SMALL) && s.m > 0 {
+        return 32768 / s.m / (s.fan + 1);
+    }
+    4096 / (s.n + s.m)
+}
+
+fn metadata(kind: u8, s: &Shape, items: usize, rows: usize, empty: usize)
+    uses io
+{
+    let fan = kind == FEATURES || kind == SMALL || kind == PATHS;
+    print_str("{\"name\":\"");
+    if kind == ROOT {
+        print_str("preview, ");
+    }
+    if kind == ALL || kind == VARIABLE {
+        print_str("all, ");
+    }
+    if kind == AMOUNTS || kind == SINGLE {
+        print_str("amounts, ");
+    }
+    if kind == RELAYS {
+        print_str("8 layers, 4 features, ");
+    }
+    if kind == WALKS {
+        print_str("8 layers, ");
+    }
+    if s.n == 0 {
+        print_str("mixed lengths\",\"nodes\":null,\"edges\":null");
+    } else {
+        print_uint(s.n as u64);
+        print_str(" nodes");
+        if kind != RELAYS && kind != WALKS {
+            print_str(", ");
+            print_uint(s.m as u64);
+            print_str(" edges");
+        }
+        if fan {
+            print_str(", ");
+            print_uint(s.fan as u64);
+            print_str(" in");
+        }
+        print_str("\",\"nodes\":");
+        print_uint(s.n as u64);
+        if kind != WALKS {
+            print_str(",\"edges\":");
+            print_uint(s.m as u64);
+        }
+    }
+    if fan {
+        print_str(",\"root_in_degree\":");
+        print_uint(s.fan as u64);
+    }
+    if kind == VARIABLE || kind == SINGLE || kind == FILTER {
+        print_str(",\"output_rows\":");
+        print_uint(rows as u64);
+    }
+    if kind == FILTER {
+        print_str(",\"empty_outputs\":");
+        print_uint(empty as u64);
+    }
+    print_str(",\"graphs\":32,\"items\":");
+    print_uint(items as u64);
+    print_str("}");
+    println();
+}
+
+fn workload(kind: u8, index: usize, r: &mut Random) -> bool
+    uses io
+{
+    let s = shape(kind, index);
+    let initial = key(kind, &s);
+    seed(&mut r.state, initial);
+    let repeats = batches(kind, &s);
+    if repeats > 32768 {
+        return false;
+    }
+    let items = if repeats == 0 { 32usize } else { repeats * 32 };
+    column_size(32);
+    print_uint(items as u64);
+    println();
+    let mut rows = 0usize;
+    let mut empty = 0usize;
+    let mut seen = [false; 256];
+    let mut distinct = 0usize;
+    for i in 0usize..32
+        invariant rows <= 8200 * i && empty <= i && distinct <= i
+    {
+        let period = if kind == FILTER { 8usize } else { 9usize };
+        let row = if s.n == 0 { shape(kind, i % period) } else { shape(kind, index) };
+        let mut g = blank();
+        let m = generate(&mut r, &mut g, &row, i, kind);
+        if r.failed || row.n == 0 || row.n > 4096 || m > 4096 || g.root >= row.n {
+            return false;
+        }
+        let mut out = [0u8; 8200];
+        let len = answer(kind, &g, row.n, m, &mut out);
+        if len > 8200 {
+            return false;
+        }
+        let c = columns_of(row.n, m);
+        if !send(&g, &c, &out[0..len]) {
+            return false;
+        }
+        if !seen[out[0] as usize] {
+            distinct += 1;
+        }
+        seen[out[0] as usize] = true;
+        if len == 0 {
+            empty += 1;
+        }
+        rows += if kind == FILTER { len } else { row.n };
+    }
+    if (kind == FEATURES || kind == SMALL) && s.fan > 0 && distinct < 3 {
+        return false;
+    }
+    if kind == RELAYS && distinct < 8 {
+        return false;
+    }
+    if kind == BALANCE && (!seen[0] || distinct < 4) {
+        return false;
+    }
+    metadata(kind, &s, items, rows, empty);
+    true
+}
+
+fn main() -> u8
+    uses io, env
+{
+    let mut mode = [0u8; 1];
+    let mut index = [0u8; 1];
+    let n = os_arg(1, &mut mode);
+    let m = os_arg(2, &mut index);
+    if n != 1 || m != 1 {
+        return 2;
+    }
+    let mut r = Random { state: [0; 624], index: [0; 1], failed: false };
+    if mode[0] == SMALL && index[0] == 43 {
+        seed(&mut r.state, 8201);
+        profile(&mut r);
+        return if r.failed { 1u8 } else { 0u8 };
+    }
+    if index[0] == 45 {
+        return if invalid(mode[0]) { 0u8 } else { 1u8 };
+    }
+    if index[0] < 48 || index[0] > 57 {
+        return 2;
+    }
+    let ok = workload(mode[0], (index[0] - 48) as usize, &mut r);
+    if ok { 0 } else { 1 }
+}
+
+fn first_two_hop_graph() -> bool {
+    let s = shape(PATHS, 0);
+    let mut r = Random { state: [0; 624], index: [0; 1], failed: false };
+    seed(&mut r.state, key(PATHS, &s));
+    let mut g = blank();
+    let m = generate(&mut r, &mut g, &s, 0, PATHS);
+    if r.failed || s.n != 8 || m != 12 || g.root != 3 {
+        return false;
+    }
+    let mut out = [0u8; 8200];
+    let size = answer(PATHS, &g, 8, 12, &mut out);
+    g.x[0] == 69 && g.src[0] == 4 && g.dst[0] == 1 && size == 1 && out[0] == 38
+}
+
+fn vector_and_filtered_outputs() -> bool {
+    let mut g = blank();
+    g.x[0] = 4;
+    g.x[1] = 5;
+    g.y[0] = 6;
+    g.y[1] = 7;
+    g.dst[0] = 1;
+    g.src[1] = 1;
+    g.dst[1] = 1;
+    let mut out = [0u8; 8200];
+    let size = answer(VARIABLE, &g, 2, 2, &mut out);
+    if size != 12 || out[0] != 2 || out[8] != 0 || out[9] != 0 || out[10] != 9 || out[11] != 13 {
+        return false;
+    }
+    let filtered = answer(FILTER, &g, 2, 2, &mut out);
+    filtered == 1 && out[0] == 9
+}
+
+example first_two_hop_graph() admits true;
+example vector_and_filtered_outputs() admits true;

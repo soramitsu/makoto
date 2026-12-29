@@ -1,0 +1,28 @@
+import ProductChecked
+
+open Makoto.S1 Schema Raw Full Goal Cert Bounds NativeProof
+
+deriving instance BEq for RawGround.Form, RawGround.Raw, Question
+
+private def fail {α : Type} (s : String) : IO α := throw (IO.userError s)
+
+def main (args : List String) : IO Unit := do
+  let [path] := args | fail "expected Core"
+  let some p := Raw.decode (← IO.FS.readBinFile path).data.toList | fail "invalid Core"
+  let some f := p.fns.find? (·.name.name = "product") | fail "missing product"
+  let some gs := goals p f | fail "no product goals"
+  unless gs.length == 18 do fail "unexpected goal count"
+  for (i,item,bytes) in Steps.Archive.records do
+    let some g := gs[i]? | fail "missing obligation"
+    let names := item.question.decls.map Prod.fst
+    let ids := fun x => (names[g.binders.findIdx (·.id = x)]?).getD 0
+    let some q := question ids (fun _ => true) 8 g | fail "missing question"
+    unless q == item.question do fail s!"different Ukehi question at {i}"
+    let c : Certificate := {ids, depth := 8, kernelFuel := 16384, expected := item.expected Steps.Archive.base, bytes}
+    unless Product.covers Steps.checker c g do fail "receipt refused"
+    let badWeight := EvidenceWire.render (Product.wire c.expected 0)
+    for bad in [bytes.drop 1, badWeight, bytes ++ [10]] do
+      if (Product.replay Steps.checker {c with bytes := bad} q).isSome then fail "accepted altered bytes"
+    if (Product.replay Steps.checker {c with expected := {c.expected with id := "other"}} q).isSome then
+      fail "accepted wrong identity"
+    IO.println s!"{i} {item.name} accepted, 4 mutations refused"

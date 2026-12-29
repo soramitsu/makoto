@@ -1,0 +1,366 @@
+// Extract the actual certificate and derivation enums. Match the
+// independently reviewed writer and routing paths before trusting them.
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_fields::separated;
+use std::byte_fields::Span;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::find;
+use std::bytes::equal;
+use std::bytes::ends_with;
+use std::fs::read;
+use std::json_object::index;
+use std::json_order::sorted_ascii;
+use std::path::join;
+use std::source_text::find_last;
+use std::source_text::unique;
+use std::source_text::snake_case;
+use std::source_tokens::block;
+use std::source_tokens::same;
+use std::source_tokens::next;
+
+fn load(arg: usize, name: &[u8]) -> Option<Vec<u8>> uses alloc,env,fs {
+    let mut path = [0u8;4096];
+    let n = os_arg(arg,&mut path);
+    if n <= 0 { return None; }
+    let file = match join(&path[0..n as usize],&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match read(&file,16777216) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn check(guards: &[u8], name: &[u8], actual: &[u8]) -> Option<()> uses alloc {
+    let start = concat(b"@@",&name)?;
+    let tag = concat(&start,b"\n")?;
+    let a = find(&guards,&tag,0);
+    if a >= guards.len() || tag.len() > guards.len()-a || !unique(&guards,&tag) { return None; }
+    let b = find(&guards,b"\n@@",a+tag.len());
+    if b <= a+tag.len() || b > guards.len() || !same(&actual,&guards[a+tag.len()..b]) { return None; }
+    Some(())
+}
+
+fn body(text: &[u8], signature: &[u8]) -> Option<Span> {
+    let pos = find(&text,&signature,0);
+    if pos >= text.len() || !unique(&text,&signature) { return None; }
+    let open = find(&text,b"{",pos);
+    block(&text,open,123,125)
+}
+
+fn method(guards: &[u8], text: &[u8], name: &[u8], signature: &[u8]) -> Option<()> uses alloc {
+    let s = body(&text,&signature)?;
+    if s.start > s.end || s.end > text.len() { return None; }
+    let start = find(&text,&signature,0);
+    if !ends_with(&signature,b"{") && find(&text,b"->",start) >= s.start { return None; }
+    check(&guards,&name,&text[s.start..s.end])
+}
+
+fn whole(guards: &[u8], text: &[u8], name: &[u8], signature: &[u8]) -> Option<()> uses alloc {
+    let a = find(&text,&signature,0);
+    let s = body(&text,&signature)?;
+    if a >= s.next || s.next > text.len() { return None; }
+    check(&guards,&name,&text[a..s.next])
+}
+
+fn between(guards: &[u8], text: &[u8], name: &[u8], first: &[u8], limit: &[u8]) -> Option<()> uses alloc {
+    let a = find(&text,&first,0);
+    let b = find(&text,&limit,0);
+    if a >= b || b >= text.len() { return None; }
+    check(&guards,&name,&text[a..b])
+}
+
+fn writer_paths(guards: &[u8]) -> Option<()> uses alloc,env,fs {
+    let canon = load(2,b"crates/makoto-base/src/canon.rs")?;
+    method(&guards,&canon,b"to_canonical",b"fn to_canonical(")?;
+    method(&guards,&canon,b"write_value",b"fn write_value(out: &mut String, value: &Value) -> Result<(), CanonError> {")?;
+    method(&guards,&canon,b"write_members<'a>",b"fn write_members<'a>(")?;
+    method(&guards,&canon,b"write_string",b"fn write_string(out: &mut String, s: &str) {")?;
+    let digest = load(2,b"crates/makoto-base/src/digest.rs")?;
+    method(&guards,&digest,b"to_hex",b"pub fn to_hex(&self) -> String {")?;
+    whole(&guards,&digest,b"Display",b"impl fmt::Display for Digest {")?;
+    whole(&guards,&digest,b"Serialize",b"impl Serialize for Digest {")
+}
+
+fn projections(guards: &[u8]) -> Option<()> uses alloc,env,fs {
+    let model = load(2,b"crates/ukehi/src/model.rs")?;
+    if !unique(&model,b"pub(crate) const SYMBOLIC_MODEL: &str = \"symbolic application of a checked contract model\";") {
+        return None;
+    }
+    method(&guards,&model,b"has_symbolic_models",b"fn has_symbolic_models(")?;
+    method(&guards,&model,b"for_model_proof",b"fn for_model_proof(")?;
+    let linear = load(2,b"crates/kamotsu/src/native_proof/linear4.rs")?;
+    method(&guards,&linear,b"prepare_contract_models",b"fn prepare_contract_models(")?;
+    method(&guards,&linear,b"prepare_contract_cases",b"fn prepare_contract_cases(")?;
+    method(&guards,&linear,b"prepare_symbolic_models",b"fn prepare_symbolic_models(")
+}
+
+// Check the entire declaration prefix, including serde attributes, and
+// the complete Certificate body. The enum contents are decoded below.
+fn declaration(guards: &[u8], text: &[u8], name: &[u8], signature: &[u8],
+               fixed: bool) -> Option<Vec<u8>> uses alloc {
+    let a = find(&text,&signature,0);
+    if a >= text.len() { return None; }
+    let attr = find_last(&text[0..a],b"#[derive(");
+    let s = body(&text,&signature)?;
+    if attr >= a || s.start <= a || s.start > s.end || s.end >= s.next || s.next > text.len() {
+        return None;
+    }
+    let last = if fixed { s.next } else { s.start-1 };
+    if last < attr || last > text.len() { return None; }
+    check(&guards,&name,&text[attr..last])?;
+    copy(&text[s.start..s.end])
+}
+
+fn profiles(text: &[u8], declarations: bool) -> Option<Vec<u8>> uses alloc,env,fs {
+    if !declarations && !unique(&text,b"const MAX_EVIDENCE_BYTES: usize = 1 << 20;") { return None; }
+    let review = load(3,b"profiles.rs.in")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut p = 0usize;
+    let mut count = 0usize;
+    while p < review.len()
+        invariant count <= p
+        decreases review.len()-p
+    {
+        let s = line(&review,p)?;
+        if !unique(&text,&review[p..s.end]) || !ends_with(&review[p..s.end],b"\";") { return None; }
+        let a = find(&review,b"\"",p);
+        if a >= s.end || s.end-a <= 2 { return None; }
+        if count > 0 {
+            if count > 1 { put(&mut out,b","); }
+            put(&mut out,&review[a..s.end-1]);
+        }
+        count += 1;
+        p = s.next;
+    }
+    if count != 30 { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn variant(word: &[u8]) -> bool {
+    if word.len() == 0 || word[0] < 65 || word[0] > 90 { return false; }
+    for i in 1usize..word.len() {
+        let c = word[i];
+        if !(65 <= c && c <= 90) && !(97 <= c && c <= 122) && !(48 <= c && c <= 57) {
+            return false;
+        }
+    }
+    true
+}
+
+fn quoted(out: &mut Writer, word: &[u8], comma: bool) uses alloc {
+    if comma { put(&mut out,b","); }
+    put(&mut out,b"\"");
+    put(&mut out,&word);
+    put(&mut out,b"\"");
+}
+
+fn snake(word: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if !variant(&word) { return None; }
+    snake_case(&word)
+}
+
+struct Selectors {
+    names: Vec<u8>,
+    sorted: Vec<u8>,
+}
+
+fn selectors(text: &[u8]) -> Option<Selectors> uses alloc {
+    let mut names = writer();
+    let mut keys = writer();
+    put(&mut names,b"[");
+    put(&mut keys,b"{");
+    let mut p = 0usize;
+    let mut comma = false;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let s = separated(&text,p,44)?;
+        match word(&text[p..s.end],0) {
+            Some(id) => {
+                if id.start >= id.end || id.end > s.end-p { return None; }
+                match word(&text[p..s.end],id.end) {
+                    Some(_) => { return None; },
+                    None => {},
+                }
+                let name = snake(&text[p+id.start..p+id.end])?;
+                quoted(&mut names,&text[p+id.start..p+id.end],comma);
+                quoted(&mut keys,&name,comma);
+                put(&mut keys,b":0");
+                comma = true;
+            },
+            None => {},
+        }
+        p = s.next;
+    }
+    if !comma { return None; }
+    put(&mut names,b"]");
+    put(&mut keys,b"}");
+    let raw = finish(keys)?;
+    let ordered = index(&raw,0)?;
+    let mut sorted = writer();
+    put(&mut sorted,b"[");
+    for i in 0usize..ordered.keys.len() {
+        if i >= ordered.keys.len() { return None; }
+        let a = ordered.keys[i].start;
+        let b = ordered.keys[i].end;
+        if a >= b || b > ordered.names.len() { return None; }
+        quoted(&mut sorted,&ordered.names[a..b],i != 0);
+    }
+    put(&mut sorted,b"]");
+    Some(Selectors { names: finish(names)?, sorted: finish(sorted)? })
+}
+
+fn kinds(text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"{");
+    let mut p = 0usize;
+    let mut comma = false;
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let s = line(&text,p)?;
+        if p > 0 && s.end == p { return None; }
+        if s.end > p {
+            let id = next(&text[p..s.end],0)?;
+            if id.start >= id.end || id.end >= s.end-p || text[s.end-1] != 44 { return None; }
+            let name = snake(&text[p+id.start..p+id.end])?;
+            quoted(&mut out,&name,comma);
+            put(&mut out,b":");
+            let tail = copy(&text[p+id.end..s.end-1])?;
+            if tail.len() == 0 { put(&mut out,b"null"); }
+            else if equal(&tail,b"(Translation)") { put(&mut out,b"\"Translation\""); }
+            else if equal(&tail,b"(u16)") { put(&mut out,b"\"u16\""); }
+            else if equal(&tail,b"(i16)") { put(&mut out,b"\"i16\""); }
+            else if equal(&tail,b"(u16, u16)") { put(&mut out,b"\"u16, u16\""); }
+            else { return None; }
+            comma = true;
+        }
+        p = s.next;
+    }
+    if !comma { return None; }
+    put(&mut out,b"}");
+    let raw = finish(out)?;
+    let checked = index(&raw,0)?;
+    sorted_ascii(&raw)
+}
+
+fn composite(text: &[u8], names: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut p = 0usize;
+    let mut seen = false;
+    let marker = b"else if matches!(";
+    while p < text.len()
+        decreases text.len()-p
+    {
+        let a = find(&text,&marker,p);
+        if a >= text.len() { break; }
+        let call = block(&text,a+marker.len()-1,40,41)?;
+        if call.start > call.end || call.end > text.len() { return None; }
+        let bar = find(&text,b"|",call.start);
+        let key = find(&text,b",",call.start);
+        if bar < call.end && key < bar && same(&text[call.start..key],b"cert.translation") {
+            if seen { return None; }
+            let brace = next(&text,call.next)?;
+            if !equal(&text[brace.start..brace.end],b"{") { return None; }
+            let mut i = key+1;
+            while i < call.end && call.end <= text.len()
+                decreases call.end-i
+            {
+                let path = next(&text,i)?;
+                if !equal(&text[path.start..path.end],b"Translation") { return None; }
+                let sep = next(&text,path.end)?;
+                if !equal(&text[sep.start..sep.end],b"::") { return None; }
+                let id = next(&text,sep.end)?;
+                if id.end > call.end || !variant(&text[id.start..id.end]) { return None; }
+                let word = concat(b"\"",&text[id.start..id.end])?;
+                let tag = concat(&word,b"\"")?;
+                if find(&names,&tag,0) == names.len() { return None; }
+                quoted(&mut out,&text[id.start..id.end],seen);
+                seen = true;
+                let end = next(&text,id.end)?;
+                if end.start == call.end { break; }
+                if end.end >= call.end || !equal(&text[end.start..end.end],b"|") { return None; }
+                i = end.end;
+            }
+        }
+        p = call.next;
+    }
+    if !seen { return None; }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn run(coverage: bool, declarations: bool, stage: &mut [u8;1]) -> Option<Vec<u8>> uses alloc,fs,env {
+    let guards = load(3,b"guards.rs.in")?;
+    writer_paths(&guards)?;
+    stage[0] = 2;
+    projections(&guards)?;
+    stage[0] = 3;
+    let module = load(2,b"crates/kamotsu/src/native_proof/mod.rs")?;
+    let derivation = load(2,b"crates/kamotsu/src/native_proof/derivation.rs")?;
+    let certificate = declaration(&guards,&module,b"Certificate",b"struct Certificate ",true)?;
+    whole(&guards,&module,b"encode",b"impl Certificate {")?;
+    let registered = profiles(&module,declarations)?;
+    stage[0] = 4;
+    let ids = declaration(&guards,&module,b"Translation",b"enum Translation ",false)?;
+    let names = selectors(&ids)?;
+    stage[0] = 5;
+    let rules = declaration(&guards,&derivation,b"Step",b"pub(super) enum Step ",false)?;
+    let steps = kinds(&rules)?;
+    stage[0] = 6;
+    let s = body(&module,b"fn check(")?;
+    if s.start > s.end || s.end > module.len() { return None; }
+    let check_body = copy(&module[s.start..s.end])?;
+    // The decoder checks the full body with diagnostic text abstracted.
+    if !declarations {
+        between(&guards,&check_body,b"profile",b"let version =",b"if cert.encode()")?;
+        whole(&guards,&check_body,b"prepared",b"if cert.prepared && version != Version::V4 {")?;
+        between(&guards,&check_body,b"dispatch",b"let selected =",b"} else if halves")?;
+    }
+    stage[0] = 7;
+    let group = composite(&check_body,&names.names)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    if coverage {
+        put(&mut out,&names.sorted);
+        put(&mut out,b",");
+        put(&mut out,&registered);
+    } else {
+        put(&mut out,&names.names);
+        put(&mut out,b",");
+        put(&mut out,&group);
+        put(&mut out,b",");
+        put(&mut out,&steps);
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 1; }
+    let coverage = equal(&mode[0..n as usize],b"coverage");
+    let declarations = equal(&mode[0..n as usize],b"declarations");
+    if !declarations && !coverage && !equal(&mode[0..n as usize],b"schema") { return 1; }
+    let mut stage = [1u8];
+    let done = run(coverage,declarations,&mut stage);
+    match done {
+        Some(data) => { print_bytes(&data); 0 },
+        None => {
+            if stage[0] == 1 { eprint_bytes(b"changed canonical writer\n"); }
+            if stage[0] == 2 { eprint_bytes(b"changed contract projections\n"); }
+            if stage[0] == 3 { eprint_bytes(b"changed certificate or profile\n"); }
+            if stage[0] == 4 { eprint_bytes(b"changed translation selector\n"); }
+            if stage[0] == 5 { eprint_bytes(b"changed derivation step\n"); }
+            if stage[0] == 6 { eprint_bytes(b"changed certificate routing\n"); }
+            if stage[0] == 7 { eprint_bytes(b"changed component dispatch\n"); }
+            stage[0]
+        },
+    }
+}

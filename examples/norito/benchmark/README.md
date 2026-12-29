@@ -151,8 +151,8 @@ and release mode. It proves that all eight interleaved output lanes and each
 scalar tail word equal the package's `mix_word` specification for every input
 and seed or key. For the runtime-shift variants, the proof covers every count
 from 0 through 63. It also checks that the caller passes the guarded count in
-the slot read by the callback. Run `python3 -B formal/lean/audit/parallel_lanes.py`
-from the repository root. [Emitted callback audit](../../../formal/lean/audit/parallel_lanes.py) · [Fixed shift](../../../formal/lean/audit/ParallelMixLanes.lean) · [Runtime shift](../../../formal/lean/audit/ParallelRuntimeMixLanes.lean)
+the slot read by the callback. Run `bash formal/lean/audit/parallel_lanes.sh`
+from the repository root. [Emitted callback audit](../../../formal/lean/audit/parallel_lanes.sh) · [Fixed shift](../../../formal/lean/audit/ParallelMixLanes.lean) · [Runtime shift](../../../formal/lean/audit/ParallelRuntimeMixLanes.lean)
 
 ```sh
 python3 examples/norito/benchmark/parallel.py --prove-result --elements 65535 --samples 3

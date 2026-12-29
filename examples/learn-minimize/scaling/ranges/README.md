@@ -16,7 +16,7 @@ a guarantee for arbitrary functions.
 Run from the repository root. The first command checks out the solver
 that produced this archive. The [Rust example](../../../../crates/makoto-learn/examples/minimize/ranges.rs)
 calls the production [minimizer](../../../../crates/makoto-learn/src/minimize.rs).
-The [reader](../ranges.py) uses the Python standard library. To check
+The [Makoto reader](src/main.mkt) needs a current `kamotsu` and `gzip`. To check
 the [archived trials](trials.csv.gz) alone, run the last command.
 
 ```sh
@@ -24,8 +24,8 @@ work=$(mktemp -d)
 git worktree add --detach "$work/makoto" f477f622
 (cd "$work/makoto" && cargo run --release --locked --offline -p makoto-learn --example minimize -- --ranges) > "$work/trials.csv"
 gzip -dc examples/learn-minimize/scaling/ranges/trials.csv.gz | cmp - "$work/trials.csv"
-python3 -S examples/learn-minimize/scaling/ranges.py "$work/trials.csv"
-python3 -S examples/learn-minimize/scaling/ranges.py
+sh examples/learn-minimize/scaling/ranges.sh "$work/trials.csv"
+sh examples/learn-minimize/scaling/ranges.sh
 git worktree remove "$work/makoto"
 ```
 
@@ -38,7 +38,7 @@ so check for differences on other toolchains or architectures.
 
 ```sh
 cargo test --release --locked --offline -p makoto-learn --example minimize
-(cd examples/learn-minimize/scaling && python3 -B -S -m unittest test_ranges)
+(cd examples/learn-minimize/scaling && ./summary/check.sh)
 ```
 
 ## Results

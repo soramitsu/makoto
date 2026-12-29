@@ -56,15 +56,29 @@ for file in "$package"/src/*.mkt; do
     regular "$file"
 done
 cp "$package"/src/*.mkt "$sample/src/"
-for file in "$release"/makoto_seed.evidence/*; do
-    regular "$file"
-    if ! hex_digest "${file##*/}"; then
-        echo "Unexpected evidence name $file" >&2
-        exit 1
+# Pass bounded batches to cp. A full release can have thousands of
+# witnesses even when the package itself has only a few source files.
+stage_evidence() {
+    set --
+    for file in "$release"/makoto_seed.evidence/*; do
+        regular "$file"
+        if ! hex_digest "${file##*/}"; then
+            echo "Unexpected evidence name $file" >&2
+            exit 1
+        fi
+        set -- "$@" "$file"
+        if [ "$#" -eq 64 ]; then
+            cp "$@" "$sample/makoto_seed.evidence/"
+            set --
+        fi
+    done
+    if [ "$#" -gt 0 ]; then
+        cp "$@" "$sample/makoto_seed.evidence/"
     fi
-done
-cp "$release"/makoto_seed.evidence/* "$sample/makoto_seed.evidence/"
-chmod 644 "$sample/makoto_seed" "$sample"/src/* "$sample"/makoto_seed.evidence/*
+}
+stage_evidence
+chmod 644 "$sample/makoto_seed" "$sample"/src/*
+find "$sample/makoto_seed.evidence" -type f -exec chmod 644 {} +
 
 if command -v sha256sum >/dev/null 2>&1; then
     hash=$(sha256sum < "$sample/direct-release.jsonl")

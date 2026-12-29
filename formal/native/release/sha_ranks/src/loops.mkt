@@ -1,0 +1,163 @@
+use common::number_at;
+use common::digest;
+use common::words;
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::bytes::equal;
+use std::bytes::copy;
+use std::decimal::digits;
+use std::hex::is_lowercase;
+use std::json::field;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::little_endian::load32;
+use std::template::render;
+use std::template::render_one;
+
+struct Loop {
+    pc: u64, target: u64, call: u64, reg: u64, down: bool, limit: u64
+}
+
+struct Transcript {
+    seen: [bool;15], source: Writer, sites: Writer, first: bool,
+}
+
+// Production entries count down. The eight fixture loops count up to a
+// fixed limit. Assign a distinct inventory position to every pair.
+fn position(name: &[u8], down: bool, limit: u64) -> Option<usize> {
+    if down {
+        if equal(&name,b"sha2::update") { return Some(0); }
+        if equal(&name,b"sha2::digest") { return Some(1); }
+        if equal(&name,b"sha2::digest224") { return Some(2); }
+        if equal(&name,b"sha512::update") { return Some(3); }
+        if equal(&name,b"sha512::digest") { return Some(4); }
+        if equal(&name,b"sha256::schema_hash") { return Some(5); }
+        if equal(&name,b"sha512::update_prefix") { return Some(14); }
+    } else {
+        if equal(&name,b"sha2::known_answers_and_padding") {
+            return match limit {
+                55 => Some(6), 56 => Some(7), 63 => Some(8), 64 => Some(9),
+                65 => Some(10), 128 => Some(11), _ => None,
+            };
+        }
+        if equal(&name,b"sha2::incremental_across_blocks") && limit == 63 { return Some(12); }
+        if equal(&name,b"sha512::split_message_and_bad_width") && limit == 127 { return Some(13); }
+    }
+    None
+}
+
+fn term(down: bool, fixed: &[u8], varied: &[u8], bound: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if down { return copy(&fixed); }
+    render_one(&varied,&bound)
+}
+
+fn emit(t: &mut Transcript, name: &[u8], site: &Loop, body: &[u8], template: &[u8],
+        details: &[u8], altered: &[u8]) -> Option<()> uses alloc {
+    let i = position(&name,site.down,site.limit)?;
+    if i >= 15 || t.seen[i] || site.pc > u64::MAX-12 || site.call > u64::MAX-12 { return None; }
+    t.seen[i] = true;
+    let limit = digits(site.limit)?;
+    let down = site.down;
+    let expected = term(down,b"13*n+11",b"14*(@0@-n)+11",&limit)?;
+    let args = [digits(site.pc)?,words(&body,body.len(),0)?,digits(site.reg)?,digits(site.target)?,
+        term(down,b"down",b"(up @0@)",&limit)?,
+        term(down,b"(live : 0 < n) (fits : n < W)",b"(live : n < @0@)",&limit)?,
+        copy(&expected)?,digits(if down {2u64} else {3u64})?,
+        term(down,b"down_bound n z live fits",b"up_bound @0@ n z live (by decide +kernel)",&limit)?];
+    let theorem = render(&template,&args)?;
+    put(&mut t.source,&theorem);
+    if i == 0 {
+        if body.len() < 4 { return None; }
+        let tail = body.len()/4-1;
+        let forged = [words(&body,tail,0x14000000)?,digits(tail as u64)?,digits(site.pc)?,
+                      digits(site.reg)?,digits(site.target)?];
+        let test = render(&altered,&forged)?;
+        put(&mut t.source,&test);
+    }
+    let first = if down { site.pc+8 } else { site.pc+12 };
+    let fields = [copy(&name)?,digits(site.target)?,digits(site.call)?,digits(first)?,digits(site.call+12)?,
+                  digits(site.reg)?,if down { copy(b"countdown")? } else { copy(b"countup")? },
+                  if down { copy(b"null")? } else { limit },expected];
+    let row = render(&details,&fields)?;
+    if !t.first { put(&mut t.sites,b","); }
+    t.first = false;
+    put(&mut t.sites,&row);
+    Some(())
+}
+
+fn scan(t: &mut Transcript, name: &[u8], start: u64, code: &[u8], targets: &[u64;2],
+        template: &[u8], details: &[u8], altered: &[u8]) -> Option<()> uses alloc {
+    if code.len()%4 != 0 || code.len() > 67108864 || start > u64::MAX-67108864 || start%4 != 0 { return None; }
+    for i in 0usize..code.len()/4 {
+        if i >= 16777216 || i*4+4 > code.len() { return None; }
+        let offset = i*4;
+        let w = load32(&code,offset) as u64;
+        if w >> 26 != 37 || offset+12 > code.len() { continue; }
+        let call = start+(offset as u64);
+        let target = relative(call,w&0x3ffffff,26,2)?;
+        if target != targets[0] && target != targets[1] { continue; }
+        // The returning call is followed by MOV X8,#0 and a B backedge.
+        let edge = load32(&code,offset+8) as u64;
+        if load32(&code,offset+4) != 0xd2800008 || edge >> 26 != 5 { continue; }
+        let pc = relative(call+8,edge&0x3ffffff,26,2)?;
+        if pc < start || pc >= call { return None; }
+        let at = (pc-start) as usize;
+        if at > 67108864 || at+8 > code.len() || at >= offset { return None; }
+        let counter = load32(&code,at) as u64;
+        let mode = counter&0xffc00000;
+        if mode != 0xf1000000 && mode != 0x91000000 { return None; }
+        let site = Loop { pc:pc, target:target, call:call, reg:counter&31, down:mode == 0xf1000000,
+                          limit:((load32(&code,at+4) as u64) >> 10)&4095 };
+        emit(&mut t,&name,&site,&code[at..offset+12],&template,&details,&altered)?;
+    }
+    Some(())
+}
+
+pub fn loops(d: &[u8], code: &[u8], model: &[u8], template: &[u8], receipt: &[u8], details: &[u8],
+             altered: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len() > 67108864 { return None; }
+    let positions = array_offsets(&d,field(&d,0,b"targets"))?;
+    if positions.len() != 2 { return None; }
+    let targets = [unsigned(&d,positions[0])?,unsigned(&d,positions[1])?];
+    if targets[0] == targets[1] { return None; }
+    let units = array_offsets(&d,field(&d,0,b"units"))?;
+    let mut t = Transcript { seen:[false;15], source:writer(), sites:writer(), first:true };
+    put(&mut t.source,b"import ShaLoopModel\nopen Norito.Native.ShaStream\nset_option maxRecDepth 32768\n");
+    let mut at = 0usize;
+    let mut prefix = false;
+    for i in 0usize..units.len() {
+        if i >= units.len() { return None; }
+        let row = units[i];
+        let name = string(&d,field(&d,row,b"name"))?;
+        let size = number_at(&d,row,b"size")?;
+        let pc = number_at(&d,row,b"pc")?;
+        if equal(&name,b"sha512::update_prefix") { prefix = true; }
+        if size > 67108864 || at > 67108864 { return None; }
+        let stop = at+(size as usize);
+        if stop > code.len() || stop < at { return None; }
+        scan(&mut t,&name,pc,&code[at..stop],&targets,&template,&details,&altered)?;
+        at = stop;
+    }
+    if at != code.len() || t.seen[14] != prefix { return None; }
+    for i in 0usize..14 { if !t.seen[i] { return None; } }
+    let image = string(&d,field(&d,0,b"image_sha256"))?;
+    if image.len() != 64 || !is_lowercase(&image) { return None; }
+    let text = take(&mut t.source)?;
+    let sites = take(&mut t.sites)?;
+    let facts = [image,sites,digest(&text)?,digest(&model)?];
+    let report = render(&receipt,&facts)?;
+    let mut out = writer();
+    let quoted = encode(&text)?;
+    put(&mut out,b"[");
+    put(&mut out,&quoted);
+    put(&mut out,b",");
+    put(&mut out,&report);
+    put(&mut out,b"]");
+    finish(out)
+}

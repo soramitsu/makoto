@@ -1,4 +1,4 @@
--- Generated from the production interpreter by runtime_frames.py.
+-- Generated from the production interpreter by runtime_frames.sh.
 import audit.NativeProof.TypeErasure
 
 namespace NativeProof.RuntimeFrame

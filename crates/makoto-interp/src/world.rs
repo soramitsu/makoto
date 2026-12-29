@@ -7,7 +7,8 @@
 //! ```
 //!
 //! `args` is the whole argument vector (`os_arg(0)` is its first entry). Each `os_steady_ms`
-//! and each `os_unix_ms` call takes the next number of its sequence, and `os_unix_seconds`
+//! or `os_steady_ns` call takes the next steady_ms sample, converting to nanoseconds
+//! for the latter. Each `os_unix_ms` call takes the next number of its sequence, and `os_unix_seconds`
 //! takes the next `unix_ms` number divided by 1000 (rounded toward negative infinity).
 //! `os_random` takes its bytes from `random_hex` in order. A call that finds its sequence
 //! exhausted makes the run `inconclusive`. Every key is optional; the default world is

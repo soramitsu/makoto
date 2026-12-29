@@ -1,0 +1,234 @@
+
+// Append to the producer's copy of search.mkt only. The returned text
+// is a row sequence without outer brackets. Search never authorizes a
+// receipt. The caller must replay the complete serialized envelope.
+pub fn produce_graph_rows(graph: &[u8], rows: &mut Vec<u8>) -> bool {
+    if graph.len() == 0 || graph.len() > 1048576 || rows.len() != 0 { return false; }
+    let mut proposed: Vec<u8> = vec_new();
+    let built = candidate(&graph, &mut proposed);
+    if !built || proposed.len() == 0 || proposed.len() > 1048576 { return false; }
+    let saved = append_bytes(&mut rows, &proposed);
+    return saved && rows.len() == proposed.len();
+}
+
+// A class plan can reserve more columns than the direct search table.
+// Discard only variable columns that are zero in every original row.
+// Repacking is left to right and never changes a row or its ordinal.
+fn compact_class(data: &mut [u64; 65535], n: usize, width: usize) -> usize {
+    if n == 0 || n > 128 || width == 0 || width > 113 { return 0; }
+    if width <= 65 { return width; }
+    let mut used: [u64; 113] = [0; 113];
+    used[0] = 1;
+    let mut count: usize = 1;
+    let mut j: usize = 1;
+    while j < width
+        decreases width - j
+    {
+        let mut i: usize = 0;
+        while i < n && used[j] == 0
+            decreases n - i
+        {
+            if i >= 128 || j >= 113 || width > 113 { return 0; }
+            let pos = 3 * ((i & 127) * (width & 127) + j);
+            if pos > 65532 { return 0; }
+            if data[pos + 1] != 0 || data[pos + 2] != 0 {
+                if count >= 65 { return 0; }
+                used[j] = 1;
+                count += 1;
+            }
+            i += 1;
+        }
+        j += 1;
+    }
+    let mut to: usize = 0;
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        j = 0;
+        while j < width
+            decreases width - j
+        {
+            if used[j] != 0 {
+                if i >= 128 || j >= 113 || width > 113 { return 0; }
+                let from = 3 * ((i & 127) * (width & 127) + j);
+                if from > 65532 { return 0; }
+                if to > from { return 0; }
+                data[to] = data[from];
+                data[to + 1] = data[from + 1];
+                data[to + 2] = data[from + 2];
+                to += 3;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return count;
+}
+
+// Decode one rectangular block from the regenerated class plan. Each
+// signed magnitude consists of a sign byte and two little-endian words.
+fn class_candidates(plan: &[u8], draft: &mut Vec<u8>) -> bool uses alloc {
+    if plan.len() == 0 || plan.len() > 8388608 { return false; }
+    let mut data: [u64; 65535] = [0; 65535];
+    let mut offsets: [u64; 128] = [0; 128];
+    let mut at: usize = 0;
+    let mut leaves: usize = 0;
+    while at < plan.len()
+        decreases plan.len() - at
+    {
+        let before = at;
+        if plan.len() - at < 2 || leaves >= 32 { return false; }
+        let n = plan[at] as usize;
+        let width = plan[at + 1] as usize;
+        at += 2;
+        if n == 0 || n > 128 || width == 0 || width > 113 { return false; }
+        if plan.len() - at < n * width * 17 { return false; }
+        let mut i: usize = 0;
+        while i < n * width * 3
+            decreases n * width * 3 - i
+        {
+            if i > data.len() - 3 || at >= plan.len() || plan[at] > 1 { return false; }
+            data[i] = plan[at] as u64;
+            at += 1;
+            let mut j: usize = 0;
+            while j < 2
+                decreases 2 - j
+            {
+                if at > plan.len() || plan.len() - at < 8 { return false; }
+                let mut word: u64 = 0;
+                let mut k: usize = 8;
+                while k > 0
+                    invariant k <= 8
+                    decreases k
+                {
+                    k -= 1;
+                    if word > 72057594037927935 { return false; }
+                    word = word * 256 + plan[at + k] as u64;
+                }
+                at += 8;
+                data[i + j + 1] = word;
+                j += 1;
+            }
+            if data[i] == 1 && data[i + 1] == 0 && data[i + 2] == 0 { return false; }
+            i += 3;
+        }
+        if at <= before || at > plan.len() || i > data.len() { return false; }
+        let cols = compact_class(&mut data, n, width);
+        if cols == 0 || cols > 65 { return false; }
+        i = 0;
+        while i < n
+            decreases n - i
+        {
+            offsets[i] = (i * cols * 3) as u64;
+            i += 1;
+        }
+        if leaves > 0 {
+            let separated = append_bytes(&mut draft, b",");
+            if !separated { return false; }
+        }
+        let proposed = write_branch(&mut draft, &data[0..n * cols * 3], &offsets[0..n], cols);
+        if !proposed { return false; }
+        leaves += 1;
+    }
+    return leaves > 0;
+}
+
+// Never return a partial prefix when a later class cannot be solved.
+pub fn produce_class_rows(plan: &[u8], rows: &mut Vec<u8>) -> bool {
+    if plan.len() == 0 || plan.len() > 8388608 || rows.len() != 0 { return false; }
+    let mut draft: Vec<u8> = vec_new();
+    let built = class_candidates(&plan, &mut draft);
+    if !built || draft.len() == 0 || draft.len() > 1048576 { return false; }
+    let saved = append_bytes(&mut rows, &draft);
+    return saved && rows.len() == draft.len();
+}
+
+// Discover cut positions by arithmetic search, in DFS order. The counter
+// includes every unresolved split before the ordinary difference test.
+// Stopping at a prefix requires a proof using only the rows already present.
+// meter stores visited splits, prefix probes, cuts and emitted matrices.
+fn visit_prefix(nodes: &mut [u64; 3074], data: &mut [u64; 65535], initial: &[u64],
+    budget: &mut [u64; 3], meter: &mut [u64; 4], cuts: &mut Vec<u8>, rows: &mut Vec<u8>,
+    choice: usize, depth: usize) -> bool {
+    if initial.len() != 3204 || nodes[0] == 0 || nodes[0] > 65 { return false; }
+    let cols = nodes[0] as usize;
+    let mut state: [u64; 3204] = [0; 3204];
+    let mut i: usize = 0;
+    while i < 3204
+        decreases 3204 - i
+    {
+        state[i] = initial[i];
+        i += 1;
+    }
+    let next = prefix_step(&mut nodes, &mut data, &mut state, &mut budget, choice);
+    if next == 0 || next == 3 || next > 2051 { return false; }
+    if next == 1 { return true; }
+    let n = state[3] as usize;
+    if n > 128 { return false; }
+    let mut proposal: Vec<u8> = vec_new();
+    let mut solved = false;
+    if next >= 4 {
+        if meter[0] >= 255 { return false; }
+        meter[0] += 1;
+        if n >= 3 && meter[1] < 96 {
+            meter[1] += 1;
+            solved = write_branch(&mut proposal, &data, &state[3076..3076 + n], cols);
+            if solved {
+                if meter[2] >= 128 { return false; }
+                if meter[2] > 0 {
+                    let comma = append_bytes(&mut cuts, b",");
+                    if !comma { return false; }
+                }
+                let ordinal = put_decimal(&mut cuts, meter[0]);
+                if !ordinal { return false; }
+                meter[2] += 1;
+            } else if proposal.len() != 0 { return false; }
+        }
+        if !solved {
+            let closed = prefix_conflict(&data, cols, &state, &mut budget);
+            if !closed {
+                if depth == 0 { return false; }
+                let first = visit_prefix(&mut nodes, &mut data, &state, &mut budget, &mut meter, &mut cuts, &mut rows, next, depth - 1);
+                if !first { return false; }
+                return visit_prefix(&mut nodes, &mut data, &state, &mut budget, &mut meter, &mut cuts, &mut rows, next ^ 1, depth - 1);
+            }
+        }
+    }
+    if meter[3] >= 128 || n == 0 || n > 128 { return false; }
+    if !solved {
+        solved = write_branch(&mut proposal, &data, &state[3076..3076 + n], cols);
+        if !solved { return false; }
+    }
+    if meter[3] > 0 {
+        let comma = append_bytes(&mut rows, b",");
+        if !comma { return false; }
+    }
+    let saved = append_bytes(&mut rows, &proposal);
+    if !saved || meter[3] >= 128 { return false; }
+    meter[3] += 1;
+    return true;
+}
+
+// Return the comma-separated ordinals and one array of weights per
+// terminal or cut branch. The caller must replay the full envelope.
+pub fn produce_prefix_rows(graph: &[u8], cuts: &mut Vec<u8>, rows: &mut Vec<u8>) -> bool {
+    if graph.len() == 0 || graph.len() > 1048576 || cuts.len() != 0 || rows.len() != 0 { return false; }
+    let mut nodes: [u64; 3074] = [0; 3074];
+    let mut data: [u64; 65535] = [0; 65535];
+    let mut state: [u64; 3204] = [0; 3204];
+    let started = prefix_start(&graph, &mut nodes, &mut data, &mut state);
+    if !started { return false; }
+    let mut budget: [u64; 3] = [0; 3];
+    budget[0] = 65536;
+    budget[1] = 262144;
+    let mut meter: [u64; 4] = [0; 4];
+    let mut choices: Vec<u8> = vec_new();
+    let mut proposal: Vec<u8> = vec_new();
+    let proved = visit_prefix(&mut nodes, &mut data, &state, &mut budget, &mut meter, &mut choices, &mut proposal, 0, 128);
+    if !proved || meter[2] == 0 || meter[3] == 0 || choices.len() == 0 || proposal.len() == 0 { return false; }
+    let ordinals = append_bytes(&mut cuts, &choices);
+    if !ordinals { return false; }
+    let weights = append_bytes(&mut rows, &proposal);
+    return weights && cuts.len() > 0 && rows.len() > 0;
+}

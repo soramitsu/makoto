@@ -8,7 +8,7 @@ inductive Action where
 
 /-- Decisions from the 99 linked words, including all 256 octets at each index. -/
 def machineAction (i b : Nat) : Action := match i with
--- NATIVE_DIGITS
+@0@
   | _ => .fail
 
 def sourceAction (i b : Nat) : Action :=

@@ -13,12 +13,12 @@ from pathlib import Path
 import struct
 
 if __package__:
-    from . import delta_verify, driver
+    from . import arm, delta_verify
 else:
+    import arm
     import delta_verify
-    import driver
 
-require = driver.require
+require = arm.require
 ROWS = 1_000_000
 SETUP = 0x1000039b4
 DISPATCH = 0x100003bb0
@@ -27,7 +27,7 @@ SAVES = [(28, 27), (26, 25), (24, 23), (22, 21), (20, 19), (29, 30)]
 
 
 def _code(image, suffix):
-    start, data = driver.unique(image, suffix)
+    start, data = arm.unique(image, suffix)
     require(not any(start - 8 < addr < start + len(data) for addr in image.patches),
             "fixup in function " + suffix)
     return start, list(struct.unpack(f"<{len(data) // 4}I", data))
@@ -79,7 +79,7 @@ class _Reader:
         word = self.word()
         width, shift = (26, 0) if op in (0x14000000, 0x94000000) else (19, 5)
         mask = (1 << width) - 1
-        delta = driver.arm.signed((word >> shift) & mask, width)
+        delta = arm.signed((word >> shift) & mask, width)
         require(word & ~(mask << shift) == op and pc + delta * 4 == target, "changed branch")
 
     def edge(self, index, op=0x14000000):
@@ -90,7 +90,7 @@ class _Reader:
         word = self.word()
         imm = ((word >> 5 & 0x7ffff) << 2) | (word >> 29 & 3)
         require(word & 0x9f00001f == 0x90000000 | reg and
-                (pc >> 12) + driver.arm.signed(imm, 21) == target >> 12, "changed ADRP")
+                (pc >> 12) + arm.signed(imm, 21) == target >> 12, "changed ADRP")
 
 
 def _growth(start, words, minimum, finish, error):
@@ -373,7 +373,7 @@ def check(run: Path) -> dict:
         path = run / name
         require(not path.is_symlink() and path.is_file(), "missing measured file " + name)
         if name == "measure":
-            image = driver.arm.Image(path)
+            image = arm.Image(path)
             data = image.data
         else:
             data = path.read_bytes()

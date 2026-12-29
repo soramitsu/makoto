@@ -1,0 +1,174 @@
+// Carry the original Clang declarations between the independent syntax,
+// closure and typed passes. The paired reader recomputes reachability
+// before it uses any flag transported here.
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::byte_pool::pool;
+use std::byte_pool::intern;
+use std::byte_pool::locate;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::json::count;
+use std::json::item;
+use std::json::field;
+use std::json::end;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::string;
+use std::json_text::compact;
+use std::json_text::spaced;
+use std::json_order::sorted_ascii;
+use std::json_order::compact_ascii;
+use std::json_members::add;
+use std::json_members::ordered_object;
+use std::fs::write_new;
+
+fn read(i: usize) -> Option<Vec<u8>> uses env,fs,alloc {
+    read_argument(i,134217728)
+}
+
+fn declarations(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let data = compact(&raw)?;
+    let at = field(&data,0,b"inner");
+    let stop = end(&data,at);
+    if at >= stop || stop > data.len() || data[at] != 91 { return None; }
+    compact_ascii(&data[at..stop])
+}
+
+fn bodies(decls: &[u8], projected: &[u8], graph: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let units = array_offsets(&decls,0)?;
+    let rows = array_offsets(&projected,0)?;
+    let reached = array_offsets(&graph,item(&graph,0,3))?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..reached.len() {
+        if i >= reached.len() { return None; }
+        let k = unsigned(&graph,reached[i])? as usize;
+        if k >= rows.len() { return None; }
+        let row = rows[k];
+        if count(&projected,row)? != 6 { return None; }
+        let owner = unsigned(&projected,item(&projected,row,4))? as usize;
+        let index = unsigned(&projected,item(&projected,row,5))? as usize;
+        if owner >= units.len() { return None; }
+        let children = field(&decls,units[owner],b"inner");
+        if i != 0 { put(&mut out,b","); }
+        put_json(&mut out,&decls,item(&decls,children,index))?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn assemble(projected: &[u8], graph: &[u8], typed: &[u8]) -> Option<Vec<u8>> uses fs,alloc {
+    let indices = array_offsets(&graph,item(&graph,0,3))?;
+    let bodies = array_offsets(&typed,0)?;
+    let rows = array_offsets(&projected,0)?;
+    if indices.len() != bodies.len() || indices.len() > rows.len() { return None; }
+    let mut selected: Vec<usize> = vec_new();
+    for i in 0usize..rows.len() {
+        let ready = vec_try_reserve(&mut selected,1);
+        if !ready { return None; }
+        vec_push(&mut selected,typed.len());
+    }
+    for i in 0usize..indices.len() {
+        if i >= indices.len() || i >= bodies.len() { return None; }
+        let k = unsigned(&graph,indices[i])? as usize;
+        if k >= selected.len() || selected[k] != typed.len() { return None; }
+        selected[k] = bodies[i];
+    }
+    let names = array_offsets(&graph,item(&graph,0,0))?;
+    let mut reached = pool();
+    for i in 0usize..names.len() {
+        if i >= names.len() { return None; }
+        let name = string(&graph,names[i])?;
+        let ordinal = intern(&mut reached,&name)?;
+        if ordinal != i { return None; }
+    }
+    let mut out = writer();
+    let mut probes = writer();
+    put(&mut out,b"[");
+    put(&mut probes,b"[");
+    for i in 0usize..rows.len() {
+        if i >= rows.len() || i >= selected.len() { return None; }
+        let row = rows[i];
+        if count(&projected,row)? != 6 { return None; }
+        let name = item(&projected,row,0);
+        let signature = item(&projected,row,1);
+        let body = item(&projected,row,2);
+        let reads = item(&projected,row,3);
+        let key = string(&projected,name)?;
+        let live = match locate(&reached,&key) { Some(_) => true, None => false, };
+        if i != 0 {
+            put(&mut out,b",");
+            put(&mut probes,b",");
+        }
+        put(&mut out,b"[");
+        put_json(&mut out,&projected,name)?;
+        put(&mut out,b",");
+        put_json(&mut out,&projected,signature)?;
+        put(&mut out,b",");
+        put_json(&mut out,&projected,body)?;
+        put(&mut out,b",");
+        put_json(&mut out,&projected,reads)?;
+        put(&mut out,b",");
+        if selected[i] == typed.len() { put(&mut out,b"null"); }
+        else { put_json(&mut out,&typed,selected[i])?; }
+        put(&mut probes,b"[");
+        put_json(&mut probes,&projected,name)?;
+        put(&mut probes,b",");
+        put_json(&mut probes,&projected,item(&projected,signature,1))?;
+        put(&mut probes,b",");
+        put_json(&mut probes,&projected,body)?;
+        if live {
+            put(&mut out,b",true]");
+            put(&mut probes,b",true]");
+        } else {
+            put(&mut out,b",false]");
+            put(&mut probes,b",false]");
+        }
+    }
+    put(&mut out,b"]");
+    put(&mut probes,b"]");
+    let result_rows = finish(out)?;
+    let sites = finish(probes)?;
+    match write_new(b"probes",&sites) { Ok(_) => {}, Err(_) => { return None; }, }
+    Some(result_rows)
+}
+
+fn sources(n: usize) -> Option<Vec<u8>> uses alloc,fs,env {
+    if n == 0 || n > 128 { return None; }
+    let mut members: Vec<u8> = vec_new();
+    for i in 0usize..n {
+        let name = path_argument(i+3)?;
+        let text = read(i+3)?;
+        add(&mut members,&name,&text,true)?;
+    }
+    ordered_object(&members)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"sources") { return sources(std::decimal::argument(2,128)? as usize); }
+    let raw = read(2)?;
+    if equal(&mode,b"declarations") { return declarations(&raw); }
+    if equal(&mode,b"stats") {
+        let extra = read(3)?;
+        let all = std::json_edit::overlay(&raw,&extra)?;
+        let sorted = sorted_ascii(&all)?;
+        return spaced(&sorted);
+    }
+    let second = read(3)?;
+    let third = read(4)?;
+    if equal(&mode,b"bodies") { return bodies(&raw,&second,&third); }
+    if equal(&mode,b"assemble") { return assemble(&raw,&second,&third); }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid Clang declaration or projected memory graph\n"); 1 },
+    }
+}

@@ -1,0 +1,114 @@
+// Generate the actual table linked into the ABI regression and the register
+// inputs checked by the independent ARM64 interpreter.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::number;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+
+fn declaration(c: &[u8], id: usize, bits: u64) -> Option<()> uses alloc, io {
+    let mut out = writer();
+    put(&mut out,b"static uint32_t mk_fn");
+    number(&mut out,id as u64);
+    put(&mut out,b"(uint");
+    number(&mut out,bits);
+    put(&mut out,b"_t v0);");
+    let text = finish(out)?;
+    if find(&c,&text,0) == c.len() {
+        eprint_bytes(b"unexpected C parameter representation\n");
+        return None;
+    }
+    Some(())
+}
+
+fn sample(out: &mut Writer, raw: u64, accepted: bool) uses alloc {
+    put(&mut out,b"[");
+    number(&mut out,raw);
+    if accepted { put(&mut out,b",true]"); }
+    else { put(&mut out,b",false]"); }
+}
+
+fn probe(out: &mut Writer, id: usize, bits: u64) uses alloc {
+    let sign = if bits == 8 { 128u64 } else { 32768u64 };
+    put(&mut out,b"{\"id\":");
+    number(&mut out,id as u64);
+    put(&mut out,b",\"bits\":");
+    number(&mut out,bits);
+    put(&mut out,b",\"name\":\"probe::raw");
+    number(&mut out,bits);
+    put(&mut out,b"\",\"cases\":[");
+    sample(&mut out,0,true);
+    put(&mut out,b",");
+    sample(&mut out,sign * 2 - 1,true);
+    // Darwin requires zero extension through bit 31. A negative value
+    // sign extended into W0 is invalid. The high half of X0 is ignored.
+    put(&mut out,b",");
+    sample(&mut out,4294967296 - sign,false);
+    put(&mut out,b",");
+    sample(&mut out,9223372036854775808 + sign,true);
+    put(&mut out,b"]}");
+}
+
+fn plan(d: &[u8], c: &[u8]) -> Option<Vec<u8>> uses alloc, io {
+    let fns = array_offsets(&d,field(&d,0,b"fns"))?;
+    let mut rows = writer();
+    put(&mut rows,b"#define main abi_probe_main\n#include \"library.c\"\n#undef main\n");
+    put(&mut rows,b"__attribute__((used,visibility(\"default\"))) void (*const makoto_core_entries[])(void) = {");
+    let mut out = writer();
+    put(&mut out,b"[");
+    let mut small = false;
+    let mut wide = false;
+    for i in 0usize..fns.len() {
+        if i >= fns.len() { return None; }
+        if i > 0 { put(&mut rows,b", "); }
+        let tag = field(&d,fns[i],b"intrinsic");
+        if tag >= d.len() { return None; }
+        let actual = is_value(&d,tag,b"null");
+        if actual {
+            put(&mut rows,b"(void(*)(void))mk_fn");
+            number(&mut rows,i as u64);
+        } else {
+            put(&mut rows,b"0");
+        }
+        let record = field(&d,fns[i],b"name");
+        if !is_value(&d,field(&d,record,b"module"),b"\"probe\"") { continue; }
+        if !actual { return None; }
+        if small || wide { put(&mut out,b","); }
+        let name = field(&d,record,b"name");
+        if !small && is_value(&d,name,b"\"raw8\"") {
+            declaration(&c,i,8)?;
+            probe(&mut out,i,8);
+            small = true;
+        } else if !wide && is_value(&d,name,b"\"raw16\"") {
+            declaration(&c,i,16)?;
+            probe(&mut out,i,16);
+            wide = true;
+        } else { return None; }
+    }
+    if !small || !wide { return None; }
+    put(&mut rows,b"};\n");
+    let table = finish(rows)?;
+    put(&mut out,b"]\n");
+    put(&mut out,&table);
+    finish(out)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, io, env, fs {
+    let data = read_argument(1,67108864)?;
+    let d = compact(&data)?;
+    let code = read_argument(2,67108864)?;
+    plan(&d,&code)
+}
+
+fn main() -> u8 uses alloc, io, env, fs {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid signed ABI fixture\n"); 1 },
+    }
+}

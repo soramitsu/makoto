@@ -1,0 +1,27 @@
+import EffectRuntime
+namespace NiuePay.EffectRuntime
+open EffectProgram
+set_option maxHeartbeats 8000000
+set_option maxRecDepth 16384
+def cutoff : Nat := @0@
+def inventory : List (Op × Nat × Nat) := [@1@]
+def good (r : Op × Nat × Nat) := decide (r.2.1 ≤ 64 ∧ r.2.2 = 2^r.2.1-1)
+theorem masks : inventory.all good = true := by decide +kernel
+
+theorem all_masks (op : Op) (w mask : Nat) (mem : (op,w,mask) ∈ inventory)
+    (x y : BitVec 64) :
+    (applyOp op x y &&& BitVec.ofNat 64 mask).toNat =
+      (applyOp op (x.setWidth w) (y.setWidth w)).toNat := by
+  have h : w ≤ 64 ∧ mask = 2^w-1 := of_decide_eq_true (List.all_eq_true.mp masks _ mem)
+  exact masked op w mask h.1 h.2 x y
+
+theorem guarded_program {A B S T : Type} {s : Model A S} {c : Model B T}
+    {value : B → A} {state : T → S} (law : Models s c value state)
+    (p : Pair) (same : p.c = p.sail) (t : T) :
+    project state (run (guarded cutoff c) p.c t) = run (guarded cutoff s) p.sail (state t) :=
+  pair (simulation _ law) p same t
+
+#print axioms masks
+#print axioms all_masks
+#print axioms guarded_program
+end NiuePay.EffectRuntime

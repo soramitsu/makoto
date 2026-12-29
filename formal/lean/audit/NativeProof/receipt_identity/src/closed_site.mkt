@@ -1,0 +1,85 @@
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::starts_with;
+use std::bytes::ends_with;
+use std::decimal::canonical_u64;
+
+fn letter(c: u8) -> bool {
+    (65 <= c && c <= 90) || (97 <= c && c <= 122)
+}
+
+fn word(c: u8) -> bool { letter(c) || c == 95 || (48 <= c && c <= 57) }
+
+fn identifier(d: &[u8]) -> bool {
+    if d.len() == 0 || (!letter(d[0]) && d[0] != 95) || equal(&d,b"_") { return false; }
+    for i in 0usize..d.len() {
+        if !word(d[i]) { return false; }
+    }
+    true
+}
+
+fn synthetic(name: &[u8]) -> Option<usize> {
+    let close = find(&name,b"}",0);
+    if close >= name.len() { return None; }
+    if starts_with(&name,b"{closure#") {
+        if close <= 9 || canonical_u64(&name[9..close])? > 4294967295 { return None; }
+    } else if starts_with(&name,b"{fn#") {
+        if close != 20 || !std::hex::is_lowercase(&name[4..close]) { return None; }
+    } else { return None; }
+    Some(close+1)
+}
+
+fn complex(name: &[u8]) -> Option<()> uses alloc {
+    if name.len() == 0 || name[0] == 58 || name[0] == 32 || name[name.len()-1] == 58
+        || name[name.len()-1] == 32 || find(&name,b":::",0) < name.len() { return None; }
+    let mut seen = false;
+    for i in 0usize..name.len() {
+        if letter(name[i]) { seen = true; }
+    }
+    if !seen { return None; }
+    let mut stack = std::bytes::repeat(0,name.len())?;
+    let mut depth = 0usize;
+    let mut p = 0usize;
+    while p < name.len()
+        decreases name.len()-p
+    {
+        let c = name[p];
+        let mut n = 1usize;
+        if c == 60 || c == 91 || c == 40 {
+            let end = if c == 60 { 62u8 } else if c == 91 { 93u8 } else { 41u8 };
+            if depth >= stack.len() { return None; }
+            stack[depth] = end;
+            depth += 1;
+        } else if c == 62 || c == 93 || c == 41 {
+            if depth == 0 || depth > stack.len() || stack[depth-1] != c { return None; }
+            depth -= 1;
+        } else if c == 32 {
+            if depth == 0 || depth > stack.len() || stack[depth-1] != 62 || !starts_with(&name[p..name.len()],b" as ") { return None; }
+            n = 4;
+        } else if c == 123 {
+            n = synthetic(&name[p..name.len()])?;
+        } else if !word(c) && c != 58 && c != 44 && c != 59 { return None; }
+        if n == 0 || n > name.len()-p { return None; }
+        p += n;
+    }
+    if depth != 0 { return None; }
+    Some(())
+}
+
+pub fn split(id: &[u8]) -> Option<usize> {
+    if id.len() <= 11 || !ends_with(&id,b".assert.1") { return None; }
+    let end = id.len()-9;
+    let mut p = end;
+    while p > 0
+        decreases p
+    {
+        p -= 1;
+        if p < id.len() && id[p] == 35 { break; }
+    }
+    if p == 0 || p >= end || end > id.len() || end-p <= 2 || id[p] != 35 || id[p+1] != 115 { return None; }
+    if canonical_u64(&id[p+2..end])? > 4294967295 { return None; }
+    let m = find(&id,b"::",0);
+    if m >= p || p-m <= 2 || !identifier(&id[0..m]) { return None; }
+    if !identifier(&id[m+2..p]) { complex(&id[m+2..p])?; }
+    Some(p)
+}

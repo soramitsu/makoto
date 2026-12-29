@@ -1,0 +1,86 @@
+mod report;
+mod scan;
+mod cells;
+mod changes;
+mod offset;
+mod code;
+mod runtime;
+mod table;
+mod trials;
+mod layout;
+
+use std::file_args::read_argument;
+use std::bytes::equal;
+
+fn doc(i: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    let raw = read_argument(i,16777216)?;
+    std::json_object::checked(&raw)
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = std::file_args::path_argument(1)?;
+    if equal(&mode,b"fixed") || equal(&mode,b"control") {
+        let model = read_argument(2,536870912)?;
+        let fields = doc(3)?;
+        return scan::inspect(&model,&fields,equal(&mode,b"control"));
+    }
+    if equal(&mode,b"compare") {
+        let fixed = doc(2)?;
+        let control = doc(3)?;
+        let stock = doc(4)?;
+        if !scan::compare(&fixed,&control,&stock) { return None; }
+        return std::bytes::copy(b"ok");
+    }
+    if equal(&mode,b"report") {
+        let data = doc(2)?;
+        return report::archive(&data);
+    }
+    if equal(&mode,b"observed") {
+        let raw = doc(2)?;
+        let rows = layout::sorted(&raw)?;
+        let harness = read_argument(3,1048576)?;
+        let actual = read_argument(4,8388608)?;
+        let build = doc(5)?;
+        let pin = read_argument(6,64)?;
+        return report::observed(&rows,&harness,&actual,&build,&pin);
+    }
+    if equal(&mode,b"source") {
+        let raw = read_argument(2,33554432)?;
+        return layout::parse(&raw,743,5836);
+    }
+    if equal(&mode,b"cells") || equal(&mode,b"check") || equal(&mode,b"table") || equal(&mode,b"driver") || equal(&mode,b"inputs") || equal(&mode,b"expected") {
+        let raw = doc(2)?;
+        let rows = layout::sorted(&raw)?;
+        if equal(&mode,b"cells") {
+            let bodies = doc(3)?;
+            let model = read_argument(4,536870912)?;
+            return cells::inspect(&model,&rows,&bodies);
+        }
+        if equal(&mode,b"check") {
+            let bodies = doc(3)?;
+            return changes::check(&rows,&bodies);
+        }
+        if equal(&mode,b"table") { return table::generate(&rows); }
+        if equal(&mode,b"driver") {
+            let harness = read_argument(3,1048576)?;
+            return trials::driver(&rows,&harness);
+        }
+        return trials::samples(&rows,equal(&mode,b"expected"));
+    }
+    if equal(&mode,b"runtime") {
+        let code = read_argument(2,1048576)?;
+        return runtime::verify(&code);
+    }
+    if equal(&mode,b"fold") {
+        let raw = read_argument(2,1048576)?;
+        return offset::fold(&raw);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(out) => { print_bytes(&out); 0 },
+        None => { eprint_bytes(b"invalid Arm bitfield evidence\n"); 1 },
+    }
+}

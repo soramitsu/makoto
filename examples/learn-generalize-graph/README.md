@@ -61,16 +61,19 @@ these cases with successful allocation.
 
 ## Native benchmarks
 
+Use jq and the Makoto tools built from this checkout. The POSIX launcher
+links the fitted library into a temporary benchmark executable.
+
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+"$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph.json"
-python3 -B "$pkg/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+"$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/graph-all.json"
 ```
 
-The [driver](benchmark.py) checks the learned rule, replays the proof,
-then compares both native functions with a separate oracle. The oracle
-adds all sender contributions in arbitrary precision and clips once.
+After proof replay the [Makoto driver](../learn-function-table/bench/src/main.mkt)
+checks the learned rule and compares both native functions with a separate
+oracle. The oracle sums the senders with saturation at 255.
 It checks all 65,536 pairs of senders, 768 cases around stopping
 boundaries and eight malformed or oversized inputs. These checks reach
 all 256 totals, including 235 absent from training and **230 absent

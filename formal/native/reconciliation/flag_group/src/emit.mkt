@@ -1,0 +1,84 @@
+use std::bytes::copy;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::json_value::array_offsets;
+use std::json_value::encoded;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+use std::decimal::digits;
+
+fn outcome(i: usize, retry: bool) -> Option<Vec<u8>> uses alloc {
+    let x = layout::op(i)?;
+    let tag = digits(x.site)?;
+    let previous = if i == 2 && retry {
+        copy(b"(703,\"zdecode_msr_imm_aarch64_instrs_system_register_cpsr\",[1,0,0]),")?
+    } else { copy(b"")? };
+    render_three(b"some (@0@,[@1@(@0@,\"z@2@\",[0])])",&tag,&previous,&x.decoder)
+}
+
+fn row(i: usize, normal: &[u8], edited: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let x = layout::op(i)?;
+    let k = copy(&x.key)?;
+    let source = sail::boolean(i)?;
+    let target = execute::project(i,&normal)?;
+    let altered = execute::project(i,&edited)?;
+    let flag = if i == 1 { copy(b"m")? } else { copy(b"m2")? };
+    let word = digits(x.word)?;
+    let path = outcome(i,true)?;
+    let mut out = writer();
+    let equations = render_three(b"def sail_@0@ (n z c v : Bool) : Quad Bool := (@1@)\ndef c_@0@ (n z c v : BitVec 64) : Quad (BitVec 64) := (@2@)\n",&k,&source,&target)?;
+    put(&mut out,&equations);
+    let value = render_one(b"theorem value_@0@ (n z c v : Bool) :\n    c_@0@ (pack n) (pack z) (pack c) (pack v) = lift (sail_@0@ n z c v) := by\n",&k)?;
+    put(&mut out,&value);
+    put(&mut out,b"  cases n <;> cases z <;> cases c <;> cases v <;> rfl\n");
+    let select = render_three(b"#print axioms value_@0@\ntheorem select_@0@ (emit : Bool) : path emit @1@ =\n    @2@ := by cases emit <;> rfl\n#print axioms select_@0@\n",&k,&word,&path)?;
+    put(&mut out,&select);
+    let start = render_three(b"def outcome_@0@ (emit m m2 n z c v : Bool) : Option (Bool × Quad (BitVec 64)) := do\n  let @1@ := path emit @2@ | none\n",&k,&path,&word)?;
+    put(&mut out,&start);
+    let native = render_two(b"  if emit then return (if !@1@ then (true, lift (n,z,c,v)) else\n    (false, c_@0@ (pack n) (pack z) (pack c) (pack v)))\n",&k,&flag)?;
+    let original = render_two(b"  else return (if @1@ then (false, lift (sail_@0@ n z c v)) else\n    (true, lift (n,z,c,v)))\n",&k,&flag)?;
+    put(&mut out,&native);
+    put(&mut out,&original);
+    let goal = render_two(b"theorem whole_@0@ (emit m m2 n z c v : Bool) :\n    outcome_@0@ emit m m2 n z c v = some (if @1@ then\n      (false, lift (sail_@0@ n z c v)) else (true, lift (n,z,c,v))) := by\n",&k,&flag)?;
+    let steps = render_two(b"  unfold outcome_@0@\n  rw [select_@0@,value_@0@]\n  cases emit <;> cases @1@ <;> rfl\n#print axioms whole_@0@\n\n",&k,&flag)?;
+    put(&mut out,&goal);
+    put(&mut out,&steps);
+    let control = render_two(b"def edited_@0@ (n z c v : BitVec 64) : Quad (BitVec 64) := (@1@)\nexample : edited_@0@ 0 1 0 0 ≠ lift (sail_@0@ false true false false) := by decide\n\n",&k,&altered)?;
+    put(&mut out,&control);
+    finish(out)
+}
+
+pub fn generate(parsed: &[u8]) -> Option<Vec<u8>> {
+    let items = array_offsets(&parsed,0)?;
+    if items.len() != 6 { return None; }
+    let mut out = writer();
+    put(&mut out,b"import FlagRetry\n");
+    put(&mut out,b"namespace NiuePay.FlagWrite\n");
+    put(&mut out,b"set_option linter.unusedVariables false\n");
+    put(&mut out,b"set_option maxHeartbeats 5000000\n");
+    put(&mut out,b"set_option maxRecDepth 65536\n");
+    put(&mut out,b"abbrev Quad (α : Type) := α × α × α × α\n");
+    put(&mut out,b"def pack (b : Bool) := BitVec.ofNat 64 b.toNat\n");
+    put(&mut out,b"def lift (q : Quad Bool) : Quad (BitVec 64) :=\n");
+    put(&mut out,b"  (pack q.1, pack q.2.1, pack q.2.2.1, pack q.2.2.2)\n");
+    put(&mut out,b"\n");
+    for i in 0usize..3usize {
+        let first = 2*i;
+        let second = 2*i+1;
+        if first >= items.len() || second >= items.len() { return None; }
+        let normal = encoded(&parsed,items[first])?;
+        let edited = encoded(&parsed,items[second])?;
+        let part = row(i,&normal,&edited)?;
+        put(&mut out,&part);
+    }
+    let x = layout::op(2)?;
+    let word = digits(x.word)?;
+    let no_retry = outcome(2,false)?;
+    let last = render_two(b"example : path true @0@ ≠\n    @1@ := by\n  rw [select_xaflag]; decide\n\nend NiuePay.FlagWrite\n",&word,&no_retry)?;
+    put(&mut out,&last);
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}

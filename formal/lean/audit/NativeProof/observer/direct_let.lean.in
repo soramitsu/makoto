@@ -1,0 +1,32 @@
+import audit.NativeProof.MutableScopedEquality
+import audit.NativeProof.ScopedPremises
+open NativeProof BinderRead DirectLet
+
+def bound : Nat → Option (Nat × Kind)
+  | 0 => some (0,.int) | 1 => some (1,.list 0) | 2 => some (2,.list 0)
+  | 3 => some (3,.bool) | 4 => some (4,.prop) | 5 => some (5,.int) | _ => none
+def locals (i : Nat) : Option Val := if i = 6 then some (.int [9,0,0,0,0,0,0]) else none
+inductive Input where | value (e : Expr) | eq (p q : Expr)
+def lowerInput (l : Locals) (s : State) : Input → Locals × State × Except DirectLet.Error Val
+  | .value e => runMutable bound 64 l s e
+  | .eq p q => MutableScopedEquality.compare bound 64 l s p q
+inductive Status where | ok (v : Val) | invalid | unsupported deriving DecidableEq
+def status (premise : Bool) : Except DirectLet.Error Val → Status
+  | .ok (.prop i) => .ok (.prop i)
+  | .ok v => if premise then .invalid else .ok v
+  | .error .invalid => .invalid
+  | .error .unsupported => .unsupported
+structure Snapshot where
+  result : Status
+  used : List Nat
+  cached : List (Option Val)
+  localValues : List (Option Val)
+  roots : List Nat
+  graph : List (ScalarNodes.Node (List Int))
+  deriving DecidableEq
+def trace (l : Locals) (s : State) : List (Bool × Input) → List Snapshot
+  | [] => []
+  | (hyp,e)::more =>
+      let (nextLocals,next,r) := lowerInput l s e
+      ⟨status hyp r, next.used, (List.range 6).map next.cache, (List.range 9).map nextLocals,
+        next.lengths, next.arena.nodes⟩ :: trace nextLocals next more

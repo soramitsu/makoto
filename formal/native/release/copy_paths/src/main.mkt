@@ -1,0 +1,257 @@
+mod darwin;
+mod padding;
+mod bulk;
+mod text;
+mod proofs;
+use proofs::Proof;
+use proofs::paths;
+use proofs::assignment;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::hex::decode;
+use std::json::field;
+use std::json_string::encode;
+use std::json_text::compact;
+use std::json_value::string;
+
+fn digest(out: &mut Writer, doc: &[u8], key: &[u8]) -> Option<()>
+    uses alloc
+{
+    let text = string(&doc, field(&doc, 0, &key))?;
+    if text.len() != 64 {
+        return None;
+    }
+    let bytes = decode(&text)?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    put(&mut out, b"\"");
+    put(&mut out, &text);
+    put(&mut out, b"\"");
+    Some(())
+}
+
+fn append(out: &mut Writer, report: &mut Writer, p: &Proof, label: &[u8]) -> Option<()>
+    uses alloc
+{
+    let quoted = encode(&p.source)?;
+    put(&mut out, &quoted);
+    put(&mut out, b",");
+    put(&mut report, &label);
+    put(&mut report, &p.report);
+    Some(())
+}
+
+fn fingerprint(out: &mut Writer, label: &[u8], bytes: &[u8]) uses alloc {
+    put(&mut out, &label);
+    let digest = std::sha256::hex(&bytes);
+    put(&mut out, &digest);
+    put(&mut out, b"\"");
+}
+
+// Hash only the four Lean sources that were replayed, in the original
+// order. If a prior directory is supplied, compare every archived byte.
+fn memory_report(candidate: &Proof) -> Option<Vec<u8>> uses env, fs, alloc, io {
+    let mut extra = [0u8; 1];
+    let prior = os_arg(10, &mut extra);
+    let replay = prior != -2;
+    let end = os_arg(15, &mut extra);
+    if end != -2 { return None; }
+    let image = read_argument(4, 67108864)?;
+    let core = read_argument(5, 67108864)?;
+    if image.len() == 0 || core.len() == 0 { return None; }
+    let mut out = writer();
+    fingerprint(&mut out, b"{\"image_sha256\":\"", &image);
+    fingerprint(&mut out, b",\"core_sha256\":\"", &core);
+    put(&mut out, b",\"sites\":");
+    put(&mut out, &candidate.report);
+    put(&mut out, b",\"proof_sources\":{");
+    for i in 0usize..4 {
+        let source = read_argument(6+i, 16777216)?;
+        if source.len() == 0 || (i == 0 && !equal(&source, &candidate.source)) { return None; }
+        if replay {
+            let old_source = read_argument(11+i, 16777216)?;
+            if !equal(&source, &old_source) {
+                eprint_bytes(b"changed recorded Darwin memory-domain proof\n");
+                return None;
+            }
+        }
+        if i == 0 {
+            fingerprint(&mut out, b"\"MemoryDomains.lean\":\"", &source);
+        } else if i == 1 {
+            fingerprint(&mut out, b",\"field-overlap/LengthWriteCandidate.lean\":\"", &source);
+        } else if i == 2 {
+            fingerprint(&mut out, b",\"bulk-prefix/LengthWriteCandidate.lean\":\"", &source);
+        } else {
+            fingerprint(&mut out, b",\"full-slice/CopyCandidate.lean\":\"", &source);
+        }
+    }
+    put(&mut out, b"},\"assumptions\":[\"valid typed Makoto ABI, initialized nonwrapping incoming loans and disjoint private stack\",");
+    put(&mut out, b"\"Darwin libc read, write and preservation semantics\"]}");
+    let report = finish(out)?;
+    if replay {
+        let previous = read_argument(10, 4194304)?;
+        let old_doc = std::json_order::sorted_utf8(&previous)?;
+        let new_doc = std::json_order::sorted_utf8(&report)?;
+        if !equal(&old_doc, &new_doc) {
+            eprint_bytes(b"stale Darwin memory-domain report\n");
+            return None;
+        }
+    }
+    Some(report)
+}
+
+fn run() -> Option<Vec<u8>>
+    uses env, fs, alloc, io
+{
+    let mut mode = [0u8; 16];
+    let mut extra = [0u8; 1];
+    let len = os_arg(1, &mut mode);
+    if len <= 0 {
+        return None;
+    }
+    if equal(&mode[0..len as usize], b"memory") ||
+       equal(&mode[0..len as usize], b"memory-report") {
+        let request = read_argument(2, 4194304)?;
+        let doc = compact(&request)?;
+        let model = read_argument(3, 131072)?;
+        let candidate = darwin::memory(&doc, &model)?;
+        if equal(&mode[0..len as usize], b"memory") {
+            let end = os_arg(4, &mut extra);
+            if end != -2 { return None; }
+            return std::bytes::copy(&candidate.source);
+        }
+        return memory_report(&candidate);
+    }
+    if equal(&mode[0..len as usize], b"clear") {
+        let end = os_arg(4, &mut extra);
+        if end != -2 { return None; }
+        let request = read_argument(2, 1024)?;
+        let d = compact(&request)?;
+        if std::json::count(&d, 0)? != 2 { return None; }
+        let width = std::json_value::unsigned(&d, std::json::item(&d, 0, 0))?;
+        let site = std::json_value::unsigned(&d, std::json::item(&d, 0, 1))?;
+        let code = read_argument(3, 48)?;
+        return padding::clear(&code, width, site);
+    }
+    if equal(&mode[0..len as usize], b"finalize") {
+        let end = os_arg(3, &mut extra);
+        if end != -2 { return None; }
+        let request = read_argument(2, 1048576)?;
+        let d = compact(&request)?;
+        if std::json::count(&d, 0)? != 3 { return None; }
+        let width = std::json_value::unsigned(&d, std::json::item(&d, 0, 0))?;
+        let site = std::json_value::unsigned(&d, std::json::item(&d, 0, 1))?;
+        return padding::finalize(&d, std::json::item(&d, 0, 2), width, site);
+    }
+    if equal(&mode[0..len as usize], b"bulk") {
+        let end = os_arg(4, &mut extra);
+        if end != -2 { return None; }
+        let request = read_argument(2, 1024)?;
+        let d = compact(&request)?;
+        let code = read_argument(3, 8192)?;
+        if std::json::count(&d, 0)? != 3 { return None; }
+        let text = std::json_value::boolean(&d, std::json::item(&d, 0, 0))?;
+        let positive = std::json_value::boolean(&d, std::json::item(&d, 0, 1))?;
+        let site = std::json_value::unsigned(&d, std::json::item(&d, 0, 2))?;
+        let p = bulk::lift(&code, text, positive, site as usize)?;
+        let mut out = writer();
+        let source = encode(&p.source)?;
+        put(&mut out, b"[");
+        put(&mut out, &source);
+        put(&mut out, b",");
+        put(&mut out, &p.report);
+        put(&mut out, b"]");
+        return finish(out);
+    }
+    if equal(&mode[0..len as usize], b"assign") {
+        let end = os_arg(6, &mut extra);
+        if end != -2 {
+            return None;
+        }
+        let request = read_argument(2, 65536)?;
+        let doc = compact(&request)?;
+        let code = read_argument(3, 4096)?;
+        let model = read_argument(4, 131072)?;
+        let audit = read_argument(5, 4096)?;
+        return text::progress(&doc, &code, &model, &audit);
+    }
+    let slots = equal(&mode[0..len as usize], b"slots");
+    if !slots && !equal(&mode[0..len as usize], b"progress") {
+        return None;
+    }
+    let end = if slots { 7usize } else { 8usize };
+    let next = os_arg(end, &mut extra);
+    if next != -2 {
+        return None;
+    }
+    let request = read_argument(2, 4194304)?;
+    let d = compact(&request)?;
+    let template = read_argument(end - 1, 131072)?;
+    let mut out = writer();
+    let mut report = writer();
+    put(&mut out, b"[");
+    put(&mut report, b"{\"image_sha256\":");
+    digest(&mut report, &d, b"image_sha256")?;
+    if slots {
+        put(&mut report, b",\"core_sha256\":");
+        digest(&mut report, &d, b"core_sha256")?;
+    } else {
+        put(
+            &mut report,
+            b",\"domain\":\"source slice bounds, disjoint loans, valid ABI stack and returning Darwin memcpy\",",
+        );
+        put(
+            &mut report,
+            b"\"unit\":\"linked ARM64 instructions from entry through RET, including BL to memcpy\"",
+        );
+    }
+    put(&mut report, b",\"entries\":{");
+    for j in 0usize..2 {
+        let body = read_argument(3 + j, 4096)?;
+        let pos = if j == 0 { field(&d, 0, b"payload") } else { field(&d, 0, b"text") };
+        let source: Vec<u8> = if slots { vec_new() } else { read_argument(5 + j, 1048576)? };
+        let p = paths(&d, pos, &body, &source, &template, slots)?;
+        if j == 0 {
+            append(&mut out, &mut report, &p, b"\"payload::copy_bytes\":")?;
+        } else {
+            append(&mut out, &mut report, &p, b",\"text::copy\":")?;
+        }
+    }
+    if slots {
+        let body = read_argument(5, 4096)?;
+        let p = assignment(&d, field(&d, 0, b"assign"), &body, &template)?;
+        append(&mut out, &mut report, &p, b",\"text::assign\":")?;
+    }
+    put(&mut report, b"}}]");
+    let tail = finish(report)?;
+    put(&mut out, &tail);
+    finish(out)
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    match run() {
+        Some(output) => {
+            print_bytes(&output);
+            0
+        },
+        None => {
+            let mut mode = [0u8; 16];
+            let len = os_arg(1, &mut mode);
+            if len == 5 && equal(&mode[0..5], b"clear") {
+                eprint_bytes(b"unexpected instruction in clear-tail memory domain\n");
+            } else if len == 8 && equal(&mode[0..8], b"finalize") {
+                eprint_bytes(b"incorrect SHA padding bzero span\n");
+            } else {
+                eprint_bytes(b"invalid copy observations, store reachability or handoff\n");
+            }
+            1
+        },
+    }
+}

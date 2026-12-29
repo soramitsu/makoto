@@ -11,8 +11,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 import dispatch_c
-import dispatch_checks
-import effect_values
+import dispatch_audit as audit
+import effect_graph
 import integrated_policy as policy
 import operand_proofs as proof
 from open_operands import abi, check, dims, read
@@ -258,12 +258,12 @@ def check_body(a,model):
     def decoder(name):
         return dispatch_c.Reader(name,model[spans["z__Decode"+name]]).read()
     rows,miss = decoder(GROUP)
-    check(miss==misses[GROUP] and list(map(dispatch_checks.convert,rows))==groups[GROUP],
+    check(miss==misses[GROUP] and audit.converted(rows)==groups[GROUP],
           "different FPSIMD dispatch")
     root,miss = decoder("A64")
     # The generated final arm is unconditional. The Sail first-match
     # check independently establishes its positive guard on every seed.
-    check(miss is None and [(dispatch_checks.fields(t),g) for t,g in root]==
+    check(miss is None and audit.converted_routes(root)==
           [*roots["A64"][:-1],([],roots["A64"][-1][1])],"different A64 dispatch")
     for name,(s,h) in pins.items():
         if s:
@@ -277,7 +277,7 @@ def check_body(a,model):
     span = sail[start:sail.index("\n}",start)+2]
     check(proof.digest(span.encode())=="8803ee8ce4058370ea3e6545c963597577cb5589b66647983bd5774eb6099b29",
           "execution assertions changed")
-    _,data = dims.pinned(a.effects/"values",effect_values.REPORT)
+    _,data = dims.pinned(a.effects/"values",effect_graph.VALUE_REPORT)
     tree = json.loads(data["targets.json"])[TARGET]
     check(proof.digest(proof.serialized(tree))=="4aafedf6547967967976a1242bc819ebf1b5c609e5a2cae368e26777076b5e56",
           "execution projection changed")
@@ -302,7 +302,7 @@ def evidence(a,model,observed):
             raise ValueError("changed argument accepted")
     modules = dict(IntegratedFloat=(HERE/"IntegratedFloat.lean").read_text(),FloatRows=generate(groups))
     tables = dict(masks=masks,reached=reached)
-    report = dict(policy=policy.REPORT,execution=effect_values.REPORT,abi=abi.REPORT,
+    report = dict(policy=policy.REPORT,execution=effect_graph.VALUE_REPORT,abi=abi.REPORT,
                   source=BODY,model=PROBE,exe=EXE,coverage=coverage,controls=edits,inputs=len(rows),
                   registers=1024,decoders=len(masks),calls=56,reached=len(reached))
     blobs = {"probe.h":(HERE/"integrated_float_probe.h").read_bytes(),

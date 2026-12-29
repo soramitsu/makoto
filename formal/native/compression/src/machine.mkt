@@ -1,0 +1,428 @@
+// The linked code is data. Interpret a small instruction subset over
+// symbolic words, private stack bytes and the read-only text segment.
+use term::make;
+use term::value;
+use std::bit_fields::sign_extend;
+use std::bit_fields::relative;
+use std::little_endian::load32;
+
+struct Cpu {
+    bits: u64,
+    size: usize,
+    reg: [usize;64],
+    state: [usize;8],
+    // Stack addresses are relative to a fixed top at byte 4096.
+    sp: usize,
+    cells: [usize;4096],
+    byte: [usize;4096],
+    rows: Vec<[u64;3]>,
+}
+
+fn get(cpu: &mut Cpu, r: usize, base: bool) -> Option<usize> uses alloc {
+    if r == 31 && base {
+        let node = make(&mut cpu.rows,13,cpu.sp as u64,0)?;
+        return Some(node);
+    }
+    if r >= 64 || cpu.reg[r] >= cpu.rows.len() { return None; }
+    Some(cpu.reg[r])
+}
+
+fn plus(cpu: &mut Cpu, id: usize, delta: i128) -> Option<usize> uses alloc {
+    if id >= cpu.rows.len() || delta < -18446744073709551615i128 || delta > 18446744073709551615i128 { return None; }
+    let p = cpu.rows[id];
+    if p[0] != 0 && (p[0] < 11 || p[0] > 13) { return None; }
+    let address = (p[1] as i128)+delta;
+    if address < 0 || address > u64::MAX as i128 { return None; }
+    let node = make(&mut cpu.rows,p[0],address as u64,0)?;
+    Some(node)
+}
+
+// A single immutable file-backed __TEXT segment is provided by the
+// independent Mach-O reader. No other linked pointer is readable here.
+fn access(cpu: &mut Cpu, text: &[u8], base: u64, id: usize, n: usize, src: usize)
+    -> Option<usize> uses alloc,io
+{
+    let load = src == usize::MAX;
+    if id >= cpu.rows.len() || (!load && src >= cpu.rows.len()) || n == 0 || n > 16 { return None; }
+    let address = cpu.rows[id];
+    let p = address[1] as usize;
+    if address[0] == 0 {
+        if !load || n != cpu.size || address[1] < base { return None; }
+        let x = std::little_endian::load_uint(&text,(address[1]-base) as usize,n)?;
+        if x > u64::MAX as u128 { return None; }
+        let node = make(&mut cpu.rows,0,x as u64,0)?;
+        return Some(node);
+    }
+    if address[0] == 11 {
+        if n != cpu.size || p%n != 0 || p/n >= 8 {
+            eprint_bytes(b"state access bounds\n"); return None;
+        }
+        if !load { cpu.state[p/n] = src; }
+        return Some(cpu.state[p/n]);
+    }
+    if address[0] == 12 {
+        if !load || p > 128 || (p+n) as u64 > 2u64*%cpu.bits || (n != 1 && n != 4) {
+            eprint_bytes(b"message block access\n"); return None;
+        }
+        if n == 1 {
+            let byte = make(&mut cpu.rows,1,98,p as u64)?;
+            return Some(byte);
+        }
+        let group = make(&mut cpu.rows,15,p as u64,0)?;
+        return Some(group);
+    }
+    if address[0] != 13 || p < cpu.sp || p >= 4096 || n > 4096-p {
+        eprint_bytes(b"private stack access bounds\n"); return None;
+    }
+    let first = cpu.cells[p];
+    if load {
+        if first >= cpu.rows.len() { return None; }
+        for i in 0usize..n {
+            if i >= n || p+i >= 4096 || cpu.cells[p+i] != first || cpu.byte[p+i] != i {
+                eprint_bytes(b"fragmented word load\n"); return None;
+            }
+        }
+        return Some(first);
+    }
+    let size = cpu.size;
+    if size == 0 { return None; }
+    let wide_zero = n > size && value(&cpu.rows,src) == Some(0);
+    for i in 0usize..n {
+        if i >= n || p+i >= 4096 { return None; }
+        cpu.cells[p+i] = src;
+        cpu.byte[p+i] = if wide_zero { i%size } else { i };
+    }
+    Some(src)
+}
+
+fn transfer(cpu: &mut Cpu, text: &[u8], base: u64, addr: usize, size: usize, r: usize, load: bool)
+    -> Option<()> uses alloc,io
+{
+    if r >= 64 { return None; }
+    let src = if load { usize::MAX } else { cpu.reg[r] };
+    if !load && src == usize::MAX { return None; }
+    let v = access(&mut cpu,&text,base,addr,size,src)?;
+    if load {
+        if r == 31 { return None; }
+        cpu.reg[r] = v;
+    }
+    Some(())
+}
+
+fn update_sp(cpu: &mut Cpu, delta: i64) -> Option<()> {
+    if cpu.sp > 4096 || delta < -4096 || delta > 4096 { return None; }
+    let next = (cpu.sp as i64)+delta;
+    if next < 0 || next > 4096 || next%16 != 0 { return None; }
+    cpu.sp = next as usize;
+    Some(())
+}
+
+fn pair(cpu: &mut Cpu, text: &[u8], base: u64, w: u32) -> Option<()> uses alloc,io {
+    let vec = (w>>26)&1;
+    let size = if vec != 0 { 16usize } else if w>>31 != 0 { 8usize } else { 4usize };
+    let n = ((w>>5)&31) as usize;
+    let mode = (w>>23)&3;
+    if mode == 0 || (mode != 2 && n != 31) { return None; }
+    let imm = sign_extend(((w>>15)&127) as u64,7)?;
+    if imm < -64 || imm > 63 { return None; }
+    let delta = imm*(size as i64);
+    let origin = get(&mut cpu,n,true)?;
+    if mode == 3 { update_sp(&mut cpu,delta)?; }
+    let step = if mode == 1 { 0i64 } else { delta };
+    let start = plus(&mut cpu,origin,step as i128)?;
+    let r = [(w&31) as usize,((w>>10)&31) as usize];
+    for j in 0usize..2 {
+        if j >= 2 || r[j] >= 32 || size > 16 { return None; }
+        let p = plus(&mut cpu,start,(j*size) as i128)?;
+        let reg = if vec == 0 { r[j] } else { r[j]+32 };
+        transfer(&mut cpu,&text,base,p,size,reg,((w>>22)&1) != 0)?;
+    }
+    if mode == 1 { update_sp(&mut cpu,delta)?; }
+    Some(())
+}
+
+fn rotate(cpu: &mut Cpu, x: usize, n: u64) -> Option<usize> uses alloc,io {
+    let bits = cpu.bits;
+    if n == 0 || n >= bits { eprint_bytes(b"invalid rotate\n"); return None; }
+    let right = make(&mut cpu.rows,4,x as u64,n)?;
+    let left = make(&mut cpu.rows,3,x as u64,bits-n)?;
+    let node = make(&mut cpu.rows,6,right as u64,left as u64)?;
+    Some(node)
+}
+
+fn reverse(cpu: &mut Cpu, x: usize) -> Option<usize> uses alloc {
+    if x >= cpu.rows.len() { return None; }
+    let v = cpu.rows[x];
+    if v[0] != 15 || v[1] > 124 { return None; }
+    let mut word = make(&mut cpu.rows,0,0,0)?;
+    for j in 0u64..4 {
+        if j >= 4 { return None; }
+        let byte = make(&mut cpu.rows,1,98,v[1]+j)?;
+        let part = make(&mut cpu.rows,3,byte as u64,8*(3-j))?;
+        word = make(&mut cpu.rows,6,word as u64,part as u64)?;
+    }
+    Some(word)
+}
+
+fn boolean(cpu: &mut Cpu, w: u32, a: usize, b: usize) -> Option<usize> uses alloc,io {
+    let shift = (w>>22)&3;
+    let amount = ((w>>10)&63) as u64;
+    if amount >= cpu.bits { return None; }
+    let mut rhs = b;
+    if amount != 0 {
+        if shift == 3 { rhs = rotate(&mut cpu,b,amount)?; }
+        else if shift < 2 { rhs = make(&mut cpu.rows,3+shift as u64,b as u64,amount)?; }
+        else { return None; }
+    }
+    if ((w>>21)&1) != 0 { rhs = make(&mut cpu.rows,2,rhs as u64,0)?; }
+    let kind = (w>>29)&3;
+    if kind == 3 { return None; }
+    let tag = if kind == 0 { 8u64 } else if kind == 1 { 6u64 } else { 7u64 };
+    let node = make(&mut cpu.rows,tag,a as u64,rhs as u64)?;
+    Some(node)
+}
+
+fn single(cpu: &mut Cpu, text: &[u8], base: u64, w: u32) -> Option<()> uses alloc,io {
+    let r = (w&31) as usize;
+    let n = ((w>>5)&31) as usize;
+    let start = get(&mut cpu,n,true)?;
+    let size = 1usize <<% (w>>30);
+    let mut delta = 0i128;
+    if (w&0xbfe00c00) == 0xb8400000 {
+        delta = sign_extend(((w>>12)&511) as u64,9)? as i128;
+    } else if (w&0x3fa0fc00) == 0x38206800 {
+        let offset = get(&mut cpu,((w>>16)&31) as usize,false)?;
+        delta = value(&cpu.rows,offset)? as i128;
+    } else {
+        delta = (size as i128)*(((w>>10)&4095) as i128);
+    }
+    let p = plus(&mut cpu,start,delta)?;
+    transfer(&mut cpu,&text,base,p,size,r,((w>>22)&1) != 0)?;
+    Some(())
+}
+
+fn arithmetic(cpu: &mut Cpu, w: u32, pc: u64) -> Option<()> uses alloc,io {
+    let d = (w&31) as usize;
+    let n = ((w>>5)&31) as usize;
+    let m = ((w>>16)&31) as usize;
+    let width = if w>>31 == 0 { 32u64 } else { 64u64 };
+    let mut dest = d;
+    let mut node = usize::MAX;
+    if (w&0xffc00000) == 0x91000000 || (w&0xffc00000) == 0xd1000000 {
+        let x = get(&mut cpu,n,true)?;
+        let imm = ((w>>10)&4095) as i128;
+        let delta = if ((w>>30)&1) == 1 { -imm } else { imm };
+        node = plus(&mut cpu,x,delta)?;
+        if d == 31 {
+            if node >= cpu.rows.len() { return None; }
+            let p = cpu.rows[node];
+            if p[0] != 13 || p[1] > 4096 || p[1]%16 != 0 { return None; }
+            cpu.sp = p[1] as usize;
+            return Some(());
+        }
+    } else if w == 0x6f00e400 {
+        dest = 32;
+        node = make(&mut cpu.rows,0,0,0)?;
+    } else if (w&0xff800000) == 0xd2800000 || (w&0xff800000) == 0x52800000 {
+        let imm = (((w>>5)&65535) as u64) <<% (16*((w>>21)&3));
+        node = make(&mut cpu.rows,0,imm,0)?;
+    } else if (w&0xfffffc00) == 0x5ac00800 {
+        let x = get(&mut cpu,n,false)?;
+        node = reverse(&mut cpu,x)?;
+    } else if (w&0x9f000000) == 0x90000000 {
+        let delta = (((w>>5)&0x7ffff)<<2) | ((w>>29)&3);
+        let page = relative(pc&0xfffffffffffff000,delta as u64,21,12)?;
+        node = make(&mut cpu.rows,0,page,0)?;
+    } else if w == 0x927df10a {
+        let bytes = value(&cpu.rows,cpu.reg[8])?;
+        node = make(&mut cpu.rows,0,bytes&0xfffffffffffffff8,0)?;
+    } else if (w&0xffe0ffe0) == 0xaa0003e0 {
+        node = get(&mut cpu,m,false)?;
+    } else if (w&0x7fa00000) == 0x13800000 {
+        if n != m || width != cpu.bits { return None; }
+        let x = get(&mut cpu,n,false)?;
+        node = rotate(&mut cpu,x,((w>>10)&63) as u64)?;
+    } else if (w&0x1f000000) == 0x0a000000 {
+        if width != cpu.bits { return None; }
+        let x = get(&mut cpu,n,false)?;
+        let y = get(&mut cpu,m,false)?;
+        node = boolean(&mut cpu,w,x,y)?;
+    } else if (w&0x7fe0fc00) == 0x0b000000 {
+        let x = get(&mut cpu,n,false)?;
+        let y = get(&mut cpu,m,false)?;
+        if x >= cpu.rows.len() { return None; }
+        let a = cpu.rows[x];
+        if a[0] >= 11 || (a[0] == 0 && value(&cpu.rows,y) != None) {
+            let offset = value(&cpu.rows,y)?;
+            node = plus(&mut cpu,x,offset as i128)?;
+        } else {
+            node = make(&mut cpu.rows,5,x as u64,y as u64)?;
+        }
+    } else {
+        eprint_bytes(b"unsupported compression word\n"); return None;
+    }
+    assign(&mut cpu,dest,node)?;
+    Some(())
+}
+
+fn assign(cpu: &mut Cpu, dest: usize, node: usize) -> Option<()> {
+    if dest >= 64 || dest == 31 || node >= cpu.rows.len() { return None; }
+    cpu.reg[dest] = node;
+    Some(())
+}
+
+fn slot(sp: usize, index: usize, size: usize) -> Option<usize> {
+    if index >= 80 || size > 8 || sp > 4096 { return None; }
+    if size == 4 { return Some(sp+index*4); }
+    if size == 8 { return Some(sp+index*8); }
+    None
+}
+
+fn schedule(cpu: &mut Cpu, start: usize, count: usize) -> Option<()> uses alloc,io {
+    if start > 79 || count > 16 { return None; }
+    let tag = if start == 0 { 32u64 } else { 33u64 };
+    let marker = make(&mut cpu.rows,tag,start as u64,0)?;
+    for j in 0usize..count {
+        if j >= count || cpu.size > 8 || cpu.sp > 4096 { return None; }
+        let i = start+j;
+        let size = cpu.size;
+        let addr = slot(cpu.sp,i,size)?;
+        let p = make(&mut cpu.rows,13,addr as u64,0)?;
+        let x = access(&mut cpu,b"",0,p,size,usize::MAX)?;
+        let root = make(&mut cpu.rows,36,x as u64,0)?;
+        let next = make(&mut cpu.rows,1,119,i as u64)?;
+        let stored = access(&mut cpu,b"",0,p,size,next)?;
+    }
+    Some(())
+}
+
+fn observe_round(cpu: &mut Cpu, k: u64) -> Option<()> uses alloc {
+    let marker = make(&mut cpu.rows,34,k,0)?;
+    let indices = [7usize,6,4,19,20,2,1,17];
+    for j in 0usize..8 {
+        if j >= 8 || indices[j] >= 32 { return None; }
+        let x = cpu.reg[indices[j]];
+        let root = make(&mut cpu.rows,36,x as u64,0)?;
+    }
+    let a = make(&mut cpu.rows,1,97,k)?;
+    let e = make(&mut cpu.rows,1,101,k)?;
+    cpu.reg[7] = a;
+    cpu.reg[20] = e;
+    Some(())
+}
+
+fn returned(cpu: &mut Cpu) -> Option<()> uses alloc,io {
+    if cpu.sp != 4096 || value(&cpu.rows,cpu.reg[0]) != Some(0) {
+        eprint_bytes(b"compression ABI changed\n"); return None;
+    }
+    for j in 19usize..31 {
+        if j >= 31 || cpu.reg[j] >= cpu.rows.len() { return None; }
+        let node = cpu.rows[cpu.reg[j]];
+        if node[0] != 14 || node[1] != j as u64 {
+            eprint_bytes(b"compression ABI changed\n"); return None;
+        }
+    }
+    let marker = make(&mut cpu.rows,35,0,0)?;
+    for j in 0usize..8 {
+        if j >= 8 { return None; }
+        let root = make(&mut cpu.rows,36,cpu.state[j] as u64,0)?;
+    }
+    Some(())
+}
+
+fn loops(code: &[u8], bits: u64) -> Option<[usize;2]> uses io {
+    let mut edges = [0usize;3];
+    let mut n = 0usize;
+    for i in 0usize..code.len()/4 {
+        if i >= code.len()/4 { return None; }
+        let w = load32(&code,4*i);
+        if (w&0xff80001f) == 0x54800001 {
+            if n >= 3 { eprint_bytes(b"unexpected compression loop structure\n"); return None; }
+            edges[n] = i;
+            n = n+1;
+        }
+    }
+    if n == 2 && bits == 32 { return Some([edges[0],edges[1]]); }
+    if n == 3 && bits == 64 { return Some([edges[1],edges[2]]); }
+    eprint_bytes(b"unexpected compression loop structure\n");
+    None
+}
+
+pub fn execute(code: &[u8], addr: u64, bits: u64, text: &[u8], base: u64) -> Option<Vec<[u64;3]>> {
+    if (bits != 32 && bits != 64) || code.len() == 0 || code.len() > 4096 || code.len()%4 != 0 { return None; }
+    let count = code.len()/4;
+    let edges = loops(&code,bits)?;
+    let first = if bits == 32 { 45usize } else { 36usize };
+    let mut cpu = Cpu {
+        bits: bits, size: (bits/8) as usize, reg: [usize::MAX;64], state: [usize::MAX;8],
+        sp: 4096, cells: [usize::MAX;4096], byte: [0usize;4096], rows: vec_new(),
+    };
+    for j in 0usize..8 {
+        if j >= 8 { return None; }
+        let x = make(&mut cpu.rows,1,115,j as u64)?;
+        cpu.state[j] = x;
+    }
+    for j in 19usize..31 {
+        if j >= 31 { return None; }
+        let x = make(&mut cpu.rows,14,j as u64,0)?;
+        cpu.reg[j] = x;
+    }
+    let state = make(&mut cpu.rows,11,0,0)?;
+    let block = make(&mut cpu.rows,12,0,0)?;
+    let zr = make(&mut cpu.rows,0,0,0)?;
+    cpu.reg[0] = state;
+    cpu.reg[1] = block;
+    cpu.reg[31] = zr;
+    let mut pc = 0usize;
+    let mut seen = [false;1024];
+    let mut index = 16usize;
+    let mut round = 0u64;
+    let mut zero: Option<bool> = None;
+    for step in 0usize..7000 {
+        if pc >= count || pc >= 1024 { return None; }
+        seen[pc] = true;
+        if pc == first { schedule(&mut cpu,0,16)?; }
+        if pc == edges[0] {
+            if index >= 80 { return None; }
+            schedule(&mut cpu,index,1)?;
+            index += 1;
+        }
+        if pc == edges[1] {
+            if round >= 80 { return None; }
+            observe_round(&mut cpu,round)?;
+            round += 1;
+        }
+        let w = load32(&code,4*pc);
+        let mut next = pc+1;
+        if w == 0xd65f03c0 {
+            returned(&mut cpu)?;
+            for j in 0usize..count {
+                if j >= 1024 || !seen[j] {
+                    eprint_bytes(b"unaccounted compression machine word\n"); return None;
+                }
+            }
+            let nodes = mem_replace(&mut cpu.rows,vec_new());
+            if nodes.len() == 0 { return None; }
+            return Some(nodes);
+        } else if (w&0x3a000000) == 0x28000000 {
+            pair(&mut cpu,&text,base,w)?;
+        } else if (w&0xbfe00c00) == 0xb8400000 || (w&0xbfc00000) == 0xb9400000
+            || (w&0xbfc00000) == 0xb9000000 || (w&0x3fa0fc00) == 0x38206800 {
+            single(&mut cpu,&text,base,w)?;
+        } else if (w&0xffc0001f) == 0xf100001f {
+            let x = get(&mut cpu,((w>>5)&31) as usize,false)?;
+            zero = Some(value(&cpu.rows,x)? == ((w>>10)&4095) as u64);
+        } else if (w&0xff00001f) == 0x54000001 {
+            if zero == None { return None; }
+            if zero == Some(false) {
+                next = relative(pc as u64,((w>>5)&0x7ffff) as u64,19,0)? as usize;
+            }
+        } else {
+            if addr > u64::MAX-4096 { return None; }
+            arithmetic(&mut cpu,w,addr+(4*pc) as u64)?;
+        }
+        pc = next;
+    }
+    eprint_bytes(b"compression code did not terminate\n");
+    None
+}

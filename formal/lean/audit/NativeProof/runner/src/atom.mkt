@@ -1,0 +1,145 @@
+// Bind the entire arithmetic-leaf constructor and Euclidean reduction loop
+// before observing production results. Keep the signed extrema as text.
+use rust_source::tokens;
+use rust_source::unique;
+use std::bytes::append;
+use std::bytes::find;
+use std::bytes::equal;
+use std::fs::read;
+use std::sha256::hex;
+use std::source_text::replace_unique;
+
+fn input(file: &[u8]) -> Option<Vec<u8>>
+    uses fs, alloc
+{
+    match read(&file, 16777216) {
+        Ok(data) => Some(data),
+        Err(_) => None,
+    }
+}
+
+fn methods(data: &[u8], driver: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let a = unique(&data, b"    fn nonnegative(")?;
+    let b = unique(&data, b"    fn variable(")?;
+    let c = unique(&data, b"pub(super) fn reduce_integer_row(")?;
+    let d = unique(&data, b"// Give v and -v")?;
+    if a >= b || b >= c || c >= d || d >= data.len() {
+        return None;
+    }
+    let mut whole: Vec<u8> = vec_new();
+    let left = append(&mut whole, &data[a..b]);
+    let right = append(&mut whole, &data[c..d]);
+    if !left || !right {
+        return None;
+    }
+    let text = tokens(&whole)?;
+    let count = text.len();
+    if count == 0 {
+        return None;
+    }
+    let digest = hex(&text[0..count - 1]);
+    if !equal(&digest, b"20a301d10ced3c8d132d254b86291bf8ef428422c6f5c7cdb184aab958bc34d2") {
+        return None;
+    }
+    let src = replace_unique(&driver, b"CONSTRUCTOR", &data[a..b])?;
+    replace_unique(&src, b"REDUCER", &data[c..d])
+}
+
+fn cases(data: &[u8], results: &[u8], lean: bool) -> Option<bool>
+    uses io
+{
+    if lean {
+        print_str("import audit.NativeProof.AffineAtom\nopen NativeProof.AffineAtom\n");
+    }
+    let mut pos = 0usize;
+    let mut obs = 0usize;
+    for i in 0usize..70 {
+        let tab = find(&data, b"\t", pos);
+        let stop = find(&data, b"\n", pos);
+        if tab <= pos
+            || stop >= data.len()
+            || tab >= stop
+            || stop - tab < 3
+            || data[tab + 1] != 91
+            || data[stop - 1] != 93 {
+            return None;
+        }
+        if lean {
+            let last = find(&results, b"\n", obs);
+            if last <= obs || last >= results.len() {
+                return None;
+            }
+            print_str("example : request (");
+            print_bytes(&data[pos..tab]);
+            print_str(") ");
+            print_bytes(&data[tab + 1..stop]);
+            print_str(" = ");
+            print_bytes(&results[obs..last]);
+            print_str(
+                " := by simp only [request, reduce, scan_exact, Nat.gcd_zero_left]; decide\n",
+            );
+            obs = last + 1;
+        } else {
+            print_bytes(&data[pos..tab]);
+            if stop - tab > 3 {
+                print_str(" ");
+            }
+            for j in tab + 2..stop - 1 {
+                if data[j] != 44 {
+                    print_bytes(&data[j..j + 1]);
+                }
+            }
+            println();
+        }
+        pos = stop + 1;
+    }
+    if pos != data.len() || obs != results.len() {
+        return None;
+    }
+    Some(true)
+}
+
+fn run(mode: usize) -> Option<bool>
+    uses fs, io, alloc
+{
+    if mode == 6 || mode == 7 {
+        let rows = input(b"affine_atom.tsv")?;
+        if mode == 6 {
+            return cases(&rows, b"", false);
+        }
+        let records = input(b"actual")?;
+        return cases(&rows, &records, true);
+    }
+    let lower = input(b"lower.rs")?;
+    let driver = input(b"affine_atom.rs.in")?;
+    let code = methods(&lower, &driver)?;
+    if mode == 0 {
+        print_bytes(&code);
+        return Some(true);
+    }
+    let changed = if mode == 1 {
+        replace_unique(&code, b"row[0] >= 0", b"row[0] > 0")?
+    } else if mode == 2 {
+        replace_unique(&code, b"let mut divisor = 0u128", b"let mut divisor = 1u128")?
+    } else if mode == 3 {
+        replace_unique(&code, b"row[0].div_euclid(positive)", b"row[0] / positive")?
+    } else if mode == 4 {
+        replace_unique(&code, b"if *coefficient < 0", b"if *coefficient <= 0")?
+    } else {
+        replace_unique(&code, b"*coefficient /= positive", b"*coefficient /= 1")?
+    };
+    print_bytes(&changed);
+    Some(true)
+}
+
+pub fn atom(mode: usize) -> bool {
+    if mode > 7 {
+        return false;
+    }
+    match run(mode) {
+        Some(true) => true,
+        _ => false,
+    }
+}

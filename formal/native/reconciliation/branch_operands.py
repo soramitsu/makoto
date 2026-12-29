@@ -2,12 +2,14 @@
 """Replay the operand interpreter against the integrated retail branch proof.
 Read the pinned extension with --extension, or regenerate it from --sail
 and --snapshot including the coordinated edits of both implementations.
+Use --controls for independent symbolic reader observations.
 """
 import argparse
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 if __package__:
@@ -67,29 +69,23 @@ def extension(raw, deps):
     return files
 
 
+def native(mode, *inputs):
+    return bodies.trajectory.run_checker("reconciliation/operand_checks", [mode], inputs)
+
+
 def verify(reports):
     check(set(reports) == set(ORDER), "missing operand reports")
-    check(digest(canonical(reports)) == REPORTS, "changed operand replay")
-    lines = [s for log in reports.values() for s in log.splitlines()]
-    check(len(lines) == 16 and all(line.startswith("'NiuePay.BranchOperands.") and
-          line.endswith(("depends on axioms: [propext]", "depends on axioms: [propext, Quot.sound]",
-                         "depends on axioms: [propext, Classical.choice, Quot.sound]"))
-          for line in lines), "unexpected theorem list or assumptions")
+    raw = canonical(reports)
+    check(digest(raw) == REPORTS, "changed operand replay")
+    native("operands", raw)
 
 
 def verify_halt(report):
-    expected = [f"'NiuePay.BranchHalt.{name}' depends on axioms: [propext, Classical.choice, Quot.sound]"
-                for name in ("exitRequest", "lastSelector", "landing", "operandKind", "retail")]
-    check(report.splitlines() == expected, "different terminal branch conclusions or assumptions")
+    native("halt", report.encode())
 
 
 def verify_prefixes(report):
-    names = ("cut", "count", "paired", "retail")
-    expected = []
-    for name in names:
-        deps = "propext, Quot.sound" if name == "count" else "propext, Classical.choice, Quot.sound"
-        expected.append(f"'NiuePay.BranchPrefixes.{name}' depends on axioms: [{deps}]")
-    check(report.splitlines() == expected, "different prefix conclusions or assumptions")
+    native("prefixes", report.encode())
 
 
 GENERAL = {"BranchArbitrary": ("enabled", "retire", "advance", "paired"),
@@ -97,13 +93,84 @@ GENERAL = {"BranchArbitrary": ("enabled", "retire", "advance", "paired"),
 
 
 def verify_general(reports):
-    check(reports.keys() == GENERAL.keys(), "missing general branch proof")
-    for key, names in GENERAL.items():
-        expected = []
-        for name in names:
-            deps = "propext, Quot.sound" if name == "reset" else "propext, Classical.choice, Quot.sound"
-            expected.append(f"'NiuePay.{key}.{name}' depends on axioms: [{deps}]")
-        check(reports[key].splitlines() == expected, "unexpected theorem or assumptions for "+key)
+    native("general", canonical(reports))
+
+
+def controls():
+    """Observe native expression trees through Z3 and the two source interpreters."""
+    if __package__:
+        from . import branch_operands_source as reader
+    else:
+        import branch_operands_source as reader
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--controls", action="store_true", required=True)
+    parser.parse_args()
+    z = reader.z
+
+    def expression(node):
+        if not isinstance(node, list):
+            return node
+        op, *parts = node
+        args = list(map(expression, parts))
+        if op == "var":
+            return z.BitVec(*args)
+        if op == "bool":
+            return z.Bool(*args)
+        if op == "val":
+            return z.BitVecVal(*args)
+        left, right = args
+        if op == "bit":
+            return z.Extract(left, left, right) == 1
+        if op == "+":
+            return left + right
+        if op == "&":
+            return left & right
+        raise ValueError("unknown symbolic expression "+op)
+
+    def observe(test, *args):
+        try:
+            return True, str(test(*args))
+        except ValueError as error:
+            return False, str(error)
+
+    observations = []
+    for c, cases in json.loads(native("expressions")):
+        paths = {}
+        for bits, calls, tests in cases:
+            paths[tuple(bits)] = ([tuple(map(expression, call)) for call in calls],
+                                  list(map(expression, tests)))
+        observations.append(observe(reader.program, paths, c))
+    fixture = HERE/"operand_checks"/"fixtures"/"features.json"
+    for tag, args, pairs in json.loads(native("features", fixture.read_bytes())):
+        baseline = reader.read_pair(tuple(pairs[0]), tag, tuple(args))[0]
+        for pair in pairs:
+            observations.append(observe(reader.feature_check, tuple(pair), tag, tuple(args), baseline))
+
+    pins = live = None
+    bundle = os.environ.get("MAKOTO_TEST_CORRESPONDENCE")
+    if bundle:
+        root = Path(bundle)
+        arm = root/"arm64"/"operands"
+        _, prior, memory, branch, _ = branch_replay.inputs(root)
+        deps = prior | memory | branch
+        files = extension((arm/"branch-operands.json").read_bytes(), deps)
+        logs = json.loads((arm/"operand-reports.json").read_bytes())
+        verify(logs)
+        pins = []
+        for name in ORDER:
+            changed = canonical(files | {name: files[name]+" "})
+            pins.append(observe(extension, changed, deps)[1])
+            pins.append(observe(verify, logs | {name: logs[name]+" "})[1])
+        sail = os.environ.get("MAKOTO_TEST_SAIL_SOURCE")
+        snapshot = os.environ.get("MAKOTO_TEST_SAIL_SNAPSHOT")
+        if sail and snapshot:
+            raw = read(root/"arm64"/"observations.json", 1 << 20, "missing observations")
+            check(digest(raw) == bodies.OBSERVATIONS, "different instruction observations")
+            obs = json.loads(raw)
+            pairs = reader.inputs(Path(sail), Path(snapshot), obs)
+            _, counts = reader.observed(pairs, obs)
+            live = counts["gcs_queries"], reader.gcs_controls(pairs)
+    print(native("controls", canonical([observations, pins, live])).decode(), end="")
 
 
 def warm(lean, path, files, sources, *, extension_order=()):
@@ -189,7 +256,7 @@ def main():
                            (memory, args.memory_objects or args.trusted_objects),
                            (branch, args.branch_objects or args.trusted_objects)])
         else:
-            entire = bodies.trajectory.kernel.replay(deps | files, path/"lean", lean, args.jobs,
+            entire = bodies.trajectory.replay(deps | files, path/"lean", lean, args.jobs,
                                                        stack=262144, progress=bodies.trajectory.progress)
             bodies.verify({k: entire[k] for k in full}, base)
             prior = {k: entire[k] for k in branch}
@@ -238,4 +305,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    controls() if "--controls" in sys.argv else main()

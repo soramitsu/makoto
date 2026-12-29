@@ -1,0 +1,366 @@
+use std::graph::preorder;
+use std::byte_index::compare;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::finish;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::hexadecimal;
+use std::bytes::repeat;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::u64_set::normalize;
+
+fn fail(reason: &[u8]) -> Option<Vec<u8>> uses io
+    ensures result == None
+{
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn append(a: &mut Vec<u64>, v: u64) -> bool uses alloc {
+    let ok = vec_try_reserve(&mut a,1);
+    if ok { vec_push(&mut a,v); }
+    ok
+}
+
+// Slots are ordered from least to most significant. Print the highest
+// first and pad all lower slots before concatenating the hex digits.
+fn chunk(out: &mut Writer, items: &[u64], width: usize, swap: bool) uses alloc {
+    put(&mut out,b"\"0x");
+    if items.len() == 0 { put(&mut out,b"0"); }
+    for i in 0usize..items.len() {
+        let x = items[items.len()-1-i];
+        let v = if swap { ((x & 0xffff) << 16) | (x >> 16) } else { x };
+        hexadecimal(&mut out,v,if i == 0 { 1usize } else { width });
+    }
+    put(&mut out,b"\"");
+}
+
+fn blocks(out: &mut Writer, items: &[u64], width: usize, limit: usize, swap: bool) uses alloc
+    requires limit > 0
+{
+    put(&mut out,b"[");
+    let mut start = 0usize;
+    while start < items.len()
+        decreases items.len()-start
+    {
+        if start > 0 { put(&mut out,b","); }
+        let end = if items.len()-start > limit { start+limit } else { items.len() };
+        chunk(&mut out,&items[start..end],width,swap);
+        start = end;
+    }
+    put(&mut out,b"]");
+}
+
+pub fn chunks(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() < 8 { return None; }
+    let args = array_offsets(&d,0)?;
+    if args.len() != 3 { return None; }
+    let values = array_offsets(&d,args[0])?;
+    let width = unsigned(&d,args[1])?;
+    let limit = unsigned(&d,args[2])?;
+    if (width != 16 && width != 32) || limit == 0 || limit > 65536 { return None; }
+    let max = if width == 16 { 0xffffu64 } else { 0xffffffffu64 };
+    let mut items: Vec<u64> = vec_new();
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let x = match unsigned(&d,values[i]) { Some(v) => v, None => 0u64, };
+        if x == 0 || x > max { return fail(b"invalid packed identifier"); }
+        let ok = append(&mut items,x);
+        if !ok { return None; }
+    }
+    if (limit as usize) == 0 { return None; }
+    let mut out = writer();
+    blocks(&mut out,&items,(width/4) as usize,limit as usize,false);
+    finish(out)
+}
+
+// Distinguish only the specific ISA selector and decoder caller classes.
+// A call to an unselected leaf from anywhere else is always retained.
+fn classify(name: &[u8]) -> u8 {
+    if equal(&name,b"z__TryDecodeExecute") { return 1; }
+    if equal(&name,b"zExecuteA32") || equal(&name,b"zExecuteT16") ||
+       equal(&name,b"zExecuteT32__1") { return 2; }
+    if starts_with(&name,b"z__DecodeA64_") { return 3; }
+    if starts_with(&name,b"zdecode_") { return 4; }
+    if equal(&name,b"zstep_model") { return 5; }
+    0
+}
+
+fn classes(d: &[u8], pos: usize) -> Option<Vec<u8>> uses alloc {
+    let names = array_offsets(&d,pos)?;
+    if names.len() >= 65536 { return None; }
+    let mut tags = repeat(0,names.len())?;
+    let mut previous: Vec<u8> = vec_new();
+    for i in 0usize..names.len() {
+        if i >= names.len() || i >= tags.len() { return None; }
+        let name = string(&d,names[i])?;
+        if compare(&previous,&name) >= 0 { return None; }
+        tags[i] = classify(&name);
+        previous = name;
+    }
+    Some(tags)
+}
+
+fn gated(source: u8, dest: u8, selected: u8) -> bool {
+    (source == 1 && dest == 2) || (source == 3 && dest == 4 && selected == 0)
+}
+
+fn index(d: &[u8], pos: usize, limit: usize) -> Option<usize> uses alloc {
+    let id = unsigned(&d,pos)?;
+    if id >= limit as u64 { return None; }
+    Some(id as usize)
+}
+
+fn mask(d: &[u8], pos: usize, length: usize) -> Option<Vec<u8>> uses alloc {
+    let values = array_offsets(&d,pos)?;
+    let mut flags = repeat(0,length)?;
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let id = index(&d,values[i],length)?;
+        if id >= flags.len() { return None; }
+        flags[id] = 1;
+    }
+    Some(flags)
+}
+
+fn pairs(d: &[u8], pos: usize, n: usize, m: usize) -> Option<Vec<[usize;2]>> uses alloc {
+    let values = array_offsets(&d,pos)?;
+    let mut edges: Vec<[usize;2]> = vec_new();
+    for i in 0usize..values.len() {
+        if i >= values.len() { return None; }
+        let pair = array_offsets(&d,values[i])?;
+        if pair.len() != 2 { return None; }
+        let a = index(&d,pair[0],n)?;
+        let b = index(&d,pair[1],m)?;
+        let ok = vec_try_reserve(&mut edges,1);
+        if !ok { return None; }
+        vec_push(&mut edges,[a,b]);
+    }
+    Some(edges)
+}
+
+fn identifiers(out: &mut Writer, flags: &[u8]) uses alloc {
+    put(&mut out,b"[");
+    let mut comma = false;
+    for i in 0usize..flags.len() {
+        if flags[i] == 0 { continue; }
+        if comma { put(&mut out,b","); }
+        number(&mut out,i as u64);
+        comma = true;
+    }
+    put(&mut out,b"]");
+}
+
+fn closure(tags: &[u8], regs: usize, calls: &[[usize;2]], refs: &[[usize;2]], roots: &[u8],
+           dispatch: &[u8], restricted: bool) -> Option<Vec<u8>> uses alloc {
+    let mut start: Vec<usize> = vec_new();
+    for i in 0usize..roots.len() {
+        if roots[i] != 0 {
+            let ok = vec_try_reserve(&mut start,1);
+            if !ok { return None; }
+            vec_push(&mut start,i);
+        }
+    }
+    let mut edges: Vec<[usize;2]> = vec_new();
+    for i in 0usize..calls.len() {
+        let edge = calls[i];
+        let a = edge[0];
+        let b = edge[1];
+        if a >= tags.len() || b >= tags.len() || b >= dispatch.len() { return None; }
+        if restricted && gated(tags[a],tags[b],dispatch[b]) { continue; }
+        let ok = vec_try_reserve(&mut edges,1);
+        if !ok { return None; }
+        vec_push(&mut edges,edge);
+    }
+    let reached = preorder(tags.len(),&edges,&start)?;
+    let mut seen = repeat(0,tags.len())?;
+    let mut used = repeat(0,regs)?;
+    for i in 0usize..reached.len() {
+        if i >= reached.len() { return None; }
+        let id = reached[i];
+        if id >= seen.len() { return None; }
+        seen[id] = 1;
+    }
+    for i in 0usize..refs.len() {
+        let edge = refs[i];
+        if edge[0] >= seen.len() || edge[1] >= used.len() { return None; }
+        if seen[edge[0]] != 0 { used[edge[1]] = 1; }
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    identifiers(&mut out,&seen);
+    put(&mut out,b",");
+    identifiers(&mut out,&used);
+    put(&mut out,b"]");
+    finish(out)
+}
+
+// Assign keys independently in each reachability class, within the
+// verified lexical order of the generated function names.
+fn keys(narrow: &[u8], broad: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let mut ids: Vec<u64> = vec_new();
+    let mut counts = [0u64,0u64,0u64,0u64];
+    for i in 0usize..narrow.len() {
+        if i >= broad.len() || narrow[i] > broad[i] { return None; }
+        let group = if narrow[i] != 0 { 3usize } else if broad[i] != 0 { 2usize } else { 0usize };
+        if group > 3 || counts[group] >= 16383 { return None; }
+        let ordinal = counts[group]+1;
+        counts[group] = ordinal;
+        if ordinal > 16383 { return None; }
+        let ok = append(&mut ids,ordinal*4 + group as u64);
+        if !ok { return None; }
+    }
+    Some(ids)
+}
+
+fn packed(hi: u64, lo: u64) -> Option<u64> {
+    if hi > 65535 || lo > 65535 { return None; }
+    Some((hi << 16) | lo)
+}
+
+// Sort calls lexicographically by (caller, callee). Only at emission
+// do we move the caller into the low 16 bits of its packed slot.
+fn write_calls(out: &mut Writer, tags: &[u8], dispatch: &[u8], calls: &[[usize;2]], ids: &[u64]) -> Option<()> uses alloc {
+    let mut kept: Vec<u64> = vec_new();
+    let mut cut: Vec<u64> = vec_new();
+    for i in 0usize..calls.len() {
+        let edge = calls[i];
+        let a = edge[0];
+        let b = edge[1];
+        if a == b { continue; }
+        if a >= ids.len() || b >= ids.len() || a >= tags.len() || b >= tags.len() || b >= dispatch.len() {
+            return None;
+        }
+        let pair = packed(ids[a],ids[b])?;
+        if gated(tags[a],tags[b],dispatch[b]) {
+            let ok = append(&mut cut,pair);
+            if !ok { return None; }
+        } else {
+            let ok = append(&mut kept,pair);
+            if !ok { return None; }
+        }
+    }
+    let e = normalize(&mut kept);
+    let g = normalize(&mut cut);
+    if e > kept.len() || g > cut.len() { return None; }
+    put(&mut out,b",\"ordinary\":");
+    blocks(&mut out,&kept[0..e],8,256,true);
+    put(&mut out,b",\"gated\":");
+    blocks(&mut out,&cut[0..g],8,256,true);
+    put(&mut out,b",\"edges\":");
+    number(&mut out,e as u64);
+    put(&mut out,b",\"disabled\":");
+    number(&mut out,g as u64);
+    Some(())
+}
+
+fn readers(ids: &[u64], refs: &[[usize;2]], root: u64, retained: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let mut items: Vec<u64> = vec_new();
+    for i in 0usize..refs.len() {
+        let pair = refs[i];
+        if pair[0] >= ids.len() { return None; }
+        let edge = packed(pair[1] as u64,ids[pair[0]])?;
+        let ok = append(&mut items,edge);
+        if !ok { return None; }
+    }
+    for i in 0usize..retained.len() {
+        if retained[i] == 0 { continue; }
+        let edge = packed(i as u64,root)?;
+        let ok = append(&mut items,edge);
+        if !ok { return None; }
+    }
+    Some(items)
+}
+
+fn write_reads(out: &mut Writer, items: &[u64], regs: usize) -> Option<()> uses alloc {
+    let mut pos = 0usize;
+    let mut largest = 0usize;
+    put(&mut out,b",\"refs\":[");
+    for i in 0usize..regs {
+        if i > 0 { put(&mut out,b","); }
+        let mut group: Vec<u64> = vec_new();
+        while pos < items.len()
+            decreases items.len()-pos
+        {
+            let edge = items[pos];
+            if (edge >> 16) != i as u64 { break; }
+            if group.len() >= 4096 { return None; }
+            let ok = append(&mut group,edge & 0xffff);
+            if !ok { return None; }
+            pos += 1;
+        }
+        if group.len() > largest { largest = group.len(); }
+        chunk(&mut out,&group,4,false);
+    }
+    if pos != items.len() { return None; }
+    put(&mut out,b"],\"references\":");
+    number(&mut out,pos as u64);
+    put(&mut out,b",\"max_references\":");
+    number(&mut out,largest as u64);
+    Some(())
+}
+
+fn inventory(tags: &[u8], dispatch: &[u8], calls: &[[usize;2]], refs: &[[usize;2]],
+             retained: &[u8], ids: &[u64]) -> Option<Vec<u8>> uses alloc,io {
+    let mut root = 0u64;
+    let mut out = writer();
+    put(&mut out,b"{\"functions\":[");
+    for i in 0usize..ids.len() {
+        if i >= tags.len() { return None; }
+        if tags[i] == 5 { root = ids[i]; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,ids[i]);
+    }
+    if root == 0 { return fail(b"invalid graph IDs"); }
+    put(&mut out,b"],\"root\":");
+    number(&mut out,root);
+    let calls_ok = write_calls(&mut out,&tags,&dispatch,&calls,&ids);
+    if calls_ok == None { return None; }
+    let mut items = readers(&ids,&refs,root,&retained)?;
+    let n = normalize(&mut items);
+    if n > items.len() { return None; }
+    let reads_ok = write_reads(&mut out,&items[0..n],retained.len());
+    if reads_ok == None { return fail(b"excessive register references"); }
+    put(&mut out,b"}");
+    finish(out)
+}
+
+// The observer projects memberships to zero-based indexes in sorted
+// function order and the original register order. Neither nonzero graph
+// IDs nor a prefiltered list of calls is supplied by the observer.
+pub fn solve(d: &[u8], mode: &[u8]) -> Option<Vec<u8>> {
+    if d.len() < 8 { return None; }
+    let rows = array_offsets(&d,0)?;
+    if rows.len() != 9 { return None; }
+    let tags = classes(&d,rows[0])?;
+    let regs = unsigned(&d,rows[1])?;
+    if regs > 65535 { return None; }
+    let n = tags.len();
+    let m = regs as usize;
+    let calls = pairs(&d,rows[2],n,n)?;
+    let refs = pairs(&d,rows[3],n,m)?;
+    let roots = mask(&d,rows[4],n)?;
+    let dispatch = mask(&d,rows[5],n)?;
+    if !equal(&mode,b"inventory") {
+        return closure(&tags,m,&calls,&refs,&roots,&dispatch,equal(&mode,b"narrow"));
+    }
+    if rows.len() != 9 { return None; }
+    let retained = mask(&d,rows[6],m)?;
+    let narrow = mask(&d,rows[7],n)?;
+    let broad = mask(&d,rows[8],n)?;
+    for i in 0usize..narrow.len() {
+        if i >= narrow.len() || i >= broad.len() || narrow[i] > broad[i] {
+            return fail(b"incorrect reachability partition");
+        }
+    }
+    let ids = match keys(&narrow,&broad) {
+        Some(values) => values, None => { return fail(b"invalid graph IDs"); },
+    };
+    inventory(&tags,&dispatch,&calls,&refs,&retained,&ids)
+}

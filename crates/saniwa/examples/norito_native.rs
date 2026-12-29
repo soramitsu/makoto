@@ -269,24 +269,41 @@ fn run(
     if !matches!(mode, "produce" | "replay") {
         return Err("invalid evidence operation".into());
     }
-    let emitter = match family {
-        "scalar" => "goals.py",
-        "guards" => "guard_goals.py",
-        "widths" => "width_goals.py",
-        "crc-step" => "crc_step_goals.py",
-        "loops" => "length_loop.py",
-        "padding" => "padding_goals.py",
-        "tails" => "tail_goals.py",
-        "spans" => "span_goals.py",
-        "span-transfer" => "span_transfer_goals.py",
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/native/saniwa");
+    let mut command = match family {
+        "loops" | "tails" => {
+            let mut launch = Command::new("sh");
+            let script = if family == "loops" {
+                "length_loop.sh"
+            } else {
+                "tail_goals.sh"
+            };
+            launch.arg(directory.join(script));
+            launch
+        }
+        "spans" | "span-transfer" => {
+            let mut launch = Command::new("bash");
+            launch.arg(directory.join("span_goals.sh")).arg(family);
+            launch
+        }
+        "padding" => {
+            let mut launch = Command::new("sh");
+            launch
+                .arg(directory.join("../padding_effects/check.sh"))
+                .arg("--emit");
+            launch
+        }
+        "scalar" | "widths" | "crc-step" | "guards" => {
+            // The existing symbolic interpreters supply observations to the Makoto emitters.
+            let mut host = Command::new("python3");
+            host.arg("-I")
+                .arg(directory.join("verify.py"))
+                .args(["--emit", family]);
+            host
+        }
         _ => return Err("unknown native evidence family".into()),
     };
-    let emitter = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../formal/native/saniwa")
-        .join(emitter);
-    let output = Command::new("python3")
-        .arg("-I")
-        .arg(emitter)
+    let output = command
         .args([image, core])
         .output()
         .map_err(|e| e.to_string())?;

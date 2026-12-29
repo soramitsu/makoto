@@ -1,0 +1,609 @@
+// Bind the results of the native proof engines to one staged executable.
+// The program mode also resolves public calls and checks the build log.
+mod receipt;
+mod prepared;
+mod witness;
+use witness::witness;
+use std::bytes::equal;
+use prepared::prepared;
+use std::bytes::append;
+use std::bytes::find;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::json::end;
+use std::json::field;
+use std::json::is_value;
+use std::json::item;
+use std::json_text::compact;
+use std::sha256::hex;
+
+fn input(index: usize) -> Vec<u8>
+    uses env, fs, alloc
+{
+    let mut path = [0u8; 4096];
+    let n = os_arg(index, &mut path);
+    if n <= 0 {
+        return vec_new();
+    }
+    match read(&path[0..n as usize], 67108864) {
+        Ok(bytes) => bytes,
+        Err(_) => vec_new(),
+    }
+}
+
+fn document(index: usize) -> Vec<u8>
+    uses env, fs, alloc
+{
+    let data = input(index);
+    match compact(&data) {
+        Some(json) => json,
+        None => vec_new(),
+    }
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() > 0 && equal(&a, &b)
+}
+
+fn number(data: &[u8], object: usize, key: &[u8]) -> u64 {
+    let p = field(&data, object, &key);
+    let stop = end(&data, p);
+    if stop <= p || stop > data.len() {
+        return u64::MAX;
+    }
+    match parse_u64(&data[p..stop]) {
+        Some(v) => v,
+        None => u64::MAX,
+    }
+}
+
+// Canonical Core identity strips a single trailing newline. The raw
+// library file fingerprint in the machine proof includes that newline.
+fn core_id(data: &[u8]) -> [u8; 64]
+    uses alloc
+{
+    let mut n = data.len();
+    if n > 0 && data[n - 1] == 10 {
+        n -= 1;
+    }
+    if n == 0 {
+        return [0; 64];
+    }
+    let mut bytes: Vec<u8> = vec_new();
+    let nul = [0u8];
+    let prefix = append(&mut bytes, b"makoto.core.v1");
+    let separator = append(&mut bytes, &nul);
+    let body = append(&mut bytes, &data[0..n]);
+    if !prefix || !separator || !body {
+        return [0; 64];
+    }
+    hex(&bytes)
+}
+
+fn named(data: &[u8], function: usize, module_name: &[u8], target: &[u8]) -> bool {
+    let name = field(&data, function, b"name");
+    members(&data, name) == 2
+        && is_value(&data, field(&data, name, b"module"), &module_name)
+        && is_value(&data, field(&data, name, b"name"), &target)
+}
+
+fn entry(data: &[u8], fns: usize) -> usize {
+    let mut found = data.len();
+    let mut pos = item(&data, fns, 0);
+    while pos < data.len()
+        decreases data.len() - pos
+    {
+        if named(&data, pos, b"\"main\"", b"\"encode_prepared\"") {
+            if found < data.len() {
+                return data.len();
+            }
+            found = pos;
+        }
+        let next = end(&data, pos);
+        if next <= pos || next >= data.len() {
+            return data.len();
+        }
+        if data[next] == 93 {
+            break;
+        }
+        if data[next] != 44 {
+            return data.len();
+        }
+        pos = next + 1;
+    }
+    found
+}
+
+fn mode(data: &[u8], params: usize, index: usize, expected: &[u8]) -> bool {
+    let param = item(&data, params, index);
+    is_value(&data, field(&data, param, b"mode"), &expected)
+}
+
+fn resolves(data: &[u8], fns: usize, call: usize, index: usize) -> bool {
+    let callee = field(&data, call, b"callee");
+    let id = number(&data, callee, b"Fn");
+    if id >= data.len() as u64 {
+        return false;
+    }
+    let target = item(&data, fns, id as usize);
+    if index == 0 {
+        return named(&data, target, b"\"encoder\"", b"\"start\"");
+    }
+    if index == 1 {
+        return named(&data, target, b"\"encoder\"", b"\"write_text\"");
+    }
+    index == 2 && named(&data, target, b"\"encoder\"", b"\"seal\"")
+}
+
+fn signature(data: &[u8], encoder: usize) -> bool {
+    let params = field(&data, encoder, b"params");
+    if !is_value(&data, field(&data, encoder, b"public"), b"true")
+        || !mode(&data, params, 0, b"\"RefMut\"")
+        || !mode(&data, params, 1, b"\"Ref\"")
+        || !mode(&data, params, 2, b"\"Ref\"")
+        || !mode(&data, params, 3, b"\"Value\"")
+        || item(&data, params, 4) != data.len() {
+        return false;
+    }
+    true
+}
+
+fn abi(data: &[u8]) -> bool {
+    let fns = field(&data, 0, b"fns");
+    let encoder = entry(&data, fns);
+    if !signature(&data, encoder) { return false; }
+    let body = field(&data, encoder, b"body");
+    let mut pos = item(&data, body, 0);
+    let mut count = 0usize;
+    while pos < data.len()
+        invariant count <= 3
+        decreases data.len() - pos
+    {
+        let kind = field(&data, pos, b"kind");
+        if kind >= data.len() || data[kind] != 123 {
+            return false;
+        }
+        let call = field(&data, kind, b"Call");
+        if call < data.len() {
+            if count >= 3 || !resolves(&data, fns, call, count) {
+                return false;
+            }
+            count += 1;
+        }
+        let next = end(&data, pos);
+        if next <= pos || next >= data.len() {
+            return false;
+        }
+        if data[next] == 93 {
+            break;
+        }
+        if data[next] != 44 {
+            return false;
+        }
+        pos = next + 1;
+    }
+    count == 3
+}
+
+fn word(c: u8) -> bool {
+    c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn hexadecimal(data: &[u8]) -> bool {
+    if data.len() != 64 {
+        return false;
+    }
+    for i in 0usize..64 {
+        let c = data[i];
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) {
+            return false;
+        }
+    }
+    true
+}
+
+// All complete Core identifiers must agree. Multiple compiler diagnostics
+// are normal, while the executable identity must occur on exactly one line.
+fn bound(data: &[u8], marker: &[u8], expected: &[u8], line: bool) -> bool {
+    if marker.len() == 0 {
+        return false;
+    }
+    let mut seen = false;
+    let mut i = 0usize;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        let pos = find(&data, &marker, i);
+        if pos == data.len() {
+            break;
+        }
+        if pos < i || pos >= data.len() || data.len() - pos < marker.len() {
+            return false;
+        }
+        let p = pos + marker.len();
+        let start = if pos == 0 {
+            true
+        } else if line {
+            data[pos - 1] == 10 || data[pos - 1] == 13
+        } else {
+            !word(data[pos - 1])
+        };
+        if start && data.len() - p >= 64 {
+            let stop = p + 64;
+            let complete = stop == data.len()
+                || data[stop] == 10
+                || data[stop] == 13
+                || (!line && data[stop] == 41);
+            if complete && hexadecimal(&data[p..stop]) {
+                if (line && seen) || !same(&data[p..stop], &expected) {
+                    return false;
+                }
+                seen = true;
+            }
+        }
+        i = p;
+    }
+    seen
+}
+
+fn log_matches(data: &[u8], core: &[u8], image: &[u8]) -> bool {
+    bound(&data, b"Core sha256:", &core, false)
+        && bound(&data, b"Benchmark executable SHA-256 ", &image, true)
+}
+
+fn program(with_log: bool) -> bool
+    uses env, fs, alloc, io
+{
+    let binary = input(2);
+    let library = input(3);
+    let code = input(4);
+    let main_goal = input(5);
+    let main_info = input(6);
+    let lib_goal = input(7);
+    let lib_info = input(8);
+    if binary.len() == 0 || !same(&main_goal, &lib_goal) || !same(&main_info, &lib_info) {
+        eprint_bytes(b"benchmark and library preflight obligations differ\n");
+        return false;
+    }
+    let data = match compact(&code) {
+        Some(data) => data,
+        None => {
+            return false;
+        },
+    };
+    if !abi(&data) {
+        eprint_bytes(b"wrong public encode_prepared ABI or encoder calls\n");
+        return false;
+    }
+    let image = hex(&binary);
+    let id = core_id(&code);
+    let lib_id = core_id(&library);
+    let proposition = hex(&main_goal);
+    if id[0] == 0 || lib_id[0] == 0 {
+        return false;
+    }
+    if with_log {
+        let log = input(9);
+        if !log_matches(&log, &id, &image) {
+            eprint_bytes(b"build log must identify this benchmark Core and executable\n");
+            return false;
+        }
+        let digest = hex(&log);
+        print_str("{\"build_log_sha256\":\"");
+        print_bytes(&digest);
+        print_str("\",");
+    } else {
+        print_str("{");
+    }
+    print_str("\"image_sha256\":\"");
+    print_bytes(&image);
+    print_str("\",\"benchmark_core\":\"sha256:");
+    print_bytes(&id);
+    print_str("\",\"library_core\":\"sha256:");
+    print_bytes(&lib_id);
+    print_str("\",\"entry_calls\":[\"encoder::start\",\"encoder::write_text\",\"encoder::seal\"],");
+    print_str("\"preflight_proposition_sha256\":\"");
+    print_bytes(&proposition);
+    print_str("\"}");
+    println();
+    true
+}
+
+// Count direct object keys so a missing, duplicate or additional frame
+// case cannot be hidden by looking up only the names we expect.
+fn members(data: &[u8], object: usize) -> usize {
+    if object >= data.len() || data[object] != 123 {
+        return 0;
+    }
+    let mut pos = object + 1;
+    let mut count = 0usize;
+    while pos < data.len()
+        invariant count < pos
+        decreases data.len() - pos
+    {
+        if data[pos] != 34 {
+            return 0;
+        }
+        let colon = end(&data, pos);
+        if colon <= pos || colon >= data.len() || data[colon] != 58 {
+            return 0;
+        }
+        let next = end(&data, colon + 1);
+        if next <= colon + 1 || next >= data.len() {
+            return 0;
+        }
+        count += 1;
+        if data[next] == 125 {
+            return count;
+        }
+        if data[next] != 44 {
+            return 0;
+        }
+        pos = next + 1;
+    }
+    0
+}
+
+fn image_matches(data: &[u8], digest: &[u8]) -> bool {
+    let p = field(&data, 0, b"image_sha256");
+    let stop = end(&data, p);
+    if stop > data.len() || stop <= p || stop - p != 66 {
+        return false;
+    }
+    data[p] == 34 && data[stop - 1] == 34 && same(&data[p + 1..stop - 1], &digest)
+}
+
+// The first eight frame paths start at the caller entry point. Only
+// the final two start after a separately proved preflight decision.
+fn key(i: usize, out: &mut Vec<u8>) -> bool
+    uses alloc
+{
+    if i == 8 {
+        return append(&mut out, b"bad-alignment");
+    }
+    if i == 9 {
+        return append(&mut out, b"short-or-oversize");
+    }
+    let named = if i % 4 == 0 {
+        append(&mut out, b"empty")
+    } else if i % 4 == 1 {
+        append(&mut out, b"small")
+    } else if i % 4 == 2 {
+        append(&mut out, b"medium")
+    } else {
+        append(&mut out, b"large")
+    };
+    if !named || i < 4 {
+        return named;
+    }
+    append(&mut out, b"-padded")
+}
+
+fn flag(data: &[u8], p: usize, name: &[u8], yes: bool) -> bool {
+    let offset = field(&data, p, &name);
+    if yes { is_value(&data, offset, b"true") } else { is_value(&data, offset, b"false") }
+}
+
+fn checksum_calls(i: usize) -> u64 {
+    if i >= 8 { 0 } else if i % 4 == 0 { 1 } else { 2 }
+}
+
+fn padding_calls(i: usize) -> u64 {
+    if i >= 4 && i < 8 { 1 } else { 0 }
+}
+
+fn bounds(prefix: &[u8], frame: &[u8], observations: &[u8], limits: &mut [u64; 10]) -> bool
+    uses alloc
+{
+    let steps = field(&prefix, 0, b"max_steps_to_partition");
+    let partitions = field(&frame, 0, b"partitions");
+    if members(&observations, 0) != 10 || members(&frame, partitions) != 10 {
+        return false;
+    }
+    for i in 0usize..10 {
+        let mut label: Vec<u8> = vec_new();
+        let ok = key(i, &mut label);
+        if !ok {
+            return false;
+        }
+        let seen = number(&frame, partitions, &label);
+        let trace = field(&observations, 0, &label);
+        let instructions = number(&observations, trace, b"caller_instructions");
+        if seen == u64::MAX
+            || seen == 0
+            || instructions == 0
+            || instructions == u64::MAX
+            || !flag(&observations, trace, b"nonempty", i < 8 && i % 4 != 0)
+            || !flag(&observations, trace, b"padded", i >= 4 && i < 8)
+            || number(&observations, trace, b"crc_calls") != checksum_calls(i)
+            || number(&observations, trace, b"zero_calls") != padding_calls(i) {
+            return false;
+        }
+        let extra = if i >= 8 { number(&prefix, steps, &label) } else { 0u64 };
+        if extra > u64::MAX - instructions {
+            return false;
+        }
+        limits[i] = instructions + extra;
+    }
+    true
+}
+
+fn termination_proof(data: &[u8]) -> bool
+    uses io
+{
+    let digest = field(&data, 0, b"obligation_sha256");
+    let stop = end(&data, digest);
+    if stop > data.len()
+        || stop <= digest
+        || stop - digest != 66
+        || data[digest] != 34
+        || data[stop - 1] != 34
+        || !hexadecimal(&data[digest + 1..stop - 1]) {
+        return false;
+    }
+    print_bytes(&data[digest..stop]);
+    true
+}
+
+fn contracts() -> bool
+    uses env, fs, alloc, io
+{
+    let binary = input(2);
+    let library = input(3);
+    let prefix = document(4);
+    let crc = document(5);
+    let progress = document(6);
+    let frame = document(7);
+    let traces = document(8);
+    let image = hex(&binary);
+    if binary.len() == 0
+        || library.len() == 0
+        || !image_matches(&prefix, &image)
+        || !image_matches(&crc, &image)
+        || !image_matches(&progress, &image)
+        || !image_matches(&frame, &image) {
+        eprint_bytes(b"machine proofs refer to different images or unreadable evidence\n");
+        return false;
+    }
+    let mut limits = [0u64; 10];
+    let ok = bounds(&prefix, &frame, &traces, &mut limits);
+    if !ok {
+        eprint_bytes(
+            b"incomplete encoder paths or unexpected checksum, padding or instruction counts\n",
+        );
+        return false;
+    }
+    let core = hex(&library);
+    print_str("{\"core_json_sha256\":\"");
+    print_bytes(&core);
+    print_str("\",\"preflight\":");
+    print_bytes(&prefix);
+    print_str(",\"crc64\":");
+    print_bytes(&crc);
+    print_str(",\"crc64_progress\":");
+    print_bytes(&progress);
+    print_str(",\"complete_frame\":");
+    print_bytes(&frame);
+    print_str(",\"completion\":{\"image_sha256\":\"");
+    print_bytes(&image);
+    print_str("\",\"partitions\":{");
+    for i in 0usize..10 {
+        let mut label: Vec<u8> = vec_new();
+        let named = key(i, &mut label);
+        if !named {
+            return false;
+        }
+        if i > 0 {
+            print_str(",");
+        }
+        print_str("\"");
+        print_bytes(&label);
+        print_str("\":{\"caller_instructions_at_most\":");
+        print_uint(limits[i]);
+        print_str(",\"crc_calls\":");
+        print_uint(checksum_calls(i));
+        print_str(",\"darwin_bzero_calls\":");
+        print_uint(padding_calls(i));
+        print_str("}");
+    }
+    print_str(
+        "},\"property\":\"every admitted execution reaches RET; counts include the caller and exclude callee instructions\",",
+    );
+    print_str(
+        "\"domain\":\"valid disjoint ABI loans, modeled ARM64 execution and a returning Darwin bzero\",",
+    );
+    print_str("\"checksum_termination_proof\":");
+    let emitted = termination_proof(&progress);
+    if !emitted {
+        return false;
+    }
+    print_str("}}");
+    println();
+    true
+}
+
+fn prepared_program(full: bool) -> bool uses alloc, io, env, fs {
+    let d = document(2);
+    let fns = field(&d, 0, b"fns");
+    let function = entry(&d, fns);
+    if !signature(&d, function) {
+        eprint_bytes(b"wrong prepared ABI\n");
+        return false;
+    }
+    // The initializer proof consumes only the first five statements.
+    // The continuation mode checks the exact remaining three as well.
+    let body = field(&d, function, b"body");
+    for i in 0usize..3 {
+        let pos = if i == 0 { 1usize } else if i == 1 { 3usize } else { 4usize };
+        let kind = field(&d, item(&d, body, pos), b"kind");
+        if !resolves(&d, fns, field(&d, kind, b"Call"), i) {
+            if i == 0 { eprint_bytes(b"wrong prepared arguments for start\n"); }
+            else if i == 1 { eprint_bytes(b"wrong prepared arguments for write_text\n"); }
+            else { eprint_bytes(b"wrong prepared arguments for seal\n"); }
+            return false;
+        }
+    }
+    match prepared(&d, function, full) {
+        Some(text) => {
+            print_bytes(&text);
+            true
+        },
+        None => false,
+    }
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    let mut command = [0u8; 10];
+    let n = os_arg(1, &mut command);
+    if n <= 0 {
+        return 2;
+    }
+    let ok = if same(&command[0..n as usize], b"alter") {
+        let data = document(2);
+        let target = entry(&data,field(&data,0,b"fns"));
+        match std::file_args::path_argument(3) {
+            Some(mode) => match prepared::mutate(&data,target,&mode) {
+                Some(changed) => {
+                    print_bytes(&changed);
+                    true
+                },
+                None => false,
+            },
+            None => false,
+        }
+    } else if same(&command[0..n as usize], b"contracts") {
+        contracts()
+    } else if same(&command[0..n as usize], b"program") {
+        program(true)
+    } else if same(&command[0..n as usize], b"prepared") {
+        prepared_program(false)
+    } else if same(&command[0..n as usize], b"return") {
+        prepared_program(true)
+    } else if same(&command[0..n as usize], b"encoder") {
+        program(false)
+    } else if same(&command[0..n as usize], b"start-ids") || same(&command[0..n as usize], b"seal-ids")
+        || same(&command[0..n as usize], b"start-code") || same(&command[0..n as usize], b"child-code")
+        || same(&command[0..n as usize], b"start") || same(&command[0..n as usize], b"seal") {
+        match witness(&command[0..n as usize]) {
+            Some(source) => {
+                print_bytes(&source);
+                true
+            },
+            None => false,
+        }
+    } else {
+        match receipt::receipt(&command[0..n as usize]) {
+            Some(data) => {
+                print_bytes(&data);
+                true
+            },
+            None => {
+                eprint_bytes(b"invalid prepared encoder proof inputs\n");
+                false
+            },
+        }
+    };
+    if ok { 0 } else { 1 }
+}

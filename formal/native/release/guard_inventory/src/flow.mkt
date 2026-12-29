@@ -1,0 +1,254 @@
+use std::bit_fields::relative;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::take;
+use std::decimal::digits;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::count;
+use std::json_string::encode;
+use std::json_value::array_offsets;
+use std::json_value::unsigned;
+use std::json_value::signed;
+use std::json_value::same;
+use std::little_endian::load32;
+use std::template::render;
+use std::template::render_one;
+
+fn value(d: &[u8], row: usize, name: &[u8]) -> Option<u64> {
+    unsigned(&d,field(&d,row,&name))
+}
+
+fn push(xs: &mut Vec<u64>, n: u64) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut xs,1);
+    if !room { return None; }
+    vec_push(&mut xs,n);
+    Some(())
+}
+
+fn addresses(d: &[u8], key: &[u8]) -> Option<Vec<u64>> uses alloc {
+    let rows = array_offsets(&d,field(&d,0,&key))?;
+    let mut xs: Vec<u64> = vec_new();
+    let mut previous = 0u64;
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let pc = unsigned(&d,rows[i])?;
+        if pc%4 != 0 || (i > 0 && pc <= previous) { return None; }
+        push(&mut xs,pc)?;
+        previous = pc;
+    }
+    Some(xs)
+}
+
+fn list(xs: &[u64], spaced: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    for i in 0usize..xs.len() {
+        if i >= xs.len() { return None; }
+        if i > 0 {
+            if spaced { put(&mut out,b", "); } else { put(&mut out,b","); }
+        }
+        number(&mut out,xs[i]);
+    }
+    finish(out)
+}
+
+fn block(code: &[u8], at: usize, size: usize) -> Option<Vec<u8>> uses alloc {
+    if at > 67108864 || size > 256 || at+size > code.len() || size%4 != 0 { return None; }
+    let mut out = writer();
+    for i in 0usize..size/4 {
+        if i >= 64 || at+4*i+4 > code.len() { return None; }
+        if i > 0 { put(&mut out,b", "); }
+        number(&mut out,load32(&code,at+4*i) as u64);
+    }
+    finish(out)
+}
+
+// Keep the term tree and its conjunction of local proofs in lockstep.
+// The same split builds the balanced test for excluded program counters.
+enum Form { Live, Code, Proof }
+
+fn tree(out: &mut Writer, ids: &[u64], kind: Form, fuel: usize) -> Option<()>
+    uses alloc decreases fuel
+{
+    if fuel == 0 || ids.len() == 0 { return None; }
+    if ids.len() == 1 {
+        match kind {
+            Form::Live => put(&mut out,b"pc != "),
+            Form::Code => put(&mut out,b"code"),
+            Form::Proof => put(&mut out,b"ok"),
+        }
+        number(&mut out,ids[0]);
+        return Some(());
+    }
+    let mid = ids.len()/2;
+    if mid == 0 || mid >= ids.len() { return None; }
+    match kind {
+        Form::Live => {
+            put(&mut out,b"(if pc < ");
+            number(&mut out,ids[mid]);
+            put(&mut out,b" then ");
+        },
+        Form::Code => put(&mut out,b"(Code.join "),
+        Form::Proof => put(&mut out,b"⟨"),
+    }
+    tree(&mut out,&ids[0..mid],kind,fuel-1)?;
+    match kind {
+        Form::Live => put(&mut out,b" else "),
+        Form::Code => put(&mut out,b" "),
+        Form::Proof => put(&mut out,b", "),
+    }
+    tree(&mut out,&ids[mid..ids.len()],kind,fuel-1)?;
+    match kind {
+        Form::Proof => put(&mut out,b"⟩"),
+        _ => put(&mut out,b")"),
+    }
+    Some(())
+}
+
+fn balanced(ids: &[u64], kind: Form) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    tree(&mut out,&ids,kind,26)?;
+    finish(out)
+}
+
+fn member(xs: &[u64], pc: u64) -> bool {
+    for i in 0usize..xs.len() {
+        if i < xs.len() && xs[i] == pc { return true; }
+    }
+    false
+}
+
+fn certify(d: &[u8], normal: &[usize], pc: u64) -> Option<()> {
+    if pc > u64::MAX-24 { return None; }
+    let mut found = false;
+    for i in 0usize..normal.len() {
+        if i >= normal.len() { return None; }
+        let row = normal[i];
+        if value(&d,row,b"check")? != pc { continue; }
+        if found || value(&d,row,b"next_pc")? != pc+24 || count(&d,field(&d,row,b"theorems"))? == 0
+            || !same(&d,field(&d,row,b"sha256"),field(&d,row,b"source_sha256")) { return None; }
+        found = true;
+    }
+    if !found { return None; }
+    Some(())
+}
+
+fn environment(d: &[u8], code: &[u8], base: u64) -> Option<Vec<u8>> uses alloc,env,fs {
+    if base > u64::MAX-67108864 || code.len() > 67108864 { return None; }
+    let end = base+(code.len() as u64);
+    let entries = addresses(&d,b"entries")?;
+    let imports = addresses(&d,b"imports")?;
+    let probes = addresses(&d,b"probes")?;
+    let slot = value(&d,0,b"slot")?;
+    let terminal = value(&d,0,b"terminal")?;
+    if !member(&imports,terminal) || entries.len() == 0 || entries[0] != base || entries[entries.len()-1] >= end {
+        return None;
+    }
+    let sites = array_offsets(&d,field(&d,0,b"sites"))?;
+    let normal = array_offsets(&d,field(&d,0,b"normal"))?;
+    if sites.len() == 0 || sites.len() != normal.len() { return None; }
+    let first = value(&d,sites[0],b"start")?;
+    let gate = read_argument(5,65536)?;
+    let mut definitions = writer();
+    let mut names = writer();
+    let mut cases = writer();
+    let mut facts = writer();
+    let mut blocked: Vec<u64> = vec_new();
+    let mut failures: Vec<u64> = vec_new();
+    let mut previous = 0u64;
+    for i in 0usize..sites.len() {
+        if i >= sites.len() { return None; }
+        let row = sites[i];
+        let start = value(&d,row,b"start")?;
+        let pc = value(&d,row,b"checkAt")?;
+        let failure = value(&d,row,b"failure")?;
+        let spill = signed(&d,field(&d,row,b"fp_offset"))?;
+        if !member(&entries,start) || (i > 0 && start <= previous) || start < base || pc < start
+            || pc%4 != 0 || pc > u64::MAX-24 || pc+24 > failure || failure%4 != 0 || failure >= end
+            || failure < base || failure-base > 67108864 || pc < base { return None; }
+        let offset = (failure-base) as usize;
+        if offset+4 > code.len() { return None; }
+        let w = load32(&code,offset) as u64;
+        if w >> 26 != 37 || relative(failure,w&0x3ffffff,26,2)? != terminal { return None; }
+        certify(&d,&normal,pc)?;
+        // Only the first epilogue word is a gate. No external entry can
+        // bypass part of the comparison or begin at its failure call.
+        for k in 1u64..6u64 {
+            if k >= 6 { return None; }
+            let p = pc+4*k;
+            if member(&entries,p) { return None; }
+            push(&mut blocked,p)?;
+        }
+        if member(&entries,failure) { return None; }
+        push(&mut blocked,failure)?;
+        push(&mut failures,failure)?;
+        previous = failure;
+        let args = [digits(i as u64)?,digits(pc)?,block(&code,(pc-base) as usize,24)?,
+                    digits(spill as% u64)?,digits(slot)?];
+        let claim = render(&gate,&args)?;
+        put(&mut definitions,&claim);
+        if i > 0 {
+            put(&mut names,b",");
+            put(&mut cases,b" | ");
+        }
+        put(&mut names,b"gate");
+        number(&mut names,i as u64);
+        put(&mut cases,b"rfl");
+        put(&mut facts,b"  · exact cert");
+        number(&mut facts,i as u64);
+        put(&mut facts,b"\n");
+    }
+    if failures.len() == 0 || failures[0] < first { return None; }
+    let redirect = 0x14000000|(((failures[0]-first)/4)&0x3ffffff);
+    let fields = [list(&entries,false)?,list(&imports,false)?,digits(terminal)?,list(&probes,false)?,
+        finish(definitions)?,finish(names)?,digits(base)?,digits(end)?,balanced(&blocked,Form::Live)?,
+        digits(slot)?,finish(cases)?,finish(facts)?,list(&entries,true)?,list(&failures,true)?,
+        digits(first)?,digits(redirect)?,digits(failures[0])?];
+    let model = read_argument(4,65536)?;
+    render(&model,&fields)
+}
+
+pub fn failure_image(d: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    if code.len() == 0 || code.len()%4 != 0 || code.len() > 67108864 { return None; }
+    let base = value(&d,0,b"start")?;
+    if base > u64::MAX-67108864 { return None; }
+    let model = environment(&d,&code,base)?;
+    let part_model = read_argument(6,65536)?;
+    let mut ids: Vec<u64> = vec_new();
+    let mut imports = writer();
+    let mut parts = writer();
+    let mut part = writer();
+    let chunks = (code.len()+255)/256;
+    for i in 0usize..chunks {
+        if i >= 262144 || i*256 >= code.len() { return None; }
+        let at = i*256;
+        let size = if code.len()-at < 256 { code.len()-at } else { 256usize };
+        push(&mut ids,i as u64)?;
+        let args = [digits(i as u64)?,digits(base+(at as u64))?,block(&code,at,size)?];
+        let section = render(b"def code@0@ : Code := .block @1@ [@2@]\ntheorem ok@0@ : (code@0@).checked model := by\n  unfold code@0@ Code.checked\n  decide +kernel\n\n",&args)?;
+        put(&mut part,&section);
+        if i%8 == 7 || i+1 == chunks {
+            let text = take(&mut part)?;
+            let source = render_one(&part_model,&text)?;
+            let suffix = digits(((i/8)*8) as u64)?;
+            let name = render_one(b"FailurePart@0@",&suffix)?;
+            put(&mut imports,b"import ");
+            put(&mut imports,&name);
+            put(&mut imports,b"\n");
+            if i >= 8 { put(&mut parts,b","); }
+            let entry = [encode(&name)?,encode(&source)?];
+            let pair = render(b"[@0@,@1@]",&entry)?;
+            put(&mut parts,&pair);
+        }
+    }
+    let top_model = read_argument(7,65536)?;
+    let fields = [finish(imports)?,balanced(&ids,Form::Code)?,balanced(&ids,Form::Proof)?];
+    let top = render(&top_model,&fields)?;
+    let packet_fields = [encode(&model)?,finish(parts)?,encode(&top)?];
+    let packet = render(b"[@0@,[@1@],@2@]",&packet_fields)?;
+    if packet.len() == 0 { return None; }
+    Some(packet)
+}

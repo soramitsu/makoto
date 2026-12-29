@@ -93,45 +93,82 @@ in order. An equality or non-strict inequality can narrow a variable on
 either side. The proof maintains containment of the original assignment at
 each update. This check applies to both `bounds` receipts from `product`,
 for the third invariant at entry and the overflow check at site 7.
-[The replay](product_bounds.py) checked the two files from a fresh native
+[The replay](product_bounds.sh) checked the two files from a fresh native
 proof report. The kernel checked the generated questions and certificates.
 The evaluator compared the questions with those regenerated from Core.
 Four changes per receipt and six archive changes were refused.
 
-From a frozen Linux or WSL source tree with its own Cargo target, run
+Use a current Kamotsu for the audit tools and an isolated profile-3
+compiler for the fixture. On Linux or WSL, prepare a disposable copy
+of the compiler sources with its own Cargo target. A historical profile-3
+revision is shown below. To compare with an existing archive, use its
+exact producing toolchain.
 
 ```sh
-cargo build --release --locked --offline -p kamotsu -p makotoc --bins
-cargo test --release --locked --offline -p kamotsu --lib --no-run
-python3 -B formal/lean/audit/S1/product_bounds.py --compiler "$PWD" --work /tmp/product-fresh
-python3 -B formal/lean/audit/S1/product_bounds.py --archive /tmp/product-fresh --work /tmp/product-again
+export KAMOTSU="$PWD/target/release/kamotsu"
+compiler=$(mktemp -d)
+git archive c029b22365831b3175aac8c2e46c626cba586469661dbd3214b2cf728f2d778e \
+    Cargo.toml Cargo.lock crates examples std formal/lean formal/saniwa |
+    tar -x -C "$compiler"
+(
+    cd "$compiler"
+    export CARGO_TARGET_DIR="$PWD/target"
+    cargo build --release --locked --offline -p kamotsu -p makotoc --bins
+    cargo test --release --locked --offline -p kamotsu --lib --no-run
+)
+bash formal/lean/audit/S1/product_bounds.sh --historical-kernel \
+    --compiler "$compiler" --work /tmp/product-fresh
+bash formal/lean/audit/S1/product_bounds.sh --historical-kernel \
+    --archive /tmp/product-fresh --work /tmp/product-again
 ```
 
-This route uses `prove --native-proofs` and requires no linker for the Makoto
-package. The measured run used a proof report. The separate Ofuda input
-path has not been exercised here.
+Both drivers compare the archived checker with the audited Core digest
+in the checkout by default. `--historical-kernel` explicitly selects
+both the profile-3 digest in `kernel.rs` and the matching Lean modules
+under `audit/NativeProof` at Git revision `d049ba5e`. The current kernel
+and its Lean model contain different guards. Reusing a compiled Lean
+module requires unchanged sources for the module and all its imports.
+
+This route uses `prove --native-proofs` and requires no linker for the product
+package. The process host builds the [Makoto proof generator](../../../native/s1_product/src/product.mkt)
+with the local Kamotsu and uses a separately checked kernel declaration.
+The [matrix check](../../../native/s1_product/src/matrix.mkt) reconstructs
+each host call from the signed coefficients and weights. It retains all
+rows in the generated proof and passes only selected rows to the kernel.
+
+During the port, a fresh proof report and an independently verified
+Ofuda release of the fixture agreed on all 39 shared archive files.
+Both produced identical Lean source for each of the three stages. The
+locked rebuild also reproduced the release binary, Ofuda and 18 receipts.
+With the historical kernel and the same dependency cache, both the
+native and original drivers produced identical 21,089-byte bounds
+reports. Lean and leanchecker accepted the proof, the audit checked
+95 declarations, and execution rejected four mutations at each of
+indices 2 and 14. These comparisons cover the fixtures generated during the port. They
+do not authenticate any earlier archive.
 
 ## Replay all 18 product receipts
 
-Use the same archive for the [four loop receipts](product_replay.py) and
-the [complete package](product_package.py). Run the following commands
+Use the same archive for the [four loop receipts](../../../native/s1_product/templates/replay.item.lean.in)
+and the [complete package](../../../native/s1_product/templates/package.lean.in).
+Run the following commands
 from the same source tree with Lean 4.30.0 and `leanchecker` on the path.
-Each `--work` directory must be new. The two drivers can run independently.
+Each `--work` directory must be new. The two stages can run independently.
 Omit `--reuse` to rebuild dependencies. Supply only trusted directories
 from earlier checks when reusing compiled modules.
 
 ```sh
-python3 -B formal/lean/audit/S1/product_replay.py \
+bash formal/lean/audit/S1/product_bounds.sh --historical-kernel --stage replay \
   --archive /tmp/product-fresh --work /tmp/product-rules \
   --reuse /tmp/product-fresh/lean --jobs 1
-python3 -B formal/lean/audit/S1/product_package.py \
+bash formal/lean/audit/S1/product_bounds.sh --historical-kernel --stage package \
   --archive /tmp/product-fresh --work /tmp/product-package \
   --reuse /tmp/product-fresh/lean --reuse /tmp/product-rules --jobs 1
 ```
 
 The larger arithmetic reductions run in separate processes with a
 12,800 MB Lean memory limit. Increase `--jobs` only if several such
-processes can run together. Each driver records its input digests,
+processes can run together. Each stage records its input digests,
 theorem audit and results in `report.json` under its work directory.
 
 | Selector | Receipt indices, starting at zero | What the replay checks |
@@ -340,7 +377,7 @@ Run [the package audit](data_package.md) for the mixed replay, the bounds regres
 package theorem.
 
 ```
-python3 -B formal/lean/audit/S1/data_package.py --work NEW-DIRECTORY
+sh formal/lean/audit/S1/data_package.sh --work NEW-DIRECTORY
 ```
 
 The original direct-only release audit has a separate pinned report.
@@ -350,9 +387,18 @@ The report pins each source file of the compiler, with every file of
 `crates/ukehi/src`.
 
 ```
-python3 formal/lean/audit/S1/data_cert.py --work NEW-FOLDER
-python3 formal/lean/audit/S1/data_cert.py --archive NEW-FOLDER
+bash formal/lean/audit/S1/data_cert.sh --historical-kernel \
+    --source MATCHING-PROFILE-3-SOURCE --work NEW-FOLDER
+bash formal/lean/audit/S1/data_cert.sh --historical-kernel \
+    --source MATCHING-PROFILE-3-SOURCE --archive NEW-FOLDER
 ```
+
+The Makoto [archive reader](../../../native/s1_data/README.md) hashes
+the original driver from Git revision `d049ba5e` as required by the
+published report. The old driver is never executed. The
+original report additionally requires its exact compiler and Lean
+sources. A changed snapshot can be exercised with `--work`, but the
+final digest check will refuse the result.
 
 The first command builds the compiler from a copy of the sources, releases the
 packages, compiles every Lean module with warnings as errors, replays them with

@@ -1,0 +1,180 @@
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::bytes::occurrences;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_pool::pool;
+use std::byte_pool::size;
+use std::byte_pool::entry;
+use std::byte_pool::locate;
+use std::byte_pool::intern;
+use std::json::item;
+use std::json::field;
+use std::json_value::string;
+use std::json_value::unsigned;
+use decoder::clause;
+use boundaries::declarations;
+
+struct Row {
+    group: usize,
+    data: Vec<u8>,
+}
+
+struct Tables {
+    groups: std::byte_pool::Pool,
+    rows: Vec<Row>,
+    tags: std::byte_pool::Pool,
+    targets: std::byte_pool::Pool,
+}
+
+fn tables() -> Tables uses alloc {
+    Tables { groups:pool(), rows:vec_new(), tags:pool(), targets:pool() }
+}
+
+fn record(out: &mut Tables, doc: &[u8], single: bool) -> Option<()> uses alloc {
+    let group = string(&doc,item(&doc,0,0))?;
+    let id = locate(&out.groups,&group)?;
+    let pos = item(&doc,0,1);
+    if pos >= doc.len() { return None; }
+    if !single {
+        let tag = unsigned(&doc,field(&doc,pos,b"tag"))?;
+        if tag == 0 || tag > 3939 { return None; }
+        let digits = std::decimal::digits(tag)?;
+        let target = string(&doc,field(&doc,pos,b"target"))?;
+        let a = intern(&mut out.tags,&digits)?;
+        let b = intern(&mut out.targets,&target)?;
+        if a != out.rows.len() || b != out.rows.len() { return None; }
+    }
+    let data = copy(&doc[pos..doc.len()-1])?;
+    let ok = vec_try_reserve(&mut out.rows,1);
+    if !ok { return None; }
+    vec_push(&mut out.rows,Row { group:id, data:data });
+    Some(())
+}
+
+// Skip to the body before looking for a closing brace. The special
+// five-bit guard contains a nested multi-line match with its own brace.
+fn scan(out: &mut Tables, name: &[u8], text: &[u8], group: &[u8]) -> Option<()> uses alloc {
+    let marker = b"function clause __Decode";
+    let mut cursor = 0usize;
+    let mut preceding = 0usize;
+    while cursor < text.len()
+        invariant preceding <= cursor
+        decreases text.len()-cursor
+    {
+        let start = find(&text,&marker,cursor);
+        if start == text.len() { break; }
+        if start < cursor || start >= text.len() || (start != 0 && text[start-1] != 10) { return None; }
+        let mid = find(&text,b"SEE < ",start);
+        let stop = find(&text,b"\n}",mid);
+        if mid <= start || stop < mid || stop >= text.len() || text.len()-stop < 2 { return None; }
+        if find(&text[start+1..stop],&marker,0) < stop-start-1 { return None; }
+        let extra = occurrences(&text[cursor..start],b"\n");
+        if extra > start-cursor { return None; }
+        preceding += extra;
+        let mode = group.len() > 0;
+        let at = start+marker.len();
+        if at >= stop { return None; }
+        let last = find(&text,b" ",at);
+        if last <= at || last >= stop { return None; }
+        if !mode || equal(&text[at..last],&group) {
+            let doc = clause(&name,&text[start..stop+2],preceding)?;
+            record(&mut out,&doc,mode)?;
+        }
+        cursor = stop+2;
+        let lines = occurrences(&text[start..cursor],b"\n");
+        if lines > cursor-start { return None; }
+        preceding += lines;
+    }
+    Some(())
+}
+
+fn rows(data: &Tables, id: usize) -> Option<Vec<u8>> uses alloc {
+    let mut first = true;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..data.rows.len() {
+        if i >= data.rows.len() { return None; }
+        if data.rows[i].group == id {
+            if !first { put(&mut out,b","); }
+            put(&mut out,&data.rows[i].data);
+            first = false;
+        }
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn group(name: &[u8], text: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    if key.len() == 0 { return None; }
+    let mut out = tables();
+    let id = intern(&mut out.groups,&key)?;
+    scan(&mut out,&name,&text,&key)?;
+    rows(&out,id)
+}
+
+fn order(index: usize, name: &[u8]) -> bool {
+    if index == 0 { return equal(&name,b"src/instrs32.sail"); }
+    if index == 1 { return equal(&name,b"src/instrs64.sail"); }
+    if index == 2 { return equal(&name,b"src/instrs64_sve.sail"); }
+    if index == 3 { return equal(&name,b"src/instrs64_sme.sail"); }
+    index == 4 && equal(&name,b"src/decode_end.sail")
+}
+
+fn assemble(data: &Tables, decl: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if decl.len() < 2 || data.rows.len() != 3939 || size(&data.groups) != 19 { return None; }
+    let mut out = writer();
+    put(&mut out,b"[{");
+    for i in 0usize..size(&data.groups) {
+        let name = entry(&data.groups,i)?;
+        let list = rows(&data,i)?;
+        if i > 0 { put(&mut out,b","); }
+        put(&mut out,b"\"");
+        put(&mut out,&name);
+        put(&mut out,b"\":");
+        put(&mut out,&list);
+    }
+    put(&mut out,b"},");
+    put(&mut out,&decl[1..decl.len()]);
+    finish(out)
+}
+
+pub fn read(names: &[u8], inputs: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let keys = std::json_value::array_offsets(&names,0)?;
+    if inputs.len() < 6 || keys.len() != inputs.len() { return None; }
+    let mut files = pool();
+    let mut positions = [0usize;5];
+    let mut count = 0usize;
+    for i in 0usize..keys.len() {
+        if i >= keys.len() || i >= inputs.len() || !std::utf8::valid(&inputs[i]) { return None; }
+        let name = string(&names,keys[i])?;
+        let id = intern(&mut files,&name)?;
+        if id != i { return None; }
+        if find(&inputs[i],b"function clause __Decode",0) < inputs[i].len() {
+            if count >= 5 || !order(count,&name) { return None; }
+            positions[count] = i;
+            count += 1;
+        }
+    }
+    let start = locate(&files,b"src/decode_start.sail")?;
+    let end = positions[4];
+    if count != 5 || start >= inputs.len() || end >= inputs.len() { return None; }
+    let decl = declarations(&inputs[start],&inputs[end])?;
+    let groups = std::json_value::member_offsets(&decl,item(&decl,0,0))?;
+    let mut data = tables();
+    for i in 0usize..groups.len() {
+        if i >= groups.len() { return None; }
+        let key = string(&decl,groups[i].key)?;
+        let id = intern(&mut data.groups,&key)?;
+        if id != i { return None; }
+    }
+    for i in 0usize..4usize {
+        let j = positions[i];
+        if j >= inputs.len() { return None; }
+        let name = entry(&files,j)?;
+        scan(&mut data,&name,&inputs[j],b"")?;
+    }
+    assemble(&data,&decl)
+}

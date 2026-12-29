@@ -1,0 +1,232 @@
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::byte_writer::writer;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::json::field;
+use std::json::is_value;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::json_object::Index;
+use std::json_object::get;
+use std::json_array::index_by_string;
+use std::json_order::sorted_utf8;
+use std::sha256::hex;
+
+fn path(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    match std::path::join(&dir,&name) { Ok(p) => Some(p), Err(_) => None, }
+}
+
+fn load(dir: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let p = path(&dir,&name)?;
+    match std::fs::read(&p,67108864) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn identifier(domain: &[u8], bytes: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let tagged = concat(&domain,&bytes)?;
+    let digest = hex(&tagged);
+    concat(b"sha256:",&digest)
+}
+
+fn expect(test: bool, label: &[u8]) -> Option<()> uses io {
+    if !test {
+        eprint_bytes(b"reconciliation ");
+        eprint_bytes(&label);
+        eprint_bytes(b" changed\n");
+        return None;
+    }
+    Some(())
+}
+
+fn source(out: &mut Writer, family: &[u8], pkg: &[u8], expected: &[u8],
+          file: &[u8], role: &[u8]) -> Option<()> uses alloc,fs,io {
+    let data = load(&pkg,&file)?;
+    let regenerated = load(&expected,&file)?;
+    if !equal(&data,&regenerated) {
+        eprint_bytes(b"changed ");
+        if equal(&family,b"room") { eprint_bytes(b"capacity"); } else { eprint_bytes(&family); }
+        eprint_bytes(b" source ");
+        eprint_bytes(&file);
+        eprint_bytes(b"\n");
+        return None;
+    }
+    let digest = identifier(b"makoto.source.v1\0",&data)?;
+    put(&mut out,b"{\"digest\":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"path\":\"");
+    put(&mut out,&file);
+    put(&mut out,b"\",\"role\":\"");
+    put(&mut out,&role);
+    put(&mut out,b"\"}");
+    Some(())
+}
+
+fn sources(family: &[u8], pkg: &[u8], expected: &[u8], tree: &[u8]) -> Option<Vec<u8>> uses alloc,fs,io {
+    // File order is part of the source-tree digest.
+    let mut files = writer();
+    put(&mut files,b"[");
+    source(&mut files,&family,&pkg,&expected,b"Kamotsu.toml",b"manifest")?;
+    put(&mut files,b",");
+    source(&mut files,&family,&pkg,&expected,b"src/reconciliation.mkt",b"module")?;
+    put(&mut files,b",");
+    source(&mut files,&family,&pkg,&expected,b"src/reconciliation.proof.mkt",b"proof")?;
+    put(&mut files,b",");
+    source(&mut files,&family,&pkg,&expected,b"src/reconciliation.spec.mkt",b"spec")?;
+    put(&mut files,b"]");
+    let inventory = finish(files)?;
+    let actual = identifier(b"makoto.source-tree.v1\0",&inventory)?;
+    expect(equal(&actual,&tree),b"source tree")?;
+    let mut out = writer();
+    put(&mut out,b"{\"files\":");
+    put(&mut out,&inventory);
+    put(&mut out,b",\"tree\":\"");
+    put(&mut out,&tree);
+    put(&mut out,b"\"}");
+    finish(out)
+}
+
+fn release(doc: &[u8], raw: &[u8], core: &[u8], total: u64) -> Option<Vec<u8>> uses alloc,io {
+    let artifact = identifier(b"makoto.artifact.v1\0",&raw)?;
+    let mut out = writer();
+    put(&mut out,b"{\"digest\":\"");
+    put(&mut out,&artifact);
+    put(&mut out,b"\",\"name\":\"niue_fee_reconciliation\",\"size\":");
+    number(&mut out,raw.len() as u64);
+    put(&mut out,b"}");
+    let expected = finish(out)?;
+    expect(is_value(&doc,field(&doc,0,b"artifact"),&expected),b"artifact")?;
+    let actual = identifier(b"makoto.core.v1\0",&raw)?;
+    let recorded = string(&doc,field(&doc,0,b"core"))?;
+    expect(equal(&core,&actual) && equal(&core,&recorded),b"Core")?;
+    let tools = field(&doc,0,b"toolchain");
+    let package = b"{\"kind\":\"lib\",\"name\":\"niue_fee_reconciliation\",\"version\":\"0.1.0\"}";
+    let build = b"\"sha256:7f2d9dfcac9bb5dd8e75f2a4e1e129a19a0c62d6056d9d947ac3ebba24417d4a\"";
+    expect(is_value(&doc,field(&doc,0,b"stage"),b"\"S0\"")
+        && is_value(&doc,field(&doc,0,b"package"),&package)
+        && is_value(&doc,field(&doc,tools,b"saniwa_profile"),b"\"makoto-linear/4\"")
+        && is_value(&doc,field(&doc,tools,b"build"),&build),b"release")?;
+    expect(is_value(&doc,field(&doc,0,b"assumptions"),b"[]")
+        && is_value(&doc,field(&doc,0,b"partial"),b"[]")
+        && is_value(&doc,field(&doc,0,b"intrinsics"),b"[]"),b"assumptions")?;
+    let mut summary = writer();
+    put(&mut summary,b"{\"assumed\":0,\"open\":0,\"proved\":");
+    number(&mut summary,total);
+    put(&mut summary,b",\"total\":");
+    number(&mut summary,total);
+    put(&mut summary,b"}");
+    let proved = finish(summary)?;
+    expect(is_value(&doc,field(&doc,0,b"summary"),&proved),b"proof summary")?;
+    Some(artifact)
+}
+
+fn evidence(pkg: &[u8], doc: &[u8], goals: usize, total: usize) -> Option<()> uses alloc,fs {
+    let dir = path(&pkg,b"target/release/niue_fee_reconciliation.evidence")?;
+    let files = match std::directory::names(&dir,total) {
+        Ok(names) => names,
+        Err(_) => { return None; },
+    };
+    let index = index_by_string(&doc,goals,b"evidence")?;
+    if files.len() != total || index.keys.len() != total { return None; }
+    for i in 0usize..files.len() {
+        if i >= files.len() { return None; }
+        let name = concat(b"sha256:",&files[i])?;
+        let offset = get(&index,&name)?;
+        if offset >= doc.len() { return None; }
+    }
+    Some(())
+}
+
+fn population(ids: &Index, function: &[u8]) -> Option<u64> uses alloc {
+    let tag = concat(b"reconciliation::",&function)?;
+    let prefix = concat(&tag,b"#")?;
+    let mut n = 0u64;
+    for i in 0usize..ids.keys.len() {
+        if i >= ids.keys.len() { return None; }
+        let start = ids.keys[i].start;
+        let end = ids.keys[i].end;
+        if start > end || end > ids.names.len() { return None; }
+        if std::bytes::starts_with(&ids.names[start..end],&prefix) {
+            if n == u64::MAX { return None; }
+            n += 1;
+        }
+    }
+    Some(n)
+}
+
+fn proofs(pkg: &[u8], doc: &[u8], total: usize, catalog: &[u8], counts: usize)
+    -> Option<()> uses alloc,fs,io
+{
+    let goals = field(&doc,0,b"obligations");
+    let ids = match index_by_string(&doc,goals,b"id") {
+        Some(table) => table,
+        None => { eprint_bytes(b"reconciliation unique goals changed\n"); return None; },
+    };
+    expect(ids.keys.len() == total,b"unique goals")?;
+    for i in 0usize..ids.keys.len() {
+        if i >= ids.keys.len() { return None; }
+        let p = ids.keys[i].value;
+        let start = ids.keys[i].start;
+        let end = ids.keys[i].end;
+        if start > end || end > ids.names.len() { return None; }
+        expect(is_value(&doc,field(&doc,p,b"status"),b"\"proved\"")
+            && is_value(&doc,field(&doc,p,b"axioms"),b"[]"),&ids.names[start..end])?;
+    }
+    match evidence(&pkg,&doc,goals,total) {
+        Some(_) => {},
+        None => { eprint_bytes(b"evidence inventory mismatch\n"); return None; },
+    }
+    let members = std::json_value::member_offsets(&catalog,counts)?;
+    for i in 0usize..members.len() {
+        if i >= members.len() { return None; }
+        let name = string(&catalog,members[i].key)?;
+        let n = unsigned(&catalog,members[i].value)?;
+        let actual = population(&ids,&name)?;
+        expect(actual == n,b"function goals")?;
+    }
+    Some(())
+}
+
+pub fn project(family: &[u8], catalog: &[u8], pkg: &[u8], expected: &[u8], previous: &[u8])
+    -> Option<Vec<u8>>
+{
+    if pkg.len() == 0 || expected.len() == 0 || previous.len() == 0 { return None; }
+    let row = field(&catalog,0,&family);
+    let tree = string(&catalog,field(&catalog,row,b"tree"))?;
+    let core = string(&catalog,field(&catalog,row,b"core"))?;
+    let counts = field(&catalog,row,b"goals");
+    let total = unsigned(&catalog,field(&catalog,row,b"total"))?;
+    let files = sources(&family,&pkg,&expected,&tree)?;
+    let raw = load(&pkg,b"target/release/niue_fee_reconciliation")?;
+    let doc = load(&pkg,b"target/release/niue_fee_reconciliation.ofuda")?;
+    let canonical = sorted_utf8(&doc)?;
+    expect(equal(&doc,&canonical),b"noncanonical Ofuda")?;
+    expect(is_value(&doc,field(&doc,0,b"sources"),&files),b"source inventory")?;
+    let artifact = release(&doc,&raw,&core,total)?;
+    proofs(&pkg,&doc,total as usize,&catalog,counts)?;
+    let original = load(&previous,b"target/release/niue_fee_reconciliation.ofuda")?;
+    let before = sorted_utf8(&original)?;
+    let changes = changes::compare(&family,&catalog,&before,&doc)?;
+    let digest = hex(&doc);
+    let mut out = writer();
+    put(&mut out,b"{\"source_tree\":\"");
+    put(&mut out,&tree);
+    put(&mut out,b"\",\"core\":\"");
+    put(&mut out,&core);
+    put(&mut out,b"\",\"artifact\":\"");
+    put(&mut out,&artifact);
+    put(&mut out,b"\",\"ofuda_sha256\":\"");
+    put(&mut out,&digest);
+    put(&mut out,b"\",\"proved\":");
+    number(&mut out,total);
+    put(&mut out,b",\"function_obligations\":");
+    put_json(&mut out,&catalog,counts)?;
+    put(&mut out,b",\"summary\":");
+    put_json(&mut out,&doc,field(&doc,0,b"summary"))?;
+    put(&mut out,b",\"comparison\":");
+    put(&mut out,&changes);
+    put(&mut out,b"}");
+    finish(out)
+}

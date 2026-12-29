@@ -91,8 +91,10 @@ Returned boxes carry distinct payloads, so an exchange of two boxes changes
 the result. Lean also checks that the retired and returned names are exactly
 the argument names.
 
-The driver recomputes every scalar row with Python integers. This does not
-use either interpreter.
+The [Makoto scalar checker](../../../native/raw_runs/src/arithmetic.mkt)
+recomputes all 37,288 scalar rows with mathematical integers. It takes the
+operation and cast widths from Core and compares the returned tag and
+value or the fault and its exact site. It uses neither interpreter.
 
 Programs refused by the validator are recorded with their diagnostic codes.
 Lean's answer for them is printed for information. They never count as
@@ -133,16 +135,37 @@ cannot produce a successful answer.
 
 ## Reproduction
 
-Lean 4.30.0 and `leanchecker` must be on the path.
+Use Kamotsu built from this checkout. A fresh run also needs Cargo with
+the locked dependencies cached, Lean 4.30.0 and `leanchecker`. Start at
+the repository root. For the original December 23 report, supply the
+matching pre-merge sources and packet.
 
 ```sh
-cd formal/lean/audit/S1
-python3.12 -B data_full.py --work /path/to/new/folder --jobs 2
-python3.12 -B data_full.py --archive /path/to/new/folder
+audit=formal/lean/audit/S1/data_full.sh
+sh "$audit" --sources "$original" --archive "$packet"
 ```
 
-`--work` builds the interpreter in a copy of the source tree, replays the
-older modules and the new ones with `leanchecker`, audits their assumptions
-and runs all controls. `--archive` needs neither Rust nor Lean. It checks the
-report digest, the current sources and every recorded observation, and
-repeats the Python arithmetic.
+The first committed snapshot that includes this driver is `7013f4fc`.
+It already includes changes to the validator and Lean schema. Use
+`--snapshot` to export that revision and reproduce its separate report.
+
+```sh
+work=$(mktemp -d)
+sh "$audit" --snapshot --work "$work/full" --jobs 2
+sh "$audit" --snapshot --archive "$work/full"
+```
+
+`--work` runs the Rust interpreter in a private tree, checks 35 Lean
+modules and their assumptions, compares the executions and runs every
+control. `--archive` uses Makoto alone to check sources, observations,
+scalar arithmetic, totals and the report digest. It reads the proof
+and mutation logs from that report. The original and snapshot identities
+are checked separately.
+
+| Source | Report SHA-256 |
+| --- | --- |
+| December 23 archive | `8938dca50b7c307f9efd9844e13429ebb79bdf5a85010a2d4802f2635ebc4509` |
+| December 25 snapshot | `dabb8c10235ccf4f8b0643ed3c3eb214866e3863f7ff78522ee03273f872cafb` |
+
+The December 25 comparison reproduced the former driver's report byte
+for byte. The December 23 packet was unavailable for that comparison.

@@ -1,0 +1,74 @@
+use std::byte_pattern::search;
+use std::byte_fields::line;
+use std::bytes::copy;
+use std::json_string::encode;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+
+pub fn ordered(text: &[u8], patterns: &[u8]) -> bool {
+    if text.len() == 0 || patterns.len() == 0 { return false; }
+    let mut p = 0usize;
+    let mut i = 0usize;
+    while i < patterns.len()
+        decreases patterns.len()-i
+    {
+        match line(&patterns,i) {
+            Some(row) => {
+                if row.next <= i { return false; }
+                match search(&text,&patterns[row.start..row.end],p) {
+                    Some(hit) => {
+                        if hit.end <= hit.start { return false; }
+                        p = hit.end;
+                    },
+                    None => { return false; },
+                }
+                i = row.next;
+            },
+            None => { return false; },
+        }
+    }
+    true
+}
+
+pub fn first(text: &[u8], pattern: &[u8]) -> Option<Vec<u8>> {
+    let hit = search(&text,&pattern,0)?;
+    if hit.captures.len() == 0 || hit.captures[0].len() == 0 { return None; }
+    let value = copy(&hit.captures[0])?;
+    if value.len() == 0 { return None; }
+    Some(value)
+}
+
+pub fn strings(row: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..row.len() {
+        if i >= row.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let value = encode(&row[i])?;
+        put(&mut out,&value);
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}
+
+pub fn values(text: &[u8], pattern: &[u8], flat: bool) -> Option<Vec<u8>> {
+    let hits = std::byte_pattern::all(&text,&pattern)?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..hits.len() {
+        if i >= hits.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        let row = if flat {
+            if hits[i].captures.len() != 1 { return None; }
+            encode(&hits[i].captures[0])?
+        } else { strings(&hits[i].captures)? };
+        put(&mut out,&row);
+    }
+    put(&mut out,b"]");
+    let data = finish(out)?;
+    if data.len() < 2 { return None; }
+    Some(data)
+}

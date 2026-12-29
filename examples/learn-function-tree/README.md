@@ -21,7 +21,7 @@ distinguish these positions.
 
 ## Fit and replay
 
-Run from the repository root with the Makoto 0.2 toolchain and Clang.
+Run from the repository root with the Makoto 0.2 toolchain, Clang and `jq`.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target/learn-demo"
@@ -67,13 +67,13 @@ proof covers those cases with successful allocation.
 ## Native benchmarks
 
 ```sh
-python3 -B "$pkg/benchmark.py" --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree.json"
-python3 -B "$pkg/benchmark.py" --all-inputs --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --all-inputs --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree-all.json"
 ```
 
-The [driver](benchmark.py) checks all 65,536 possible leaves with a
+The [driver](benchmark.sh) checks all 65,536 possible leaves with a
 budget of 520. Its oracle computes both deadlines directly and constructs
 the expected vector by repetition. Both implementations also run on a
 64 KiB worker stack with trees up to 262,144 levels deep. The eight
@@ -100,7 +100,7 @@ The checker rejects that candidate before native timing. Use
 `--prove-equivalent "$pkg/failures.json"` in the learn command or run
 
 ```sh
-python3 -B "$pkg/benchmark.py" --failures --kamotsu "$tools/kamotsu" \
+sh "$pkg/benchmark.sh" --failures --kamotsu "$tools/kamotsu" \
     --makotoc "$tools/makotoc" --report "$out/tree-failures.json"
 ```
 

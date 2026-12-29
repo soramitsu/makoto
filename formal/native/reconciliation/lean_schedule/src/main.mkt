@@ -1,0 +1,270 @@
+// Lean module names arrive in submission order. The index preserves each
+// ordinal even though lookups use the lexically sorted names.
+use std::byte_index::Key;
+use std::byte_index::lookup;
+use std::byte_index::sort_unique;
+use std::byte_fields::line;
+use std::byte_fields::word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::find;
+use std::decimal::canonical_u64;
+use std::file_args::read_argument;
+use std::graph::runnable;
+use std::utf8::valid;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_value::array_offsets;
+use std::json_value::same_encoded;
+use std::source_text::replace_all;
+
+fn names(text: &[u8], merge: bool) -> Option<Vec<Key>> uses alloc {
+    if !valid(&text) { return None; }
+    let mut table: Vec<Key> = vec_new();
+    let mut pos = 0usize;
+    while pos < text.len()
+        decreases text.len()-pos
+    {
+        let label = line(&text,pos)?;
+        pos = label.next;
+        if label.start == label.end { return None; }
+        if merge {
+            let mut seen = false;
+            for j in 0usize..table.len() {
+                if j >= table.len() { return None; }
+                let a = table[j].start;
+                let b = table[j].end;
+                if a > b || b > text.len() { return None; }
+                if equal(&text[a..b],&text[label.start..label.end]) { seen = true; break; }
+            }
+            if seen { continue; }
+        }
+        let room = vec_try_reserve(&mut table,1);
+        if !room { return None; }
+        let ordinal = table.len();
+        vec_push(&mut table,Key { start: label.start, end: label.end, value: ordinal });
+    }
+    let unique = sort_unique(&text,&mut table);
+    if !unique || table.len() == 0 { return None; }
+    Some(table)
+}
+
+fn diagnostic(reason: &[u8], name: &[u8]) uses io {
+    eprint_bytes(&reason);
+    eprint_bytes(&name);
+    eprint_bytes(b"\n");
+}
+
+// Only a single import name per line is admitted in a generated proof.
+// Std is supplied by the maintainer's toolchain.
+fn imports(out: &mut Writer, text: &[u8], table: &[Key], source: &[u8],
+           name: &[u8], child: usize) -> Option<()> uses alloc,io {
+    if !valid(&source) { return None; }
+    let mut pos = 0usize;
+    while pos < source.len()
+        decreases source.len()-pos
+    {
+        let row = line(&source,pos)?;
+        pos = row.next;
+        let stop = find(&source[row.start..row.end],b"--",0);
+        let end = row.start+stop;
+        let start = row.start;
+        let first = match word(&source[start..end],0) {
+            Some(token) => token,
+            None => { continue; },
+        };
+        if !equal(&source[start+first.start..start+first.end],b"import") { continue; }
+        let item = match word(&source[start..end],first.next) {
+            Some(token) => token,
+            None => { diagnostic(b"unexpected import in ",&name); return None; },
+        };
+        match word(&source[start..end],item.next) {
+            Some(_) => { diagnostic(b"unexpected import in ",&name); return None; },
+            None => {},
+        }
+        let left = start+item.start;
+        let right = start+item.end;
+        if equal(&source[left..right],b"Std") { continue; }
+        let parent = match lookup(&text,&table,&source[left..right]) {
+            Some(n) => n,
+            None => { diagnostic(b"missing Lean import in ",&name); return None; },
+        };
+        number(&mut out,parent as u64);
+        put(&mut out,b" ");
+        number(&mut out,child as u64);
+        put(&mut out,b"\n");
+    }
+    Some(())
+}
+
+fn graph(text: &[u8]) -> Option<Vec<u8>> uses alloc,io,env,fs {
+    let table = match names(&text,false) {
+        Some(keys) => keys,
+        None => { diagnostic(b"empty or duplicate module list",b""); return None; },
+    };
+    let mut out = writer();
+    number(&mut out,table.len() as u64);
+    put(&mut out,b"\n");
+    let mut pos = 0usize;
+    for i in 0usize..table.len() {
+        if i > usize::MAX-3 { return None; }
+        let row = line(&text,pos)?;
+        let data = read_argument(3+i,64*1024*1024)?;
+        imports(&mut out,&text,&table,&data,&text[row.start..row.end],i)?;
+        pos = row.next;
+    }
+    finish(out)
+}
+
+// Load a state snapshot only after its completed jobs have passed both
+// Lean and leanchecker. Pending, running and complete are encoded as 0,1,2.
+fn select(plan: &[u8], status: &[u8]) -> Option<Vec<u8>> uses alloc,io {
+    let count = line(&plan,0)?;
+    let n = canonical_u64(&plan[count.start..count.end])?;
+    if n != status.len() as u64 || n == 0 { return None; }
+    let mut edges: Vec<[usize;2]> = vec_new();
+    let mut pos = count.next;
+    while pos < plan.len()
+        decreases plan.len()-pos
+    {
+        let row = line(&plan,pos)?;
+        let split = find(&plan,b" ",pos);
+        if split <= pos || split >= row.end { return None; }
+        let a = canonical_u64(&plan[pos..split])?;
+        let b = canonical_u64(&plan[split+1..row.end])?;
+        if a >= n || b >= n { return None; }
+        let room = vec_try_reserve(&mut edges,1);
+        if !room { return None; }
+        vec_push(&mut edges,[a as usize,b as usize]);
+        pos = row.next;
+    }
+    let mut done: Vec<bool> = vec_new();
+    let mut running: Vec<bool> = vec_new();
+    let mut waiting = false;
+    let mut active = false;
+    for i in 0usize..status.len() {
+        let s = status[i];
+        if s > 2 { return None; }
+        let a = vec_try_reserve(&mut done,1);
+        let b = vec_try_reserve(&mut running,1);
+        if !a || !b { return None; }
+        vec_push(&mut done,s==2);
+        vec_push(&mut running,s==1);
+        if s == 0 { waiting = true; }
+        if s == 1 { active = true; }
+    }
+    let jobs = runnable(&done,&running,&edges,3)?;
+    if jobs.len() == 0 && waiting && !active {
+        diagnostic(b"cyclic Lean imports",b"");
+        return None;
+    }
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..jobs.len() {
+        if i >= jobs.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        number(&mut out,jobs[i] as u64);
+    }
+    put(&mut out,b"]\n");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,io,fs,env {
+    let data = read_argument(2,1024*1024)?;
+    if equal(&mode,b"graph") { return graph(&data); }
+    let mut ok = writer();
+    put(&mut ok,b"ok\n");
+    if equal(&mode,b"versions") { versions(&data)?; return finish(ok); }
+    let other = read_argument(3,1024*1024)?;
+    if equal(&mode,b"join") { return joined(&data,&other); }
+    if equal(&mode,b"driver") { binding(&data,&other)?; return finish(ok); }
+    if equal(&mode,b"select") { return select(&data,&other); }
+    None
+}
+
+fn main() -> u8 uses alloc,io,fs,env {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(output) => { print_bytes(&output); 0 },
+        None => 1,
+    }
+}
+
+// These are fresh inventory digests from the host, never a submitted list
+// of files to trust. The second generator can add files but must preserve
+// every file that the first generator had already written.
+fn common(before: &[u8], after: &[u8]) -> Option<()> uses alloc,io {
+    let a = index(&before,0)?;
+    let b = index(&after,0)?;
+    for i in 0usize..a.keys.len() {
+        if i >= a.keys.len() { return None; }
+        let first = a.keys[i].start;
+        let last = a.keys[i].end;
+        if first > last || last > a.names.len() { return None; }
+        let found = match get(&b,&a.names[first..last]) {
+            Some(pos) => same_encoded(&before,a.keys[i].value,&after,pos),
+            None => false,
+        };
+        if !found {
+            diagnostic(b"common modules differ",b"");
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn joined(before: &[u8], after: &[u8]) -> Option<Vec<u8>> uses alloc,io,fs,env {
+    common(&before,&after)?;
+    let text = read_argument(4,1024*1024)?;
+    let labels = names(&text,true)?;
+    let mut out = writer();
+    for i in 0usize..labels.len() {
+        if i >= labels.len() { return None; }
+        let a = labels[i].start;
+        let b = labels[i].end;
+        if a >= b || b > text.len() { return None; }
+        put(&mut out,&text[a..b]);
+        put(&mut out,b"\n");
+    }
+    finish(out)
+}
+
+fn versions(data: &[u8]) -> Option<()> uses alloc,io {
+    let rows = array_offsets(&data,0)?;
+    if rows.len() == 0 { return None; }
+    let first = rows[0];
+    for i in 1usize..rows.len() {
+        if i >= rows.len() || !same_encoded(&data,first,&data,rows[i]) {
+            diagnostic(b"different Lean versions",b"");
+            return None;
+        }
+    }
+    Some(())
+}
+
+// Check that the newly lifted guard, wrapper address and full timed
+// harness agree with the shared modules before using their proof.
+fn binding(entry: &[u8], target: &[u8]) -> Option<()> uses alloc,io,fs,env {
+    if !equal(&entry,&target) {
+        diagnostic(b"disconnected adapter",b"");
+        return None;
+    }
+    let template = read_argument(4,64*1024*1024)?;
+    let guard = read_argument(5,64*1024*1024)?;
+    let harness = read_argument(6,64*1024*1024)?;
+    let wrapper = read_argument(7,64*1024*1024)?;
+    let timed = read_argument(8,64*1024*1024)?;
+    let expected = replace_all(&template,b"@GUARD@",&guard)?;
+    if !equal(&wrapper,&expected) || !equal(&timed,&harness) {
+        diagnostic(b"driver expressions differ",b"");
+        return None;
+    }
+    Some(())
+}
+

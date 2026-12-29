@@ -1,0 +1,599 @@
+// Consume the Lean output as bytes. A log cannot select its own names,
+// namespace, number of conclusions or allowed axioms.
+use std::byte_index::Key;
+use std::byte_index::sort_unique;
+use std::byte_index::lookup;
+use std::source_text::replace_unique;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_fields::line;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::decimal::parse_u64;
+use std::fs::read;
+use std::byte_writer::Writer;
+use std::json::field;
+use std::json::end;
+use std::json::element;
+use std::json::item;
+use std::json::is_value;
+use std::json_text::compact;
+
+fn input(i: usize) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let mut path = [0u8;4096];
+    let n = os_arg(i, &mut path);
+    if n <= 0 { return None; }
+    match read(&path[0..n as usize], 64 * 1024 * 1024) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    }
+}
+
+fn starts(data: &[u8], part: &[u8]) -> bool {
+    data.len() >= part.len() && equal(&data[0..part.len()], &part)
+}
+
+fn ident(data: &[u8], dotted: bool) -> bool {
+    if data.len() == 0 { return false; }
+    for i in 0usize..data.len() {
+        let b = data[i];
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122
+            || b == 95 || dotted && b == 46) { return false; }
+    }
+    true
+}
+
+fn namespace_of(src: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut name = writer();
+    let mut seen = false;
+    let mut p = 0usize;
+    while p < src.len()
+        decreases src.len() - p
+    {
+        let span = line(&src, p)?;
+        if span.end - span.start > 10 && starts(&src[span.start..span.end], b"namespace ")
+            && ident(&src[span.start+10..span.end], true) {
+            if seen { return None; }
+            put(&mut name, b"'");
+            put(&mut name, &src[span.start+10..span.end]);
+            put(&mut name, b".");
+            seen = true;
+        }
+        p = span.next;
+    }
+    if !seen { return None; }
+    finish(name)
+}
+
+fn allowed(data: &[u8]) -> bool {
+    if equal(&data, b"does not depend on any axioms") { return true; }
+    let tag = b"depends on axioms: [";
+    if data.len() <= tag.len() || !starts(&data, &tag) || data[data.len()-1] != 93 {
+        return false;
+    }
+    allowed_items(&data[tag.len()..data.len()-1])
+}
+
+fn allowed_items(items: &[u8]) -> bool {
+    let mut p = 0usize;
+    while p < items.len()
+        decreases items.len()-p
+    {
+        let q = find(&items, b", ", p);
+        if q < p || q > items.len() { return false; }
+        if !equal(&items[p..q], b"propext") && !equal(&items[p..q], b"Quot.sound")
+            && !equal(&items[p..q], b"Classical.choice") { return false; }
+        if q == items.len() { return true; }
+        if items.len() - q <= 2 { return false; }
+        p = q + 2;
+    }
+    items.len() == 0
+}
+
+fn audit(src: &[u8], log: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let ns = namespace_of(&src)?;
+    let mut offset = 0usize;
+    let mut count = 0u64;
+    let mut p = 0usize;
+    while p < src.len()
+        decreases src.len() - p
+    {
+        let row = line(&src, p)?;
+        p = row.next;
+        if row.end - row.start <= 14 || !starts(&src[row.start..row.end], b"#print axioms ") { continue; }
+        if !ident(&src[row.start+14..row.end], false) { continue; }
+        let entry = line(&log, offset)?;
+        let mut expected = writer();
+        put(&mut expected, &ns);
+        put(&mut expected, &src[row.start+14..row.end]);
+        put(&mut expected, b"' ");
+        let full = finish(expected)?;
+        if entry.end - entry.start < full.len() || !starts(&log[entry.start..entry.end], &full)
+            || !allowed(&log[entry.start + full.len()..entry.end]) { return None; }
+        offset = entry.next;
+        if count == u64::MAX { return None; }
+        count += 1;
+    }
+    if count == 0 || offset != log.len() { return None; }
+    let mut out = writer();
+    number(&mut out, count);
+    finish(out)
+}
+
+// The host supplies one claim per line. Return a header containing the
+// number of import lines so the exact diagnostic rows can be checked.
+fn examples(imports: &[u8], claims: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    let mut rows = 0u64;
+    let mut p = 0usize;
+    while p < imports.len()
+        decreases imports.len()-p
+    {
+        let row = line(&imports, p)?;
+        if rows == u64::MAX { return None; }
+        rows += 1;
+        p = row.next;
+    }
+    number(&mut out, rows);
+    put(&mut out, b"\n");
+    if imports.len() > 0 {
+        put(&mut out, &imports);
+        put(&mut out, b"\n");
+    }
+    p = 0;
+    while p < claims.len()
+        decreases claims.len()-p
+    {
+        let row = line(&claims, p)?;
+        if row.start == row.end { return None; }
+        put(&mut out, b"example : ");
+        put(&mut out, &claims[row.start..row.end]);
+        put(&mut out, b" := by decide\n");
+        p = row.next;
+    }
+    if claims.len() == 0 { return None; }
+    finish(out)
+}
+
+fn error_row(data: &[u8]) -> Option<u64> {
+    let first = find(&data, b":", 11);
+    if first < 11 || first >= data.len() { return None; }
+    let n = parse_u64(&data[11..first])?;
+    let second = find(&data, b":", first+1);
+    if second <= first || second >= data.len() { return None; }
+    let column = parse_u64(&data[first+1..second])?;
+    if !starts(&data[second..data.len()], b": error") { return None; }
+    Some(n)
+}
+
+fn diagnostics(request: &[u8], log: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let split = find(&request, b" ", 0);
+    if split >= request.len() { return None; }
+    let first = parse_u64(&request[0..split])?;
+    let count = parse_u64(&request[split+1..request.len()])?;
+    if count == 0 || count > 65536 { return None; }
+    let mut seen: Vec<u8> = vec_new();
+    for i in 0usize..count as usize {
+        let ok = vec_try_reserve(&mut seen, 1);
+        if !ok { return None; }
+        vec_push(&mut seen, 0);
+    }
+    let mut pending = false;
+    let mut p = 0usize;
+    while p < log.len()
+        decreases log.len()-p
+    {
+        let row = line(&log, p)?;
+        if starts(&log[row.start..row.end], b"False.lean:") {
+            if pending { return None; }
+            let n = error_row(&log[row.start..row.end])?;
+            if n <= first || n - first > count { return None; }
+            let i = (n - first - 1) as usize;
+            if i >= seen.len() || seen[i] != 0 { return None; }
+            seen[i] = 1;
+            pending = true;
+        } else if equal(&log[row.start..row.end], b"is false") {
+            if !pending || row.next == row.end { return None; }
+            pending = false;
+        }
+        p = row.next;
+    }
+    if pending || seen.len() != count as usize { return None; }
+    for i in 0usize..seen.len() {
+        if i >= seen.len() || seen[i] != 1 { return None; }
+    }
+    let mut out = writer();
+    number(&mut out, count);
+    finish(out)
+}
+
+// A repeated module is admissible only for a shared dependency with
+// identical source bytes. Local and generated sources never shadow it.
+fn inherited(inputs: &[u8], name: &[u8], hash: &[u8], allow: bool) -> Option<bool> {
+    let mut p = 0usize;
+    while p < inputs.len()
+        decreases inputs.len() - p
+    {
+        let row = line(&inputs, p)?;
+        if row.end == p { p = row.next; continue; }
+        let split = find(&inputs, b" ", p);
+        if split < p || split >= row.end || row.end > inputs.len() { return None; }
+        if equal(&inputs[p..split], &name) {
+            if !allow || !equal(&inputs[split+1..row.end], &hash) { return None; }
+            return Some(true);
+        }
+        p = row.next;
+    }
+    Some(false)
+}
+
+fn combine(mode: &[u8], rows: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let shared = equal(&mode, b"chain") || equal(&mode, b"realized") || equal(&mode, b"completion");
+    if !shared && !equal(&mode, b"lookup") && !equal(&mode, b"execution") { return None; }
+    let mut p = 0usize;
+    let mut out = writer();
+    let mut local = false;
+    while p < rows.len()
+        decreases rows.len() - p
+    {
+        let row = line(&rows, p)?;
+        if row.start == row.end {
+            if local || p == 0 { return None; }
+            local = true;
+        } else {
+            let split = find(&rows, b" ", p);
+            if split <= p || split >= row.end || row.end - split != 65 { return None; }
+            let used = inherited(&rows[0..p], &rows[p..split], &rows[split+1..row.end], shared && !local)?;
+            if used { put(&mut out, b"0"); } else { put(&mut out, b"1"); }
+        }
+        p = row.next;
+    }
+    if !local { return None; }
+    finish(out)
+}
+
+fn targets(data: &[u8]) -> Option<Vec<Key>>
+    uses alloc
+{
+    let mut keys: Vec<Key> = vec_new();
+    let mut p = 0usize;
+    while p < data.len()
+        decreases data.len()-p
+    {
+        let row = line(&data, p)?;
+        if row.end == p || keys.len() >= 2509 { return None; }
+        let ok = vec_try_reserve(&mut keys, 1);
+        if !ok { return None; }
+        vec_push(&mut keys, Key { start: p, end: row.end, value: 0 });
+        p = row.next;
+    }
+    let distinct = sort_unique(&data, &mut keys);
+    if !distinct || keys.len() != 2509 { return None; }
+    for j in 0usize..2509 {
+        if j >= keys.len() { return None; }
+        keys[j].value = j;
+    }
+    Some(keys)
+}
+
+// Sorted execution names index 48-element value batches. The Lean
+// table itself is split into 64-row pages in decoder declaration order.
+fn lookup_rows(names: &[u8], headers: &[u8], template: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let keys = targets(&names)?;
+    let mut prior = 0u64;
+    let mut calls = 0u64;
+    let mut p = 0usize;
+    let mut rows = writer();
+    let mut pages = writer();
+    for j in 0usize..3909 {
+        let row = line(&headers, p)?;
+        let split = find(&headers, b" ", p);
+        if split <= p || split >= row.end || row.end > headers.len() { return None; }
+        let n = parse_u64(&headers[split+1..row.end])?;
+        if j % 64 == 0 {
+            if j != 0 {
+                put(&mut rows, b"]\n");
+                put(&mut pages, b",");
+            }
+            put(&mut pages, b"r");
+            number(&mut pages, j as u64);
+            put(&mut rows, b"def r");
+            number(&mut rows, j as u64);
+            put(&mut rows, b" : List Ref := [");
+        } else { put(&mut rows, b","); }
+        match lookup(&names, &keys, &headers[p..split]) {
+            Some(k) => {
+                if calls > 11059 || n > 11059 { return None; }
+                calls += n;
+                put(&mut rows, b".value ");
+                number(&mut rows, j as u64);
+                put(&mut rows, b" ");
+                number(&mut rows, (k / 48) as u64);
+                put(&mut rows, b" ");
+                number(&mut rows, (k % 48) as u64);
+            },
+            None => {
+                if prior >= 64 { return None; }
+                put(&mut rows, b".prior ");
+                number(&mut rows, prior);
+                prior += 1;
+            },
+        }
+        p = row.next;
+    }
+    if p != headers.len() || prior != 64 || calls != 11059 { return None; }
+    let index = finish(pages)?;
+    put(&mut rows, b"]\ndef table := [");
+    put(&mut rows, &index);
+    put(&mut rows, b"].flatten");
+    let body = finish(rows)?;
+    replace_unique(&template, b"@ROWS@", &body)
+}
+
+// Select the complete extension calls. The target names come from the
+// independent decoder inventory, not from the caller's program numbers.
+fn contains_token(d: &[u8], pos: usize, keys: &[usize], used: usize) -> bool {
+    let q = end(&d, pos);
+    if pos >= q || q > d.len() || used > keys.len() { return false; }
+    for k in 0usize..used {
+        if is_value(&d, keys[k], &d[pos..q]) { return true; }
+    }
+    false
+}
+
+fn extension(d: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let rows = field(&d, 0, b"rows");
+    let calls = field(&d, 0, b"calls");
+    if rows >= d.len() || calls >= d.len() || d[rows] != 91 || d[calls] != 91 { return None; }
+    let mut names = [0usize; 4];
+    let mut n = 0usize;
+    let mut p = rows + 1;
+    while p < d.len()
+        decreases d.len() - p
+    {
+        if d[p] == 93 { break; }
+        let r = element(&d, p)?;
+        if is_value(&d, field(&d, p, b"source"), b"\"extend\"") {
+            let name = field(&d, p, b"target");
+            if name >= d.len() || d[name] != 34 { return None; }
+            if !contains_token(&d, name, &names, n) {
+                if n >= 4 { return None; }
+                names[n] = name;
+                n += 1;
+            }
+        }
+        p = r.next;
+    }
+    if n != 4 { return None; }
+    let mut programs = [0usize; 20];
+    let mut selected = 0usize;
+    let mut out = writer();
+    put(&mut out, b"[");
+    p = calls + 1;
+    while p < d.len()
+        decreases d.len() - p
+    {
+        if d[p] == 93 { break; }
+        let r = element(&d, p)?;
+        let target = item(&d, p, 3);
+        if target >= d.len() { return None; }
+        if contains_token(&d, target, &names, 4) {
+            let code = item(&d, p, 4);
+            if selected >= 20 || code >= d.len() || contains_token(&d, code, &programs, selected)
+                || !is_value(&d, item(&d, p, 6), b"7")
+                || !is_value(&d, item(&d, p, 7), b"true") { return None; }
+            programs[selected] = code;
+            if selected > 0 { put(&mut out, b","); }
+            put(&mut out, &d[p..r.limit]);
+            selected += 1;
+        }
+        p = r.next;
+    }
+    if selected != 20 { return None; }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+// Match both families at absolute positions, including the generated
+// target index and program index. All other bindings still occupy slots.
+fn selector(out: &mut Writer, term: &[u8], slot: u64, family: &[u8], target: u64, i: u64, program: u64) -> Option<bool>
+    uses alloc
+{
+    let mut expected = writer();
+    put(&mut expected, b"some \xE2\x9F\xA8\"zdecode_");
+    put(&mut expected, &family);
+    put(&mut expected, b"\",");
+    number(&mut expected, i);
+    put(&mut expected, b",target");
+    number(&mut expected, target);
+    put(&mut expected, b",");
+    number(&mut expected, program);
+    put(&mut expected, b"\xE2\x9F\xA9");
+    let encoded = finish(expected)?;
+    if !equal(&term, &encoded) { return None; }
+    if slot != 1161 { put(&mut out, b","); }
+    put(&mut out, b"[");
+    number(&mut out, slot);
+    put(&mut out, b",\"zdecode_");
+    put(&mut out, &family);
+    put(&mut out, b"\",");
+    number(&mut out, i);
+    put(&mut out, b",\"zexecute_");
+    put(&mut out, &family);
+    put(&mut out, b"\",");
+    number(&mut out, program);
+    put(&mut out, b",5]");
+    Some(true)
+}
+
+fn chunk(data: &[u8], first: u64, out: &mut Writer) -> Option<u64>
+    uses alloc
+{
+    let colon = find(&data, b" : ", 9);
+    let mark = find(&data, b" := [", 0);
+    if colon <= 9 || colon >= mark || mark >= data.len() || data.len() - mark < 6 { return None; }
+    if parse_u64(&data[9..colon])? != first || data[data.len()-1] != 93 { return None; }
+    let mut p = mark + 5;
+    let mut slot = first;
+    while p < data.len() - 1
+        decreases data.len() - p
+    {
+        let mut q = p;
+        if starts(&data[p..data.len()], b"none") {
+            if data.len() - p < 5 { return None; }
+            q = p + 4;
+        } else if starts(&data[p..data.len()], b"some \xE2\x9F\xA8") {
+            let stop = find(&data, b"\xE2\x9F\xA9", p);
+            if stop <= p || stop >= data.len() || data.len() - stop < 4 || stop - p <= 8 { return None; }
+            q = stop + 3;
+        } else { return None; }
+        if p >= q || q >= data.len() || slot >= 11235 { return None; }
+        if slot >= 1161 && slot < 1166 {
+            let ok = selector(&mut out, &data[p..q], slot, b"DUPQ_Z_Zi__", 4, slot-1161, slot-1161+696)?;
+            if !ok { return None; }
+        }
+        if slot >= 8867 && slot < 8887 {
+            let ok = selector(&mut out, &data[p..q], slot, b"XAR_Z_ZZI__", 20, slot-8867, slot-8867+3999)?;
+            if !ok { return None; }
+        }
+        slot += 1;
+        if q == data.len() - 1 { return Some(slot); }
+        if data[q] != 44 || data.len() - q <= 2 { return None; }
+        p = q + 1;
+    }
+    Some(slot)
+}
+
+fn selectors(data: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut p = 0usize;
+    let mut slots = 0u64;
+    let mut out = writer();
+    put(&mut out, b"[");
+    while p < data.len()
+        decreases data.len() - p
+    {
+        let row = line(&data, p)?;
+        if starts(&data[p..row.end], b"def chunk") {
+            slots = chunk(&data[p..row.end], slots, &mut out)?;
+        }
+        p = row.next;
+    }
+    if slots != 11235 { return None; }
+    put(&mut out, b"]");
+    finish(out)
+}
+
+fn features(data: &[u8], names: &[u8]) -> Option<Vec<u8>>
+    uses alloc
+{
+    let mut out = writer();
+    put(&mut out, b"{");
+    let mut seen = [0usize; 4];
+    let mut n = 0usize;
+    let mut p = 0usize;
+    while p < data.len()
+        decreases data.len() - p
+    {
+        let at = find(&data, b" := query b c \xE2\x9F\xA8", p);
+        if at >= data.len() { break; }
+        if n >= 4 || at <= p || data.len() - at < 18 { return None; }
+        let mut start = at;
+        while start > 0 && start <= data.len()
+            decreases start
+        {
+            let c = data[start-1];
+            if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95) { break; }
+            start -= 1;
+        }
+        if start >= at { return None; }
+        let limit = find(&data, b",by decide\xE2\x9F\xA9", at);
+        if limit <= at+17 || limit >= data.len() { return None; }
+        let slot = parse_u64(&data[at+17..limit])?;
+        if slot >= 258 { return None; }
+        for i in 0usize..n {
+            if seen[i] == slot as usize { return None; }
+        }
+        seen[n] = slot as usize;
+        let mut key = writer();
+        put(&mut key, b"\"FEAT_");
+        for i in start..at {
+            let c = data[i];
+            if c >= 97 && c <= 122 {
+                let upper = [c-32];
+                put(&mut key, &upper);
+            } else {
+                put(&mut key, &data[i..i+1]);
+            }
+        }
+        put(&mut key, b"\"");
+        let name = finish(key)?;
+        if !is_value(&names, item(&names, 0, slot as usize), &name) { return None; }
+        if n > 0 { put(&mut out, b","); }
+        put(&mut out, b"\"");
+        put(&mut out, &data[start..at]);
+        put(&mut out, b"\":");
+        number(&mut out, slot);
+        n += 1;
+        p = limit;
+    }
+    if n != 4 { return None; }
+    put(&mut out, b"}");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>>
+    uses env, fs, alloc
+{
+    let a = input(2)?;
+    if equal(&mode, b"selectors") { return selectors(&a); }
+    if equal(&mode, b"extension") {
+        let d = compact(&a)?;
+        return extension(&d);
+    }
+    let b = input(3)?;
+    if equal(&mode, b"features") {
+        let names = compact(&b)?;
+        return features(&a, &names);
+    }
+    if equal(&mode, b"combine") { return combine(&a, &b); }
+    if equal(&mode, b"lookup") {
+        let template = input(4)?;
+        return lookup_rows(&a, &b, &template);
+    }
+    if equal(&mode, b"audit") { return audit(&a, &b); }
+    if equal(&mode, b"examples") { return examples(&a, &b); }
+    if equal(&mode, b"diagnostics") { return diagnostics(&a, &b); }
+    None
+}
+
+fn main() -> u8
+    uses env, fs, alloc, io
+{
+    let mut mode = [0u8;32];
+    let n = os_arg(1, &mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid operand proof log or negative control\n"); 1 },
+    }
+}

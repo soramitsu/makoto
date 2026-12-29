@@ -1,0 +1,617 @@
+// Summaries of the retained NiuePay clock rotations. The benchmark
+// reader supplies the paired observations and separate order diagnostics.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::put_json;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::file_args::read_argument;
+use std::float_parse::parse;
+use std::float_text::exact;
+use std::json::end;
+use std::json::field;
+use std::json::item;
+use std::json_object::index;
+use std::json_object::get;
+use std::json_string::encode_ascii;
+use std::json_text::compact;
+use std::json_value::array_offsets;
+use std::json_value::boolean;
+use std::json_value::same_encoded;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::sha256::hex;
+use std::statistics::median_bits;
+
+const ONE: u64 = 0x3ff0000000000000;
+
+fn comma(out: &mut Writer, more: bool) uses alloc {
+    if more { put(&mut out,b","); }
+}
+
+fn flag(out: &mut Writer, yes: bool) uses alloc {
+    if yes { put(&mut out,b"true"); } else { put(&mut out,b"false"); }
+}
+
+fn ratio(out: &mut Writer, value: u64) -> Option<()> uses alloc {
+    let digits = exact(value)?;
+    put(&mut out,&digits);
+    Some(())
+}
+
+fn bits(doc: &[u8], at: usize) -> Option<u64> {
+    let stop = end(&doc,at);
+    if stop <= at || stop > doc.len() { return None; }
+    let value = parse(&doc[at..stop])?;
+    if value >= 0x7ff0000000000000 { return None; }
+    Some(value)
+}
+
+fn plus(x: u64, y: u64) -> Option<u64> {
+    if x > u64::MAX-y { return None; }
+    Some(x+y)
+}
+
+struct Block {
+    study: usize,
+    workload: usize,
+    name: Vec<u8>,
+    qualified: Vec<u8>,
+    wins: u64,
+    delayed: u64,
+    pooled: bool,
+    balanced: bool,
+    cpu_balanced: bool,
+    wall: u64,
+    cpu: u64,
+    lower: u64,
+    cpu_lower: u64,
+    orders: [u64;4],
+}
+
+fn block(doc: &[u8], pos: usize, label: &[u8], name: Vec<u8>, study: usize, workload: usize) -> Option<Block> uses alloc {
+    let diagnostic = field(&doc,pos,b"diagnostic");
+    let wall = field(&doc,diagnostic,b"wall");
+    let cpu = field(&doc,diagnostic,b"cpu");
+    let mut full = writer();
+    put(&mut full,&label);
+    put(&mut full,b"/");
+    put(&mut full,&name);
+    Some(Block {
+        study: study, workload: workload, qualified: finish(full)?, name: name,
+        wins: unsigned(&doc,field(&doc,pos,b"wins"))?,
+        delayed: unsigned(&doc,field(&doc,diagnostic,b"over_twice_cpu"))?,
+        pooled: boolean(&doc,field(&doc,pos,b"pooled"))?,
+        balanced: boolean(&doc,field(&doc,pos,b"balanced"))?,
+        cpu_balanced: boolean(&doc,field(&doc,pos,b"cpu_balanced"))?,
+        wall: bits(&doc,field(&doc,wall,b"balanced"))?,
+        cpu: bits(&doc,field(&doc,cpu,b"balanced"))?,
+        lower: bits(&doc,item(&doc,field(&doc,wall,b"interval95"),0))?,
+        cpu_lower: bits(&doc,item(&doc,field(&doc,cpu,b"interval95"),0))?,
+        orders: [bits(&doc,field(&doc,wall,b"makoto_first"))?,
+                 bits(&doc,field(&doc,wall,b"rust_first"))?,
+                 bits(&doc,field(&doc,cpu,b"makoto_first"))?,
+                 bits(&doc,field(&doc,cpu,b"rust_first"))?],
+    })
+}
+
+fn required_name(i: usize, workload: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    if i < 2 { put(&mut out,b"1/"); } else { put(&mut out,b"2/"); }
+    if i%2 == 0 { put(&mut out,b"first/"); } else { put(&mut out,b"repeat/"); }
+    put(&mut out,&workload);
+    finish(out)
+}
+
+// The clock identity hashes the original sorted JSON object, including
+// a space after each separator. Field order in the input is immaterial.
+fn collect(rows: &mut Vec<Block>, doc: &[u8], pos: usize, plan: &[u8], label: &[u8],
+           study: usize) -> Option<[u8;64]> uses alloc {
+    let table = index(&doc,field(&doc,pos,b"blocks"))?;
+    if table.keys.len() != 36 { return None; }
+    let names = field(&plan,0,b"workloads");
+    let mut clocks = writer();
+    put(&mut clocks,b"{");
+    for i in 0usize..36 {
+        if i >= table.keys.len() { return None; }
+        let a = table.keys[i].start;
+        let b = table.keys[i].end;
+        if a > b || b > table.names.len() { return None; }
+        let key = encode_ascii(&table.names[a..b])?;
+        let digest = string(&doc,field(&doc,table.keys[i].value,b"sha256"))?;
+        let value = encode_ascii(&digest)?;
+        if i > 0 { put(&mut clocks,b", "); }
+        put(&mut clocks,&key);
+        put(&mut clocks,b": ");
+        put(&mut clocks,&value);
+
+        let workload = i%9;
+        let kind = string(&plan,item(&plan,names,workload))?;
+        let code = required_name(i/9,&kind)?;
+        let entry = get(&table,&code)?;
+        let r = block(&doc,entry,&label,code,study,workload)?;
+        let room = vec_try_reserve(&mut rows,1);
+        if !room { return None; }
+        vec_push(&mut rows,r);
+    }
+    put(&mut clocks,b"}");
+    let bytes = finish(clocks)?;
+    Some(hex(&bytes))
+}
+
+// A single study uses its local block names. Aggregate views retain
+// the study prefix and exclude the separate 600-pair study.
+struct View {
+    study: usize,
+    workload: usize,
+    grouped: bool,
+}
+
+fn includes(view: &View, r: &Block) -> bool {
+    if view.study < 5 { return view.study == r.study; }
+    (view.grouped || r.study != 2) && (view.workload == 9 || r.workload == view.workload)
+}
+
+fn rejection(out: &mut Writer, printed: bool, test: bool, name: &[u8]) -> bool uses alloc {
+    if test { return printed; }
+    comma(&mut out,printed);
+    put(&mut out,&name);
+    true
+}
+
+fn misses(out: &mut Writer, rows: &[Block], view: &View, strict: bool) -> Option<usize> uses alloc {
+    let mut count = 0usize;
+    put(&mut out,b"{");
+    for i in 0usize..rows.len() {
+        if !includes(&view,&rows[i]) { continue; }
+        let ok = rows[i].pooled && rows[i].balanced;
+        if ok && (!strict || (rows[i].cpu_balanced && rows[i].orders[0] > ONE && rows[i].orders[1] > ONE &&
+                             rows[i].orders[2] > ONE && rows[i].orders[3] > ONE)) { continue; }
+        comma(&mut out,count > 0);
+        put(&mut out,b"\"");
+        if view.study < 5 { put(&mut out,&rows[i].name); } else { put(&mut out,&rows[i].qualified); }
+        put(&mut out,b"\":[");
+        let a = rejection(&mut out,false,rows[i].pooled,b"\"pooled\"");
+        let b = rejection(&mut out,a,rows[i].balanced,b"\"balanced\"");
+        if strict {
+            let c = rejection(&mut out,b,rows[i].cpu_balanced,b"\"cpu_balanced\"");
+            let d = rejection(&mut out,c,rows[i].orders[0] > ONE,b"\"wall.makoto_first\"");
+            let e = rejection(&mut out,d,rows[i].orders[1] > ONE,b"\"wall.rust_first\"");
+            let f = rejection(&mut out,e,rows[i].orders[2] > ONE,b"\"cpu.makoto_first\"");
+            let g = rejection(&mut out,f,rows[i].orders[3] > ONE,b"\"cpu.rust_first\"");
+        }
+        put(&mut out,b"]");
+        if count == usize::MAX { return None; }
+        count += 1;
+    }
+    put(&mut out,b"}");
+    Some(count)
+}
+
+fn unit(test: bool) -> u64 {
+    if test { 1 } else { 0 }
+}
+
+fn execution(out: &mut Writer, passed: &[u64;4], minimum: &[u64;4]) -> Option<()> uses alloc {
+    put(&mut out,b",\"execution_order\":{");
+    for i in 0usize..4 {
+        if i == 0 { put(&mut out,b"\"wall\":{"); }
+        if i == 2 { put(&mut out,b"},\"cpu\":{"); }
+        if i%2 == 0 { put(&mut out,b"\"makoto_first\":"); }
+        else { put(&mut out,b",\"rust_first\":"); }
+        put(&mut out,b"{\"passed\":");
+        number(&mut out,passed[i]);
+        put(&mut out,b",\"minimum\":");
+        ratio(&mut out,minimum[i])?;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"}}");
+    Some(())
+}
+
+// Write the common fields and return the number passing both pooled
+// and order-balanced elapsed gates. CPU and order checks are separate.
+fn summary(out: &mut Writer, rows: &[Block], view: &View) -> Option<u64> uses alloc {
+    let mut wall: Vec<u64> = vec_new();
+    let mut cpu: Vec<u64> = vec_new();
+    let mut pooled = 0u64;
+    let mut balanced = 0u64;
+    let mut cpu_balanced = 0u64;
+    let mut wins = 0u64;
+    let mut delayed = 0u64;
+    let mut intervals = 0u64;
+    let mut cpu_intervals = 0u64;
+    let mut least = u64::MAX;
+    let mut most = 0u64;
+    let mut passed = [0u64;4];
+    let mut minimum = [u64::MAX;4];
+    for i in 0usize..rows.len() {
+        if !includes(&view,&rows[i]) { continue; }
+        let ready = vec_try_reserve(&mut wall,1);
+        let second = vec_try_reserve(&mut cpu,1);
+        if !ready || !second { return None; }
+        vec_push(&mut wall,rows[i].wall);
+        vec_push(&mut cpu,rows[i].cpu);
+        pooled = plus(pooled,unit(rows[i].pooled))?;
+        balanced = plus(balanced,unit(rows[i].balanced))?;
+        cpu_balanced = plus(cpu_balanced,unit(rows[i].cpu_balanced))?;
+        wins = plus(wins,rows[i].wins)?;
+        delayed = plus(delayed,rows[i].delayed)?;
+        intervals = plus(intervals,unit(rows[i].lower > ONE))?;
+        cpu_intervals = plus(cpu_intervals,unit(rows[i].cpu_lower > ONE))?;
+        if rows[i].wins < least { least = rows[i].wins; }
+        if rows[i].wins > most { most = rows[i].wins; }
+        for j in 0usize..4 {
+            if i >= rows.len() || j >= rows[i].orders.len() { return None; }
+            let x = rows[i].orders[j];
+            passed[j] = plus(passed[j],unit(x > ONE))?;
+            if x < minimum[j] { minimum[j] = x; }
+        }
+    }
+    let n = wall.len();
+    let median = median_bits(&mut wall)?;
+    let cpu_median = median_bits(&mut cpu)?;
+    if n == 0 || wall.len() == 0 || cpu.len() == 0 || n > 180 { return None; }
+    put(&mut out,b"\"blocks\":");
+    number(&mut out,n as u64);
+    let mut failed = writer();
+    let bad = misses(&mut failed,&rows,&view,false)?;
+    if bad > n { return None; }
+    let joint = (n-bad) as u64;
+    put(&mut out,b",\"joint\":");
+    number(&mut out,joint);
+    put(&mut out,b",\"misses\":");
+    let names = finish(failed)?;
+    put(&mut out,&names);
+    put(&mut out,b",\"pooled\":");
+    number(&mut out,pooled);
+    put(&mut out,b",\"balanced\":");
+    number(&mut out,balanced);
+    put(&mut out,b",\"cpu_balanced\":");
+    number(&mut out,cpu_balanced);
+    put(&mut out,b",\"elapsed_wins\":");
+    number(&mut out,wins);
+    put(&mut out,b",\"median_speedup\":");
+    ratio(&mut out,median)?;
+    put(&mut out,b",\"lowest_speedup\":");
+    ratio(&mut out,wall[0])?;
+    put(&mut out,b",\"lowest_cpu_speedup\":");
+    ratio(&mut out,cpu[0])?;
+    put(&mut out,b",\"over_twice_cpu\":");
+    number(&mut out,delayed);
+    put(&mut out,b",\"interval_above_one\":");
+    number(&mut out,intervals);
+    if view.grouped {
+        put(&mut out,b",\"pairs\":");
+        number(&mut out,(n as u64)*120);
+        put(&mut out,b",\"min_wins\":");
+        number(&mut out,least);
+        put(&mut out,b",\"max_wins\":");
+        number(&mut out,most);
+        execution(&mut out,&passed,&minimum)?;
+        put(&mut out,b",\"cpu_median_speedup\":");
+        ratio(&mut out,cpu_median)?;
+        put(&mut out,b",\"cpu_interval_above_one\":");
+        number(&mut out,cpu_intervals);
+    }
+    Some(joint)
+}
+
+fn require(test: bool, reason: &[u8]) -> Option<()> uses io {
+    if test { return Some(()); }
+    eprint_bytes(&reason);
+    eprint_bytes(b"\n");
+    None
+}
+
+fn quoted(out: &mut Writer, value: &[u8]) -> Option<()> uses alloc {
+    let text = encode_ascii(&value)?;
+    put(&mut out,&text);
+    Some(())
+}
+
+fn workloads(out: &mut Writer, rows: &[Block], plan: &[u8], grouped: bool) -> Option<Vec<u8>> uses alloc {
+    let mut passed = writer();
+    let mut first = true;
+    let names = field(&plan,0,b"workloads");
+    put(&mut out,b",\"workloads\":{");
+    for i in 0usize..9 {
+        comma(&mut out,i > 0);
+        let name = item(&plan,names,i);
+        put_json(&mut out,&plan,name)?;
+        put(&mut out,b":{");
+        let view = View { study: 5, workload: i, grouped: grouped };
+        let joint = summary(&mut out,&rows,&view)?;
+        put(&mut out,b"}");
+        if !grouped && joint == 16 {
+            comma(&mut passed,!first);
+            first = false;
+            put_json(&mut passed,&plan,name)?;
+        }
+    }
+    put(&mut out,b"}");
+    finish(passed)
+}
+
+// Host-supplied records have recursively sorted object keys. The two
+// image fields are compared individually against the repository pins.
+fn images(doc: &[u8], builds: usize, pins: &[u8], expected: usize) -> Option<bool> uses alloc {
+    let pairs = array_offsets(&doc,builds)?;
+    let refs = array_offsets(&pins,expected)?;
+    if pairs.len() != 2 || refs.len() != 2 { return Some(false); }
+    for i in 0usize..2 {
+        if i >= pairs.len() || i >= refs.len() { return None; }
+        let record = field(&doc,pairs[i],b"images");
+        let keys = index(&doc,record)?;
+        let wanted = index(&pins,refs[i])?;
+        if keys.keys.len() != 2 || wanted.keys.len() != 2 ||
+           !same_encoded(&doc,field(&doc,record,b"chain"),&pins,field(&pins,refs[i],b"chain")) ||
+           !same_encoded(&doc,field(&doc,record,b"slices"),&pins,field(&pins,refs[i],b"slices")) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn standard(doc: &[u8], plan: &[u8], history: bool) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    let mut rows: Vec<Block> = vec_new();
+    let trials = index(&doc,field(&doc,0,b"trials"))?;
+    require(trials.keys.len() == 5,b"incomplete study inventory")?;
+    let names = field(&plan,0,b"standard");
+    let pins = field(&plan,0,b"standard_clocks");
+    let mut previous = doc.len();
+    put(&mut out,b"{\"studies\":{");
+    for i in 0usize..5 {
+        let label = string(&plan,item(&plan,names,i))?;
+        let pos = match get(&trials,&label) {
+            Some(v) => v,
+            None => { eprint_bytes(b"incomplete study inventory\n"); return None; },
+        };
+        let n = if i == 2 { 600u64 } else { 120u64 };
+        require(unsigned(&doc,field(&doc,pos,b"samples"))? == n,b"wrong comparison shape")?;
+        let collected = collect(&mut rows,&doc,pos,&plan,&label,i);
+        let digest = match collected {
+            Some(v) => v,
+            None => { eprint_bytes(b"wrong comparison shape\n"); return None; },
+        };
+        if history {
+            let builds = field(&doc,pos,b"builds");
+            let expected = string(&plan,item(&plan,pins,i))?;
+            if i < 4 {
+                require(equal(&digest,&expected),b"changed historical clocks")?;
+                let pair = item(&doc,field(&doc,0,b"images"),i);
+                require(images(&doc,builds,&doc,pair)?,b"different measured executable")?;
+            } else {
+                require(same_encoded(&doc,builds,&doc,previous),b"retest must use the same two measured builds")?;
+                require(equal(&digest,&expected),b"changed retest clocks")?;
+            }
+            previous = builds;
+        }
+        comma(&mut out,i > 0);
+        quoted(&mut out,&label)?;
+        put(&mut out,b":{\"samples\":");
+        number(&mut out,n);
+        put(&mut out,b",\"identity\":");
+        quoted(&mut out,&digest)?;
+        put(&mut out,b",");
+        let view = View { study: i, workload: 9, grouped: false };
+        let count = summary(&mut out,&rows,&view)?;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"}");
+    let passed = workloads(&mut out,&rows,&plan,false)?;
+    put(&mut out,b",\"standard\":{");
+    let full = View { study: 5, workload: 9, grouped: false };
+    let joint = summary(&mut out,&rows,&full)?;
+    put(&mut out,b"},\"consistent\":");
+    flag(&mut out,joint == 144);
+    put(&mut out,b",\"always_passed\":[");
+    put(&mut out,&passed);
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+fn linked_image(out: &mut Writer, doc: &[u8], plan: &[u8], link: usize, original: usize,
+                pin: usize, kind: &[u8], retained: bool) -> Option<()> uses alloc,io {
+    let entry = field(&doc,link,&kind);
+    let before = field(&doc,entry,b"image_sha256");
+    let after = field(&doc,entry,b"rebuild_sha256");
+    require(same_encoded(&doc,before,&plan,field(&plan,original,&kind)) &&
+            unsigned(&doc,field(&doc,entry,b"sections"))? == 16,b"unqualified reference link")?;
+    if retained {
+        require(same_encoded(&doc,after,&plan,field(&plan,pin,&kind)),b"different retained replication links")?;
+    }
+    quoted(&mut out,&kind)?;
+    put(&mut out,b":");
+    put_json(&mut out,&doc,after)?;
+    Some(())
+}
+
+// Bind both fresh links to the original reference pair and to the images
+// in each run. A user-specified replication has no retained clock pins.
+fn linked(doc: &[u8], plan: &[u8], links: usize, retained: bool) -> Option<Vec<u8>> uses alloc,io {
+    let refs = field(&plan,0,b"images");
+    let replicas = field(&plan,0,b"replicas");
+    let pair = array_offsets(&doc,links)?;
+    require(pair.len() == 2,b"unqualified reference link")?;
+    let mut out = writer();
+    put(&mut out,b"[");
+    for i in 0usize..2 {
+        let link = item(&doc,links,i);
+        let original = item(&plan,refs,i);
+        let pin = item(&plan,replicas,i);
+        comma(&mut out,i != 0);
+        put(&mut out,b"{");
+        linked_image(&mut out,&doc,&plan,link,original,pin,b"slices",retained)?;
+        put(&mut out,b",");
+        linked_image(&mut out,&doc,&plan,link,original,pin,b"chain",retained)?;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+fn protocol(rows: &mut Vec<Block>, doc: &[u8], pos: usize, plan: &[u8], label: &[u8], i: usize)
+    -> Option<[u8;64]> uses alloc,io {
+    require(unsigned(&doc,field(&doc,pos,b"samples"))? == 120 &&
+            unsigned(&doc,field(&doc,pos,b"pairs"))? == 4320,b"different comparison protocol")?;
+    let collected = collect(&mut rows,&doc,pos,&plan,&label,i);
+    match collected {
+        Some(v) => Some(v),
+        None => { eprint_bytes(b"different comparison protocol\n"); None },
+    }
+}
+
+fn validated(out: &mut Writer, rows: &[Block], doc: &[u8], pos: usize, view: &View, digest: &[u8])
+    -> Option<()> uses alloc,io {
+    let joint = summary(&mut out,&rows,&view)?;
+    require(joint == unsigned(&doc,field(&doc,pos,b"joint"))?,b"inconsistent comparison count")?;
+    put(&mut out,b",\"identity\":");
+    quoted(&mut out,&digest)?;
+    Some(())
+}
+
+fn single(doc: &[u8], plan: &[u8], failures: bool) -> Option<Vec<u8>> uses alloc,io {
+    let mut out = writer();
+    let mut rows: Vec<Block> = vec_new();
+    let pos = field(&doc,0,b"trial");
+    let view = View { study: 0, workload: 9, grouped: true };
+    if failures {
+        let identity = collect(&mut rows,&doc,pos,&plan,b"",0)?;
+        let count = misses(&mut out,&rows,&view,true)?;
+    } else {
+        let digest = protocol(&mut rows,&doc,pos,&plan,b"",0)?;
+        require(images(&doc,field(&doc,pos,b"builds"),&doc,field(&doc,0,b"images"))?,b"different measured images")?;
+        put(&mut out,b"{");
+        validated(&mut out,&rows,&doc,pos,&view,&digest)?;
+        put(&mut out,b"}");
+    }
+    finish(out)
+}
+
+fn strict(out: &mut Writer, rows: &[Block], view: &View, n: usize) -> Option<bool> uses alloc {
+    let mut failed = writer();
+    let bad = misses(&mut failed,&rows,&view,true)?;
+    if bad > n { return None; }
+    put(&mut out,b",\"strict\":");
+    number(&mut out,(n-bad) as u64);
+    if view.study < 5 {
+        put(&mut out,b",\"strict_misses\":");
+        let names = finish(failed)?;
+        put(&mut out,&names);
+    }
+    Some(bad == 0)
+}
+
+fn grouped(doc: &[u8], plan: &[u8], replicas: bool, retained: bool) -> Option<Vec<u8>> uses alloc,io {
+    let mut rows: Vec<Block> = vec_new();
+    let mut out = writer();
+    let trials = array_offsets(&doc,field(&doc,0,b"trials"))?;
+    let checks = array_offsets(&doc,field(&doc,0,b"checks"))?;
+    let refs = field(&plan,0,b"images");
+    let clocks = field(&plan,0,b"clocks");
+    let mut labels = field(&plan,0,b"history");
+    let mut n = 2usize;
+    let mut current: Vec<u8> = vec_new();
+    if replicas {
+        n = 4;
+        labels = field(&plan,0,b"replica_labels");
+        let links = field(&doc,0,b"links");
+        current = linked(&doc,&plan,links,retained)?;
+        put(&mut out,b"{\"links\":");
+        put_json(&mut out,&doc,links)?;
+    } else {
+        put(&mut out,b"{\"images\":");
+        put_json(&mut out,&plan,refs)?;
+    }
+    require(trials.len() == n && checks.len() == n,b"incomplete study inventory")?;
+    let mut previous = doc.len();
+    let mut passed = true;
+    put(&mut out,b",\"studies\":{");
+    for i in 0usize..n {
+        if i >= trials.len() || i >= checks.len() { return None; }
+        let pos = trials[i];
+        let label = string(&plan,item(&plan,labels,i))?;
+        let digest = protocol(&mut rows,&doc,pos,&plan,&label,i)?;
+        let builds = field(&doc,pos,b"builds");
+        let ok = if i < 2 { images(&doc,builds,&plan,refs)? } else { images(&doc,builds,&current,0)? };
+        require(ok,b"different measured images")?;
+        comma(&mut out,i > 0);
+        quoted(&mut out,&label)?;
+        put(&mut out,b":{");
+        let view = View { study: i, workload: 9, grouped: true };
+        validated(&mut out,&rows,&doc,pos,&view,&digest)?;
+        if retained || i < 2 {
+            let expected = string(&plan,item(&plan,clocks,i))?;
+            if !equal(&digest,&expected) {
+                eprint_bytes(b"different clocks for ");
+                eprint_bytes(&label);
+                eprint_bytes(b"\n");
+                return None;
+            }
+        }
+        if i%2 == 1 && !same_encoded(&doc,previous,&doc,builds) {
+            if replicas { eprint_bytes(b"different builds in repeat\n"); }
+            else { eprint_bytes(b"changed builds between studies\n"); }
+            return None;
+        }
+        previous = builds;
+        let check = boolean(&doc,checks[i])?;
+        if replicas {
+            let verified = strict(&mut out,&rows,&view,36)?;
+            require(check == verified,b"inconsistent order gate")?;
+        }
+        passed = passed && check;
+        put(&mut out,b"}");
+    }
+    put(&mut out,b"}");
+    let total = if replicas { 144usize } else { 72usize };
+    let unique = unsigned(&doc,field(&doc,0,b"unique"))?;
+    let complete = unique == total as u64 && rows.len() == total;
+    if replicas { require(complete,b"missing or reused rotation")?; }
+    else { require(complete,b"incomplete or duplicated comparison")?; }
+    let full = View { study: 5, workload: 9, grouped: true };
+    if !replicas {
+        let unused = workloads(&mut out,&rows,&plan,true)?;
+    }
+    put(&mut out,b",\"overall\":{");
+    let joint = summary(&mut out,&rows,&full)?;
+    put(&mut out,b"}");
+    if replicas {
+        let unused = workloads(&mut out,&rows,&plan,true)?;
+        passed = strict(&mut out,&rows,&full,total)?;
+    }
+    put(&mut out,b",\"consistent\":");
+    flag(&mut out,passed && joint == total as u64);
+    put(&mut out,b"}");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env,io {
+    let raw = read_argument(2,64*1024*1024)?;
+    let source = read_argument(3,64*1024)?;
+    let doc = compact(&raw)?;
+    let plan = compact(&source)?;
+    if equal(&mode,b"standard") || equal(&mode,b"history") {
+        return standard(&doc,&plan,equal(&mode,b"history"));
+    }
+    if equal(&mode,b"validate") { return single(&doc,&plan,false); }
+    if equal(&mode,b"failures") { return single(&doc,&plan,true); }
+    if equal(&mode,b"grouped") { return grouped(&doc,&plan,false,true); }
+    if equal(&mode,b"replicas") { return grouped(&doc,&plan,true,true); }
+    if equal(&mode,b"fresh") { return grouped(&doc,&plan,true,false); }
+    None
+}
+
+fn main() -> u8 uses alloc,fs,env,io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(output) => { print_bytes(&output); 0 },
+        None => 1,
+    }
+}

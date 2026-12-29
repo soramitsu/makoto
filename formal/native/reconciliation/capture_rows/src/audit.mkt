@@ -1,0 +1,134 @@
+use std::byte_writer::writer;
+use std::byte_writer::Writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::equal;
+use std::bytes::concat;
+use std::bytes::copy;
+use std::bytes::starts_with;
+use std::decimal::digits;
+use std::json::field;
+use std::json::end;
+use std::json::count;
+use std::json_edit::replace_value;
+use std::json_edit::remove_item;
+use std::json_order::sorted_ascii;
+use std::json_text::indented;
+use std::json_value::at_path;
+use std::json_value::unsigned;
+use std::sha256::hex;
+
+fn matches(doc: &[u8], want: &[u8]) -> Option<bool> uses alloc {
+    let text = indented(&doc,2)?;
+    let raw = concat(&text,b"\n")?;
+    let hash = hex(&raw);
+    Some(equal(&hash,&want))
+}
+
+// Keep the original retail pin separate. The outer digest covers the
+// independent metadata, layouts, growth, edge cases and refusal tables.
+fn refusal(doc: &[u8]) -> Option<u8> uses alloc {
+    let p = field(&doc,0,b"retail");
+    if p >= doc.len() || doc[p] != 123 { return Some(1); }
+    let stop = end(&doc,p);
+    if stop <= p || stop > doc.len() { return None; }
+    if !matches(&doc[p..stop],b"8b5c0ffa4b9ce53291c07f10d1de4a8802733df2142c984e22e5903e1556fb20")? {
+        return Some(2);
+    }
+    if !matches(&doc,b"4e9645928439d886a0575709515f78e8542c5c697b4ed94d3c331fd400dd3f7c")? {
+        return Some(3);
+    }
+    Some(0)
+}
+
+fn value(doc: &[u8], path: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let p = at_path(&doc,0,&path,0)?;
+    let stop = end(&doc,p);
+    if stop <= p || stop > doc.len() { return None; }
+    copy(&doc[p..stop])
+}
+
+fn edit(out: &mut Writer, label: &[u8], doc: &[u8], path: &[u8], replacement: &[u8])
+    -> Option<()> uses alloc
+{
+    let p = at_path(&doc,0,&path,0)?;
+    let changed = if replacement.len() == 0 {
+        let n = count(&doc,p)?;
+        if n == 0 { return None; }
+        remove_item(&doc,p,n-1)?
+    } else {
+        replace_value(&doc,p,&replacement)?
+    };
+    let expected = if starts_with(&path,b"[\"retail\"") { 2u8 } else { 3u8 };
+    if refusal(&changed)? != expected { return None; }
+    put(&mut out,b"\"");
+    put(&mut out,&label);
+    put(&mut out,b"\"");
+    Some(())
+}
+
+fn controls(doc: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    put(&mut out,b"[");
+    let kind = value(&doc,b"[\"edges\",\"sha256\",\"kind\"]")?;
+    let collected = value(&doc,b"[\"retail\",\"sha256\",\"collected\"]")?;
+    let n = unsigned(&doc,at_path(&doc,0,b"[\"retail\",\"sums\",0]",0)?)?;
+    if n == u64::MAX { return None; }
+    let total = digits(n+1)?;
+    let zero = copy(b"\"0000000000000000000000000000000000000000000000000000000000000000\"")?;
+    for i in 0usize..33usize {
+        if i != 0 { put(&mut out,b","); }
+        let trial = match i {
+            0 => edit(&mut out,b"column stride",&doc,b"[\"layout\",\"vector_offsets\",1]",b"16"),
+            1 => edit(&mut out,b"receipt tag",&doc,b"[\"layout\",\"receipt_offsets\",1]",b"24"),
+            2 => edit(&mut out,b"payload",&doc,b"[\"layout\",\"assessment_payload\"]",b"16"),
+            3 => edit(&mut out,b"pointer",&doc,b"[\"layout\",\"capacity_pointer_length\",1]",b"16"),
+            4 => edit(&mut out,b"capture",&doc,b"[\"layout\",\"capture_bytes\"]",b"16"),
+            5 => edit(&mut out,b"capacity",&doc,b"[\"growth_rows_byte_capacity_word_capacity\",1,1]",b"4"),
+            6 => edit(&mut out,b"growth length type",&doc,b"[\"growth_rows_byte_capacity_word_capacity\",1,0]",b"true"),
+            7 => edit(&mut out,b"flag byte",&doc,b"[\"edges\",\"sha256\",\"flags\"]",&zero),
+            8 => edit(&mut out,b"refusal",&doc,b"[\"edges\",\"outcomes\",\"3\"]",b"0"),
+            9 => edit(&mut out,b"mixed width",&doc,b"[\"edges\",\"sha256\",\"count\"]",&kind),
+            10 => edit(&mut out,b"retail extent",&doc,b"[\"retail\",\"rows\"]",b"999999"),
+            11 => edit(&mut out,b"retail data",&doc,b"[\"retail\",\"sha256\",\"scheduled\"]",&collected),
+            12 => edit(&mut out,b"ledger",&doc,b"[\"retail\",\"sums\",0]",&total),
+            13 => edit(&mut out,b"kernel",&doc,b"[\"kernel_object_sha256\"]",&zero),
+            14 => edit(&mut out,b"refusal index",&doc,b"[\"refusals\",3,\"index\"]",b"65534"),
+            15 => edit(&mut out,b"local count",&doc,b"[\"refusals\",3,\"accepted\"]",b"65535"),
+            16 => edit(&mut out,b"retry code",&doc,b"[\"refusals\",5,\"retry_code\"]",b"0"),
+            17 => edit(&mut out,b"prefix totals",&doc,b"[\"refusals\",11,\"sums\",2]",b"0"),
+            18 => edit(&mut out,b"defect opening",&doc,b"[\"defects\",\"opening\",3]",b"0"),
+            19 => edit(&mut out,b"defect missing",&doc,b"[\"defects\",\"refusals\"]",b""),
+            20 => edit(&mut out,b"defect duplicate",&doc,b"[\"defects\",\"refusals\",10,\"defect\"]",b"9"),
+            21 => edit(&mut out,b"defect origin",&doc,b"[\"defects\",\"refusals\",9,\"index\"]",b"0"),
+            22 => edit(&mut out,b"defect projection",&doc,b"[\"defects\",\"refusals\",6,\"row\",1]",b"100"),
+            23 => edit(&mut out,b"defect accepted",&doc,b"[\"defects\",\"refusals\",20,\"accepted\"]",b"1"),
+            24 => edit(&mut out,b"defect kind swap",&doc,b"[\"defects\",\"refusals\",24,\"code\"]",b"3"),
+            25 => edit(&mut out,b"defect totals",&doc,b"[\"defects\",\"refusals\",4,\"sums\",6]",b"0"),
+            26 => edit(&mut out,b"defect retry",&doc,b"[\"defects\",\"refusals\",25,\"retry_code\"]",b"0"),
+            27 => edit(&mut out,b"defect retry progress",&doc,b"[\"defects\",\"refusals\",8,\"retry_accepted\"]",b"1"),
+            28 => edit(&mut out,b"defect retry totals",&doc,b"[\"defects\",\"refusals\",2,\"retry_sums\",0]",b"2"),
+            29 => edit(&mut out,b"matched account",&doc,b"[\"defects\",\"noops\",0,\"account\"]",b"7"),
+            30 => edit(&mut out,b"matched revision",&doc,b"[\"defects\",\"noops\",1,\"revision\"]",b"1"),
+            31 => edit(&mut out,b"matched payment",&doc,b"[\"defects\",\"noops\",1,\"code\"]",b"3"),
+            32 => edit(&mut out,b"matched credit",&doc,b"[\"defects\",\"noops\",0,\"sums\",6]",b"10"),
+            _ => None,
+        };
+        trial?;
+    }
+    put(&mut out,b"]");
+    finish(out)
+}
+
+pub fn validate(raw: &[u8], mutations: bool) -> Option<Vec<u8>> {
+    if raw.len() == 0 { return None; }
+    let doc = sorted_ascii(&raw)?;
+    match refusal(&doc)? {
+        0 => {},
+        1 => { eprint_bytes(b"capture probe report schema\n"); return None; },
+        2 => { eprint_bytes(b"capture probe retail digests or sums\n"); return None; },
+        _ => { eprint_bytes(b"capture probe layout, growth or projection\n"); return None; },
+    }
+    if mutations { return controls(&doc); }
+    copy(b"true")
+}

@@ -1,0 +1,335 @@
+// Derive the prepared String adapter from the selected library's manifest,
+// the emitted consumer Core and both compiler replay messages.
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::file_args::path_argument;
+use std::json::field;
+use std::json::is_value;
+use std::json_members::add;
+use std::json_members::add_value;
+use std::json_members::ordered_object;
+use std::json_object::checked;
+use std::json_order::sorted_ascii;
+use std::json_value::array_offsets;
+use std::json_value::string;
+use std::json_value::unsigned;
+use std::makoto_digest::v1;
+use tomlv1_scan::RULES_08;
+use tomlv1_read::ABSENT;
+
+fn toolchain(out: &mut Writer, doc: &[u8]) -> Option<()> uses alloc {
+    let mut nodes: Vec<tomlv1_tree::Node> = vec_new();
+    let report = tomlv1_doc::parse_vec(&doc,RULES_08,&mut nodes);
+    if report.status != tomlv1_scan::STATUS_OK || report.used == 0 || report.used > nodes.len() {
+        return None;
+    }
+    let table = tomlv1_read::get(&doc,&nodes,0,b"toolchain");
+    if !tomlv1_read::is_table(&nodes,table) { return None; }
+    let at = tomlv1_read::get(&doc,&nodes,table,b"makoto");
+    let mut version: Vec<u8> = vec_new();
+    let ok = tomlv1_read::string_vec(&doc,&nodes,at,RULES_08,&mut version);
+    if !ok { return None; }
+    if equal(&version,b"0.1.0") {
+        put(&mut out,b"makoto = \"0.1.0\"\nproof_profile = \"makoto-linear/3\"\n");
+        return Some(());
+    }
+    let mut node = tomlv1_read::first(&nodes,table);
+    for i in 0usize..nodes.len() {
+        if node == ABSENT { return Some(()); }
+        let mut key: Vec<u8> = vec_new();
+        let mut value: Vec<u8> = vec_new();
+        let name_ok = tomlv1_read::key_vec(&doc,&nodes,node,&mut key);
+        let text_ok = tomlv1_read::string_vec(&doc,&nodes,node,RULES_08,&mut value);
+        if !name_ok || !text_ok { return None; }
+        let quoted = std::json_string::encode_ascii(&value)?;
+        put(&mut out,&key);
+        put(&mut out,b" = ");
+        put(&mut out,&quoted);
+        put(&mut out,b"\n");
+        node = tomlv1_read::next(&nodes,node);
+    }
+    None
+}
+
+fn manifest(doc: &[u8], package: &[u8], consumer: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let relative = std::path::relative_between(&package,&consumer)?;
+    let quoted = std::json_string::encode(&relative)?;
+    let mut out = writer();
+    put(&mut out,b"[package]\nname = \"norito_probe\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[toolchain]\n");
+    toolchain(&mut out,&doc)?;
+    put(&mut out,b"\n[capabilities]\nio = true\n\n[dependencies]\nnorito = { path = ");
+    put(&mut out,&quoted);
+    put(&mut out,b" }\n");
+    finish(out)
+}
+
+fn ordinal(doc: &[u8], rows: &[usize], structure: bool, module: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut match_at = rows.len();
+    for i in 0usize..rows.len() {
+        if i >= rows.len() { return None; }
+        let row = if structure { field(&doc,rows[i],b"Struct") } else { rows[i] };
+        if row >= doc.len() { continue; }
+        let id = field(&doc,row,b"name");
+        let source = string(&doc,field(&doc,id,b"module"))?;
+        let item = string(&doc,field(&doc,id,b"name"))?;
+        if equal(&source,&module) && equal(&item,&name) {
+            if match_at != rows.len() { return None; }
+            match_at = i;
+        }
+    }
+    if match_at == rows.len() { return None; }
+    digits(match_at as u64)
+}
+
+fn substitution(names: &mut Vec<Vec<u8>>, value: Vec<u8>) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut names,1);
+    if !room { return None; }
+    vec_push(&mut names,value);
+    Some(())
+}
+
+fn adapter(raw: &[u8], pattern: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let doc = checked(&raw)?;
+    let types = array_offsets(&doc,field(&doc,0,b"types"))?;
+    let fns = array_offsets(&doc,field(&doc,0,b"fns"))?;
+    let mut names: Vec<Vec<u8>> = vec_new();
+    let text = ordinal(&doc,&types,true,b"text",b"Text")?;
+    let empty = ordinal(&doc,&fns,false,b"text",b"empty")?;
+    let prepare = ordinal(&doc,&fns,false,b"main",b"prepare")?;
+    let encode = ordinal(&doc,&fns,false,b"main",b"encode_prepared")?;
+    let schema = ordinal(&doc,&fns,false,b"main",b"string_schema")?;
+    let encode_text = ordinal(&doc,&fns,false,b"main",b"encode_text")?;
+    let borrow = ordinal(&doc,&fns,false,b"main",b"borrow_text")?;
+    substitution(&mut names,text)?;
+    substitution(&mut names,empty)?;
+    substitution(&mut names,prepare)?;
+    substitution(&mut names,encode)?;
+    substitution(&mut names,schema)?;
+    substitution(&mut names,encode_text)?;
+    substitution(&mut names,borrow)?;
+    std::template::render(&pattern,&names)
+}
+
+fn program_id(raw: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let n = if raw.len() > 0 && raw[raw.len()-1] == 10 { raw.len()-1 } else { raw.len() };
+    v1(b"core",&raw[0..n])
+}
+
+fn core_log(log: &[u8], id: &[u8]) -> bool {
+    let mut accepted = false;
+    let mut start = 0usize;
+    while start < log.len()
+        decreases log.len()-start
+    {
+        let pos = find(&log,b"Core sha256:",start);
+        if pos < start || pos >= log.len() || log.len()-pos < 77 { break; }
+        if log[pos+76] == 41 && std::hex::is_lowercase(&log[pos+12..pos+76]) {
+            if !equal(&log[pos+5..pos+76],&id) { return false; }
+            accepted = true;
+        }
+        start = pos+1;
+    }
+    accepted
+}
+
+fn replays(log: &[u8]) -> Option<u64> uses alloc {
+    let prefix = b"proof replay accepted all ";
+    let suffix = b" obligations (makoto-linear/3)";
+    let mut start = 0usize;
+    let mut count = 0usize;
+    let mut first: Vec<u8> = vec_new();
+    while start < log.len()
+        decreases log.len()-start
+    {
+        let pos = find(&log,&prefix,start);
+        if pos < start || pos >= log.len() || log.len()-pos <= prefix.len() { break; }
+        start = pos+1;
+        let begin = pos+prefix.len();
+        match std::byte_fields::digit_run(&log,begin,10) {
+            Some(span) => {
+                if span.end <= begin || span.end > log.len() { return None; }
+                if !std::bytes::starts_with(&log[span.end..log.len()],&suffix) { continue; }
+                if count == 0 { first = copy(&log[begin..span.end])?; }
+                else if count > 1 || !equal(&log[begin..span.end],&first) { return None; }
+                count += 1;
+            },
+            None => {},
+        }
+    }
+    let n = std::decimal::parse_u64(&first)?;
+    if count != 2 || n == 0 { return None; }
+    Some(n)
+}
+
+fn consumer(program: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let id = program_id(&program)?;
+    if !core_log(&log,&id) { return None; }
+    digits(replays(&log)?)
+}
+
+fn source(raw: &[u8], core: &[u8], emitted: &[u8], log: &[u8]) -> Option<Vec<u8>> uses alloc {
+    if emitted.len() == 0 || emitted[emitted.len()-1] != 10 || !equal(&core,&emitted[0..emitted.len()-1]) {
+        return None;
+    }
+    let cert = checked(&raw)?;
+    let rows = array_offsets(&cert,field(&cert,0,b"obligations"))?;
+    if rows.len() == 0 || !is_value(&cert,field(&cert,field(&cert,0,b"package"),b"name"),b"\"norito\"")
+        || !is_value(&cert,field(&cert,0,b"stage"),b"\"S0\"")
+        || !is_value(&cert,field(&cert,0,b"assumptions"),b"[]") { return None; }
+    let summary = field(&cert,0,b"summary");
+    let members = std::json_value::member_offsets(&cert,summary)?;
+    if members.len() != 4 || unsigned(&cert,field(&cert,summary,b"total"))? != rows.len() as u64
+        || unsigned(&cert,field(&cert,summary,b"proved"))? != rows.len() as u64
+        || unsigned(&cert,field(&cert,summary,b"open"))? != 0
+        || unsigned(&cert,field(&cert,summary,b"assumed"))? != 0 { return None; }
+    let messages = std::json_text::from_lines(&log)?;
+    if !std::json_object::unique_names(&messages) { return None; }
+    let row = std::json_array::unique_by_string(&messages,0,b"kind",b"verify")?;
+    let ofuda = v1(b"ofuda",&raw)?;
+    let artifact = v1(b"artifact",&core)?;
+    let canonical = v1(b"core",&core)?;
+    let receipt = string(&messages,field(&messages,row,b"ofuda"))?;
+    let selected = string(&messages,field(&messages,row,b"artifact"))?;
+    let signed = string(&cert,field(&cert,0,b"core"))?;
+    if !is_value(&messages,field(&messages,row,b"outcome"),b"\"accepted\"")
+        || !equal(&ofuda,&receipt) || !equal(&artifact,&selected) || !equal(&canonical,&signed) { return None; }
+    let mut fields: Vec<u8> = vec_new();
+    add(&mut fields,b"source_ofuda",&ofuda,true)?;
+    add_value(&mut fields,b"source_tree",&cert,field(&cert,field(&cert,0,b"sources"),b"tree"))?;
+    Some(fields)
+}
+
+fn input(at: usize) -> Option<Vec<u8>> uses alloc,env,fs {
+    std::file_args::read_argument(at,134217728)
+}
+
+fn read(stage: &[u8], name: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let path = match std::path::join(&stage,&name) { Ok(p) => p, Err(_) => { return None; }, };
+    match std::file_snapshot::read(&path,134217728) { Ok(data) => Some(data), Err(_) => None, }
+}
+
+fn binding(stage: &[u8]) -> Option<Vec<u8>> uses alloc,fs {
+    let cert = read(&stage,b"source/norito.ofuda")?;
+    let artifact = read(&stage,b"source/norito.core")?;
+    let library = read(&stage,b"library.core.json")?;
+    let log = read(&stage,b"source-replay.jsonl")?;
+    source(&cert,&artifact,&library,&log)
+}
+
+fn entries(raw: &[u8], records: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let code = std::json_text::compact(&raw)?;
+    let exports = std::json_text::from_lines(&records)?;
+    let rows = array_offsets(&code,0)?;
+    let addresses = array_offsets(&exports,0)?;
+    if rows.len() != 3 || addresses.len() != 3 { return None; }
+    for i in 0usize..3usize {
+        if i >= rows.len() || i >= addresses.len() { return None; }
+        let body = array_offsets(&code,rows[i])?;
+        if body.len() != 2 || unsigned(&code,body[0])? != unsigned(&exports,addresses[i])? { return None; }
+    }
+    copy(b"[\"makoto_encode_prepared\",\"makoto_prepare\",\"makoto_free\"]")
+}
+
+fn hash_file(m: &mut Vec<u8>, key: &[u8], index: usize) -> Option<()> uses alloc,fs,env {
+    let path = path_argument(index)?;
+    match std::file_snapshot::digest(&path,1073741824) {
+        Ok(snapshot) => add(&mut m,&key,&snapshot.hash,true),
+        Err(_) => None,
+    }
+}
+
+fn report(stage: &[u8], evidence: &[u8]) -> Option<Vec<u8>> uses alloc,fs,env {
+    let mut fields = binding(&stage)?;
+    let goals = read(&evidence,b"statements")?;
+    let source_goals = checked(&goals)?;
+    let code = read(&evidence,b"code")?;
+    let exports = read(&evidence,b"exports")?;
+    let names = entries(&code,&exports)?;
+    let program = read(&stage,b"consumer/benchmark.core.json")?;
+    let log = read(&stage,b"consumer/compiler.log")?;
+    let count = consumer(&program,&log)?;
+    let checksum = std::sha256::hex(&log);
+    let image = read(&stage,b"libnorito_onecall.dylib")?;
+    let digest = std::sha256::hex(&image);
+    let binding_raw = read(&evidence,b"encoder.json")?;
+    let machine_raw = read(&evidence,b"machine.json")?;
+    let encoder = checked(&binding_raw)?;
+    let machine = checked(&machine_raw)?;
+    let signed = string(&encoder,field(&encoder,0,b"image_sha256"))?;
+    let completion = field(&machine,0,b"completion");
+    let actual = string(&machine,field(&machine,completion,b"image_sha256"))?;
+    if !equal(&signed,&actual) || !equal(&digest,&actual) { return None; }
+    let directory = std::path::file_name(&stage)?;
+    add(&mut fields,b"image",b"libnorito_onecall.dylib",true)?;
+    add(&mut fields,b"image_sha256",&signed,true)?;
+    add(&mut fields,b"source_obligations",&source_goals,false)?;
+    add(&mut fields,b"consumer_obligations",&count,false)?;
+    add(&mut fields,b"compiler_log_sha256",&checksum,true)?;
+    add(&mut fields,b"exports",&names,false)?;
+    add(&mut fields,b"encoder",&encoder,false)?;
+    add(&mut fields,b"machine",&machine,false)?;
+    add(&mut fields,b"proof_directory",&directory,true)?;
+    hash_file(&mut fields,b"compiler_sha256",4)?;
+    hash_file(&mut fields,b"verifier_sha256",5)?;
+    let doc = ordered_object(&fields)?;
+    let sorted = sorted_ascii(&doc)?;
+    let pretty = std::json_text::indented(&sorted,2)?;
+    std::bytes::concat(&pretty,b"\n")
+}
+
+fn end(idx: usize) -> bool uses env {
+    let mut extra = [0u8;1];
+    let n = os_arg(idx,&mut extra);
+    n == -2
+}
+
+fn run() -> Option<Vec<u8>> uses alloc,env,fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"manifest") && end(5) {
+        let doc = input(2)?;
+        let package = path_argument(3)?;
+        let folder = path_argument(4)?;
+        return manifest(&doc,&package,&folder);
+    }
+    if equal(&mode,b"source") && end(3) {
+        let stage = path_argument(2)?;
+        let fields = binding(&stage)?;
+        return ordered_object(&fields);
+    }
+    if equal(&mode,b"adapter") && end(4) {
+        let raw = input(2)?;
+        let pattern = input(3)?;
+        return adapter(&raw,&pattern);
+    }
+    if equal(&mode,b"consumer") && end(4) {
+        let raw = input(2)?;
+        let log = input(3)?;
+        let _count = consumer(&raw,&log)?;
+        let id = program_id(&raw)?;
+        return std::template::render_one(b"Benchmark Makoto Core @0@\n",&id);
+    }
+    if equal(&mode,b"entries") && end(4) {
+        let code = input(2)?;
+        let addresses = input(3)?;
+        return entries(&code,&addresses);
+    }
+    if equal(&mode,b"report") && end(6) {
+        let stage = path_argument(2)?;
+        let evidence = path_argument(3)?;
+        return report(&stage,&evidence);
+    }
+    None
+}
+
+fn main() -> u8 uses alloc,env,fs,io {
+    match run() {
+        Some(bytes) => { print_bytes(&bytes); 0 },
+        None => { eprint_bytes(b"prepared encoder: invalid manifest, source, consumer or linked evidence\n"); 1 },
+    }
+}

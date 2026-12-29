@@ -1,0 +1,897 @@
+use arithmetic::Stream;
+use arithmetic::draw;
+use arithmetic::fraction;
+use arithmetic::choose;
+use arithmetic::ty;
+use arithmetic::signed;
+use std::bytes::copy;
+use std::bytes::concat;
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::decimal::digits;
+use std::byte_fields::contains_identifier;
+use std::template::render;
+use std::template::render_one;
+use std::template::render_two;
+use std::template::render_three;
+
+fn unsigned(n: u128) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    std::byte_writer::number128(&mut out,n);
+    finish(out)
+}
+
+// The first eight type indices match arithmetic::ty. Keep usize
+// separate from u64 since they have different conversion targets.
+fn name_of(t: usize) -> Option<Vec<u8>> uses alloc {
+    if t == 8 { return copy(b"usize"); }
+    if t == 9 { return copy(b"u128"); }
+    if t == 10 { return copy(b"i128"); }
+    if t == 11 { return copy(b"bool"); }
+    ty(t)
+}
+
+fn bits(t: usize) -> usize
+    ensures 8 <= result && result <= 128
+{
+    if t >= 9 { return 128; }
+    if t == 8 { return 64; }
+    if t % 4 == 0 { return 8; }
+    if t % 4 == 1 { return 16; }
+    if t % 4 == 2 { return 32; }
+    64
+}
+
+fn negative(t: usize) -> bool {
+    (t >= 4 && t < 8) || t == 10
+}
+
+fn high(t: usize) -> u128 {
+    let n = bits(t);
+    let k = if negative(t) { n-1 } else { n };
+    if k >= 128 { return u128::MAX; }
+    (1u128 <<% (k as u32)) -% 1
+}
+
+fn pick(r: &mut Stream, options: &[usize]) -> Option<usize> {
+    let at = draw(&mut r,options.len())?;
+    if at >= options.len() { return None; }
+    Some(options[at])
+}
+
+fn select(r: &mut Stream, options: &[Vec<u8>]) -> Option<Vec<u8>> uses alloc {
+    let at = draw(&mut r,options.len())?;
+    if at >= options.len() { return None; }
+    copy(&options[at])
+}
+
+fn constant(r: &mut Stream) -> Option<u128> {
+    let n = bits(r.kind);
+    let hi = high(r.kind);
+    let p = draw(&mut r,n-1)?;
+    if p >= 128 { return None; }
+    let choices = [0u128,1,2,3,7,8,10,16,31,64,100,127,hi,hi -% 1,hi/2,(hi/2) +% 1,1u128 <<% (p as u32)];
+    let i = draw(&mut r,17)?;
+    if i >= 17 { return None; }
+    Some(choices[i])
+}
+
+fn k(r: &mut Stream) -> Option<Vec<u8>> uses alloc {
+    let value = constant(&mut r)?;
+    unsigned(value)
+}
+
+fn operand(r: &mut Stream, var: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let literal = k(&mut r)?;
+    let at = draw(&mut r,2)?;
+    if at == 0 { return copy(&var); }
+    Some(literal)
+}
+
+fn condition(r: &mut Stream, first: &[u8], second: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let i = draw(&mut r,2)?;
+    let x = if i == 0 { copy(&first)? } else { copy(&second)? };
+    let op = choose(&mut r,b"< <= == != > >=")?;
+    let literal = k(&mut r)?;
+    let choices = [copy(&first)?,copy(&second)?,literal];
+    let y = select(&mut r,&choices)?;
+    render_three(b"@0@ @1@ @2@",&x,&op,&y)
+}
+
+fn test(r: &mut Stream) -> Option<Vec<u8>> uses alloc {
+    let cond = condition(&mut r,b"a",b"b")?;
+    Some(cond)
+}
+
+struct Change {
+    start: usize,
+    end: usize,
+    replacement: Vec<u8>,
+}
+
+fn word(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn space(c: u8) -> bool {
+    c == 32 || c == 10 || c == 9
+}
+
+fn add(edits: &mut Vec<Change>, a: usize, b: usize, text: &[u8]) -> Option<()> uses alloc {
+    let room = vec_try_reserve(&mut edits,1);
+    if !room { return None; }
+    let edit = Change { start:a, end:b, replacement:copy(&text)? };
+    vec_push(&mut edits,edit);
+    Some(())
+}
+
+// Only free-standing operators are candidates. Names and numbers must
+// be complete tokens, so neither a suffix nor part of an index changes.
+// The token 1 has two replacements, each with its own selection weight.
+fn changed(r: &mut Stream, text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut edits: Vec<Change> = vec_new();
+    let mut a = 0usize;
+    while a < text.len()
+        invariant a <= text.len()
+        decreases text.len()-a
+    {
+        let mut b = a+1;
+        if word(text[a]) {
+            while b < text.len() && word(text[b])
+                invariant a < b && b <= text.len()
+                decreases text.len()-b
+            { b += 1; }
+            if equal(&text[a..b],b"a") { let ok = add(&mut edits,a,b,b"b")?; }
+            if equal(&text[a..b],b"b") { let ok = add(&mut edits,a,b,b"a")?; }
+            if equal(&text[a..b],b"0") { let ok = add(&mut edits,a,b,b"1")?; }
+            if equal(&text[a..b],b"1") {
+                let first = add(&mut edits,a,b,b"0")?;
+                let next = add(&mut edits,a,b,b"2")?;
+            }
+            if equal(&text[a..b],b"2") { let ok = add(&mut edits,a,b,b"3")?; }
+            if equal(&text[a..b],b"MAX") { let ok = add(&mut edits,a,b,b"MIN")?; }
+            if equal(&text[a..b],b"true") { let ok = add(&mut edits,a,b,b"false")?; }
+        } else if a > 0 && space(text[a-1]) && !space(text[a]) {
+            if b < text.len() && !space(text[b]) && !word(text[b]) { b += 1; }
+            if b < text.len() && space(text[b]) {
+                if equal(&text[a..b],b"<=") { let ok = add(&mut edits,a,b,b"<")?; }
+                if equal(&text[a..b],b"<") { let ok = add(&mut edits,a,b,b"<=")?; }
+                if equal(&text[a..b],b">=") { let ok = add(&mut edits,a,b,b">")?; }
+                if equal(&text[a..b],b">") { let ok = add(&mut edits,a,b,b">=")?; }
+                if equal(&text[a..b],b"==") { let ok = add(&mut edits,a,b,b"!=")?; }
+                if equal(&text[a..b],b"&&") { let ok = add(&mut edits,a,b,b"||")?; }
+                if equal(&text[a..b],b"||") { let ok = add(&mut edits,a,b,b"&&")?; }
+                if equal(&text[a..b],b"+%") { let ok = add(&mut edits,a,b,b"-%")?; }
+                if equal(&text[a..b],b"-%") { let ok = add(&mut edits,a,b,b"+%")?; }
+                if equal(&text[a..b],b"&") { let ok = add(&mut edits,a,b,b"|")?; }
+                if equal(&text[a..b],b"^") { let ok = add(&mut edits,a,b,b"&")?; }
+                if equal(&text[a..b],b">>") { let ok = add(&mut edits,a,b,b"<<%")?; }
+            }
+        }
+        if b <= a || b > text.len() { return None; }
+        a = b;
+    }
+    if edits.len() == 0 { return copy(&text); }
+    let i = draw(&mut r,edits.len())?;
+    if i >= edits.len() { return None; }
+    std::source_text::replace_span(&text,edits[i].start,edits[i].end,&edits[i].replacement)
+}
+
+// Construct candidates in source order. Even discarded alternatives
+// consume random draws, including nested comparisons and constants.
+fn simple(r: &mut Stream) -> Option<Vec<u8>> uses alloc {
+    let op = choose(&mut r,b"+% -% *% & | ^")?;
+    let y = operand(&mut r,b"b")?;
+    render_two(b"(a @0@ @1@)",&op,&y)
+}
+
+fn expression(r: &mut Stream) -> Option<Vec<u8>> uses alloc {
+    if r.kind < 8 { return arithmetic::value_expression(&mut r); }
+    let x = simple(&mut r)?;
+    let y = simple(&mut r)?;
+    let width = bits(r.kind);
+    let shift = draw(&mut r,width)?;
+    let n = digits(shift as u64)?;
+    let op = choose(&mut r,b"^ +% *% -%")?;
+    let dir = choose(&mut r,b">> <<%")?;
+    let text_args = [copy(&x)?,copy(&op)?,copy(&y)?,copy(&dir)?,copy(&n)?];
+    let text = render(b"@0@ @1@ (@2@ @3@ @4@)",&text_args)?;
+    Some(text)
+}
+
+fn saturate(r: &mut Stream) -> Option<Vec<u8>> uses alloc {
+    let t = name_of(r.kind)?;
+    let is_signed = negative(r.kind);
+    let at = draw(&mut r,if is_signed { 3 } else { 5 })?;
+    if is_signed {
+        if at > 0 { return render_one(b"if b > 0 && a > @0@::MAX - b { return @0@::MAX; } if b < 0 && a < @0@::MIN - b { return @0@::MIN; } a + b",&t); }
+    } else {
+        if at == 0 { return render_one(b"if a > @0@::MAX - b { @0@::MAX } else { a + b }",&t); }
+        if at == 1 { return copy(b"if a < b { 0 } else { a - b }"); }
+        if at == 2 { return render_one(b"if b != 0 && a > @0@::MAX / b { @0@::MAX } else { a * b }",&t); }
+        if at == 3 { return render_one(b"let x: @0@ = a +% b; if x < a { @0@::MAX } else { x }",&t); }
+    }
+    copy(b"if a > b { a - b } else { b - a }")
+}
+
+struct Unit {
+    output: usize,
+    pair: bool,
+    helper: Vec<u8>,
+}
+
+fn order(r: &mut Stream, u: &mut Unit) -> Option<Vec<u8>> uses alloc {
+    let kind_options = [0usize,2,6];
+    let kind = pick(&mut r,&kind_options)?;
+    u.output = kind;
+    let mut order = [0usize;3];
+    let ok = std::mt19937::sample_indices(&mut r.state,&mut r.cursor,3,&mut order);
+    if !ok { return None; }
+    let x = digits(order[0] as u64)?;
+    let y = digits(order[1] as u64)?;
+    let z = digits(order[2] as u64)?;
+    let at = draw(&mut r,3)?;
+    if at == 0 { return render_three(b"if a < b { @0@ } else if a == b { @1@ } else { @2@ }",&x,&y,&z); }
+    if at == 1 { return render_three(b"if a < b { return @0@; } if a > b { return @1@; } @2@",&x,&y,&z); }
+    render_three(b"if a == b { return @0@; } if b < a { @1@ } else { @2@ }",&x,&y,&z)
+}
+
+fn selection(r: &mut Stream) -> Option<Vec<u8>> uses alloc {
+    let t = name_of(r.kind)?;
+    let a = k(&mut r)?;
+    let b = k(&mut r)?;
+    let c = k(&mut r)?;
+    let d = k(&mut r)?;
+    let one = test(&mut r)?;
+    let e = k(&mut r)?;
+    let two = test(&mut r)?;
+    let at = draw(&mut r,6)?;
+    if at == 0 { return copy(b"if a < b { a } else { b }"); }
+    if at == 1 { return copy(b"if a <= b { b } else { a }"); }
+    if at == 2 {
+        let args = [a,b,c,d];
+        return render(b"if a < @0@ { @1@ } else if a > @2@ { @3@ } else { a }",&args);
+    }
+    if at == 3 { return render_one(b"let mut m: @0@ = a; if b < m { m = b; } m",&t); }
+    if at == 4 { return copy(b"if a == 0 || b == 0 { return 0; } a *% b"); }
+    render_three(b"if @0@ { return @1@; } if @2@ { a } else { b }",&one,&e,&two)
+}
+
+fn truth(r: &mut Stream) -> Option<Vec<u8>> uses alloc {
+    let a = constant(&mut r)?;
+    let b = constant(&mut r)?;
+    let lo = unsigned(if a < b { a } else { b })?;
+    let hi = unsigned(if a < b { b } else { a })?;
+    let c0 = render_two(b"@0@ <= a && a <= @1@",&lo,&hi)?;
+    let c1 = render_two(b"a < @0@ || a > @1@",&lo,&hi)?;
+    let c2 = render_two(b"(a -% @0@) < @1@",&lo,&hi)?;
+    let p = test(&mut r)?;
+    let q = test(&mut r)?;
+    let s = test(&mut r)?;
+    let c3 = render_three(b"@0@ && @1@ || @2@",&p,&q,&s)?;
+    let p = test(&mut r)?;
+    let q = test(&mut r)?;
+    let s = test(&mut r)?;
+    let c4 = render_three(b"!(@0@) && (@1@ || @2@)",&p,&q,&s)?;
+    let x = k(&mut r)?;
+    let y = k(&mut r)?;
+    let c5 = render_two(b"(a & @0@) == 0 && b != @1@",&x,&y)?;
+    let p = test(&mut r)?;
+    let q = test(&mut r)?;
+    let c6 = render_two(b"if @0@ { return true; } @1@",&p,&q)?;
+    let p = test(&mut r)?;
+    let q = test(&mut r)?;
+    let c7 = render_two(b"(@0@) == (@1@)",&p,&q)?;
+    let p = test(&mut r)?;
+    let q = test(&mut r)?;
+    let c8 = render_two(b"(@0@) != (@1@)",&p,&q)?;
+    let choices = [c0,c1,c2,c3,c4,c5,c6,c7,c8];
+    let result_text = select(&mut r,&choices)?;
+    Some(result_text)
+}
+
+fn width(r: &mut Stream, u: &mut Unit) -> Option<Vec<u8>> uses alloc {
+    let t = name_of(r.kind)?;
+    let original = r.kind;
+    let out_options = [2usize,3,original];
+    let out = pick(&mut r,&out_options)?;
+    let width = bits(original);
+    u.output = if (width as u128) > high(out) { 2 } else { out };
+    let o = name_of(u.output)?;
+    let n = digits(width as u64)?;
+    let steps = [copy(b"n = n / 2;")?,copy(b"n = n >> 1;")?,copy(b"n /= 2;")?,copy(b"n = n / 3;")?];
+    let step = select(&mut r,&steps)?;
+    let at = draw(&mut r,3)?;
+    if at == 0 {
+        let body_args = [copy(&t)?,copy(&o)?,copy(&n)?,copy(&step)?];
+        let body = render(b"let mut n: @0@ = a; let mut count: @1@ = 0; while n > 0 invariant count <= @2@ decreases n { if count == @2@ { return @2@; } @3@ count += 1; } count",&body_args)?;
+        return Some(body);
+    }
+    if at == 1 {
+        let body = render_three(b"let mut n: @0@ = a; let mut count: @1@ = 0; for i in 0usize..@2@ { if n & 1 == 1 { count = count +% 1; } n = n >> 1; } count",&t,&o,&n)?;
+        return Some(body);
+    }
+    let body = render_three(b"let mut n: @0@ = a; let mut count: @1@ = 0; while n != 0 decreases n { if count < @2@ { count += 1; } n = n & (n -% 1); } count",&t,&o,&n)?;
+    Some(body)
+}
+
+fn scale(r: &mut Stream) -> Option<Vec<u8>> uses alloc {
+    let t = name_of(r.kind)?;
+    let factor_options = [2usize,3,10,10,16];
+    let factor = pick(&mut r,&factor_options)?;
+    let cap = choose(&mut r,b"1 2 3 5 9")?;
+    if factor < 2 { return None; }
+    let top = high(r.kind);
+    let low = if negative(r.kind) {
+        let floor = unsigned((top +% 1)/(factor as u128))?;
+        render_one(b"x < -@0@ || ",&floor)?
+    } else { copy(b"")? };
+    let limit = unsigned(top/(factor as u128))?;
+    let k = digits(factor as u64)?;
+    let body_args = [copy(&cap)?,copy(&t)?,copy(&low)?,copy(&limit)?,copy(&k)?];
+    let body = render(b"let e: u64 = b as% u64; if e > @0@ { return 0; } let mut x: @1@ = a; let mut i: u64 = 0; while i < e invariant i <= e decreases e - i { if @2@x > @3@ { return 0; } x = x * @4@; i += 1; } x",&body_args)?;
+    Some(body)
+}
+
+fn ceiling(r: &mut Stream) -> Option<Vec<u8>> uses alloc {
+    let k = choose(&mut r,b"b b 2 3 7 8 16 100")?;
+    let t = name_of(r.kind)?;
+    let c0 = render_one(b"if a <= 0 { 0 } else { (a - 1) / @0@ + 1 }",&k)?;
+    let c1 = render_one(b"if a % @0@ == 0 { a / @0@ } else { a / @0@ +% 1 }",&k)?;
+    let c2 = render_two(b"if a > @0@::MAX - (@1@ - 1) { return 1; } if a < 0 { return 2; } (a + @1@ - 1) / @1@",&t,&k)?;
+    let c3 = render_one(b"a - a % @0@",&k)?;
+    let c4 = render_one(b"a / @0@ * @0@",&k)?;
+    let c5 = render_one(b"(a % @0@) ^ (a / @0@)",&k)?;
+    let choices = [c0,c1,c2,c3,c4,c5];
+    let text = select(&mut r,&choices)?;
+    if equal(&k,b"b") { return concat(b"if b <= 0 { return 0; } ",&text); }
+    Some(text)
+}
+
+fn fold(r: &mut Stream, u: &mut Unit) -> Option<Vec<u8>> uses alloc {
+    let original = r.kind;
+    let output_options = [3usize,3,2,original,8];
+    let output = pick(&mut r,&output_options)?;
+    u.output = output;
+    let w = name_of(output)?;
+    let x = render_one(b"(s[i] as% @0@)",&w)?;
+    let op = choose(&mut r,b"== < >= !=")?;
+    let right = operand(&mut r,b"a")?;
+    let mask = k(&mut r)?;
+    let t0 = render_two(b"s[i] @0@ @1@",&op,&right)?;
+    let t1 = render_one(b"(s[i] & @0@) == 0",&mask)?;
+    let tests = [t0,t1,copy(b"s[i] == a || s[i] == b")?,copy(b"s[i] >= a && s[i] <= b")?,copy(b"i > 0 && s[i] == s[i - 1]")?];
+    let test = select(&mut r,&tests)?;
+    let a = render_one(b"n = n +% @0@;",&x)?;
+    let b = render_one(b"n = n ^ @0@;",&x)?;
+    let c = render_one(b"if @0@ { n = n +% 1; }",&test)?;
+    let d = render_one(b"if @0@ > n { n = @0@; }",&x)?;
+    let e = render_one(b"n = (n *% 31) +% @0@;",&x)?;
+    let f = render_one(b"if @0@ { break; } n = n +% 1;",&test)?;
+    let g = render_two(b"if @0@ { continue; } n = n +% @1@;",&test,&x)?;
+    let h = render_two(b"if @0@ { return i as% @1@; }",&test,&w)?;
+    let i = render_two(b"n = n +% (if @0@ { @1@ } else { 1 });",&test,&x)?;
+    let duplicate = copy(&c)?;
+    let choices = [a,b,c,duplicate,d,e,f,g,h,i];
+    let body = select(&mut r,&choices)?;
+    let start = draw(&mut r,4)?;
+    let lo = if start == 3 { copy(b"(if p < s.len() { p } else { s.len() })")? } else { copy(b"0")? };
+    let first = choose(&mut r,b"0 0 1")?;
+    let text_args = [copy(&w)?,copy(&first)?,copy(&lo)?,copy(&body)?];
+    let text = render(b"let mut n: @0@ = @1@; for i in @2@..s.len() { @3@ } n",&text_args)?;
+    Some(text)
+}
+
+fn reduce(r: &mut Stream, u: &mut Unit) -> Option<Vec<u8>> uses alloc {
+    let kind = draw(&mut r,7)?;
+    let range = draw(&mut r,3)?;
+    let start = if range == 1 { copy(b"p")? } else { copy(b"0")? };
+    let end = if range == 2 { copy(b"p")? } else { copy(b"s.len()")? };
+    let head = copy(b"if p > s.len() || s.len() > 1000 { return 0; } ")?;
+    let prefix = render_two(b"let mut i: usize = @0@; while i < @1@ invariant i <= s.len()",&start,&end)?;
+    let op = choose(&mut r,b"== != < <= > >=")?;
+    let y = operand(&mut r,b"a")?;
+    let test = render_two(b"s[i] @0@ @1@",&op,&y)?;
+    if kind < 2 {
+        let t_options = [0usize,0,1,1,2];
+        let t = pick(&mut r,&t_options)?;
+        r.kind = t;
+        let output_options = [3usize,8];
+        let output = pick(&mut r,&output_options)?;
+        u.output = output;
+        let o = name_of(output)?;
+        let first = choose(&mut r,b"0 0 5")?;
+        let hi = unsigned(high(t))?;
+        let sum_args = [copy(&head)?,copy(&o)?,copy(&first)?,copy(&prefix)?,copy(&hi)?];
+        let sum = render(b"@0@let mut n: @1@ = @2@; @3@ && n <= @2@ + i * @4@ decreases s.len() - i { n += s[i] as @1@; i += 1; } n",&sum_args)?;
+        return Some(sum);
+    }
+    if kind < 4 {
+        let output_options = [8usize,3,2,6,1];
+        let output = pick(&mut r,&output_options)?;
+        u.output = output;
+        let o = name_of(output)?;
+        let count_args = [copy(&head)?,copy(&o)?,copy(&prefix)?,copy(&test)?];
+        let count = render(b"@0@let mut n: @1@ = 0; @2@ && 0 <= n && n <= i decreases s.len() - i { if @3@ { n += 1; } i += 1; } n",&count_args)?;
+        return Some(count);
+    }
+    u.output = 8;
+    let loop_head = render_two(b"@0@@1@ decreases s.len() - i",&head,&prefix)?;
+    if kind < 6 {
+        let at = draw(&mut r,3)?;
+        if at == 0 { return render_two(b"@0@ { if @1@ { return i; } i += 1; } 1001",&loop_head,&test); }
+        if at == 1 { return render_two(b"@0@ { if @1@ { break; } i += 1; } i",&loop_head,&test); }
+        return render_two(b"@0@ { if @1@ { i += 1; } else { break; } } i",&loop_head,&test);
+    }
+    let op = choose(&mut r,b"== != <")?;
+    let y = operand(&mut r,b"a")?;
+    let exit = draw(&mut r,2)?;
+    let stop = if exit == 0 { copy(b"break;")? } else { copy(b"return i;")? };
+    let t = name_of(r.kind)?;
+    let skip_args = [copy(&loop_head)?,copy(&t)?,copy(&op)?,copy(&y)?,copy(&stop)?];
+    let skip = render(b"@0@ { let x: @1@ = s[i]; i += 1; if x @2@ @3@ { @4@ } } i",&skip_args)?;
+    Some(skip)
+}
+
+fn whole(body: &[u8]) -> Option<Vec<u8>> uses alloc {
+    // x and y occur only as the slice names in scan and rank.
+    let first = std::source_text::replace_all(&body,b"x",b"s")?;
+    std::source_text::replace_all(&first,b"y",b"o")
+}
+
+fn scan(r: &mut Stream, u: &mut Unit, name: &[u8], plain: bool) -> Option<Vec<u8>> uses alloc {
+    let output_options = [11usize,8,0];
+    let output = pick(&mut r,&output_options)?;
+    u.output = output;
+    let good = if output == 11 { copy(b"true")? } else if output == 8 { copy(b"99")? } else { copy(b"1")? };
+    let bad = if output == 11 { copy(b"false")? } else if output == 8 { copy(b"i")? } else { copy(b"0")? };
+    let op = choose(&mut r,b"!= < >")?;
+    let a = render_two(b"for i in 0usize..p { if x[i] != y[i] { return @0@; } } @1@",&bad,&good)?;
+    let b = render_three(b"let mut i: usize = 0; while i < p invariant i <= p decreases p - i { if x[i] @0@ y[i] { return @1@; } i += 1; } @2@",&op,&bad,&good)?;
+    let c = render_two(b"for i in 0usize..p { if x[i] < y[i] { return @0@; } if x[i] > y[i] { return @1@; } } @0@",&good,&bad)?;
+    let choices = [a,b,c];
+    let body = select(&mut r,&choices)?;
+    if plain {
+        u.pair = true;
+        return whole(&body);
+    }
+    let o = name_of(output)?;
+    let t = name_of(r.kind)?;
+    let coin = fraction(&mut r)?;
+    let mut code = body;
+    if coin < 4503599627370496 {
+        let new = changed(&mut r,&code)?;
+        code = new;
+    }
+    let helper_args = [copy(&name)?,copy(&t)?,copy(&o)?,copy(&code)?];
+    let helper = render(b"fn @0@_h(x: &[@1@], y: &[@1@], p: usize) -> @2@\n    requires x.len() == p && y.len() == p\n{\n    @3@\n}\n",&helper_args)?;
+    u.helper = helper;
+    let text = render_two(b"if p > s.len() { return @0@; } @1@_h(&s[0..p], &s[s.len() - p..s.len()], p)",&good,&name)?;
+    Some(text)
+}
+
+fn rank(r: &mut Stream, u: &mut Unit, name: &[u8], plain: bool) -> Option<Vec<u8>> uses alloc {
+    u.output = 0;
+    let pick = draw(&mut r,5)?;
+    let x = digits(if pick == 3 { 2 } else { 0 })?;
+    let y = digits(if pick == 4 { 2 } else { 1 })?;
+    let z = digits(if pick == 3 { 0 } else if pick == 4 { 1 } else { 2 })?;
+    let body = render_three(b"let mut i: usize = 0; while i < x.len() && i < y.len() decreases x.len() - i { if x[i] < y[i] { return @0@; } if x[i] > y[i] { return @1@; } i += 1; } if i < x.len() { return @1@; } if i < y.len() { return @0@; } @2@",&x,&z,&y)?;
+    if plain {
+        u.pair = true;
+        return whole(&body);
+    }
+    let t = name_of(r.kind)?;
+    let coin = fraction(&mut r)?;
+    let mut code = body;
+    if coin < 2702159776422298 {
+        let new = changed(&mut r,&code)?;
+        code = new;
+    }
+    let helper = render_three(b"fn @0@_h(x: &[@1@], y: &[@1@]) -> u8 {\n    @2@\n}\n",&name,&t,&code)?;
+    u.helper = helper;
+    let choices = [copy(b"0")?,copy(b"p")?,copy(b"s.len() - p")?];
+    let start = select(&mut r,&choices)?;
+    let text = render_two(b"if p > s.len() { return 9; } @0@_h(&s[0..p], &s[@1@..s.len()])",&name,&start)?;
+    Some(text)
+}
+
+fn lookup(r: &mut Stream, u: &mut Unit) -> Option<Vec<u8>> uses alloc {
+    let size_options = [4usize,8,16];
+    let size = pick(&mut r,&size_options)?;
+    let kind_options = [0usize,2,3,11];
+    let kind = pick(&mut r,&kind_options)?;
+    u.output = kind;
+    let o = name_of(kind)?;
+    let mut entries = writer();
+    for i in 0usize..size {
+        if i > 0 { put(&mut entries,b", "); }
+        if kind == 11 {
+            let truth = choose(&mut r,b"true false")?;
+            put(&mut entries,&truth);
+        } else {
+            let d = draw(&mut r,200)?;
+            std::byte_writer::number(&mut entries,d as u64);
+        }
+    }
+    let rows = finish(entries)?;
+    if size == 0 { return None; }
+    let n = digits(size as u64)?;
+    let last = digits((size-1) as u64)?;
+    let head = render_three(b"let z: [@0@; @1@] = [@2@];",&o,&n,&rows)?;
+    if negative(r.kind) { return render_two(b"@0@ z[(a as% u8 & @1@) as usize]",&head,&last); }
+    let at = draw(&mut r,2)?;
+    if at == 0 { return render_two(b"@0@ z[(a & @1@) as usize]",&head,&last); }
+    render_two(b"@0@ if a < 0 || a >= @1@ { return z[0]; } z[a as usize]",&head,&n)
+}
+
+fn polynomial(r: &mut Stream, u: &mut Unit) -> Option<Vec<u8>> uses alloc {
+    let kind = draw(&mut r,4)?;
+    r.kind = kind;
+    u.output = kind;
+    let t = name_of(kind)?;
+    let hi = high(kind);
+    if hi < 2 || hi > 18446744073709551615 { return None; }
+    let value = std::mt19937::below64(&mut r.state,&mut r.cursor,(hi as u64)-1)?;
+    if value == u64::MAX { return None; }
+    let k = digits(value+1)?;
+    let top = unsigned((hi/2) +% 1)?;
+    let n = choose(&mut r,b"8 8 7 4 16")?;
+    let a = render_one(b"if x & 1 == 1 { x = (x >> 1) ^ @0@; } else { x = x >> 1; }",&k)?;
+    let b = render_two(b"if x & @0@ != 0 { x = (x <<% 1) ^ @1@; } else { x = x <<% 1; }",&top,&k)?;
+    let c = render_one(b"x = (x >> 1) ^ (if x & 1 == 1 { @0@ } else { 0 });",&k)?;
+    let choices = [a,b,c];
+    let step = select(&mut r,&choices)?;
+    let at = draw(&mut r,2)?;
+    if at == 0 { return render_three(b"let mut x: @0@ = a ^ b; for i in 0usize..@1@ { @2@ } x",&t,&n,&step); }
+    render_three(b"let mut x: @0@ = a; for i in 0usize..s.len() { x = x ^ s[i]; for j in 0usize..@1@ { @2@ } } x",&t,&n,&step)
+}
+
+fn storage(r: &mut Stream) -> Option<Vec<u8>> uses alloc {
+    let size_options = [5usize,6,8];
+    let size = pick(&mut r,&size_options)?;
+    if size == 0 { return None; }
+    let n = digits(size as u64)?;
+    let last = digits((size-1) as u64)?;
+    let half = digits((size/2) as u64)?;
+    let t = name_of(r.kind)?;
+    let literal = k(&mut r)?;
+    let choices = [copy(b"a")?,copy(b"b")?,copy(b"a ^ b")?,literal];
+    let value = select(&mut r,&choices)?;
+    let addend = choose(&mut r,b"a b 1")?;
+    let a = render_two(b"for i in 0usize..@0@ { z[i] = @1@; }",&n,&value)?;
+    let b = render_one(b"for i in p..@0@ { z[i] = a; }",&n)?;
+    let c = render_two(b"for i in 1usize..@0@ { z[i] = z[i - 1] +% @1@; }",&n,&addend)?;
+    let d = render_one(b"for i in 0usize..@0@ { z[i] = z[i + 1]; }",&last)?;
+    let e = render_one(b"for i in 0usize..@0@ { if i < s.len() { z[i] = s[i]; } }",&n)?;
+    let f = render_three(b"for i in 0usize..@0@ { let q: @1@ = z[i]; z[i] = z[@2@ - i]; z[@2@ - i] = q; }",&half,&t,&last)?;
+    let g = render_one(b"if p < @0@ { z[p] = b; }",&n)?;
+    let loops = [a,b,c,d,e,f,g];
+    let body = select(&mut r,&loops)?;
+    let mut rows = writer();
+    for i in 0usize..size {
+        if i > 0 { put(&mut rows,b", "); }
+        let v = k(&mut r)?;
+        let choices = [copy(b"a")?,copy(b"b")?,v];
+        let x = select(&mut r,&choices)?;
+        put(&mut rows,&x);
+    }
+    let seed = finish(rows)?;
+    let text_args = [copy(&t)?,copy(&n)?,copy(&seed)?,copy(&body)?];
+    let text = render(b"let mut z: [@0@; @1@] = [@2@]; @3@ let mut h: u64 = 7; for i in 0usize..@1@ { h = (h *% 1099511628211) ^ (z[i] as% u64); } h",&text_args)?;
+    Some(text)
+}
+
+fn choice(r: &mut Stream) -> Option<Vec<u8>> uses alloc {
+    let t = name_of(r.kind)?;
+    let cond = test(&mut r)?;
+    let choices = [copy(b"a")?,copy(b"b")?,copy(b"a ^ b")?];
+    let some = select(&mut r,&choices)?;
+    let x = render_three(b"let x: Option<@0@> = if @1@ { Some(@2@) } else { None };",&t,&cond,&some)?;
+    let add = choose(&mut r,b"b 1")?;
+    let literal = k(&mut r)?;
+    let options = [copy(b"a")?,copy(b"b")?,literal];
+    let fallback = select(&mut r,&options)?;
+    let a = render_three(b"@0@ match x { Some(v) => v +% @1@, None => @2@ }",&x,&add,&fallback)?;
+    let cond = test(&mut r)?;
+    let alt = k(&mut r)?;
+    let none = k(&mut r)?;
+    let b_args = [copy(&x)?,copy(&t)?,copy(&cond)?,copy(&alt)?,copy(&none)?];
+    let b = render(b"@0@ let y: Option<@1@> = if @2@ { x } else { Some(@3@) }; match y { Some(v) => if v == b { a } else { v }, None => @4@ }",&b_args)?;
+    let stop = choose(&mut r,b"1 3 9")?;
+    let skip = condition(&mut r,b"n",b"b")?;
+    let op = choose(&mut r,b"+% ^ -%")?;
+    let rhs = operand(&mut r,b"b")?;
+    let exit = condition(&mut r,b"n",b"a")?;
+    let c_args = [copy(&t)?,copy(&stop)?,copy(&skip)?,copy(&op)?,copy(&rhs)?,copy(&exit)?];
+    let c = render(b"let mut n: @0@ = a; let mut i: u8 = 0; while i < @1@ decreases 255 - i { i += 1; if @2@ { continue; } n = n @3@ @4@; if @5@ { break; } } n",&c_args)?;
+    let variants = [a,b,c];
+    let text = select(&mut r,&variants)?;
+    Some(text)
+}
+
+fn convert(r: &mut Stream, u: &mut Unit) -> Option<Vec<u8>> uses alloc {
+    let i = draw(&mut r,10)?;
+    if i >= 10 { return None; }
+    let t = r.kind;
+    let other = if i >= t { i+1 } else { i };
+    u.output = other;
+    let dest = name_of(other)?;
+    let at = draw(&mut r,4)?;
+    if at == 0 { return render_one(b"a as% @0@",&dest); }
+    if at == 1 { return render_one(b"((a ^ b) as% @0@) *% (b as% @0@)",&dest); }
+    if at == 3 { return render_one(b"((a as% @0@) >> 1) +% (b as% @0@)",&dest); }
+    let cap = if high(t) < high(other) { high(t) } else { high(other) };
+    let hi = unsigned(cap)?;
+    let lo = if !negative(t) || !negative(other) {
+        copy(b"0")?
+    } else if bits(t) <= bits(other) {
+        let name = name_of(t)?;
+        concat(&name,b"::MIN")?
+    } else {
+        let mag = unsigned(high(other) +% 1)?;
+        concat(b"-",&mag)?
+    };
+    render_three(b"if a < @0@ || a > @1@ { return 0; } a as @2@",&lo,&hi,&dest)
+}
+
+fn shape(r: &mut Stream, u: &mut Unit, name: &[u8], plain: bool, which: usize) -> Option<Vec<u8>> uses alloc {
+    if which < 2 { return expression(&mut r); }
+    if which == 2 { return saturate(&mut r); }
+    if which == 3 { return order(&mut r,&mut u); }
+    if which == 4 { return selection(&mut r); }
+    if which == 5 {
+        u.output = 11;
+        return truth(&mut r);
+    }
+    if which == 6 { return width(&mut r,&mut u); }
+    if which == 7 { return scale(&mut r); }
+    if which == 8 { return ceiling(&mut r); }
+    if which < 11 { return fold(&mut r,&mut u); }
+    if which < 14 { return reduce(&mut r,&mut u); }
+    if which < 16 { return scan(&mut r,&mut u,&name,plain); }
+    if which == 16 { return rank(&mut r,&mut u,&name,plain); }
+    if which == 17 { return lookup(&mut r,&mut u); }
+    if which == 18 { return polynomial(&mut r,&mut u); }
+    if which == 19 {
+        u.output = 3;
+        return storage(&mut r);
+    }
+    if which == 20 { return choice(&mut r); }
+    convert(&mut r,&mut u)
+}
+
+struct Function {
+    source: Vec<u8>,
+    input: usize,
+    output: usize,
+    pair: bool,
+    long: bool,
+}
+
+// Only the helper calls can take a subslice in these generated shapes.
+// Their spelling is &s[...]. The caller and the helper must both use
+// the 0.1 subset when an odd seed selects whole arrays.
+fn later(text: &[u8]) -> bool {
+    contains_identifier(&text,b"break") || contains_identifier(&text,b"continue")
+    || contains_identifier(&text,b"Option") || contains_identifier(&text,b"u128")
+    || contains_identifier(&text,b"i128") || find(&text,b"&s[",0) < text.len()
+}
+
+fn unit(r: &mut Stream, name: &[u8], plain: bool) -> Option<Function> uses alloc {
+    for attempt in 0usize..128usize {
+        let kind_options = [0usize,0,1,2,2,3,3,8,4,5,6,7,9,10];
+        let kind = pick(&mut r,&kind_options)?;
+        r.kind = kind;
+        let mut u = Unit { output:kind, pair:false, helper:copy(b"")? };
+        let which = draw(&mut r,22)?;
+        let mut body = shape(&mut r,&mut u,&name,plain,which)?;
+        let coin = fraction(&mut r)?;
+        if coin < 4503599627370496 {
+            let new = changed(&mut r,&body)?;
+            body = new;
+        }
+        let t = name_of(r.kind)?;
+        let output = name_of(u.output)?;
+        let other = if u.pair { render_one(b"o: &[@0@], ",&t)? } else { copy(b"")? };
+        let gap = if u.pair && which < 16 { copy(b"\n    requires s.len() == o.len() && p <= s.len()\n")? } else { copy(b" ")? };
+        let definition_args = [copy(&name)?,copy(&t)?,copy(&other)?,copy(&output)?,copy(&gap)?,copy(&body)?];
+        let definition = render(b"fn @0@(a: @1@, b: @1@, s: &[@1@], @2@p: usize) -> @3@@4@{\n    @5@\n}\n",&definition_args)?;
+        let source = concat(&u.helper,&definition)?;
+        if !plain || !later(&source) {
+            let long = u.pair || find(&source,b"s.len()",0) < source.len();
+            return Some(Function { source:source, input:r.kind, output:u.output, pair:u.pair, long:long });
+        }
+    }
+    None
+}
+
+// Store signed values by their two's complement bit pattern. This lets
+// the same table hold u128::MAX and i128::MIN without narrowing either.
+fn literal(out: &mut Writer, t: usize, value: u128) -> Option<()> uses alloc {
+    if !negative(t) {
+        std::byte_writer::number128(&mut out,value);
+    } else if value == 0u128 -% (high(t) +% 1) {
+        let kind = name_of(t)?;
+        put(&mut out,&kind);
+        put(&mut out,b"::MIN");
+    } else {
+        let text = signed(value as% i128)?;
+        put(&mut out,&text);
+    }
+    Some(())
+}
+
+fn table(r: &mut Stream, t: usize) -> Option<Vec<u8>> uses alloc {
+    let width = bits(t);
+    let hi = high(t);
+    let lo = if negative(t) { 0u128 -% (hi +% 1) } else { 0u128 };
+    let exponent = draw(&mut r,width-2)?;
+    if exponent >= 126 { return None; }
+    let p = 1u128 <<% ((exponent+1) as u32);
+    let core = [lo,lo +% 1,hi,hi -% 1,0,1,p,p -% 1,u128::MAX,0u128 -% p];
+    let size = if negative(t) { 10usize } else { 8usize };
+    let mut order = [0u32;10];
+    let mut used = 0usize;
+    for i in 0usize..size {
+        if i >= 10 || used >= 10 { return None; }
+        let mut seen = false;
+        for j in 0usize..i {
+            if j >= 10 { return None; }
+            if core[i] == core[j] { seen = true; break; }
+        }
+        if !seen {
+            order[used] = i as u32;
+            used += 1;
+        }
+    }
+    if used > 10 { return None; }
+    let ok = std::mt19937::shuffle(&mut r.state,&mut r.cursor,&mut order[0..used]);
+    if !ok { return None; }
+    let mut out = writer();
+    for i in 0usize..11usize {
+        let value = if i < used {
+            if i >= 10 { return None; }
+            let at = order[i] as usize;
+            if at >= 10 { return None; }
+            core[at]
+        } else {
+            let coin = fraction(&mut r)?;
+            if coin < 4503599627370496 {
+                let value = std::mt19937::below_power_of_two(&mut r.state,&mut r.cursor,width as u32)?;
+                lo +% value
+            } else {
+                let x = draw(&mut r,61)?;
+                if x < 20 && !negative(t) { 0u128 } else { (x as u128) -% 20 }
+            }
+        };
+        if i != 0 { put(&mut out,b", "); }
+        let done = literal(&mut out,t,value)?;
+    }
+    finish(out)
+}
+
+// Generate the checksum exactly as the interpreter and compiled code
+// print it, folding in the high half of a 128-bit result separately.
+fn step(name: &[u8], u: &Function, plain: bool) -> Option<Vec<u8>> uses alloc {
+    let call = if u.long && plain {
+        if u.pair { render_one(b"@0@(a, b, &w, &o, p)",&name)? } else { render_one(b"@0@(a, b, &w, p)",&name)? }
+    } else if plain {
+        render_one(b"@0@(v[i], v[j], &v, p)",&name)?
+    } else if u.long {
+        render_one(b"@0@(v[i], v[j], &w[m..m + n], p)",&name)?
+    } else {
+        render_one(b"@0@(v[i], v[j], &v[0..n], p)",&name)?
+    };
+    let value = if u.output == 11 {
+        render_one(b"(if @0@ { 1u64 } else { 0u64 })",&call)?
+    } else if u.output == 3 { copy(&call)? } else { render_one(b"(@0@ as% u64)",&call)? };
+    let upper = if u.output == 9 || u.output == 10 {
+        render_one(b" h = h ^ ((@0@ >> 64) as% u64);",&call)?
+    } else { copy(b"")? };
+    render_two(b"h = (h *% 1000003) ^ @0@;@1@",&value,&upper)
+}
+
+// Long uniform runs exercise grouped loops. A few substitutions also
+// exercise their early exits, including a mismatch in the second slice.
+fn windows(r: &mut Stream, out: &mut Writer, name: &[u8], t: &[u8], step: &[u8], plain: bool) -> Option<()> uses alloc {
+    let q = choose(&mut r,b"7 31 90 150 211")?;
+    let index = draw(&mut r,6)?;
+    let z = digits((index+1) as u64)?;
+    let a = draw(&mut r,46)?;
+    let b = draw(&mut r,74)?;
+    if a >= 46 || b >= 74 { return None; }
+    if plain {
+        put(&mut out,b"    for i in 0usize..4 { for j in 0usize..3 {\n");
+        let sizes = [1usize,3,9,17,a+18,65,b+66,190];
+        for i in 0usize..8usize {
+            let slot = draw(&mut r,sizes[i])?;
+            let at = digits(slot as u64)?;
+            let n = digits(sizes[i] as u64)?;
+            let row_args = [copy(&t)?,copy(&n)?,copy(&q)?,copy(&z)?,copy(&at)?,copy(&name)?];
+            let row = render(b"        { let mut w: [@0@; @1@] = [v[i]; @1@]; for k in 0usize..@1@ { if k % @2@ == @3@ { w[k] = v[k % 11]; } } let mut o: [@0@; @1@] = w; if j == 1 { o[@4@] = v[i + 1]; } h = run_@5@(h, v[i + j], v[j * 2], &w, &o); }\n",&row_args)?;
+            put(&mut out,&row);
+        }
+        put(&mut out,b"    } }\n");
+    } else {
+        let small = digits((a+18) as u64)?;
+        let large = digits((b+66) as u64)?;
+        let body_args = [copy(&small)?,copy(&large)?,copy(&t)?,copy(&q)?,copy(&z)?,copy(&step)?];
+        let body = render(b"    let sizes: [usize; 9] = [0, 1, 3, 9, 17, 65, @0@, @1@, 190];\n    for i in 0usize..4 {\n        let mut w: [@2@; 200] = [v[i]; 200];\n        for k in 0usize..200 { if k % @3@ == @4@ { w[k] = v[k % 11]; } }\n        for j in 0usize..4 { for g in 0usize..9 { let n: usize = sizes[g]; let m: usize = (i + j * 2) % 10; let p: usize = if j == 0 { 0 } else if j == 1 { n / 2 } else if j == 2 { n } else { g }; @5@ } }\n    }\n",&body_args)?;
+        put(&mut out,&body);
+    }
+    Some(())
+}
+
+fn driver(r: &mut Stream, out: &mut Writer, name: &[u8], u: &Function, plain: bool) -> Option<()> uses alloc {
+    let t = name_of(u.input)?;
+    let step = step(&name,&u,plain)?;
+    if u.long && plain {
+        let run = render_three(b"fn run_@0@(from: u64, a: @1@, b: @1@, w: &[@1@], o: &[@1@]) -> u64\n    requires w.len() == o.len()\n{\n    let mut h: u64 = from;\n    for j in 0usize..4 { let p: usize = if j == 0 { 0 } else if j == 1 { w.len() / 2 } else { w.len() }; @2@ }\n    h\n}\n",&name,&t,&step)?;
+        put(&mut out,&run);
+    }
+    let values = table(&mut r,u.input)?;
+    let start = render_three(b"fn all_@0@() uses io {\n    let v: [@1@; 11] = [@2@];\n    let mut h: u64 = 0;\n",&name,&t,&values)?;
+    put(&mut out,&start);
+    if u.long {
+        let done = windows(&mut r,&mut out,&name,&t,&step,plain)?;
+    } else {
+        let pairs = render_one(b"    for i in 0usize..11 { for j in 0usize..11 { for p in 0usize..5 { let n: usize = (i * j + p) % 12; @0@ } } }\n",&step)?;
+        put(&mut out,&pairs);
+    }
+    let end = render_one(b"    print_str(\"@0@ \"); print_uint(h); println();\n}\n",&name)?;
+    put(&mut out,&end);
+    Some(())
+}
+
+fn function_name(i: usize) -> Option<Vec<u8>> uses alloc {
+    let suffix = digits(i as u64)?;
+    concat(b"f",&suffix)
+}
+
+pub fn program(words: &[u32], count: usize, keep: u64) -> Option<Vec<u8>> {
+    if words.len() == 0 || count > 64 { return None; }
+    let plain = (words[0] & 1) == 1;
+    let mut r = Stream { state:[0u32;624], cursor:[0usize;1], kind:0, locals:0 };
+    std::mt19937::seed_words(&mut r.state,&words);
+    // Initial construction draws a type for every unit. The shape
+    // selector draws it again on each attempt, including discarded ones.
+    for i in 0usize..count {
+        let initial = draw(&mut r,14)?;
+    }
+    let mut functions: Vec<Function> = vec_new();
+    let mut out = writer();
+    let mut calls = writer();
+    for i in 0usize..count {
+        let name = function_name(i)?;
+        let u = unit(&mut r,&name,plain)?;
+        if i >= 64 { return None; }
+        if ((keep >> (i as u32)) & 1) == 1 {
+            put(&mut out,&u.source);
+            let call = render_one(b"    all_@0@();\n",&name)?;
+            put(&mut calls,&call);
+        }
+        let room = vec_try_reserve(&mut functions,1);
+        if !room { return None; }
+        vec_push(&mut functions,u);
+    }
+    // Boundary tables are drawn only for retained units, in source order.
+    for i in 0usize..count {
+        if i >= 64 || i >= functions.len() { return None; }
+        if ((keep >> (i as u32)) & 1) == 1 {
+            let name = function_name(i)?;
+            let done = driver(&mut r,&mut out,&name,&functions[i],plain)?;
+        }
+    }
+    let lines = finish(calls)?;
+    put(&mut out,b"fn main() uses io {\n");
+    put(&mut out,&lines);
+    put(&mut out,b"}\n");
+    let text = finish(out)?;
+    if text.len() == 0 { return None; }
+    Some(text)
+}

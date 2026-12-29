@@ -1,0 +1,306 @@
+mod extend;
+mod closure;
+mod profiles;
+use extend::extend;
+use closure::dependencies;
+use closure::release_parents;
+use profiles::Plan;
+use profiles::select;
+use profiles::allocator;
+use closure::split;
+use closure::partition;
+use std::byte_fields::line;
+use std::decimal::canonical_u64;
+use extend::sources;
+use std::bytes::concat;
+use std::byte_fields::word;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::bytes::copy;
+use std::bytes::equal;
+use std::bytes::starts_with;
+use std::file_args::path_argument;
+use std::file_args::read_argument;
+use std::json_string::encode;
+use std::template::render_three;
+
+fn quoted(out: &mut Writer, text: &[u8]) -> Option<()> uses alloc {
+    let data = encode(&text)?;
+    put(&mut out,&data);
+    Some(())
+}
+
+fn names(text: &[u8], sep: &[u8], prefix: &[u8], json: bool) -> Option<Vec<u8>> uses alloc {
+    let mut out = writer();
+    let mut pos = 0usize;
+    while pos < text.len() decreases text.len()-pos {
+        let s = match word(&text,pos) { Some(t) => t, None => { break; }, };
+        if pos != 0 { put(&mut out,&sep); }
+        put(&mut out,&prefix);
+        if json {
+            let ok = quoted(&mut out,&text[s.start..s.end]);
+            ok?;
+        } else { put(&mut out,&text[s.start..s.end]); }
+        pos = s.next;
+    }
+    finish(out)
+}
+
+fn plan(p: &Plan) -> Option<Vec<u8>> uses alloc {
+    let modules = names(&p.modules,b",",b"",true)?;
+    let checked = names(&p.checked,b",",b"",true)?;
+    let mut out = writer();
+    put(&mut out,b"{\"package\":");
+    quoted(&mut out,&p.package)?;
+    put(&mut out,b",\"root\":");
+    quoted(&mut out,&p.root)?;
+    put(&mut out,b",\"modules\":[");
+    put(&mut out,&modules);
+    put(&mut out,b"],\"checked\":[");
+    put(&mut out,&checked);
+    put(&mut out,b"],\"probes\":[");
+    for i in 0usize..p.probes.len() {
+        if i >= p.probes.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        quoted(&mut out,&p.probes[i].name)?;
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+// Audit every theorem of each module, including unnamed helper results.
+// The fixed target list also requires the published conclusions to exist.
+fn theorem_audit(roots: &[u8], selected: &[u8], conclusions: &[u8], prefix: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let imports = names(&roots,b"\nimport ",b"",false)?;
+    let modules = names(&selected,b", ",b"\x60",false)?;
+    let targets = names(&conclusions,b",\n               ",&prefix,false)?;
+    let mut out = writer();
+    put(&mut out,b"import Lean\n");
+    put(&mut out,b"import @0@\n");
+    put(&mut out,b"open Lean\n");
+    put(&mut out,b"run_cmd do\n");
+    put(&mut out,b"  let env := (\xe2\x86\x90 getEnv).setExporting false\n");
+    put(&mut out,b"  let allowed := #[`propext, `Quot.sound, `Classical.choice]\n");
+    put(&mut out,b"  let mut checked : Array Name := #[]\n");
+    put(&mut out,b"  for mod in #[@1@] do\n");
+    put(&mut out,b"    let some i := env.getModuleIdx? mod | throwError \"missing module {mod}\"\n");
+    put(&mut out,b"    let some data := env.header.moduleData[i]? | throwError \"missing declarations for {mod}\"\n");
+    put(&mut out,b"    let before := checked.size\n");
+    put(&mut out,b"    for decl in data.constants do\n");
+    put(&mut out,b"      match decl with\n");
+    put(&mut out,b"      | .axiomInfo a => throwError \"unexpected assumption {a.name} in {mod}\"\n");
+    put(&mut out,b"      | .thmInfo t =>\n");
+    put(&mut out,b"        for dep in \xe2\x86\x90 collectAxioms t.name do\n");
+    put(&mut out,b"          unless allowed.contains dep do throwError \"{t.name} depends on {dep}\"\n");
+    put(&mut out,b"        checked := checked.push t.name\n");
+    put(&mut out,b"      | _ => pure ()\n");
+    put(&mut out,b"    if checked.size == before then throwError \"no theorems in {mod}\"\n");
+    put(&mut out,b"  for key in #[@2@] do\n");
+    put(&mut out,b"    unless checked.contains key do throwError \"missing conclusion {key}\"\n");
+    put(&mut out,b"  logInfo m!\"Audited {checked.size} theorem declarations.\"\n");
+    let source = finish(out)?;
+    render_three(&source,&imports,&modules,&targets)
+}
+
+fn arity(n: usize) -> bool uses env requires n < usize::MAX {
+    let mut data = [0u8;1];
+    let result_code = os_arg(n+1,&mut data);
+    result_code == -2
+}
+
+fn replay(p: &Plan, data: &[u8], reserve: bool, finite: bool) -> Option<Vec<u8>> uses alloc {
+    let mut roots = copy(&p.checked)?;
+    if finite {
+        if !reserve { return None; }
+        roots = concat(&p.checked,b" HostHeapContracts")?;
+    }
+    let groups = split(&data,&roots)?;
+    let mut selected = copy(&groups.pending)?;
+    if reserve {
+        // The other allocator modules are checked as dependencies. The
+        // declaration audit covers the bridge and selected program.
+        selected = concat(b"HostSourceReserve ",&p.root)?;
+    }
+    schedule(&p,&groups.checked,&groups.pending,&selected,&p.modules)
+}
+
+fn schedule(p: &Plan, checked: &[u8], fresh: &[u8], selected: &[u8], roots: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let audit = theorem_audit(&roots,&selected,&p.targets,b"\x60Makoto.S1.")?;
+    let previous = names(&checked,b",",b"",true)?;
+    let pending = names(&fresh,b",",b"",true)?;
+    let mut out = writer();
+    put(&mut out,b"{\"checked\":[");
+    put(&mut out,&previous);
+    put(&mut out,b"],\"pending\":[");
+    put(&mut out,&pending);
+    put(&mut out,b"],\"audit\":");
+    quoted(&mut out,&audit)?;
+    put(&mut out,b",\"samples\":[");
+    for i in 0usize..p.probes.len() {
+        if i >= p.probes.len() { return None; }
+        if i > 0 { put(&mut out,b","); }
+        quoted(&mut out,&p.probes[i].input)?;
+    }
+    put(&mut out,b"]}");
+    finish(out)
+}
+
+// Most static probes emit one observation per program. Two report
+// coverage for every body and additionally summarize the call sites.
+fn coverage(expect: &[u8], bodies: u64, text: &[u8]) -> Option<Vec<u8>> uses alloc {
+    let mut pos = 0usize;
+    let mut total = 0u64;
+    let mut passed = 0u64;
+    let mut refused = 0u64;
+    let mut calls = 0u64;
+    while pos < text.len() decreases text.len()-pos {
+        let s = line(&text,pos)?;
+        if total == u64::MAX || passed == u64::MAX || refused == u64::MAX || calls == u64::MAX {
+            return None;
+        }
+        total += 1;
+        if starts_with(&text[s.start..s.end],b"pass ") { passed += 1; }
+        if starts_with(&text[s.start..s.end],b"refuse ") { refused += 1; }
+        if starts_with(&text[s.start..s.end],b"direct ") { calls += 1; }
+        pos = s.next;
+    }
+    if equal(&expect,b"flow") || equal(&expect,b"stack") {
+        let flow = equal(&expect,b"flow");
+        let accepted = if flow { 11u64 } else { 29u64 };
+        let direct = if flow { 0u64 } else { 20u64 };
+        let extra = if flow { 6u64 } else { 25u64 };
+        if bodies < accepted || bodies > u64::MAX - extra || total != bodies + extra
+            || passed != accepted || refused != bodies-accepted || calls != direct { return None; }
+    } else {
+        if total != canonical_u64(&expect)? { return None; }
+    }
+    copy(b"ok")
+}
+
+fn run() -> Option<Vec<u8>> uses alloc, env, fs {
+    let mode = path_argument(1)?;
+    if equal(&mode,b"release-parents") && arity(4) {
+        let fresh = read_argument(2,67108864)?;
+        let known = read_argument(3,67108864)?;
+        let extra = read_argument(4,1048576)?;
+        return release_parents(&fresh,&known,&extra);
+    }
+    if equal(&mode,b"theorems") && arity(4) {
+        let roots = read_argument(2,1048576)?;
+        let modules = read_argument(3,1048576)?;
+        let targets = read_argument(4,8388608)?;
+        if roots.len() == 0 || modules.len() == 0 { return None; }
+        return theorem_audit(&roots,&modules,&targets,b"\x60");
+    }
+    let job = path_argument(2)?;
+    if equal(&mode,b"sources") && arity(4) {
+        let data = read_argument(3,67108864)?;
+        let directory = path_argument(4)?;
+        return sources(&directory,&data,&job);
+    }
+    let p = select(&job)?;
+    if equal(&mode,b"plan") && arity(2) { return plan(&p); }
+    let direct = equal(&job,b"host-static");
+    let transfer = equal(&job,b"echo-transfer");
+    let wake = equal(&job,b"echo-wake");
+    let program = equal(&job,b"echo-program");
+    if program && equal(&mode,b"replay") && arity(3) {
+        let data = read_argument(3,67108864)?;
+        let groups = partition(&data,&p.checked,&p.modules)?;
+        return schedule(&p,&groups.checked,&groups.pending,&groups.pending,&p.root);
+    }
+    let scheduler = equal(&p.package,b"scheduler");
+    if (direct || transfer || wake || scheduler) && equal(&mode,b"audit") && arity(2) {
+        return theorem_audit(&p.root,&p.modules,&p.targets,b"\x60Makoto.S1.");
+    }
+    if direct && equal(&mode,b"inputs") && arity(3) {
+        let name = path_argument(3)?;
+        for i in 0usize..p.probes.len() {
+            if i >= p.probes.len() { return None; }
+            if equal(&name,&p.probes[i].name) { return copy(&p.probes[i].input); }
+        }
+        return None;
+    }
+    if direct && equal(&mode,b"probe") {
+        if !arity(5) { return None; }
+        let name = path_argument(3)?;
+        let value = path_argument(4)?;
+        let bodies = canonical_u64(&value)?;
+        let text = read_argument(5,1048576)?;
+        for i in 0usize..p.probes.len() {
+            if i >= p.probes.len() { return None; }
+            if equal(&name,&p.probes[i].name) { return coverage(&p.probes[i].output,bodies,&text); }
+        }
+        return None;
+    }
+    if (direct || transfer) && equal(&mode,b"parents") && arity(3) {
+        let data = read_argument(3,67108864)?;
+        let aux = concat(&p.modules,b" ")?;
+        let required = concat(&aux,&p.checked)?;
+        return dependencies(&data,&p.root,&required);
+    }
+    let reserve = starts_with(&job,b"reserve-");
+    let contracts = equal(&job,b"contracts");
+    if contracts && equal(&mode,b"services") && arity(3) {
+        let data = read_argument(3,67108864)?;
+        let routes = split(&data,b"HostGateWhole HostFilesReserve HostCryptoReserve HostTlsReserve")?;
+        let items = names(&routes.checked,b",",b"",true)?;
+        let array = concat(b"[",&items)?;
+        return concat(&array,b"]");
+    }
+    let heap = reserve || equal(&p.package,b"heap");
+    if reserve && equal(&mode,b"allocator") && arity(2) { return allocator(&job); }
+    let finite = equal(&mode,b"finite");
+    if (heap || contracts) && (finite || equal(&mode,b"replay")) && arity(3) {
+        let data = read_argument(3,67108864)?;
+        return replay(&p,&data,reserve,finite);
+    }
+    let echo = starts_with(&job,b"echo-") && !equal(&job,b"echo-stats");
+    if echo && !scheduler && !transfer && !wake && !program && equal(&mode,b"extend") && arity(4) {
+        let known = read_argument(3,1048576)?;
+        let directory = path_argument(4)?;
+        let stage = extend(&directory,&known,&p.checked,&p.modules)?;
+        let audit = theorem_audit(&p.modules,&stage.modules,&p.targets,b"\x60Makoto.S1.")?;
+        let mut out = writer();
+        put(&mut out,b"{\"checked\":");
+        put(&mut out,&stage.checked);
+        put(&mut out,b",\"pending\":");
+        put(&mut out,&stage.pending);
+        put(&mut out,b",\"audit\":");
+        quoted(&mut out,&audit)?;
+        put(&mut out,b"}");
+        return finish(out);
+    }
+    if !echo && !heap && !contracts && equal(&mode,b"audit") && arity(2) {
+        return theorem_audit(&p.root,&p.modules,&p.targets,b"\x60Makoto.S1.HostLive.StaticFlow.");
+    }
+    if !echo && !heap && !contracts && !scheduler && equal(&mode,b"parents") && arity(3) {
+        let data = read_argument(3,67108864)?;
+        return dependencies(&data,&p.root,&p.modules);
+    }
+    if equal(&mode,b"probe") && arity(4) {
+        let name = path_argument(3)?;
+        let text = read_argument(4,1048576)?;
+        for i in 0usize..p.probes.len() {
+            if i >= p.probes.len() { return None; }
+            if equal(&name,&p.probes[i].name) && equal(&text,&p.probes[i].output) {
+                return copy(b"ok");
+            }
+        }
+    }
+    if equal(&mode,b"core") && arity(4) {
+        let before = read_argument(3,67108864)?;
+        let after = read_argument(4,67108864)?;
+        if equal(&before,&after) { return copy(b"ok"); }
+    }
+    None
+}
+
+fn main() -> u8 uses alloc, io, fs, env {
+    match run() {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"Invalid S1 host job, detached proof, changed Core or unexpected probe output\n"); 1 },
+    }
+}

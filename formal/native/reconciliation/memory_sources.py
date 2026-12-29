@@ -11,12 +11,11 @@ import re
 import z3 as z
 
 if __package__:
-    from . import decode_bodies as bodies, decode_export, execute_bodies as execution
+    from . import decode_bodies as bodies, execute_bodies as execution
     from . import sail_correspondence as sc
     from .path_evidence import read_regular, check, digest
 else:
     import decode_bodies as bodies
-    import decode_export
     import execute_bodies as execution
     import sail_correspondence as sc
     from path_evidence import read_regular, check, digest
@@ -26,7 +25,7 @@ MEMORY = {"Mem_read", "Mem_set", "Mem_read__1", "Mem_set__1"}
 OPERANDS = {"ExtendReg", "SP_read", "V_read", "X_read"}
 DESCRIPTORS = {"CreateAccDescASIMD", "CreateAccDescGPR"}
 CHECKS = {"CheckFPEnabled64", "CheckSPAlignment", "AArch64_SetLSInstructionSyndrome"}
-NAMES = {i: name for name, i in decode_export.TARGETS.items() if i in TAGS}
+NAMES = {i: name for name, i in bodies.TARGETS.items() if i in TAGS}
 
 
 def inputs(archive, sail, snapshot):

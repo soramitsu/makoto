@@ -1155,7 +1155,7 @@ untargeted search. A miss costs the full 256 calls.
 
 ```sh
 cargo run --release --locked --offline -p makoto-learn --example minimize -- --ranges |
-    python3 -S examples/learn-minimize/scaling/ranges.py -
+    examples/learn-minimize/scaling/ranges.sh -
 ```
 
 At the 90% target, Learn reached all 384 one-dimensional wells, 344 of
@@ -1545,12 +1545,21 @@ Rows with several features use the same ranking as before.
 
 ### Reproduce these tables
 
-The archived trials are in `examples/learn-minimize/scaling/big`. The first
-two commands print every table from them. The others measure again.
+The archived trials are in `examples/learn-minimize/scaling/big`. Build
+Kamotsu from this checkout for the [Makoto report reader](../examples/learn-minimize/scaling/big/report/src/main.mkt).
+It takes plain or gzipped CSV files up to 64 MiB each after decompression.
+The [fitted guide experiment](../examples/learn-minimize/scaling/big/fitted/src/main.mkt)
+uses OpenSSL to hash each text seed. Makoto regenerates the training
+samples and checks each reported observation against the objective.
+The [report reader](../examples/learn-minimize/scaling/big/fitted_summary/src/main.mkt)
+accounts for training hits and falls back to the exact search when no
+guide fitted.
 
 ```sh
-python3 -S examples/learn-minimize/scaling/big_trials.py
-python3 -S examples/learn-minimize/scaling/fitted.py --summary
+cargo build --release --locked --offline -p kamotsu -p makotoc
+export PATH="${CARGO_TARGET_DIR:-$PWD/target}/release:$PATH"
+examples/learn-minimize/scaling/big_trials.sh
+examples/learn-minimize/scaling/fitted.sh --summary
 
 minimize_big() {
     cargo run --release --locked --offline -p makoto-learn \
@@ -1559,16 +1568,23 @@ minimize_big() {
 minimize_big > trials.csv
 minimize_big --methods model,guided,unrelated,opposite --bits 64,1024 > guides.csv
 minimize_big --pool 2000 --budget 64 --bits 64,1024 --dims 1,3 > pools.csv
-python3 -S examples/learn-minimize/scaling/big_trials.py trials.csv
+examples/learn-minimize/scaling/big_trials.sh trials.csv
 
-cargo build --release --locked --offline -p kamotsu
 k="${CARGO_TARGET_DIR:-target}/release/kamotsu"
-python3 -S examples/learn-minimize/scaling/fitted.py "$k" > fitted.csv
-python3 -S examples/learn-minimize/scaling/big.py "$k"
+examples/learn-minimize/scaling/fitted.sh "$k" > fitted.csv
+examples/learn-minimize/scaling/big.sh "$k"
 ```
 
-Pass an older `kamotsu` as a second argument to `big.py` to compare it. Add
-`--set tune` to either benchmark to use the tuning seeds.
+Pass an older `kamotsu` as a second argument to `big.sh` to compare it.
+The [Makoto runner](../examples/learn-minimize/scaling/big/run/src/main.mkt)
+generates the objective package, thresholds and measurement plan. It
+uses BSD `/usr/bin/time -l` for elapsed time and peak memory. Run
+`big/report/check.sh` and `big/run/test.sh` from the scaling directory to
+check the archive tables and the live runner. Use `big/fitted/test.sh`
+and `big/fitted_summary/check.sh` for the guide experiment. Use
+`--set tune` with `minimize_big` or `fitted.sh` to select the tuning seeds.
+The sampler stops after 1,024 attempts per training set if it cannot
+produce enough distinct rows.
 
 ## Results under a 64-call budget
 

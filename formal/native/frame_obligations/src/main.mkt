@@ -1,0 +1,131 @@
+// Shared source writer and disjoint-copy controls for linked frame proofs.
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::finish;
+use std::byte_writer::number;
+use std::byte_writer::integer;
+use frame_distance::decode;
+use std::bytes::equal;
+use std::bytes::find;
+use std::file_args::read_argument;
+use std::json::field;
+use std::json::item;
+use std::json::count;
+use std::json_text::compact;
+use std::json_value::string;
+use std::json_value::unsigned;
+
+fn identifier(name: &[u8], qualified: bool) -> bool {
+    let mut first = true;
+    for i in 0usize..name.len() {
+        let c = name[i];
+        if qualified && !first && c == 46 {
+            first = true;
+            continue;
+        }
+        if c != 95 && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) &&
+            (first || (c != 39 && !(c >= 48 && c <= 57))) { return false; }
+        first = false;
+    }
+    !first
+}
+
+fn render(d: &[u8], body: &[u8], audit: &[u8], scoped: bool) -> Option<Vec<u8>> uses alloc {
+    let name = string(&d,field(&d,0,b"module"))?;
+    let claim = string(&d,field(&d,0,b"theorem"))?;
+    if !identifier(&name,false) || !identifier(&claim,true) || body.len() == 0 ||
+        audit.len() == 0 { return None; }
+    let mut out = writer();
+    // The first line tells the host which local import to build and replay.
+    if find(&body,b"Norito.SliceDistance.word_distance",0) < body.len() {
+        put(&mut out,b"distance\nimport audit.Norito.SliceDistance\n");
+    } else { put(&mut out,b"plain\n"); }
+    put(&mut out,b"import Lean\nimport Std.Tactic.BVDecide\nset_option maxRecDepth 65536\n");
+    put(&mut out,b"set_option linter.unusedVariables false\nset_option maxHeartbeats 4000000\n");
+    put(&mut out,&body);
+    if scoped {
+        put(&mut out,b"\nnamespace ");
+        put(&mut out,&name);
+        put(&mut out,b".Audit\n");
+    }
+    put(&mut out,&audit);
+    put(&mut out,b"\nrun_cmd checkCoreAxioms `");
+    put(&mut out,&claim);
+    put(&mut out,b" true\n");
+    if scoped {
+        put(&mut out,b"\nend ");
+        put(&mut out,&name);
+        put(&mut out,b".Audit\n");
+    }
+    finish(out)
+}
+
+fn instruction(d: &[u8], i: usize) -> Option<u64> {
+    let w = unsigned(&d,item(&d,0,i))?;
+    if w > 0xffffffff { return None; }
+    Some(w)
+}
+
+fn register(out: &mut Writer, n: u64) uses alloc {
+    number(&mut out,n);
+    put(&mut out,b",");
+}
+
+fn branch(d: &[u8], guarded: bool) -> Option<Vec<u8>> uses alloc, io {
+    let n = if guarded { 7usize } else { 5usize };
+    if count(&d,0)? != n { return None; }
+    let mut code: Vec<u32> = vec_new();
+    for i in 0usize..n {
+        let word = instruction(&d,i)?;
+        if word > 0xffffffff { return None; }
+        let room = vec_try_reserve(&mut code,1);
+        if !room { return None; }
+        vec_push(&mut code,word as u32);
+    }
+    let plan = match decode(&code,guarded) {
+        Some(v) => v,
+        None => {
+            eprint_bytes(b"malformed distance branch, wrong pointers or aliased scratch registers\n");
+            return None;
+        },
+    };
+    let mut out = writer();
+    put(&mut out,b"{\"inputs\":[");
+    register(&mut out,plan.src as u64);
+    register(&mut out,plan.dst as u64);
+    number(&mut out,plan.length as u64);
+    put(&mut out,b"],\"discard\":[");
+    register(&mut out,plan.diff as u64);
+    number(&mut out,plan.neg as u64);
+    put(&mut out,b"],\"count\":");
+    number(&mut out,n as u64);
+    put(&mut out,b",\"delta\":");
+    integer(&mut out,plan.delta);
+    // Initial slots are zero, offset, capacity, size and source length.
+    // Preserve the symbolic executor's term order. Slot 7 is capacity minus offset.
+    put(&mut out,b",\"terms\":[[3,\"!=\",0],[1,\"<=\",2],[2,\"-\",1],[3,\"<=\",7],[3,\"<=\",4]],\"premises\":[5,6,8,9]}");
+    finish(out)
+}
+
+fn run(mode: &[u8]) -> Option<Vec<u8>> uses alloc, env, fs, io {
+    let raw = read_argument(2,65536)?;
+    let d = compact(&raw)?;
+    let guarded = equal(&mode,b"guarded");
+    if guarded || equal(&mode,b"branch") { return branch(&d,guarded); }
+    let scoped = equal(&mode,b"scoped");
+    if !scoped && !equal(&mode,b"theorem") { return None; }
+    let body = read_argument(3,268435456)?;
+    let audit = read_argument(4,1048576)?;
+    render(&d,&body,&audit,scoped)
+}
+
+fn main() -> u8 uses env, fs, alloc, io {
+    let mut mode = [0u8;32];
+    let n = os_arg(1,&mut mode);
+    if n <= 0 { return 2; }
+    match run(&mode[0..n as usize]) {
+        Some(data) => { print_bytes(&data); 0 },
+        None => { eprint_bytes(b"invalid frame obligation\n"); 1 },
+    }
+}

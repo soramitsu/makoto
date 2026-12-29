@@ -1,0 +1,189 @@
+// This writer intentionally uses the hand-authored primitive list, not
+// recipes from the C observation checker.
+use std::bytes::equal;
+use std::bytes::find;
+use std::byte_fields::line;
+use std::byte_writer::Writer;
+use std::byte_writer::writer;
+use std::byte_writer::put;
+use std::byte_writer::number;
+use std::byte_writer::finish;
+use std::little_endian::store16;
+use std::source_text::replace_span;
+use std::fs::write_new;
+
+struct Step {
+    tag: u8,
+    op: u8,
+    data: Vec<u8>,
+}
+
+fn step(src: &[u8], start: usize, stop: usize) -> Option<Step> uses alloc {
+    if start > stop || stop > src.len() || stop-start < 2 { return None; }
+    let mut out = writer();
+    if stop-start >= 4 && equal(&src[stop-2..stop], b"\\n") {
+        put(&mut out, &src[start+2..stop-2]);
+        put(&mut out, b"\n");
+    } else { put(&mut out, &src[start+2..stop]); }
+    Some(Step { tag: src[start], op: src[start+1], data: finish(out)? })
+}
+
+fn emit(out: &mut Writer, tag: u8, op: u8, payload: &[u8]) -> Option<()> uses alloc {
+    if payload.len() > 4096 { return None; }
+    let fd = if tag == 65 { 2u8 } else if tag == 82 { 1u8 } else { 3u8 };
+    let mut header = [op, fd, tag, 0u8, 0u8];
+    let stored = store16(&mut header, 3, payload.len() as u16);
+    if !stored { return None; }
+    put(&mut out, &header);
+    put(&mut out, &payload);
+    let one = [op];
+    if find(b"pstb", &one, 0) < 4 {
+        header[0] = 111;
+        put(&mut out, &header);
+        put(&mut out, &payload);
+    }
+    Some(())
+}
+
+fn save(name: &[u8], bytes: &[u8]) -> Option<()> uses alloc, fs {
+    match write_new(&name, &bytes) { Ok(_) => { Some(()) }, Err(_) => { None } }
+}
+
+fn complete(out: &mut Writer, tag: u8, data: &[u8]) -> Option<()> uses alloc {
+    let label = [tag];
+    let mut i = 0usize;
+    while i < data.len()
+        decreases data.len()-i
+    {
+        let r = line(&data, i)?;
+        if r.next <= i || r.next > data.len() { return None; }
+        put(&mut out, &label);
+        put(&mut out, &data[i..r.next]);
+        i = r.next;
+    }
+    Some(())
+}
+
+struct Changes {
+    index: usize,
+}
+
+fn edit(tests: &mut Changes, original: &[u8], start: usize, stop: usize, changed: Writer)
+    -> Option<()> uses alloc, fs
+{
+    if tests.index >= 126 { return None; }
+    let mut name = writer();
+    number(&mut name, tests.index as u64);
+    put(&mut name, b".bin");
+    let path = finish(name)?;
+    let data = finish(changed)?;
+    let raw = replace_span(&original, start, stop, &data)?;
+    if equal(&original, &raw) { return None; }
+    save(&path, &raw)?;
+    tests.index += 1;
+    Some(())
+}
+
+pub fn generate(src: &[u8]) -> Option<Vec<u8>> {
+    if src.len() < 234 || src[src.len()-1] != 10 { return None; }
+    let mut rows = [0usize;79];
+    let mut offsets = [0usize;79];
+    let mut out = writer();
+    let mut arena = writer();
+    let mut transfer = writer();
+    let mut reply = writer();
+    let mut length = 0usize;
+    let mut start = 0usize;
+    for i in 0usize..78usize {
+        let r = line(&src, start)?;
+        let s = step(&src, start, r.end)?;
+        rows[i] = start;
+        offsets[i] = length;
+        start = r.next;
+        emit(&mut out, s.tag, s.op, &s.data)?;
+        if s.data.len() > 4096 || length > 1000000 { return None; }
+        let tag = [s.op];
+        length += if find(b"pstb", &tag, 0) < 4 { 2*(5+s.data.len()) } else { 5+s.data.len() };
+        if s.tag == 65 { put(&mut arena, &s.data); }
+        else if s.tag == 84 { put(&mut transfer, &s.data); }
+        else if s.tag == 82 { put(&mut reply, &s.data); }
+        else if s.data.len() != 0 { return None; }
+    }
+    rows[78] = start;
+    offsets[78] = length;
+    let original = finish(out)?;
+    if start != src.len() || length != original.len() { return None; }
+    let a = finish(arena)?;
+    let t = finish(transfer)?;
+    let r = finish(reply)?;
+    let mut journal = writer();
+    complete(&mut journal, 84, &t)?;
+    complete(&mut journal, 82, &r)?;
+    complete(&mut journal, 65, &a)?;
+    let lines = finish(journal)?;
+    save(b"A", &a)?;
+    save(b"T", &t)?;
+    save(b"R", &r)?;
+    save(b"empty", b"")?;
+    save(b"journal", &lines)?;
+    let mut tests = Changes { index: 0 };
+    // The independently spelled snapshot spans calls 20 through 70.
+    for i in 20usize..71usize {
+        let x = line(&src, rows[i])?;
+        let y = line(&src, rows[i+1])?;
+        let left = step(&src, rows[i], x.end)?;
+        let right = step(&src, rows[i+1], y.end)?;
+        let n = left.data.len();
+        if n == 0 { return None; }
+        let mut primitive = writer();
+        let other = if left.op == 112 { 115u8 } else { 112u8 };
+        emit(&mut primitive, left.tag, other, &left.data)?;
+        edit(&mut tests, &original, offsets[i], offsets[i+1], primitive)?;
+        if n > 1 {
+            let mut split = writer();
+            emit(&mut split, left.tag, left.op, &left.data[0..1])?;
+            emit(&mut split, left.tag, left.op, &left.data[1..n])?;
+            edit(&mut tests, &original, offsets[i], offsets[i+1], split)?;
+        }
+        if left.tag == right.tag && left.data[n-1] != 10 {
+            let mut both = writer();
+            put(&mut both, &left.data);
+            put(&mut both, &right.data);
+            let payload = finish(both)?;
+            let mut merged = writer();
+            emit(&mut merged, left.tag, 112, &payload)?;
+            edit(&mut tests, &original, offsets[i], offsets[i+2], merged)?;
+            if left.op == right.op && n > 1 {
+                let mut moved = writer();
+                let mut after = writer();
+                put(&mut after, &left.data[n-1..n]);
+                put(&mut after, &right.data);
+                let second = finish(after)?;
+                emit(&mut moved, left.tag, left.op, &left.data[0..n-1])?;
+                emit(&mut moved, right.tag, right.op, &second)?;
+                edit(&mut tests, &original, offsets[i], offsets[i+2], moved)?;
+            }
+        } else if left.tag != right.tag {
+            let mut swapped = writer();
+            emit(&mut swapped, right.tag, right.op, &right.data)?;
+            emit(&mut swapped, left.tag, left.op, &left.data)?;
+            edit(&mut tests, &original, offsets[i], offsets[i+2], swapped)?;
+        }
+    }
+    let mut extra = writer();
+    emit(&mut extra, 65, 112, b"")?;
+    edit(&mut tests, &original, offsets[71], offsets[71], extra)?;
+    for j in 0usize..2usize {
+        let i = if j == 0 { 9usize } else { 16usize };
+        let a0 = offsets[i-2];
+        let a1 = offsets[i-1];
+        let a2 = offsets[i+3];
+        if a0 >= a1 || a1 >= a2 || a2 > original.len() { return None; }
+        let mut guard = writer();
+        put(&mut guard, &original[a1..a2]);
+        put(&mut guard, &original[a0..a1]);
+        edit(&mut tests, &original, a0, a2, guard)?;
+    }
+    if tests.index != 126 { return None; }
+    Some(original)
+}

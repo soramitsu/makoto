@@ -1,6 +1,6 @@
 """Compare graph, linearity and Copy models with the Rust validator.
 
-The checked directory is the trusted output of call_obligations.py. It
+The checked directory is the trusted output of host_call_audit.sh call-obligations. It
 supplies replayed Lean modules and the corresponding Windows Core files.
 Run with the same pinned Lean and an offline Cargo cache. The new work
 directory will contain an isolated copy of the Rust workspace.
@@ -13,10 +13,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import call_obligations
-import data_subset as subset
-
-machine, real = subset.machine, subset.real
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
 EXPORT = "ValidatorBridgeEdges"
 OTHERS = "ValidatorBridgeSpecProbe"
 LINEAR = "ValidatorBridgeLinearityProbe"
@@ -50,6 +48,37 @@ EDITS = [
 ]
 
 
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def driver(name, tree):
+    return os.environ.get(name.upper()) or subprocess.check_output(
+        ["sh", HERE / "service_build.sh", name, tree], encoding="utf-8"
+    ).strip()
+
+
+def sources(package, roots, directory):
+    modules = subprocess.check_output(
+        [package, "collect", roots, HERE, directory], encoding="utf-8"
+    )
+    return {
+        path: (directory / path).read_bytes()
+        for _, path in (line.split() for line in modules.splitlines())
+    }
+
+
+def execute(tree, args):
+    env = dict(os.environ, LEAN_PATH=str(tree), LEAN_NUM_THREADS="1")
+    result = subprocess.run(
+        ["lean", "-j1", "-s131072", "-M6800", "-DwarningAsError=true", *args],
+        cwd=tree, env=env, encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    require(result.returncode == 0, f"failed {args}\n{result.stdout[-3500:]}")
+    return result.stdout.splitlines()
+
+
 def rust_source(root):
     files = [root / "Cargo.toml", root / "Cargo.lock"]
     for crate in ("makoto-base", "makoto-core", "makoto-validate"):
@@ -65,11 +94,11 @@ def build(tree, harness):
     src = tree / "source"
     src.mkdir()
     for name in ("Cargo.toml", "Cargo.lock"):
-        shutil.copyfile(real.ROOT / name, src / name)
-    shutil.copytree(real.ROOT / "crates", src / "crates", ignore=shutil.ignore_patterns(".git", "target"))
+        shutil.copyfile(ROOT / name, src / name)
+    shutil.copytree(ROOT / "crates", src / "crates", ignore=shutil.ignore_patterns(".git", "target"))
     example = src / "crates" / "makoto-validate" / "examples" / (HARNESS + ".rs")
     example.parent.mkdir(exist_ok=True)
-    real.require(not example.exists(), "unexpected Rust example")
+    require(not example.exists(), "unexpected Rust example")
     example.write_bytes(harness)
     target = tree / "target"
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
@@ -80,7 +109,7 @@ def build(tree, harness):
         ],
         cwd=src, env=env, check=True,
     )
-    real.require(example.read_bytes() == harness, "changed Rust example")
+    require(example.read_bytes() == harness, "changed Rust example")
     return target / "debug" / "examples" / (HARNESS + (".exe" if os.name == "nt" else ""))
 
 
@@ -88,7 +117,7 @@ def rows_for(inputs, edges, declarations):
     rows = {}
     for path, data in inputs.items():
         core = json.loads(data)
-        real.require(core["package"] == path.stem, "mismatched package name")
+        require(core["package"] == path.stem, "mismatched package name")
         for i in range(len(core["fns"])):
             rows["function", path.stem, i] = []
     for line in edges:
@@ -97,15 +126,15 @@ def rows_for(inputs, edges, declarations):
     for line in declarations:
         family, name, i, *targets = line.split()
         key = (family, name, int(i))
-        real.require(
+        require(
             family in ("lemma", "spec", "predicate", "linear", "marked", "copy", "flipped")
             and key not in rows,
             "invalid declaration",
         )
         rows[key] = [int(j) for j in targets]
-    real.require(len(rows) == 1036, "unexpected number of declaration rows")
+    require(len(rows) == 1036, "unexpected number of declaration rows")
     for targets in rows.values():
-        real.require(sorted(set(targets), reverse=True) == targets, "repeated or unordered targets")
+        require(sorted(set(targets), reverse=True) == targets, "repeated or unordered targets")
     return rows
 
 
@@ -119,13 +148,13 @@ def compare(binary, paths, rows, mismatch=None):
         capture_output=True, encoding="utf-8", check=False,
     )
     if mismatch is None:
-        real.require(
+        require(
             result.returncode == 0 and not result.stderr and result.stdout.splitlines() == EXPECTED,
             f"failed validator comparison {result.stdout!r} {result.stderr!r}",
         )
         print(*EXPECTED, sep="\n")
     else:
-        real.require(
+        require(
             result.returncode == 2 and not result.stdout
             and result.stderr.splitlines() == [mismatch],
             f"did not detect changed row {mismatch}: {result.stdout!r} {result.stderr!r}",
@@ -134,64 +163,70 @@ def compare(binary, paths, rows, mismatch=None):
 
 def check(args):
     tree, checked = args.work.resolve(), args.checked.resolve()
-    real.require(not tree.is_relative_to((real.ROOT / "crates").resolve()), "work inside Rust sources")
+    require(not tree.is_relative_to((ROOT / "crates").resolve()), "work inside Rust sources")
     tree.mkdir()
-    modules = (*subset.MODULES, *call_obligations.MODULES, *PROBES)
-    known = {**subset.data_package.sources(), **subset.sources(modules)}
-    sources = machine.closure(known, PROBES)
-    probes = {name: sources.pop(name) for name in PROBES}
-    for name, source in probes.items():
-        (tree / (name + ".lean")).write_text(source, encoding="utf-8")
-    machine.load_dependencies(tree, [checked], sources)
+    package = driver("s1_package", tree)
+    comparison = driver("s1_comparison", tree)
+    roots = tree / "probes"
+    roots.write_text("".join(name + "\n" for name in PROBES), encoding="utf-8")
+    original_sources = sources(package, roots, tree)
+    probes = {name + ".lean" for name in PROBES}
+    for rel, source in original_sources.items():
+        if rel in probes:
+            continue
+        parent = checked / rel
+        require(parent.read_bytes() == source, "changed checked parent " + rel)
+        obj = parent.with_suffix(".olean")
+        require(obj.is_file(), "missing parent object " + rel)
+        (tree / rel).with_suffix(".olean").symlink_to(obj.resolve())
 
     inputs = {}
-    for name in real.SUITES["windows-release"]:
+    packages = subprocess.check_output([comparison, "packages", "windows-release"], encoding="utf-8")
+    for name in packages.split():
         path = tree / (name + ".json")
         inputs[path] = (checked / path.name).read_bytes()
         path.write_bytes(inputs[path])
-    edges = machine.execute(tree, ["--run", tree / (EXPORT + ".lean"), *inputs])
-    declarations = machine.execute(tree, ["--run", tree / (OTHERS + ".lean"), "--edges", *inputs])
+    edges = execute(tree, ["--run", tree / (EXPORT + ".lean"), *inputs])
+    declarations = execute(tree, ["--run", tree / (OTHERS + ".lean"), "--edges", *inputs])
     for probe in (LINEAR, COPY):
-        declarations += machine.execute(tree, ["--run", tree / (probe + ".lean"), "--rows", *inputs])
+        declarations += execute(tree, ["--run", tree / (probe + ".lean"), "--rows", *inputs])
     rows = rows_for(inputs, edges, declarations)
     (tree / "declarations.txt").write_text("\n".join(declarations) + "\n", encoding="utf-8")
-    real.require(len(set(edges)) == len(edges) == 162, "unexpected function targets")
+    require(len(set(edges)) == len(edges) == 162, "unexpected function targets")
     (tree / "edges.txt").write_text("\n".join(edges) + "\n", encoding="utf-8")
-    harness = real.HERE / (HARNESS + ".rs")
-    saved, original = harness.read_bytes(), rust_source(real.ROOT)
+    harness = HERE / (HARNESS + ".rs")
+    saved, original = harness.read_bytes(), rust_source(ROOT)
     binary = build(tree, saved)
     compare(binary, inputs, rows)
     for family, name, i, j, present in EDITS:
         key = (family, name, i)
         edited = {k: v for k, v in rows.items() if k[1] == name}
         targets = set(edited[key])
-        real.require((j in targets) == present, "unexpected original edge")
+        require((j in targets) == present, "unexpected original edge")
         edited[key] = sorted(targets ^ {j}, reverse=True)
         compare(
             binary, [tree / (name + ".json")], edited,
             f"{family} row mismatch {name} {i} {j}",
         )
 
-    real.require(
-        original == rust_source(tree / "source") == rust_source(real.ROOT)
+    require(
+        original == rust_source(tree / "source") == rust_source(ROOT)
         and saved == harness.read_bytes(), "changed Rust validator or harness",
     )
-    real.require(subset.sources(probes) == probes, "changed probes")
-    for name, text in probes.items():
-        real.require((tree / (name + ".lean")).read_text(encoding="utf-8") == text, "changed " + name)
-    for name, text in sources.items():
-        rel = machine.loans.proof.file(name)
-        real.require(
-            text == (tree / rel).read_text(encoding="utf-8") == (checked / rel).read_text(encoding="utf-8"),
-            "changed dependency " + name,
-        )
+    after = tree / "after"
+    after.mkdir()
+    require(original_sources == sources(package, roots, after), "changed proof inputs")
+    for rel, source in original_sources.items():
+        require(source == (tree / rel).read_bytes(), "changed source " + rel)
+        if rel not in probes:
+            require(source == (checked / rel).read_bytes(), "changed dependency " + rel)
     for path, data in inputs.items():
-        real.require(data == path.read_bytes() == (checked / path.name).read_bytes(), "changed " + path.name)
+        require(data == path.read_bytes() == (checked / path.name).read_bytes(), "changed " + path.name)
     print("Rejected six changed edges and eight changed type verdicts at their exact positions.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checked", type=Path, required=True, help="trusted call_obligations.py directory")
+    parser.add_argument("--checked", type=Path, required=True, help="trusted host_call_audit.sh call-obligations directory")
     parser.add_argument("--work", type=Path, required=True, help="new comparison directory")
     check(parser.parse_args())
