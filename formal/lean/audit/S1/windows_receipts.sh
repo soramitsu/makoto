@@ -46,7 +46,12 @@ modules='HostMixedPrintedObserver HostMixedPrintedRead DataPackageFiles
     HostMixedReceiptSplice HostMixedReceiptAgreement
     HostMixedReceiptOrder HostMixedReceiptSchedule HostMixedReceiptReordered
     HostMixedReceiptModeled HostMixedReceiptCatalog HostMixedReceiptExamples
-    HostMixedReceiptSorted HostMixedReceiptEcho HostMixedReceiptGrounded'
+    HostMixedReceiptSorted HostMixedReceiptEcho HostMixedReceiptGrounded
+    HostMixedReceiptPriority HostMixedReceiptWeighted HostMixedReceiptAliases
+    HostMixedReceiptEquations HostMixedReceiptExpansion HostMixedReceiptQuotient
+    HostMixedReceiptPorts HostMixedReceiptSelected HostMixedReceiptTree HostMixedReceiptTail
+    HostMixedReceiptService HostMixedReceiptTestsAlias HostMixedReceiptContextual
+    HostMixedReceiptClassified'
 check_sources() {
     for module in $modules; do
         cmp "$here/$module.lean" "$checked/$module.lean"

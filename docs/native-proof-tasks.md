@@ -37795,8 +37795,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 7,749 declarations and 1,937 named conclusions
-in 555 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 7,845 declarations and 1,962 named conclusions
+in 566 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -38076,21 +38076,26 @@ sh "$audit/windows_receipts.sh" --work /tmp/windows-receipt-audit \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 ```
 
-This replay proved **716/847** published claims, including
-182/233 in Echo and 103/119 in TLS. Use the matched ARM64 archives
+This replay proved **765/847** published claims, including
+189/233 in Echo and 110/119 in TLS. Use the matched ARM64 archives
 from [run 238](https://github.com/soramitsu/makoto/actions/runs/52585055779)
 in a fresh work directory to include all 119 TLS questions.
 The local reports on the x64 and ARM64 artifacts matched at
-373, 436, 443, 559, 567, 589, 594, 607, 644 and 716 successes, with no lost identifiers.
-Among the 774 candidates, all 458 direct, all 72 bounds, all 48 congruence
-and 138 contextual proofs passed. Replacing the weights with
+373, 436, 443, 559, 567, 589, 594, 607, 644, 716 and 765 successes, with no lost identifiers.
+Among 831 candidates all 458 direct, 72 bounds, 48 congruence, 20
+expanded, seven computed and 11 tree proofs passed. The other
+successes were 144 contextual and five focused proofs. Replacing the weights with
 zero or the conclusion with false failed for every success.
 [First-use length order](../formal/lean/audit/S1/HostMixedReceiptOrder.lean)
 closed the last 37 direct cases. [Decoded equations](../formal/lean/audit/S1/HostMixedReceiptModeled.lean)
 added 72 contextual claims under any meaning that satisfies those
 equations. Existence of a model remains a separate obligation. The
-131 open receipts include 58 contextual cases and 73 outside these
-four selectors.
+[additional checks](../formal/lean/audit/S1/HostMixedReceiptClassified.lean)
+replayed the expanded, computed and workspace tree receipts,
+six more contextual cases and five focused ones. This covers
+all 80 workspace claims. The 82 open receipts include 52 contextual,
+14 focused and 16 outside the eight selectors. A successful
+receipt does not establish the general generator theorem.
 
 The same `task-levels` command runs the
 [configured listener and worker checks](../formal/lean/audit/S1/real_goals.md#echo-configuration-and-the-first-fork).

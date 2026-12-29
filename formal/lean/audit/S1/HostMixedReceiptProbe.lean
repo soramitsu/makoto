@@ -1,4 +1,4 @@
-import HostMixedReceiptGrounded
+import HostMixedReceiptClassified
 import Lean.Data.Json
 
 open Makoto.S1
@@ -230,13 +230,13 @@ private def checkModel (p : Schema.Program) : IO Unit := do
         !(test changed 0 [3,3,7,11]) && !(issued p (.prop false)) do
       throw (IO.userError "changed order, application identity or specification definition")
 
-private def modeled : Receipts.Modeled := Receipts.Grounded.joined
+private def modeled : Receipts.Modeled := Receipts.Focus.classified
 
 private def checkMutation (p : Schema.Program) (c : Cert) (g : Ukehi.Claim)
     (raw : Bytes) : IO Unit := do
   let changed := { c with weights := c.weights.map (·.map (fun _ => 0)) }
   let some altered := EvidenceWire.canonical changed | throw (IO.userError "changed wire")
-  let some unhandled := EvidenceWire.canonical {c with translation := .expanded} |
+  let some unhandled := EvidenceWire.canonical {c with translation := .thin, steps := []} |
     throw (IO.userError "changed selector")
   if modeled.check p unhandled g || modeled.check p altered g ||
       modeled.check p raw (.example (.prop false)) ||
@@ -295,7 +295,8 @@ def main (paths : List String) : IO Unit := do
     let mut ids := []
     let mut considered := 0
     for (c,i) in cs.zipIdx do
-      let possible := decide (c.translation = .direct) || Receipts.Consequences.allowed c.translation
+      let possible := decide (c.translation = .direct) || Receipts.Consequences.allowed c.translation ||
+        [.expanded, .computed, .tree, .focused].contains c.translation
       if possible then considered := considered + 1
       let some raw := rows[i]? | throw (IO.userError "missing evidence")
       let some (k,g) := ls[i]? | throw (IO.userError "missing statement")
@@ -311,4 +312,4 @@ def main (paths : List String) : IO Unit := do
     checked := checked + considered
     IO.println s!"total {pack} {ids.length} of {considered} among {cs.length}"
     (← IO.getStdout).flush
-  IO.println s!"Replayed {passed} of {checked} direct, bounds, congruence or contextual receipts among {total} canonical receipts. Rejected zero weights and false conclusions for each success."
+  IO.println s!"Replayed {passed} of {checked} receipts across eight selectors among {total} canonical receipts. Rejected zero weights and false conclusions for each success."

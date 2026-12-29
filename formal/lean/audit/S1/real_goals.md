@@ -4670,11 +4670,13 @@ supplied the matching ARM64 reviewed and provider archives. Their
 847 receipts agree with x64 apart from the release base. The older
 113-question TLS fixture still fails the 119-question input check.
 The local Lean replays on native Windows artifacts proved the same
-373, 436, 443, 559, 567, 589, 594, 607, 644 and 716 claims on both platforms.
+373, 436, 443, 559, 567, 589, 594, 607, 644, 716 and 765 claims on both platforms.
 No earlier success reopened. The final reports match byte for byte.
-Of 774 candidates the proof covers all 458 direct, all 72 bounds,
-all 48 congruence and 138 contextual receipts. The other 131 questions
-include 73 outside those four selectors.
+The proof covers 765 of 831 candidates across eight selectors.
+It covers all 458 direct, 72 bounds, 48 congruence, 20 expanded,
+seven computed and 11 tree receipts. It also covers 144 contextual
+and five focused receipts. The other 82 questions include 16
+outside those eight selectors.
 
 [Premise facts](HostMixedReceiptFacts.lean) added eight Echo bounds.
 [Operand selection](HostMixedReceiptOperands.lean) keeps the facts
@@ -4703,7 +4705,25 @@ establishes the original statement with a body rule, a checked
 declaration or an example proof. It then replays the original
 singleton certificate. It adds 72 claims, including 12 in Echo.
 A separate premise in `inhabited` requires existence of a model.
-There remain 58 contextual receipts with longer weight vectors.
+[Rewriting tests](HostMixedReceiptTestsAlias.lean) and
+[checking their rows](HostMixedReceiptContextual.lean) added six
+more contextual proofs with nontrivial weights. The proof of each
+original claim is independent of branch selection.
+
+[Expanded and computed receipts](HostMixedReceiptSelected.lean)
+require a proof about the original statement using decoded
+equations as well as ordered replay. Six use multiple weights,
+including five [division projections](HostMixedReceiptQuotient.lean)
+and a [port comparison](HostMixedReceiptPorts.lean). The remaining
+21 use a singleton contradiction. [The tree route](HostMixedReceiptTree.lean)
+matches workspace steps against the original statement. Its
+constant leaves preserve observed zero padding. The final
+[tail projection](HostMixedReceiptTail.lean) regenerates seven
+arithmetic branches. [Focused replay](HostMixedReceiptClassified.lean)
+keeps positive premises and rewrites aliases in order.
+
+The checks closed every workspace claim. There remain 52
+contextual and 14 focused receipts within these selectors.
 Full Rust correspondence is open.
 
 ### Echo configuration and the first fork
