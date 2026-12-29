@@ -3157,6 +3157,21 @@ above it. The fuel cutoff handles the different lengths of initial
 stock. A safety check that permits exhaustion cannot by itself
 establish a sufficient bound.
 
+[Entry safety](HostEntrySafety.lean) requires a nonempty closed
+set of bodies. [The driver](entry_safety.py) checks 42 ordinary and
+29 host entries on the reviewed Windows inputs. A whole-program
+claim requires every body. The accepted Echo selection omits slots
+7, 10 and 14. This result allows named faults and limits.
+
+[The shared wrapper check](HostHeapSharedPackage.lean) chooses
+between the ordinary package contracts and a three-statement
+wrapper. [The execution proof](HostHeapSharedDrive.lean) covers
+both allocation replies, the optional drop and unit return.
+[The driver](host_heap_shared.py) checks the source fixture with
+a compiler from the same checkout. It requires empty postconditions
+on the wrapper. Both routes quantify over all initial allocation
+positions and prohibit calls from one route into the other.
+
 [The nested package check](HostHeapAcrossPackage.lean) applies the
 computed bounds independently to every body. It uses the same decoded
 program to prove the package goals and contracts at any allocation

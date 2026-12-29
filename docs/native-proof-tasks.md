@@ -19841,6 +19841,37 @@ and four invalid inputs. Comparing the left slice with the old right
 length in source failed at the first postcondition. This proof allows
 updates to the elements. Other postconditions require separate proofs.
 
+#### Windows entry safety and shared wrappers
+
+```sh
+python3 -B "$audit/entry_safety.py" --work /tmp/s1-entry-safety \
+  --calls /tmp/s1-call-obligations --stack /tmp/s1-heap-stack \
+  --inputs /tmp/s1-task/inputs --reviewed "$REVIEWED" --provider "$PROVIDER"
+python3 -B "$audit/host_heap_shared.py" --jobs 3 --work /tmp/s1-heap-shared \
+  --compiler "$PWD/target/release/makotoc" --proof /tmp/s1-heap-bounds
+```
+
+[Entry safety](../formal/lean/audit/S1/HostEntrySafety.lean) covers
+42 bodies in ten ordinary programs and 29 bodies in five closed host
+selections. The 25-declaration audit checked 71 of 74 bodies and
+14 complete programs. Echo still excludes `serve_connection`, `main`
+and the spawned closure. Removing any of 15 required callees failed,
+as did all three Echo additions and a claim of complete Echo coverage.
+Both execution models allow named faults and resource limits.
+Source contracts need a separate proof.
+
+[The shared wrapper replay](../formal/lean/audit/S1/HostHeapSharedPackage.lean)
+audited 912 declarations. The [compiled fixture](../formal/lean/audit/S1/HostHeapShared.mkt)
+covers four payload types and two ordinary returns. It checked 600
+budget combinations, twelve refusals by the ordinary engine and
+33 edits. The wrapper moves a payload to `SharedTryNew`, drops the
+optional and returns unit. The [reply proof](../formal/lean/audit/S1/HostHeapSharedContract.lean)
+checks the allocation answer against the published intrinsic contract.
+[The boundary proof](../formal/lean/audit/S1/HostHeapSharedBoundary.lean)
+shows why these bodies need the separate interpreter. Escaping handles,
+crossing between the interpreters and general wrapper postconditions
+remain open.
+
 #### Completing a scheduled pair of source calls
 
 ```sh
