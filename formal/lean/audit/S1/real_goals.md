@@ -1688,6 +1688,14 @@ local reads, projected loads, repetitions and slice extension under
 the two record formation premises. Correspondence with Rust on arbitrary
 inputs remains open.
 
+[The join proof](ValidatorBridgeJoin.lean) models the validator's first
+hole mark per place and folds lists of optional branch exits. A modeled
+incoming store also models the common continuation. Index evidence
+is checked separately from retaining a length. [The comparison](validator_join.py)
+calls the Rust merge and join methods in a disposable validator build.
+Use the same `--checked` directory as `validator_bridge.py` with a new
+`--work` directory.
+
 [The assignment check](ValidatorBridgePlaceStore.lean) retains a
 variant or vector-length fact only where the write cannot affect it.
 [The controls](ValidatorBridgePlaceCases.lean) include a write through

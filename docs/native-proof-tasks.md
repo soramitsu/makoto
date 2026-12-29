@@ -18971,9 +18971,21 @@ python3 -B "$audit/call_obligations.py" --work /tmp/s1-call-obligations \
   --reviewed "$REVIEWED" --provider "$PROVIDER"
 python3 -B "$audit/validator_bridge.py" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-bridge
+python3 -B "$audit/validator_join.py" --checked /tmp/s1-call-obligations \
+  --work /tmp/s1-validator-join
 ```
 
-The audit checked 5,436 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+[The join audit](../formal/lean/audit/S1/validator_join.py) checked 51
+theorem declarations. [The merge proof](../formal/lean/audit/S1/ValidatorBridgeJoin.lean)
+models the first mark retained per place, including conflicting
+duplicates. At a common continuation it permits a checked read or
+write from any modeled predecessor. A retained vector length alone
+does not establish that a dynamic index is in bounds. The private
+Rust methods agreed on 4,225 joins of 65 synthetic states including
+absent exits. The comparison rejected seven altered results. The
+general link from Rust to modeled predecessor stores remains open.
+
+The call audit checked 5,436 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct
 functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
