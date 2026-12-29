@@ -82,10 +82,36 @@ accepting state projects to a Boolean return with no callers left.
 and type checks for every matrix emitted by the host with the reviewed
 signature and erased entry, even when every weight is zero.
 
-The source checks and mutation tests do not establish the projection
-laws for every Rust execution. In particular the proof relies on the
-typed projections of primitive evaluation and executable slots.
-The simulation covers the contract-disabled arithmetic fragment.
+### Indexed blocks and pending calls
+
+The [executable model](FrameCursor.lean) keeps the complete statement
+slice and its program counter. A callee carries its parameter count,
+the result destination and a list of pairs of parameter ordinals and
+mutable roots. On return it discards non-parameter locals, writes back
+the recorded roots and stores the result last.
+
+[Argument binding](FramePending.lean) proves that this sparse list
+restores the same caller as walking the original arguments. The
+[step proof](FrameStep.lean) projects each block to its remaining
+suffix and relates the callee's pending record to its suspended
+caller. It handles both popping a callee and restoring the caller in
+one driver iteration. The proof covers all seven statement forms and
+all three loop phases.
+
+The [iteration bound](FrameCharge.lean) assigns one unit to each block
+and to a loop in its body phase, three to a loop at its condition, and
+zero to a pre-head. A charged transition adds at most four units.
+Every free transition consumes at least one. The initial block costs
+one, so five times the tick limit plus one bounds driver iterations.
+[Execution](FrameExecution.lean) at this bound recovers every successful
+return. Further iterations preserve both success and failure.
+
+For host-generated matrices, `Cursor.sound` now needs the Rust and
+executable Lean drivers to agree on acceptance, under the reviewed
+entry signature and erased kernel equations. The model proves its
+own frame projection laws. Correspondence with Rust still requires
+semantics for its executable slots, primitive operations and control
+flow in the contract-disabled arithmetic fragment.
 
 [The controls](FrameControls.lean) follow a helper that clears its
 caller's loop flag and returns either Boolean. Both histories take nine
@@ -93,8 +119,15 @@ ticks. Lean excludes two wrong tick counts, both reversed verdicts and
 the next operation at each resource limit. Six checks exercise the
 transferred root, missing values and writeback.
 
+The [executable controls](FrameCursorControls.lean) compute both
+verdicts at 15 iterations and at the uniform bound. At 14 iterations
+both runs are incomplete. The controls also check the tick limit,
+a counter past the end, an empty continuation stack, two mutable
+parameters among four arguments, and a result overwriting a restored
+root. Reusing a consumed slot or referring to a truncated slot fails.
+
 Run the [simulation replay](frame_simulation.sh) with the same tools as
-the frame audit. It reruns the five source readers and checks nine
+the frame audit. It reruns the five source readers and checks 15
 additional modules on top of the 43 prerequisites. To reuse trusted
 objects from the preceding fresh frame audit, append
 `--checked "$work/replay/project/formal/lean/.lake/build/lib/lean"`.

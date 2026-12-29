@@ -18,20 +18,27 @@ MODULES = (
     "ValidatorBridgeJoinCases",
     "ValidatorBridgeJoinRun",
     "ValidatorBridgeJoinRunCases",
+    "ValidatorBridgeJoinEntry",
+    "ValidatorBridgeJoinBranch",
+    "ValidatorBridgeJoinBranchCases",
 )
 PROBE = "ValidatorBridgeJoinProbe"
+BRANCH = "ValidatorBridgeJoinBranchProbe"
 TESTS = Path("crates/makoto-validate/src/validate/tests.rs")
 HARNESS = HERE / "validator_join.rs"
 RESULT = "Checked 4225 Rust joins on 65 optional states."
+TRACES = "Checked 48 Rust If traces and function verdicts (21 accepted, 27 refused)."
 
 
 def check(tree, checked):
     package = driver("s1_package", tree)
     calls = driver("s1_calls", tree)
     roots = tree / "roots"
-    roots.write_text(PROBE + "\nValidatorBridgeJoinRunCases\n", encoding="utf-8")
+    roots.write_text(
+        f"{PROBE}\nValidatorBridgeJoinRunCases\n{BRANCH}\n", encoding="utf-8"
+    )
     original = sources(package, roots, tree)
-    local = {name + ".lean" for name in (*MODULES, PROBE)}
+    local = {name + ".lean" for name in (*MODULES, PROBE, BRANCH)}
     require(local <= original.keys(), "missing join module")
     for rel, source in original.items():
         if rel in local:
@@ -67,6 +74,18 @@ def check(tree, checked):
         "Cases.missing",
         "Cases.noIncoming",
         "Cases.incomplete",
+        "Entry.initial",
+        "Entry.recorded",
+        "Entry.projected",
+        "Entry.arm",
+        "Entry.first",
+        "Entry.progress",
+        "Entry.faults",
+        "Entry.outcome",
+        "Entry.Cases.assigned",
+        "Entry.Cases.returns",
+        "Entry.Cases.refused",
+        "Entry.Cases.safe",
     )
     targets = ["Makoto.S1.ValidatorBridge.Flow." + name for name in names]
     selected = tree / "layers"
@@ -83,7 +102,9 @@ def check(tree, checked):
     rows = execute(tree, ["--run", PROBE + ".lean"])
     require(len(rows) == 65 + 65**2, "incomplete join table")
 
-    compare(tree, rows)
+    traces = execute(tree, ["--run", BRANCH + ".lean"])
+    require(len(traces) == 48, "incomplete branch table")
+    compare(tree, rows, traces)
     after = tree / "after"
     after.mkdir()
     require(original == sources(package, roots, after), "changed proof inputs")
@@ -93,7 +114,7 @@ def check(tree, checked):
             require(source == (checked / rel).read_bytes(), "changed dependency " + rel)
 
 
-def compare(tree, rows):
+def compare(tree, rows, traces):
     src = tree / "source"
     src.mkdir()
     before = rust_source(ROOT)
@@ -111,8 +132,12 @@ def compare(tree, rows):
     frozen[TESTS] += b"\n" + harness
     require(frozen == rust_source(src), "unexpected validator edits")
     table = tree / "rows.jsonl"
+    branches = tree / "branches.jsonl"
     env = dict(
-        os.environ, CARGO_TARGET_DIR=str(tree / "target"), MAKOTO_JOIN_ROWS=str(table)
+        os.environ,
+        CARGO_TARGET_DIR=str(tree / "target"),
+        MAKOTO_JOIN_ROWS=str(table),
+        MAKOTO_BRANCH_ROWS=str(branches),
     )
     cmd = [
         "cargo",
@@ -130,7 +155,8 @@ def compare(tree, rows):
         "--nocapture",
     ]
 
-    def check(expected, mismatch=None):
+    def check(expected, mismatch=None, records=traces):
+        branches.write_text("\n".join(records) + "\n", encoding="utf-8")
         table.write_text("\n".join(expected) + "\n", encoding="utf-8")
         run = subprocess.run(
             cmd,
@@ -143,7 +169,8 @@ def compare(tree, rows):
         )
         if mismatch is None:
             require(
-                run.returncode == 0 and RESULT in run.stdout.splitlines(),
+                run.returncode == 0
+                and {RESULT, TRACES} <= set(run.stdout.splitlines()),
                 run.stdout[-2500:],
             )
         else:
@@ -154,6 +181,7 @@ def compare(tree, rows):
 
     check(rows)
     print(RESULT)
+    print(TRACES)
     check([*rows[:65], rows[1], *rows[66:]], "0/0")
     for field in range(5):
         changed = json.loads(rows[-1])
@@ -162,6 +190,10 @@ def compare(tree, rows):
     changed = json.loads(rows[-1])
     changed[2][0][1] = False
     check([*rows[:-1], json.dumps(changed)], "64/64")
+    for field, name in enumerate(("yes", "no", "joined", "verdict"), start=1):
+        changed = json.loads(traces[0])
+        changed[field] = not changed[field] if name == "verdict" else None
+        check(rows, f"branch 0/{name}", [json.dumps(changed), *traces[1:]])
     check(rows)
     require(
         frozen == rust_source(src)
@@ -169,6 +201,7 @@ def compare(tree, rows):
         and harness == HARNESS.read_bytes(),
         "changed validator or test",
     )
+    print("Rejected changes to both arm exits, the joined exit and the verdict.")
     print(
         "Rejected an invented exit, five shortened state fields and a changed hole mark."
     )

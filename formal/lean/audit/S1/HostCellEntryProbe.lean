@@ -1,4 +1,4 @@
-import HostCellEntryEcho
+import HostCellEntryRelease
 
 open Makoto.S1 Raw Full HostLive StaticFlow CellStep Constructor
 open HostReserve.VC.Package.Echo.Parent (grant inputsAt)
@@ -9,10 +9,45 @@ set_option maxRecDepth 8192
 private def bad {α : Type} (msg : String) : IO α :=
   throw (IO.userError ("Constructor entry " ++ msg))
 
+private def staged (p : Schema.Program) (o : Heap.Oracle) : IO Unit := do
+  let a := Entry.original o
+  let some f := p.fns[10]? | bad "function"
+  let some c := Raw.beginAt Raw.machine p 10 | bad "initial control"
+  let some t := Calls.prepare p f [] | bad "arguments"
+  let mut phase := Entry.origin a f c t
+  for _ in [:32] do
+    let .core (n+1) z u := phase | bad "early handoff"
+    phase := Entry.liftHop a n (Entry.one p f a z u)
+  let .jobs (.running r) := phase | bad "late handoff"
+  let service := Mutex.Accept.Race.system p a.tape o
+  let setup := Constructor.Echo.run p o {service with dispatch := fun _ => .fault .invalid}
+  let mut table := r
+  for n in [:6] do
+    let some (.live 10 q) := table.tasks.read 1 | bad "setup parent"
+    if (Tasks.Selection.select setup table 2 {grant := true}).isSome then bad "absent task"
+    if !o 0 && n == 2 || o 0 && !o 1 && n == 5 then
+      let .ret v := setup.dispatch q | bad "denial"
+      unless v == number 2 .U8 do bad "status"
+      let some cleaned := Mutex.Lifetime.Retire.finish p id table | bad "cleanup"
+      unless cleaned.after.refs.isEmpty && cleaned.after.cells.isEmpty &&
+          cleaned.after.data.store.retired == (if o 0 then [1] else []) do bad "retired cells"
+      return
+    let some next := Tasks.Selection.select setup table 1 {grant := true} | bad "stalled setup"
+    table := next
+  unless o 0 && o 1 && table.cells.next == 3 do bad "switch"
+  for _ in [:7] do
+    let some (.live 10 q) := table.tasks.read 1 | bad "service parent"
+    match service.dispatch q with
+    | .fault .limit => return
+    | _ =>
+      let some next := Tasks.Selection.select service table 1 {grant := true} | bad "stalled service"
+      table := next
+  bad "missing limit"
+
 def main (args : List String) : IO Unit := do
   let [file] := args | bad "expected reviewed Echo Core"
   let bs := (← IO.FS.readBinFile file).data.toList
-  let some (p,_) := Entry.inspect bs | bad "program"
+  let some (p,_) := Entry.qualify bs | bad "program"
   for o in [grant, fun _ => false] do
     for i in [0,17] do
       for steps in [29,64] do
@@ -32,3 +67,6 @@ def main (args : List String) : IO Unit := do
   for h in [{g with body := some []},{g with intrinsic := none}] do
     if (Entry.enter {p with fns := p.fns.set 24 h} a).isSome then bad "changed constructor"
   IO.println "Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected changes."
+  for k in [:4] do
+    staged p (fun i => if i == 0 then k % 2 == 1 else decide (k ≥ 2))
+  IO.println "Staged entry checked 4 schedules, including 3 clean exits and 1 resource limit."

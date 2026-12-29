@@ -62,7 +62,7 @@ for name in arithmetic frames rvalues entry refinement; do
     cat "$logs/$script.txt"
 done
 
-printf '%s\n' FrameControls FrameAdmission > "$logs/roots"
+printf '%s\n' FrameCursorControls > "$logs/roots"
 "$S1_PACKAGE" layers "$logs/roots" "$here" "$tree" > "$logs/all"
 cp "$here/frame_simulation.lean.inc" "$logs/check.lean"
 : > "$logs/layers"
@@ -107,3 +107,5 @@ while IFS= read -r level; do
 done < "$logs/all"
 cat "$logs/audit"
 echo "Verified both nine-tick results, four false claims, both limits and six mutable-slot checks."
+echo "Replayed 15 driver iterations for each verdict and checked fuel, block cursors and sparse writeback."
+echo "Proved the iteration bound of five times the tick limit plus one for every typed entry."

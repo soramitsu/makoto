@@ -1783,12 +1783,31 @@ continue, return, report a language fault or exhaust its budget.
 and reject a missing initialization on either edge, no incoming edge,
 fall-through, a break and a continue.
 
-[The comparison](validator_join.py) audits 24 named conclusions and
-197 theorem declarations including helpers. A disposable validator
+[The entry proof](ValidatorBridgeJoinEntry.lean) recovers the initial
+model from argument initialization. [The branch checker](ValidatorBridgeJoinBranch.lean)
+handles a function whose first statement is an `If`. It checks the
+condition, both arms and the common suffix. The arms and suffix use
+the static block checker. The outer join uses the validator's rule.
+Given the function slot, successful initialization and acceptance,
+`Entry.outcome` excludes invalid and trapped results for every step
+limit, depth and evaluator fuel. The [example](ValidatorBridgeJoinBranchCases.lean)
+proves this for both values of the Boolean parameter.
+
+[The comparison](validator_join.py) audits 36 named conclusions and
+435 theorem declarations including helpers. A disposable validator
 build compares all 4,225 ordered Rust joins of 65 optional states with
 the Lean results. It rejects an invented exit, five shortened state
-fields and a changed hole mark. These finite comparisons leave the
-correspondence with Rust for arbitrary inputs open.
+fields and a changed hole mark.
+
+[The branch probe](ValidatorBridgeJoinBranchProbe.lean) emits 48 Core
+programs. Each arm can leave the local untouched, initialize it, return
+or stop at `Unreachable`. The suffix either falls through or returns
+the local or parameter. Rust checks both arm exits, the result of
+`Body::stmt` on the `If` and the `validate_partial` verdict for each
+program. These programs have no designated entry. Rust accepted 21,
+refused seven with E0904 and refused 20 with E0907. Changes to either
+arm exit, the merged exit and the verdict failed at the edited fields.
+Correspondence with Rust on arbitrary inputs remains open.
 
 [The assignment check](ValidatorBridgePlaceStore.lean) retains a
 variant or vector-length fact only where the write cannot affect it.
@@ -3292,7 +3311,13 @@ into the executable suffix. [The verifier](DataErasedVerify.lean)
 checks a unary `u32` function with a Boolean result. It proves a true
 return or a resource limit for every input, with a sufficient budget
 for the return. [The probe](DataErasedRuntimeProbe.lean) also tests
-75 inputs to `digit_count`, whose general validity remains open.
+75 inputs to `digit_count`. [The decimal verifier](DataErasedDecimalVerify.lean)
+checks the original precondition, postcondition, 11 body questions
+and six lemma laws. For every input in the declared range it proves
+an exact decimal width or a resource limit, with sufficient resources
+guaranteeing return. [The width proof](DataErasedDecimal.lean)
+establishes the recursive specification equation and the thresholds
+at powers of ten.
 [The interleaved proof](DataErasedMatchCalls.lean) carries the same
 execution through arbitrary outer-block proof sites while keeping
 the original callee bodies and failure locations.
@@ -3330,6 +3355,13 @@ handoff from the original request. [The probe](HostCellEntryProbe.lean)
 also requires the ordinary machine to refuse at the same site in
 each case. The scheduler's [general entry rule](HostCellEntryGoals.lean)
 assumes the frame invariant, local step proofs and task rights.
+[The combined rule](HostCellEntrySystem.lean) also proves inventory
+conservation along every ordinary prefix and exact task reachability.
+[The staged release](HostCellEntryRelease.lean) verifies the Echo setup
+with the generic constructor decoder. It checks agreement on the full
+task and cell tables before continuing the service proof. Under the
+reviewed parent request this gives the same 45-transition bound for
+any worker tape and either answer at each wrapper.
 
 ## Package checks for boxes and vectors
 

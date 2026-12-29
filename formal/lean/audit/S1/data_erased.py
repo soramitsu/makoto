@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-PROOF = "DataErasedShapes"
+PROOF = "DataErasedDecimalVerify"
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
     "joined",
@@ -121,6 +121,14 @@ TARGETS = (
     "Interleaved.Table.Shapes.allRows",
     "Interleaved.Table.Shapes.independent",
     "Interleaved.Table.Shapes.verified",
+    "Decimal.positive",
+    "Decimal.exactBound",
+    "Decimal.boundedWidth",
+    "Decimal.equation",
+    "Decimal.valid",
+    "Decimal.pre",
+    "Decimal.result",
+    "Decimal.verified",
 )
 
 MANIFEST = """[package]
@@ -461,6 +469,14 @@ def check(args):
         "and 3 changed returns rejected"
     )
     require(table and table[-1] == signed, "call closure results changed")
+    digits = (
+        "17 digit goals proved, 5 returns, 15 limits, 17 false goals "
+        "and 8 changed inputs rejected"
+    )
+    require(
+        execute(tree, "DataErasedDecimalProbe.lean", amount) == [digits],
+        "decimal width verification changed",
+    )
     require(
         rows + runtime[:-1] + interleaved[:-1] + table[:-1] == expected
         and len(expected) == 177,
@@ -476,6 +492,7 @@ def check(args):
     print(summary)
     print(paired)
     print(signed)
+    print(digits)
 
 
 if __name__ == "__main__":

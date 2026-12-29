@@ -36,4 +36,100 @@ fn s1_join_rows() {
     }
     assert!(rows.next().is_none());
     println!("Checked 4225 Rust joins on 65 optional states.");
+    s1_branch_rows();
+}
+
+// Exercise the operand and both arms on the emitted Core, then the real
+// If statement dispatch and the validator's verdict for the whole body.
+fn s1_branch_rows() {
+    type Exit = Option<(Vec<bool>, Vec<bool>)>;
+    fn expected(exit: Exit) -> Option<Init> {
+        exit.map(|(whole, maybe)| Init {
+            whole,
+            maybe,
+            ..Init::default()
+        })
+    }
+
+    let text = std::fs::read_to_string(std::env::var_os("MAKOTO_BRANCH_ROWS").unwrap()).unwrap();
+    let mut seen = BTreeSet::new();
+    let mut accepted = 0;
+    let mut uninitialized = 0;
+    for (i, line) in text.lines().enumerate() {
+        let (p, yes, no, both, verdict): (Program, Exit, Exit, Exit, bool) =
+            serde_json::from_str(line).unwrap();
+        assert!(seen.insert(serde_json::to_string(&p).unwrap()));
+        assert_eq!(p.fns.len(), 6);
+        let f = &p.fns[5];
+        let code = f.body.as_ref().unwrap();
+        let first = &code[0];
+        let StmtKind::If {
+            cond,
+            then_block,
+            else_block,
+        } = &first.kind
+        else {
+            panic!("missing branch at {i}");
+        };
+        let reaches_return = both.is_some() && code.len() > 1;
+        let inits = prescan(code, f.locals.len());
+        let n = f.params.len();
+        let start = Init::new(f.locals.len(), n);
+        let mut v = V::new(&p);
+        let modes = (0..f.locals.len())
+            .map(|j| f.params.get(j).map(|param| param.mode))
+            .collect();
+        let mut b = Body::new(
+            &mut v,
+            "choose",
+            &f.locals,
+            n,
+            modes,
+            Some((FnId(5), f, &inits)),
+            BTreeSet::new(),
+        );
+        b.check_init_sites();
+        let mut state = start.clone();
+        assert_eq!(b.operand(first, cond, &mut state), Some(Ty::Bool));
+        assert_eq!(
+            b.block(then_block, state.clone()),
+            expected(yes),
+            "join mismatch at branch {i}/yes"
+        );
+        assert_eq!(
+            b.block(else_block, state),
+            expected(no),
+            "join mismatch at branch {i}/no"
+        );
+        assert_eq!(
+            b.stmt(first, start),
+            expected(both),
+            "join mismatch at branch {i}/joined"
+        );
+        assert!(
+            v.diags.is_empty(),
+            "unexpected arm errors {i}: {:?}",
+            v.diags
+        );
+
+        let result = validate_partial(&p);
+        assert_eq!(
+            result.is_ok(),
+            verdict,
+            "join mismatch at branch {i}/verdict: {result:?}"
+        );
+        if let Err(errors) = result {
+            let reason = if reaches_return { E_INIT } else { E_EXITS };
+            assert_eq!(
+                errors.len(),
+                1,
+                "unexpected errors at branch {i}: {errors:?}"
+            );
+            assert_eq!(errors[0].code, reason, "wrong refusal at branch {i}");
+            uninitialized += usize::from(reaches_return);
+        }
+        accepted += usize::from(verdict);
+    }
+    assert_eq!((seen.len(), accepted, uninitialized), (48, 21, 7));
+    println!("Checked 48 Rust If traces and function verdicts (21 accepted, 27 refused).");
 }

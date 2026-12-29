@@ -1,6 +1,5 @@
 import Lean
-import FrameControls
-import FrameAdmission
+import FrameCursorControls
 
 open Lean
 
@@ -9,7 +8,9 @@ run_cmd do
   let allowed := #[`propext, `Quot.sound, `Classical.choice]
   let mut checked : Array Name := #[]
   for mod in #[`FrameTransfer, `FrameDriver, `FrameContinuation, `FrameActions, `FrameLoops,
-               `FrameSimulation, `FrameRefinement, `FrameControls, `FrameAdmission] do
+               `FrameSimulation, `FrameRefinement, `FrameControls, `FrameAdmission,
+               `FramePending, `FrameCursor, `FrameCharge, `FrameStep, `FrameExecution,
+               `FrameCursorControls] do
     let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations in {mod}"
     let before := checked.size
@@ -25,7 +26,13 @@ run_cmd do
   for key in #[`inputs, `writeback, `step, `within, `complete, `simulate, `refines, `atLimits,
                `source, `sound, `Controls.sample, `Controls.exactResult, `Controls.rejected,
                `Controls.noTick, `Controls.noDepth, `Controls.moved, `Admission.admit,
-               `Admission.locals, `Admission.host, `Admission.production] do
+               `Admission.locals, `Admission.host, `Admission.production,
+               `Cursor.bound, `Cursor.sparse, `Cursor.prefixRestore, `Cursor.suffix, `Cursor.depth,
+               `Cursor.decreases, `Cursor.charged, `Cursor.returns, `Cursor.dispatch, `Cursor.advance, `Cursor.history,
+               `Cursor.stable, `Cursor.bounded, `Cursor.fixed, `Cursor.fromStart,
+               `Cursor.report, `Cursor.paths, `Cursor.production, `Cursor.sound,
+               `Cursor.Controls.exact, `Cursor.Controls.uniform, `Cursor.Controls.short, `Cursor.Controls.limits,
+               `Cursor.Controls.sparse, `Cursor.Controls.overwrite] do
     unless checked.contains (`NativeProof.Frames ++ key) do
       throwError "missing theorem NativeProof.Frames.{key}"
   logInfo m!"Audited {checked.size} theorem declarations."

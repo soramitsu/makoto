@@ -23,7 +23,8 @@ abbrev words : Meaning where
     | _,_ => .unit
   truth _ _ := False
 
-attribute [local instance] words
+section
+variable [Meaning]
 
 structure Pattern where
   facts : List Term
@@ -59,6 +60,10 @@ theorem Pattern.sound {p : Program} {q : Pattern} {g : Obligation}
   generalize ρ x.name = v at good ⊢
   cases good
   exact ⟨_,rfl⟩
+
+end
+
+attribute [local instance] words
 
 def slot (g : Obligation) (i : Nat) : Term :=
   (g.binders[i]?.map fun x => Term.var x.name).getD .nil

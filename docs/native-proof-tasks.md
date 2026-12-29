@@ -15201,6 +15201,14 @@ and sequential transfers of mutable roots out of the caller and back.
 reviewed signature and erased entry to establish the slot count and
 argument checks even when all weights are zero.
 
+The [executable frame driver](../formal/lean/audit/S1/FrameCursor.lean)
+stores block counters and carries the pending writeback list in the
+callee. [Each step](../formal/lean/audit/S1/FrameStep.lean) projects
+to the corresponding suffix and suspended callers. This includes
+truncating the callee to its parameters before writing back mutable
+roots and storing the result. The [iteration proof](../formal/lean/audit/S1/FrameCharge.lean)
+gives a uniform bound of five times the tick limit plus one.
+
 Use Kamotsu from this checkout, Rust, Lean 4.30.0 and `leanchecker`.
 The second command checks the source and verdict mutations separately.
 
@@ -15213,19 +15221,23 @@ LEAN_PATH="$w/simulation/lean" bash formal/lean/audit/NativeProof/runtime_refine
 
 The six Makoto tools replayed 27,450 obligations across their builds.
 All five runtime readers matched. Lean and `leanchecker` checked 43
-prerequisites and nine additional modules with 205 theorem declarations.
+prerequisites and 15 additional modules with 380 theorem declarations.
 The controls checked both verdicts at nine ticks, excluded two wrong
 counts and two wrong verdicts, and checked both resource limits and
-six mutable-slot outcomes. The launcher refused stale prerequisite
+six mutable-slot outcomes. The executable driver reproduced both
+returns at 15 iterations and at the uniform bound, and ran out of
+fuel at 14. Its controls also checked faulty cursors, sparse writeback,
+truncated or consumed slots and result-store order.
+The launcher refused stale prerequisite
 sources. The separate mutation run rejected 31 source changes and
 five changed verdicts.
 
 [S1-07](assurance-ledger.md) remains conditional. For every accepting
-Rust call, prove the existence of a finite history and the local
-[projection laws](../formal/lean/audit/S1/FrameRefinement.lean) for
-initialization, steps and return. This includes the concrete slot
-representation and primitive evaluator. The source checks alone
-cannot supply those proofs.
+Rust call on host-generated inputs, prove acceptance by the
+[indexed driver](../formal/lean/audit/S1/FrameExecution.lean) at this
+bound. This requires a semantics for Rust control flow, executable
+slots and primitive operations. The indexed driver now proves the
+projection laws and iteration bound internally.
 
 ### ARM64 register and memory comparison on 2026-12-22
 
@@ -32863,8 +32875,8 @@ python3 -B "$audit/validator_join.py" --checked /tmp/s1-call-obligations \
   --work /tmp/s1-validator-join
 ```
 
-[The join audit](../formal/lean/audit/S1/validator_join.py) checked 197
-theorem declarations. [The merge proof](../formal/lean/audit/S1/ValidatorBridgeJoin.lean)
+[The join audit](../formal/lean/audit/S1/validator_join.py) checked 435
+theorem declarations including 36 named conclusions. [The merge proof](../formal/lean/audit/S1/ValidatorBridgeJoin.lean)
 models the first mark retained per place, including conflicting
 duplicates. At a common continuation it permits a checked read or
 write from any modeled predecessor. A retained vector length alone
@@ -32875,8 +32887,20 @@ absent exits. The comparison rejected seven altered results.
 lifts each incoming edge to the same checked terminal block. It
 excludes invalid and trapped results along its live paths. The
 controls include two initialized predecessors, a missing value on
-either arm, no incoming edge, fall-through, break and continue. The
-general link from Rust to modeled predecessor stores remains open.
+either arm, no incoming edge, fall-through, break and continue.
+
+For a function starting with `If`, [the entry proof](../formal/lean/audit/S1/ValidatorBridgeJoinEntry.lean)
+derives the incoming model from argument initialization. The
+[branch checker](../formal/lean/audit/S1/ValidatorBridgeJoinBranch.lean)
+computes both exits, applies the validator's join to the outer branch
+and checks the remaining block. Its outcome theorem needs the function
+slot, an accepted check and successful argument initialization. It
+allows any budget and driver fuel. [The probe](../formal/lean/audit/S1/ValidatorBridgeJoinBranchProbe.lean)
+compared both arm exits, the actual Rust `If` result and the
+`validate_partial` verdict on 48 Core programs without a designated
+entry. Rust accepted 21, refused seven with E0904 and refused 20 with
+E0907. Four changed trace fields failed at their edited positions.
+The general link from Rust acceptance to this checker remains open.
 
 The call audit checked 5,513 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
@@ -34142,8 +34166,8 @@ sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-cl
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 1,054 declarations, 185 named conclusions and seven
-probes. On the reviewed
+The audit checked 1,139 declarations, 208 named conclusions and seven
+probes on the original schema. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
 The parser and sender each need at least 14 ticks to return.
@@ -34215,6 +34239,24 @@ eight handoffs and the corresponding eight refusals by the ordinary
 machine. It rejected eight changes to the request or constructor.
 [The general scheduler rule](../formal/lean/audit/S1/HostCellEntryGoals.lean)
 still requires a frame invariant, local step proofs and task rights.
+[The combined execution](../formal/lean/audit/S1/HostCellEntrySystem.lean)
+preserves the ordinary inventory at every reached prefix. The issued
+identities and the caller's exclusive inputs account for the live and
+retired identities. Unused allocation stock stays disjoint. Every task
+state is reachable from the handoff exactly when it is reachable from
+the original entry. With the local obligations, only a result meeting
+the source postcondition can stop.
+
+[The Echo release check](../formal/lean/audit/S1/HostCellEntryRelease.lean)
+runs the two decoded constructors, the two wrappers and their option
+branches before switching to the service scheduler. The switch after six
+setup turns requires both drivers to reach the same full pool. A denial
+can stop the run earlier. With the reviewed parent request, every path
+can finish and takes at most 45 transitions. Both grants reach a resource
+limit. A denial returns 2. The probe played four allocation schedules
+with a failing fallback, checked cleanup on all three returns and
+observed the limit on both grants. This leaves arbitrary parent inputs,
+budgets and the general task rules open.
 
 #### Erased assertions and lemma calls
 
@@ -34269,7 +34311,20 @@ controls, 78 false claims, 59 cases with missing hypotheses, two
 exchanged specification bodies and three changed returns. The other
 19 prost claims establish that constant divisors are nonzero.
 
-The audit checked 623 theorem declarations. The production printer and
+[The decimal proof](../formal/lean/audit/S1/DataErasedDecimal.lean)
+checks the recursive equation for `amount::width` and proves that for
+each positive `k`, a nonnegative integer has width at most `k` exactly
+when it is below `10^k`. [The entry verifier](../formal/lean/audit/S1/DataErasedDecimalVerify.lean)
+checks all 11 body questions and six lemma laws for `digit_count`.
+It proves the exact `usize` result, between 1 and 37, for every input
+from 0 through 3402823669209384634633746074317682114. Each run returns
+that result or reaches a resource limit. Enough resources guarantee
+the return. [The probe](../formal/lean/audit/S1/DataErasedDecimalProbe.lean)
+checks five returns and 15 limits. It rejects 17 false claims and
+eight changed inputs, including a division by 11 that returns two
+digits for 100.
+
+The audit checked 698 theorem declarations. The production printer and
 the Lean generator agreed on 160 ordered body questions, including
 78 for prost, 40 for Echo, 11 for `amount::digit_count`
 and 31 across the four fixtures. The probes checked seven further
@@ -34277,8 +34332,7 @@ branch sites, 24 scalar goals, four executions and 22 rejected edits.
 [The runtime probe](../formal/lean/audit/S1/DataErasedRuntimeProbe.lean)
 checked 196 returns, 1,316 budget limits and 75 digit counts. It
 rejected 14 edits that still decoded. The compiler replayed 1,408
-prost, 502 amount and 39 fixture obligations. The digit-count checks
-leave its general validity proof open. General bindings inside proof
+prost, 502 amount and 39 fixture obligations. General bindings inside proof
 blocks, assumptions, quantification, pattern matching and the package
 proofs for these libraries also remain open.
 
