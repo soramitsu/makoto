@@ -16,7 +16,7 @@ theorem facts {entry : Func} (inv : Inv Mixed.rule p M c s) (align : Origin.Alig
   intro w k x next dst i xs ghosts f g top found kind here target need
   obtain ⟨_,⟨j,st,stands,_,model,_⟩,_⟩ := inv.both
   cases Option.some.inj (stands.fn.symm.trans here)
-  obtain ⟨⟨_,_,known,_,stack⟩,_⟩ := ok
+  obtain ⟨⟨_,_,known,_,_,stack⟩,_⟩ := ok
   rw [top] at stack
   cases stack with
   | block sub code _ =>
@@ -35,7 +35,7 @@ theorem facts {entry : Func} (inv : Inv Mixed.rule p M c s) (align : Origin.Alig
     | localOp basic _ =>
       rw [kind] at basic
       contradiction
-    | record | split | choose | repeatLoop | ret => cases kind
+    | record | split | choose | repeatLoop | dispatch | stop | again | ret => cases kind
 
 theorem required {fid : Nat} {args : List Value} {m : Store} {input : Oracle}
     (ok : accepts Mixed.rule p = true) (all : All p sites)

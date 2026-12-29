@@ -25,7 +25,7 @@ def second (site : Nat) : Stmt :=
 def guarded (h site : Nat) (positive : Bool) (b : Block) : Stmt :=
   ⟨if positive then .If (.Copy h) b [] else .If (.Copy h) [] b,site,span⟩
 
-def exampleCore (first inner : Bool) (n : Nat) (mode : Edit) : Program :=
+def loopAt (first inner : Bool) (n : Nat) (mode : Edit) (rewriteBody : Block → Block) : Program :=
   let source := Cycles.program first n .fall
   let change : Stmt := ⟨.BoundsCheck 14 (.Copy 4) dst,17,span⟩
   let last := match mode with
@@ -39,7 +39,7 @@ def exampleCore (first inner : Bool) (n : Nat) (mode : Edit) : Program :=
     ⟨.Assign ⟨11,[]⟩ (.Copy 13),15,span⟩] ++ if mode == .back then [change] else []
   let arm : Block := [⟨.Let 11 (.Use (.Copy 6)),7,span⟩,
     ⟨.If (.Copy 10) (if mode == .side then [change] else []) [],8,span⟩,
-    ⟨.While head (.Copy 12) [] [] body false,9,span⟩] ++ last
+    ⟨.While head (.Copy 12) [] [] (rewriteBody body) false,9,span⟩] ++ last
   let nested : Block := [⟨compare 15 9 14 inner,5,span⟩,guarded 15 6 inner arm]
   let code : Block :=
     [⟨.BoundsCheck 8 (.Copy 1) dst,0,span⟩,⟨.BoundsCheck 9 (.Copy 2) dst,1,span⟩,
@@ -53,6 +53,9 @@ def exampleCore (first inner : Bool) (n : Nat) (mode : Edit) : Program :=
   {source with fns := source.fns.modify 1 fun f => {f with
     params := f.params ++ params,locals := f.locals.take 6 ++ input ++ f.locals.drop 6 ++ extra,
     body := some code}}
+
+def exampleCore (first inner : Bool) (n : Nat) (mode : Edit) : Program :=
+  loopAt first inner n mode id
 
 def rows (p : Program) := (goals p 24).map fun qs =>
   qs.map fun (i,q) => (i,q.site,q.hyps.length,proves q)

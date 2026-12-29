@@ -9,7 +9,7 @@ set_option autoImplicit false
 set_option maxHeartbeats 5000000
 set_option maxRecDepth 8192
 
-variable {p : Program} {s t : State} {d e : Change} {i j k h n : Nat}
+variable {routes : Routes} {p : Program} {s t : State} {d e : Change} {i j k h n : Nat}
     {dst : Option Nat} {xs : List Arg} {gs : List Spec} {a : StmtKind}
     {m : Store} {b : Budget} {f g : Func} {c z : Config Window}
     {pairs : List (Nat × Nat)} {yes no : Block} {positive : Bool}
@@ -21,7 +21,7 @@ variable {sites : List Site} {fid : Nat} {u v out : Pairs} {mark : Mark}
 theorem advance (all : All p sites) (prior : InvAt p sites f b c s)
     (both : Synced b c s) (go : Go machine engine p f b c s d) :
     InvAt p sites f b (step machine p b d.advice c).state d.data := by
-  obtain ⟨⟨pairs,mark,valid,flag,stack⟩,held⟩ := prior
+  obtain ⟨⟨pairs,mark,valid,flag,_,stack⟩,held⟩ := prior
   have saved := follow held both.1 go
   have height := (synced both go).1
   revert saved height
@@ -46,7 +46,7 @@ theorem advance (all : All p sites) (prior : InvAt p sites f b c s)
         rw [found] at ok
         cases ok
         cases code
-        exact fun saved _ => ⟨⟨_,none,active,trivial,tail⟩,saved⟩
+        exact fun saved _ => ⟨⟨_,none,active,trivial,_,tail⟩,saved⟩
       | some pair =>
         obtain ⟨x,next⟩ := pair
         rw [found] at ran ok
@@ -65,7 +65,7 @@ theorem advance (all : All p sites) (prior : InvAt p sites f b c s)
     rw [top] at stack ok
     simp only [step,top,dispatch] at ran ⊢
     cases stack with
-    | @loop _ stable test last _ _ _ _ enough safe head body back tail =>
+    | @loop _ _ stable test last _ _ _ _ enough safe head body back tail =>
       have active := subset enough valid
       cases phase <;> simp only [effectAt] at ok
       case top =>
@@ -75,8 +75,8 @@ theorem advance (all : All p sites) (prior : InvAt p sites f b c s)
         · contradiction
         · rename_i room
           rw [if_neg room]
-          exact fun saved _ => ⟨⟨_,none,active,trivial,started head
-            (.loop (fun _ h => h) safe head body back tail)⟩,saved⟩
+          exact fun saved _ => ⟨⟨_,none,active,trivial,_,started head
+            (.loop (q := .head) (fun _ h => h) safe head body back tail)⟩,saved⟩
       case head =>
         have kept : Facts.Valid d.data.live.store test :=
             fun q hit => tested (active q hit) safe ok
@@ -86,12 +86,12 @@ theorem advance (all : All p sites) (prior : InvAt p sites f b c s)
         · rename_i pass
           rw [if_neg pass]
           split
-          · exact fun saved _ => ⟨⟨_,none,kept,trivial,started body
-              (.loop (fun _ h => h) safe head body back tail)⟩,saved⟩
-          · exact fun saved _ => ⟨⟨_,none,kept,trivial,tail⟩,saved⟩
+          · exact fun saved _ => ⟨⟨_,none,kept,trivial,_,started body
+              (.loop (q := .body) (fun _ h => h) safe head body back tail)⟩,saved⟩
+          · exact fun saved _ => ⟨⟨_,none,kept,trivial,_,tail⟩,saved⟩
       case body =>
         cases ok
-        exact fun saved _ => ⟨⟨_,none,active,trivial,.loop back safe head body back tail⟩,saved⟩
+        exact fun saved _ => ⟨⟨_,none,active,trivial,_,.loop back safe head body back tail⟩,saved⟩
 
 theorem trace {args : List Value} {input : Oracle} (all : All p sites)
     (begins : Begins p fid args b f c m)

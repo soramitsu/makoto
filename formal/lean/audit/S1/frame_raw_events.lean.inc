@@ -1,4 +1,4 @@
-import FrameRawEventWords
+import FrameVectorExact
 import FrameRawRecords
 
 /-! Instantiate the ordinary word and event semantics on the pinned
@@ -49,7 +49,17 @@ theorem trialRefinement : Refines actualTyped 8 (calls trials) := by
   obtain ⟨report,ran,answer,_⟩ := trialReports mem
   exact ⟨_,_,_,report,ran,answer.trans accepted⟩
 
+theorem vectorCriterion {calls : Calls} :
+    Vector.tested actualTyped typed8 calls ↔ Raw.covered actualTyped typed8 calls :=
+  Vector.criterion table checkedTypes8 abi8
+
+theorem vectorTrials {r : Observation} (mem : r ∈ trials) :
+    Vector.compute actualTyped typed8 r.cells r.weights r.columns = some (r.ticks,r.answer) :=
+  (Vector.compare table checkedTypes8 abi8 (trialWidths _ mem)).trans (replayed mem)
+
 run_cmd do
+  checkNativeProofAxioms ``vectorCriterion
+  checkNativeProofAxioms ``vectorTrials
   checkNativeProofAxioms ``eventCoverage
   checkNativeProofAxioms ``eventRefinement
   checkNativeProofAxioms ``trialPath

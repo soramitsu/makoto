@@ -14,7 +14,9 @@ run_cmd do
                `FrameRawTypes, `FrameRawArguments, `FrameRawValue, `FrameRawStack, `FrameRawStep,
                `FrameRawDriver, `FrameRawHistory, `FrameRawLimit, `FrameRawCases, `FrameRawPinned,
                `FrameRawObserved, `FrameRawRecords, `FrameRawProjection,
-               `FrameRawEventStep, `FrameRawEventHistory, `FrameRawEventWords, `FrameRawEventTrials]
+               `FrameRawEventStep, `FrameRawEventHistory, `FrameRawEventWords, `FrameRawEventTrials,
+               `FrameVectorSlots, `FrameVectorArgs, `FrameVectorIssue, `FrameVectorPass,
+               `FrameVectorRun, `FrameVectorAcquire, `FrameVectorEnabled, `FrameVectorExact]
   let scalar := (env.getModuleIdx? `FrameRawScalar).isSome
   let mods := if scalar then required ++ #[`FrameRawScalar, `FrameRawCommands, `FrameRawPackage,
     `FrameRawRelease] else required
@@ -42,9 +44,15 @@ run_cmd do
                `Events.compatible, `Events.signal, `Events.paths, `Events.boundedRun, `Events.generated,
                `Events.equivalent, `Events.wordResult, `Events.report, `Events.refines, `Events.restricted,
                `Pinned.eventCoverage, `Pinned.eventRefinement, `Pinned.trialWidths, `Pinned.trialPath,
-               `Pinned.trialReports, `Pinned.trialRefinement] do
+               `Pinned.trialReports, `Pinned.trialRefinement, `Pinned.vectorCriterion,
+               `Pinned.vectorTrials] do
     unless checked.contains (`NativeProof.Frames.Raw ++ key) do
       throwError "missing theorem NativeProof.Frames.Raw.{key}"
+  for key in #[`copied, `modified, `assigned, `bound, `issued, `advanced, `path, `report, `refines,
+               `canBind, `enabled, `projected, `exactRun, `exactWords, `independent, `equivalent,
+               `compare, `criterion] do
+    unless checked.contains (`NativeProof.Frames.Vector ++ key) do
+      throwError "missing theorem NativeProof.Frames.Vector.{key}"
   for key in #[`unique, `histories, `reported, `sent, `unlisted, `reversed, `arrayView, `check,
                `replayed, `unchanged, `covered, `storage, `accepted, `observed, `cancels, `twoColumns,
                `refutes, `faithful] do

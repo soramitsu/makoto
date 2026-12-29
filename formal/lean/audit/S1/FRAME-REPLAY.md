@@ -247,6 +247,29 @@ the signature and static checks are discharged. The proof reconstructs
 an event path and typed report for every recorded result, including
 rejections, and proves `Refines` for the finite call relation.
 
+### Executable frame vectors
+
+The [vector driver](FrameVectorRun.lean) runs the active frame and
+continuation at the ends of their respective lists. It computes
+[snapshots and writes](FrameVectorSlots.lean) with shared addresses,
+updating a sole holder in place and detaching when aliases remain.
+[Argument acquisition](FrameVectorArgs.lean) appends each argument
+and writeback in order. [Statement execution](FrameVectorIssue.lean)
+produces a signal for the [outer loop](FrameVectorPass.lean).
+
+Each successful pass is an event. Conversely, any possible event
+allows the [argument loop](FrameVectorAcquire.lean) and
+[frame loop](FrameVectorEnabled.lean) to proceed using any allocator
+that avoids live addresses. The [equivalence proof](FrameVectorExact.lean)
+covers every iteration allowance and both the presence and absence of
+a Boolean result. On entry with word inputs, the initial heap and the
+choice of fresh addresses cannot change the verdict or statement count.
+
+The [pinned criterion](frame_raw_events.lean.inc) reduces `Raw.covered`
+to a successful computation on each accepting generated request.
+Connecting those computations to all real Rust executions still
+requires a proof of the Rust operations and control flow.
+
 ### Recorded matrix calls
 
 The [observations](FrameRawObserved.lean) give the request, returned
@@ -373,7 +396,7 @@ bash formal/lean/audit/S1/frame_simulation.sh --work "$work/simulation" --jobs 2
 
 For the [source-value replay](frame_raw.sh), run the following command
 with the same Kamotsu and an offline Cargo cache. Omit `--checked` to
-rebuild the 69 prerequisite modules. Pass `--runner PATH` to reuse a
+rebuild the 84 prerequisite modules. Pass `--runner PATH` to reuse a
 frozen `native_kernel_audit` executable from this source revision.
 
 ```sh
@@ -381,12 +404,12 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/raw" --jobs 2 \
   --checked "$work/simulation/lean"
 ```
 
-The audit checked 608 theorem declarations in nineteen modules, including
+The audit checked 750 theorem declarations in 27 modules, including
 the pinned instance. The [kernel controls](FrameRawCases.lean) test
 the two nested-call outcomes, short fuel, arithmetic faults, invalid
 array access and a cross-tag comparison. In a separate [executable
 comparison](frame_raw_trials.lean.inc), all twelve Rust verdicts and
-statement counts matched Lean. The cases include a wide product, a
+statement counts matched both Lean drivers. The cases include a wide product, a
 two-column cancellation, zero weights, a bad sign and a short row.
 This sample checks the implementation on those inputs only.
 
@@ -399,8 +422,8 @@ bash formal/lean/audit/S1/frame_raw.sh --work "$work/full" --jobs 2 --scalar \
   --checked "$work/simulation/lean" --checked "$work/host/lean"
 ```
 
-The scalar run checked 672 declarations across 23 modules,
-reusing 257 prerequisites after comparing their sources. Omit both
+The scalar run checked 814 declarations across 31 modules,
+reusing 258 prerequisites after comparing their sources. Omit both
 `--checked` arguments to rebuild the entire import tree.
 
 ### Comparing a release with Rust
@@ -484,6 +507,14 @@ return on each submitted call. This holds for any interpreter relation.
 The `realization` theorem constructs a unique matching trace for every
 successful independent package execution, with identical reports.
 
+The [callback proof](frame_receipt_events.lean.inc) characterizes the
+ordered reports directly by source operations. After comparison, each
+recorded call is a generated request. A finite accepting path from
+any one initial heap determines the statement count uniquely. Replay
+recovers that count from every initial heap within the standard budget.
+For a separate host release with this trace, it suffices to establish
+such a path just for the calls on the trace.
+
 After the loop build above, use the checked scalar frame objects and
 the package from that run. The script uses jq for the obligation index.
 The [Lean reader](frame_receipt_reader.lean.inc) reads all numbers from
@@ -501,8 +532,8 @@ Pass `--observer PATH` and `--runner PATH` to reuse a matching Kamotsu
 library test binary and `native_kernel_audit` from the same frozen
 source revision. The toolchain identity must match the release.
 
-The replay checked 69 theorem declarations across five modules over
-256 source-matched prerequisites. Both routes matched all six actual
+The replay checked 87 theorem declarations across six modules over
+273 source-matched prerequisites. Both routes matched all six actual
 Rust receipt traces and eleven calls. The independent adapter matched
 their verdicts and all 15,705 statements. Ten altered traces failed,
 including changed weights, identifiers and arguments, extra or missing

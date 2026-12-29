@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-PROOFS = ("DataErasedVarintPublicRoundtrip", "DataErasedOriginal")
+PROOFS = ("DataErasedVarintPublicRoundtrip", "DataErasedEvidence")
 PARENTS = ("DataBytes", "DataGoalReturn", "DataCallPlaces", "DataGoalMeaning")
 TARGETS = (
     "joined",
@@ -109,6 +109,14 @@ TARGETS = (
     "Interleaved.Table.entries",
     "Interleaved.Table.originalVerified",
     "Interleaved.Table.allVerified",
+    "Interleaved.Table.originalSafe",
+    "Interleaved.Table.safeVerified",
+    "Interleaved.Table.packageCorrect",
+    "Interleaved.Table.correctBytes",
+    "Interleaved.Table.packageVerified",
+    "Interleaved.Table.Evidence.valid",
+    "Interleaved.Table.Evidence.verified",
+    "Interleaved.Table.Evidence.direct",
     "Interleaved.Table.followsCode",
     "Interleaved.Table.calleeSlots",
     "Interleaved.Table.correct",
@@ -342,14 +350,25 @@ def replay(tree, proof, jobs):
     calls = driver("s1_calls", tree)
     logs = tree / "logs"
     logs.mkdir()
-    roots = write_names(logs / "parents", PARENTS)
-    listing = subprocess.check_output(
-        [package, "collect", roots, HERE, tree], encoding="utf-8"
-    )
-    parents = dict(line.split() for line in listing.splitlines())
+
+    def imports(label, names):
+        roots = write_names(logs / label, names)
+        listing = subprocess.check_output(
+            [package, "collect", roots, HERE, tree], encoding="utf-8"
+        )
+        return dict(line.split() for line in listing.splitlines())
+
+    parents = imports("parents", (*PARENTS, "DataPackage"))
+    reused = {}
     if proof is not None:
-        # A trusted object is usable only with its entire unchanged import tree.
-        for rel in parents.values():
+        # Older caches have the byte and call layers alone. Recompile the
+        # package layers unless their entire import tree can be checked.
+        reused = (
+            parents
+            if (proof / "DataPackage.olean").is_file()
+            else imports("base", PARENTS)
+        )
+        for rel in reused.values():
             path = proof / rel
             require(
                 path.read_bytes() == (tree / rel).read_bytes(), "changed parent " + rel
@@ -373,7 +392,7 @@ def replay(tree, proof, jobs):
     for layer in layers:
         batch = []
         for name in layer.split():
-            if name not in parents or proof is None:
+            if name not in reused:
                 batch.append(name)
             if name not in parents and name != "ErasedPrinter":
                 modules.append(name)
@@ -383,7 +402,14 @@ def replay(tree, proof, jobs):
     roots = write_names(logs / "roots", PROOFS)
     selected = write_names(logs / "modules", modules)
     targets = write_names(
-        logs / "targets", ("Makoto.S1.Raw.Full.Goal.Erased." + name for name in TARGETS)
+        logs / "targets",
+        [
+            *("Makoto.S1.Raw.Full.Goal.Erased." + name for name in TARGETS),
+            "Makoto.S1.Raw.Full.Calls.Extend.reachLimit",
+            "Makoto.S1.Raw.Full.Calls.Extend.performLimit",
+            "Makoto.S1.Raw.Full.Calls.Extend.executeLimit",
+            "Makoto.S1.Raw.Full.Calls.Extend.enterLimit",
+        ],
     )
     audit = subprocess.check_output([calls, "theorems", roots, selected, targets])
     (logs / "check.lean").write_bytes(audit)
@@ -533,6 +559,7 @@ def production(
     finite,
     named,
     contracts,
+    limited,
 ):
     source = tree / "source"
     source.mkdir()
@@ -588,6 +615,7 @@ def production(
         (finite, ["5"]),
         (named, ["5"]),
         (contracts, ["5", "6", "7"]),
+        (limited, ["5"]),
         (prost, ["20"]),
         (prost, ["7", "8", "23", "30", "31"]),
     ]:
@@ -624,6 +652,7 @@ def check(args):
     finite = compile_package(tree, compiler, "ghostfinite", "DataErasedFinite")
     named = compile_package(tree, compiler, "ghostnamed", "DataErasedNamed")
     contracts = compile_package(tree, compiler, "ghostorig", "DataErasedOriginal")
+    limited = compile_package(tree, compiler, "ghostsafe", "DataErasedSafety")
     original = (prost, amount, echo, fixture)
     changes = list(edits(tree, fixture))
     mixed_changes = list(interleaved_edits(tree, mixed))
@@ -642,6 +671,7 @@ def check(args):
             finite,
             named,
             contracts,
+            limited,
             *changes,
             *mixed_changes,
         )
@@ -664,6 +694,7 @@ def check(args):
         finite,
         named,
         contracts,
+        limited,
     )
     rows = execute(tree, "DataErasedProbe.lean", *original)
     runtime = execute(
@@ -730,6 +761,20 @@ def check(args):
         "10 false claims, 9 missing contexts, 10 decoded edits, 2 bad bounds and a width change rejected"
     )
     require(entries and entries[-1] == restored, "original contract results changed")
+    guarded = execute(tree, "DataErasedSafetyProbe.lean", limited)
+    safety = (
+        "4 recursive goals proved, 1064 matched returns, 7216 matched limits, "
+        "4 false claims, 3 missing contexts, 6 decoded edits and a totality claim rejected"
+    )
+    require(guarded and guarded[-1] == safety, "recursive entry results changed")
+    verified = (
+        "2 whole programs, 15 function rows and 14 goals verified, "
+        "19 evidence edits and 4 byte edits rejected"
+    )
+    require(
+        execute(tree, "DataErasedEvidenceProbe.lean", contracts, limited) == [verified],
+        "whole-program evidence replay changed",
+    )
     writers = execute(tree, "DataErasedLittleProbe.lean", prost)
     written = (
         "56 writer goals proved, 2 verified entries, 42 returns with exact bytes, 126 limits, "
@@ -765,17 +810,18 @@ def check(args):
         + table[:-1]
         + forall[:-1]
         + entries[:-1]
+        + guarded[:-1]
         + writers[:-1]
         + callees[:-1]
         == expected
-        and len(expected) == 505,
+        and len(expected) == 510,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "469 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "473 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
@@ -784,6 +830,8 @@ def check(args):
     print(digits)
     print(assertions)
     print(restored)
+    print(safety)
+    print(verified)
     print(written)
     print(caller)
     print(complete)

@@ -34,10 +34,11 @@ def Deadline [Meaning] (p : Schema.Program) (f : Func) (c : Raw.Config Raw.Windo
       (∀ v, y.2 = .jobs (.exit v) → v = number 2 .U8 ∧ (o 0 && o 1) = false ∧
         ∀ store, Promises p f [] store v)
 
-theorem preserves [Meaning] (base : ∀ m tape, Bounded p f c t o m tape)
-    (new : CompleteRun p chain f c t o replies) : Deadline p f c t o replies := by
+theorem fromFinishes [Meaning] (base : ∀ m tape, Bounded p f c t o m tape)
+    (done : ∀ m tape, Joined.Finishes (run p f o m tape) (destination o) (32 + Race.turns o)
+      (6,origin (input o replies) f c t)) : Deadline p f c t o replies := by
   intro m tape rel k y path
-  obtain ⟨le,remaining⟩ := Joined.residual (new.2.2 m tape).2 path
+  obtain ⟨le,remaining⟩ := Joined.residual (done m tape) path
   obtain ⟨⟨j,more⟩,stop⟩ := Joined.terminal remaining
   have bound := (Joined.residual remaining more).1
   obtain ⟨n,endPath⟩ := (base m tape 0 _ .here).2.2.2.1
@@ -61,6 +62,10 @@ theorem preserves [Meaning] (base : ∀ m tape, Bounded p f c t o m tape)
     rw [closed (by simp [ok]) (by simp [ok])] at ok
     exact result v ok
 
+theorem preserves [Meaning] (base : ∀ m tape, Bounded p f c t o m tape)
+    (new : CompleteRun p chain f c t o replies) : Deadline p f c t o replies :=
+  fromFinishes base (fun m tape => (new.2.2 m tape).2)
+
 theorem scheduledEntry (ok : inspected bs = some (p,chain,x)) :
     (∀ u, Raw.Represents bs u ↔ u = p) ∧ EchoProgram.Release p ∧
     Related x (inputsAt 1) ∧ (∃ model, Follows p model) ∧
@@ -80,6 +85,7 @@ theorem scheduledEntry (ok : inspected bs = some (p,chain,x)) :
   have actual := full ok same main.slot main.first main.frame o
   exact ⟨actual,preserves (base o).2 actual⟩
 
+#print axioms fromFinishes
 #print axioms preserves
 #print axioms scheduledEntry
 end Transcript

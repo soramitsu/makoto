@@ -1,3 +1,4 @@
+import DataCallGuardFlowRoutes
 import DataCallGuardFlowExamples
 import DataCallGuardRefresh
 import DataCallGuardCycles
@@ -168,6 +169,47 @@ private def flows : IO Unit := do
   unless accepted == 16 && rejected == 32 && runs == 144 && collisions == 28 do failed "flow counts"
   IO.println "Checked two index pairs in 16 programs, 144 runs and 144 cutoffs. Refused 32 edits with 28 collisions."
 
+
+private def routedRun (bytes : List UInt8) (n limit : Nat) (leave : Bool) : IO Unit := do
+  let args := Generic.values [7,8,9] 0 1 ++
+    [Generic.size 2,Generic.size 1,Generic.size limit,Generic.size 0,Generic.size 1]
+  let stop := leave && limit > 0
+  let ticks := if stop then 23 + 2*n else 16 + 2*n + limit*(10+2*n)
+  let xs := if stop then [7,8,9] else flowResult limit true
+  match Calls.entryAt 256 bytes 1 args ⟨ticks,n+1⟩ 256 with
+  | .success out =>
+    let slots := out.memory.live.store.locals
+    unless out.state.ticks == ticks && slots[0]? == some (Generic.array xs) &&
+        slots[11]? == some (Generic.size (if stop then 1 else limit)) do failed "routed result"
+  | _ => failed "routed run"
+  cutoff bytes args (n+1) (ticks-1) 22
+
+private def routes : IO Unit := do
+  let mut ok := 0
+  let mut edits := 0
+  let mut hits := 0
+  for first in [true,false] do
+    for inner in [true,false] do
+      for n in [1,3] do
+        for leave in [true,false] do
+          for mode in [Guard.Flow.ChangeAt.clean,.left,.right,.jump,.depth] do
+            let p := Guard.Flow.routed first inner n leave mode
+            let bytes := Guard.Nested.wire p
+            unless Calls.accepts Mixed.rule p == (mode != .depth) &&
+                (Guard.Flow.checkedCore bytes 24).isSome == (mode == .clean) &&
+                !Guard.Flow.verify p 4 do failed "routed checker"
+            if mode == .clean then
+              unless Guard.Flow.rows p == some Guard.Flow.routeRows do failed "routed rows"
+              ok := ok + 1
+              for limit in [0,1,3] do routedRun bytes n limit leave
+            else
+              edits := edits + 1
+              if mode == .jump || (mode == .left && inner) || (mode == .right && !inner) then
+                flowRefused bytes n (if mode == .jump && leave then 20 else if inner then 23 else 24)
+                hits := hits + 1
+  unless ok == 16 && edits == 64 && hits == 32 do failed "routed counts"
+  IO.println "Nested switches checked 16 programs, 80 rows, 48 runs and 48 exact cutoffs. Refused 64 edits with 32 collisions."
+
 def main : IO Unit := do
   for positive in [true,false] do
     for n in [1,3] do
@@ -178,3 +220,4 @@ def main : IO Unit := do
   IO.println "Refused 8 casts and 16 possible writes across headers, bodies and switch arms. Direct runs hit 12 collisions."
   refresh
   flows
+  routes

@@ -9,7 +9,7 @@ set_option autoImplicit false
 set_option maxHeartbeats 5000000
 set_option maxRecDepth 8192
 
-variable {p : Program} {s t : State} {d e : Change} {i j k h n : Nat}
+variable {routes : Routes} {p : Program} {s t : State} {d e : Change} {i j k h n : Nat}
     {dst : Option Nat} {xs : List Arg} {gs : List Spec} {a : StmtKind}
     {m : Store} {b : Budget} {f g : Func} {c z : Config Window}
     {pairs : List (Nat × Nat)} {yes no : Block} {positive : Bool}
@@ -21,7 +21,7 @@ variable {sites : List Site} {fid : Nat} {u v out : Pairs} {mark : Mark}
 theorem invokeNext {body : Block} (all : All p sites)
     (target : p.fns[k]? = some g) (present : g.body = some body)
     (valid : Facts.Valid s.live.store u)
-    (ready : Stack p sites c.live.fid (prune (dst.toList ++ xs.flatMap claimed) u)
+    (ready : Stack p sites c.live.fid routes (prune (dst.toList ++ xs.flatMap claimed) u)
       none c.live.stack)
     (prior : c.saved.length = s.saved.length)
     (ok : call p s dst k xs gs = .ok d) :
@@ -36,11 +36,11 @@ theorem invokeNext {body : Block} (all : All p sites)
     refine ⟨entered code,savedCons.mpr ⟨?_,held⟩⟩
     rw [prior]
     intro n y t run back first
-    exact ⟨_,none,Facts.restored valid ok run back first,trivial,ready⟩
+    exact ⟨_,none,Facts.restored valid ok run back first,trivial,routes,ready⟩
 
 theorem direct (all : All p sites)
     (target : p.fns[k]? = some g) (valid : Facts.Valid s.live.store u)
-    (ready : Stack p sites c.live.fid (prune (dst.toList ++ xs.flatMap claimed) u)
+    (ready : Stack p sites c.live.fid routes (prune (dst.toList ++ xs.flatMap claimed) u)
       none c.live.stack)
     (prior : c.saved.length = s.saved.length)
     (ok : perform p s (.Call dst (.Fn k) xs gs) = .ok d) :
@@ -55,7 +55,7 @@ theorem direct (all : All p sites)
     · intro running; contradiction
     · split
       · intro running; contradiction
-      · exact fun _ held => ⟨⟨_,none,keep,trivial,ready⟩,held⟩
+      · exact fun _ held => ⟨⟨_,none,keep,trivial,routes,ready⟩,held⟩
   | some code =>
     obtain ⟨ran,advice⟩ := ordinaryCall target body ok
     simp only [invoke,advice,target,body,Bool.false_eq_true,if_false]

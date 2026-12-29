@@ -69,6 +69,7 @@ collect() {
     cp "$s1/frame_receipts.lean.inc" "$dest/check.lean"
     cp "$s1/frame_receipt_reader.lean.inc" "$dest/read.lean"
     cp "$s1/frame_receipt_execution.lean.inc" "$dest/FrameReceiptExecution.lean"
+    cp "$s1/frame_receipt_events.lean.inc" "$dest/FrameReceiptEvents.lean"
     cp "$s1/frame_raw_release.lean.inc" "$dest/FrameRawRelease.lean"
     cp "$s1/frame_raw_header.lean.inc" "$dest/header"
     cp "$root/crates/kamotsu/src/native_proof/kernel.rs" "$dest/kernel.rs"
@@ -82,10 +83,10 @@ collect() {
 }
 input=$logs/inputs
 collect "$input"
-printf '%s\n' FrameReceiptCoverage FrameRawProjection > "$logs/roots"
+printf '%s\n' FrameReceiptCoverage FrameRawEventWords > "$logs/roots"
 "$S1_PACKAGE" layers "$logs/roots" "$s1" "$tree" > "$logs/all"
 cp "$input/check.lean" "$logs/check.lean"
-cp "$input/FrameRawPinned.lean" "$input/FrameRawRelease.lean" "$input/FrameReceiptExecution.lean" "$tree/"
+cp "$input/FrameRawPinned.lean" "$input/FrameRawRelease.lean" "$input/FrameReceiptExecution.lean" "$input/FrameReceiptEvents.lean" "$tree/"
 : > "$logs/layers"
 : > "$logs/parents"
 while IFS= read -r level; do
@@ -98,7 +99,7 @@ while IFS= read -r level; do
     done
 done < "$logs/all"
 printf '%s\n' FrameRawPinned FrameRawRelease >> "$logs/parents"
-echo FrameReceiptExecution >> "$logs/layers"
+printf '%s\n' FrameReceiptExecution FrameReceiptEvents >> "$logs/layers"
 bash "$pkg/reuse.sh" "$tree" "$logs/parents" "$checked"
 echo "Trusting $(wc -l < "$logs/parents") checked prerequisites with matching sources."
 sh "$pkg/replay.sh" "$tree" "$logs" 1

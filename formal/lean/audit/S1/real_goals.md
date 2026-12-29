@@ -1781,8 +1781,19 @@ scan and requires the same call premise for every input stream.
 pairs before and after a nested call and an index update. The
 checker drops the affected pair on a write in just one branch or on
 a later iteration. It refuses stale and reversed comparisons even
-when the ordinary type check accepts the program. The new route
-does not handle switches, breaks or continues.
+when the ordinary type check accepts the program.
+
+[Switches](DataCallGuardFlowSwitch.lean) discard facts about moved
+operands and pattern destinations before checking each arm. The join
+keeps only incoming pairs preserved on every arm. The scanner keeps
+[separate requirements](DataCallGuardFlowStack.lean) for the header
+and exit of each loop. Unwinding skips blocks and counts the original
+loop delimiters. On a successful jump the active facts must cover the
+chosen target, including a target outside an inner loop.
+[The nested controls](DataCallGuardFlowRoutes.lean) carry two pairs
+across calls, both branches of a switch and a depth-one break or
+continue. The checker refused stale writes in either arm and just
+before the jump, as well as out-of-range depths.
 
 [The series proof](DataCallGuardSeries.lean) checks a decoded caller
 that interleaves three swaps with Boolean output and byte input.
@@ -3647,6 +3658,18 @@ projection given identical type tables and slice bounds. The
 three bodies, including the returned old value and final destination
 after a mutable loan.
 
+[The resource proof](DataErasedLimits.lean) preserves the site and tick
+of a limit through nested calls when omitted functions are restored.
+[The safety rule](DataErasedSafety.lean) covers every input stream and
+budget, including [recursive entries](DataErasedSafety.mkt) that may
+diverge. [The package rule](DataErasedPackage.lean) establishes the
+ordinary `Goal.Package.Correct` predicate on the original program, with
+eventual return required for total functions. [The evidence rule](DataErasedEvidence.lean)
+checks every proof against its regenerated goal and refuses missing or
+extra proofs and rows. [The two-program probe](DataErasedEvidenceProbe.lean)
+uses verified equality and binder checks. The general connection to
+production certificates is still open.
+
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the
 [source contracts](DataErasedLittleContract.lean) and the
@@ -3753,6 +3776,20 @@ reach a single parent with the new tape, the same allocated cells and
 next identity 2. This result stops at publication for the changed suffix.
 The probe exercised four suffixes under each of four pairs of decisions
 and checked all 16 paths with one fewer transition.
+
+[The ordinary path proof](HostCellRelayPath.lean) records only the
+requests issued between publication and the first handle copy. Each
+replay with the same answers reaches the same control, data, host
+world and rights. The unread tape can differ. On the reviewed input
+the log contains one accept request returning socket 1.
+
+[The staged result](HostCellRelayStreams.lean) takes every such suffix
+through the spawn and the admission of function 14. The call to
+function 7 receives exactly the remaining parent tape. The scheduler
+can supply any admitted worker replies independently. The bound of
+45 transitions, per-task progress and registry counts hold in both
+orders. An allocation denial still needs only the three startup
+answers. A changed accept result requires a separate path.
 
 [The budget theorem](HostCellEntryLimits.lean) covers both outcomes
 at arbitrary program and evaluator allowances with fixed call depth.

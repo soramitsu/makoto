@@ -9,7 +9,7 @@ set_option autoImplicit false
 set_option maxHeartbeats 5000000
 set_option maxRecDepth 8192
 
-variable {p : Program} {fid site i j k h : Nat} {u v : Pairs} {mark : Mark}
+variable {routes : Routes} {p : Program} {fid site i j k h : Nat} {u v : Pairs} {mark : Mark}
     {positive flag : Bool} {span : Span} {l : Loop} {x : Stmt} {yes no rest block : Block}
     {dst : Option Nat} {xs : List Arg} {gs : List Spec} {g : Func}
 
@@ -35,29 +35,29 @@ theorem triple [Meaning] {P Q R S : List Site → Prop} {a b c : List Site}
   append (append (R := fun sites => P sites ∧ Q sites) left middle (fun _ => And.intro))
     right (fun sites pair => done sites pair.1 pair.2)
 
-structure Plan (p : Program) (fid : Nat) (u : Pairs) (mark : Mark) (block : Block) where
+structure Plan (p : Program) (fid : Nat) (routes : Routes) (u : Pairs) (mark : Mark) (block : Block) where
   out : Pairs
   rows : List Site
   valid : ∀ [Meaning], Scan.declarations p →
-    Yields p (fun sites => Code p sites fid u mark block out) rows
+    Yields p (fun sites => Code p sites fid routes u mark block out) rows
 
-def prepend (tail : Plan p fid v mark rest)
-    (step : ∀ sites, Code p sites fid v mark rest tail.out →
-      Code p sites fid u none (x::rest) tail.out) : Plan p fid u none (x::rest) :=
+def prepend (tail : Plan p fid routes v mark rest)
+    (step : ∀ sites, Code p sites fid routes v mark rest tail.out →
+      Code p sites fid routes u none (x::rest) tail.out) : Plan p fid routes u none (x::rest) :=
   ⟨tail.out,tail.rows,by
     intro meaning decl
     have proof := tail.valid decl
     exact ⟨fun sites sub => step sites (proof.covers sites sub),proof.checked⟩⟩
 
 def ordinary (basic : localOnly x.kind = true)
-    (tail : Plan p fid (prune (touched x.kind) u) none rest) :
-    Plan p fid u none (x::rest) :=
+    (tail : Plan p fid routes (prune (touched x.kind) u) none rest) :
+    Plan p fid routes u none (x::rest) :=
   prepend tail (fun _ => Code.localOp basic)
 
 def record (left : i ≠ h) (right : j ≠ h)
-    (tail : Plan p fid (prune (touched (compare h i j positive)) u)
+    (tail : Plan p fid routes (prune (touched (compare h i j positive)) u)
       (some (i,j,h,positive)) rest) :
-    Plan p fid u none (⟨compare h i j positive,site,span⟩::rest) :=
+    Plan p fid routes u none (⟨compare h i j positive,site,span⟩::rest) :=
   prepend tail (fun _ => Code.record left right)
 
 #print axioms agreed

@@ -1,5 +1,5 @@
 import Lean
-import FrameReceiptExecution
+import FrameReceiptEvents
 
 open Lean
 
@@ -8,7 +8,7 @@ run_cmd do
   let allowed := #[`propext, `Quot.sound, `Classical.choice]
   let mut checked : Array Name := #[]
   for mod in #[`FrameReceiptWidth, `FrameReceiptInput, `FrameReceiptUnique,
-               `FrameReceiptCoverage, `FrameReceiptExecution] do
+               `FrameReceiptCoverage, `FrameReceiptExecution, `FrameReceiptEvents] do
     let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations in {mod}"
     let before := checked.size
@@ -24,7 +24,8 @@ run_cmd do
   for key in #[`widths, `recovered, `individual, `series, `complete, `unique, `sameReceipt,
                `sameSeries, `exactInput, `callbacks, `equivalent, `original, `deterministic,
                `reports, `correct, `batch, `observation, `reconstruct, `hostRelease,
-               `observedHost, `realization] do
+               `observedHost, `realization, `generated, `budget, `uniqueTicks, `anyHeap,
+               `callback, `sourcePaths, `sourceRelease, `submitted, `pathCorrect] do
     unless checked.contains (`Makoto.S1.ScalarHost.Intake ++ key) do
       throwError "missing theorem Makoto.S1.ScalarHost.Intake.{key}"
-  logInfo m!"Audited {checked.size} theorem declarations in five verifier input modules."
+  logInfo m!"Audited {checked.size} theorem declarations in six verifier input modules."

@@ -55,6 +55,11 @@ printf '%s\n' 'Echo entry checked 4 allocation denials, 4 declined spawns and 8 
 test "$(cat result)" = ok
 sed 's/8 service/7 service/' origin >bad
 reject probe echo-worker-clock HostCellRelayOriginProbe bad
+printf '%s\n' 'Echo streams checked 2 unread suffixes, 8 worker entries, 4 declined spawns and 2 changed accept replies.' >streams
+"$bin" probe echo-worker-clock HostCellRelayStreamsProbe streams >result
+test "$(cat result)" = ok
+sed 's/4 declined/3 declined/' streams >bad
+reject probe echo-worker-clock HostCellRelayStreamsProbe bad
 sed 's/106/105/' rounds >bad
 reject probe echo-worker-clock HostCellContinuousRoundsProbe bad
 printf '%s\n' 'Constructor entry: 8 handoffs, 8 ordinary refusals and 8 rejected changes.' \

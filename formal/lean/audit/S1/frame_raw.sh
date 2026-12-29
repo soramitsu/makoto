@@ -85,7 +85,7 @@ collect() {
 }
 collect "$logs/core"
 cp "$logs/core/check.lean" "$logs/check.lean"
-printf '%s\n' FrameRawCases FrameRawObserved FrameRawProjection FrameRawEventWords > "$logs/roots"
+printf '%s\n' FrameRawCases FrameRawObserved FrameRawProjection FrameVectorExact > "$logs/roots"
 if [[ $scalar ]]; then echo FrameRawPackage >> "$logs/roots"; fi
 "$S1_PACKAGE" layers "$logs/roots" "$s1" "$tree" > "$logs/all"
 cp "$logs/core/FrameRawPinned.lean" "$logs/core/FrameRawRecords.lean" "$logs/core/FrameRawEventTrials.lean" "$tree/"
@@ -95,7 +95,7 @@ if [[ $scalar ]]; then cp "$logs/core/FrameRawScalar.lean" "$logs/core/FrameRawR
 while IFS= read -r level; do
     layer=''
     for module in $level; do
-        if [[ $module != FrameRaw* && $module != audit.NativeProof.RuntimeOperators &&
+        if [[ $module != FrameRaw* && $module != FrameVector* && $module != audit.NativeProof.RuntimeOperators &&
               $module != audit.NativeProof.RuntimeRaw && ${#checked[@]} -gt 0 ]]; then
             echo "$module" >> "$logs/parents"
         else
@@ -143,7 +143,7 @@ while IFS= read -r level; do
     done
 done < "$logs/all"
 cat "$logs/audit"
-echo 'Pinned all four kernel functions. Proved and matched twelve Rust verdicts and statement counts.'
+echo 'Pinned all four kernel functions. Both drivers matched twelve Rust verdicts and statement counts.'
 if [[ $route ]]; then
     echo "Matched all $(wc -l < "$logs/release/requests") generated matrix calls for the $route package."
 fi

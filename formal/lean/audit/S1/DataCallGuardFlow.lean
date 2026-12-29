@@ -36,47 +36,70 @@ def localOnly : StmtKind → Bool
 
 def learnAt (u : Pairs) (i j : Nat) (yes : Bool) := if yes then (i,j)::u else u
 
+/-- Innermost first. A continue must restore the header facts and a
+    break must restore the assumptions at the following statement. -/
+abbrev Routes := List (Pairs × Pairs)
+
+def allows (routes : Routes) (depth : Nat) (leave : Bool) (u : Pairs) : Bool :=
+  match routes[depth]? with
+  | some (header,after) => decide ((if leave then after else header) ⊆ u)
+  | none => false
+
 inductive Code (p : Program) (sites : List Site) (fid : Nat) :
-    Pairs → Mark → Block → Pairs → Prop where
-  | nil {u : Pairs} : Code p sites fid u none [] u
-  | localOp {u out : Pairs} {x : Stmt} {rest : Block}
+    Routes → Pairs → Mark → Block → Pairs → Prop where
+  | nil {routes : Routes} {u : Pairs} : Code p sites fid routes u none [] u
+  | localOp {routes : Routes} {u out : Pairs} {x : Stmt} {rest : Block}
       (basic : localOnly x.kind = true)
-      (later : Code p sites fid (prune (touched x.kind) u) none rest out) :
-      Code p sites fid u none (x::rest) out
-  | record {u out : Pairs} {i j h site : Nat} {span : Span} {positive : Bool} {rest : Block}
+      (later : Code p sites fid routes (prune (touched x.kind) u) none rest out) :
+      Code p sites fid routes u none (x::rest) out
+  | record {routes : Routes} {u out : Pairs} {i j h site : Nat} {span : Span} {positive : Bool} {rest : Block}
       (left : i ≠ h) (right : j ≠ h)
-      (later : Code p sites fid (prune (touched (compare h i j positive)) u)
+      (later : Code p sites fid routes (prune (touched (compare h i j positive)) u)
         (some (i,j,h,positive)) rest out) :
-      Code p sites fid u none (⟨compare h i j positive,site,span⟩::rest) out
-  | choose {u a b shared out : Pairs} {h site : Nat} {span : Span} {yes no rest : Block}
-      (left : Code p sites fid u none yes a) (right : Code p sites fid u none no b)
+      Code p sites fid routes u none (⟨compare h i j positive,site,span⟩::rest) out
+  | choose {routes : Routes} {u a b shared out : Pairs} {h site : Nat} {span : Span} {yes no rest : Block}
+      (left : Code p sites fid routes u none yes a) (right : Code p sites fid routes u none no b)
       (agree : shared ⊆ a ∧ shared ⊆ b)
-      (later : Code p sites fid shared none rest out) :
-      Code p sites fid u none (⟨.If (.Copy h) yes no,site,span⟩::rest) out
-  | split {u a b shared out : Pairs} {i j h site : Nat} {span : Span}
+      (later : Code p sites fid routes shared none rest out) :
+      Code p sites fid routes u none (⟨.If (.Copy h) yes no,site,span⟩::rest) out
+  | split {routes : Routes} {u a b shared out : Pairs} {i j h site : Nat} {span : Span}
       {yes no rest : Block} {positive : Bool}
-      (left : Code p sites fid (learnAt u i j positive) none yes a)
-      (right : Code p sites fid (learnAt u i j (!positive)) none no b)
+      (left : Code p sites fid routes (learnAt u i j positive) none yes a)
+      (right : Code p sites fid routes (learnAt u i j (!positive)) none no b)
       (agree : shared ⊆ a ∧ shared ⊆ b)
-      (later : Code p sites fid shared none rest out) :
-      Code p sites fid u (some (i,j,h,positive)) (⟨.If (.Copy h) yes no,site,span⟩::rest) out
-  | direct {u out : Pairs} {k site : Nat} {span : Span} {rest : Block} {g : Func}
+      (later : Code p sites fid routes shared none rest out) :
+      Code p sites fid routes u (some (i,j,h,positive)) (⟨.If (.Copy h) yes no,site,span⟩::rest) out
+  | direct {routes : Routes} {u out : Pairs} {k site : Nat} {span : Span} {rest : Block} {g : Func}
       {dst : Option Nat} {xs : List Arg} {gs : List Spec}
       (target : p.fns[k]? = some g)
       (hit : Covers p sites fid (extra p fid u) ⟨.Call dst (.Fn k) xs gs,site,span⟩)
-      (later : Code p sites fid (prune (dst.toList ++ xs.flatMap claimed) u) none rest out) :
-      Code p sites fid u none (⟨.Call dst (.Fn k) xs gs,site,span⟩::rest) out
-  | repeatLoop {u stable test last out : Pairs} {l : Loop} {span : Span} {rest : Block} {flag : Bool}
+      (later : Code p sites fid routes (prune (dst.toList ++ xs.flatMap claimed) u) none rest out) :
+      Code p sites fid routes u none (⟨.Call dst (.Fn k) xs gs,site,span⟩::rest) out
+  | repeatLoop {routes : Routes} {u stable test last out : Pairs} {l : Loop} {span : Span} {rest : Block} {flag : Bool}
       (initial : stable ⊆ u) (safe : reads l.cond = true)
-      (head : Code p sites fid stable none l.head test)
-      (body : Code p sites fid test none l.body last) (back : stable ⊆ last)
-      (later : Code p sites fid test none rest out) :
-      Code p sites fid u none
+      (head : Code p sites fid (([],[])::routes) stable none l.head test)
+      (body : Code p sites fid ((stable,test)::routes) test none l.body last) (back : stable ⊆ last)
+      (later : Code p sites fid routes test none rest out) :
+      Code p sites fid routes u none
         (⟨.While l.head l.cond l.invariants l.decreases l.body flag,l.site,span⟩::rest) out
-  | ret {u : Pairs} {site : Nat} {span : Span} {o : Option Operand} {rest : Block} :
-      Code p sites fid u none (⟨.Return o,site,span⟩::rest) []
+  | dispatch {routes : Routes} {u shared out : Pairs} {site : Nat} {span : Span}
+      {o : Operand} {arms : List SwitchArm} {rest : Block}
+      (residual : ∀ arm, arm ∈ arms → Pairs)
+      (choices : ∀ arm, ∀ h : arm ∈ arms, Code p sites fid routes
+        (prune (touched (.Switch o arms)) u) none arm.body (residual arm h))
+      (agree : ∀ arm h, shared ⊆ residual arm h)
+      (later : Code p sites fid routes shared none rest out) :
+      Code p sites fid routes u none (⟨.Switch o arms,site,span⟩::rest) out
+  | stop {routes : Routes} {u : Pairs} {depth site : Nat} {span : Span} {rest : Block}
+      (ok : allows routes depth true u = true) :
+      Code p sites fid routes u none (⟨.Break depth,site,span⟩::rest) u
+  | again {routes : Routes} {u : Pairs} {depth site : Nat} {span : Span} {rest : Block}
+      (ok : allows routes depth false u = true) :
+      Code p sites fid routes u none (⟨.Continue depth,site,span⟩::rest) u
+  | ret {routes : Routes} {u : Pairs} {site : Nat} {span : Span} {o : Option Operand} {rest : Block} :
+      Code p sites fid routes u none (⟨.Return o,site,span⟩::rest) []
 
 def All (p : Program) (sites : List Site) : Prop :=
-  ∀ i f body, p.fns[i]? = some f → f.body = some body → ∃ out, Code p sites i [] none body out
+  ∀ i f body, p.fns[i]? = some f → f.body = some body → ∃ out, Code p sites i [] [] none body out
 
 end Makoto.S1.Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard.Flow

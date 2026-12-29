@@ -2,7 +2,9 @@ import HostCellRelayJob
 
 /-! Derive the worker progress certificate from the checked first
     observation. The counter reply resumes a service with both rights,
-    whose verified local tail clears them at the unit return. -/
+    whose verified local tail clears them at the unit return. The
+    issued nodes can carry a different tape from the inspected nodes.
+    The call and handoff must refer to the same verified worker. -/
 namespace Makoto.S1.HostLive.StaticFlow.CellStep.Relay.Entry
 open Schema Raw.Full Raw.Full.Goal Mutex.Accept
 open Mutex (Start Table)
@@ -14,15 +16,16 @@ set_option autoImplicit false
 set_option maxHeartbeats 5600000
 set_option maxRecDepth 8192
 
-variable {p : Schema.Program} {s : Mutex.Chain} {launch z child w : Start}
+variable {p : Schema.Program} {s : Mutex.Chain} {launch z child w delivered spawned : Start}
   {decl : Func} {deny accept : Post.Config} {b : EchoStart.Body} {sp : Span}
   {bs : List UInt8}
 
-theorem quiet [Meaning] (checked : Decision.Checked p s launch z child decl deny accept)
-    (d : Child.Dispatch p decl b z root.budget cells 1 0 child w)
+theorem quietStep [Meaning] (checked : Decision.Checked p s launch z child decl deny accept)
+    (d : Child.Dispatch p decl b delivered root.budget cells 1 0 spawned w)
     (worker : EchoStart.Worker p decl b sp) (tape : Race.Tape) (o : Heap.Oracle)
     (no : (WorkerTurn.first (Positive.withTape w tape)).status ≤ 0) :
-    Job p (Race.system p tape o) w := by
+    ∃ v, Race.Increment (Race.system p tape o) w v ∧ Holds v ∧
+      WorkerTurn.quietExit p v = some (fun _ => none) := by
   let u := Positive.withTape w tape
   have replay := Positive.replay d tape
   obtain ⟨_,_,_,close⟩ := checked.close
@@ -53,21 +56,30 @@ theorem quiet [Meaning] (checked : Decision.Checked p s launch z child decl deny
     change Positive.handle p _ u = _
     simp [Positive.handle,WorkerTurn.handle,time]
     exact act
-  refine .increment d.held.2 ⟨done,?_⟩ d.held.2 terminal
+  refine ⟨v,⟨done,?_⟩,d.held.2,terminal⟩
   intro r slot old out
   rw [Race.enabled slot start,Choices.increment old]
   rfl
 
+theorem quiet [Meaning] (checked : Decision.Checked p s launch z child decl deny accept)
+    (d : Child.Dispatch p decl b delivered root.budget cells 1 0 spawned w)
+    (worker : EchoStart.Worker p decl b sp) (tape : Race.Tape) (o : Heap.Oracle)
+    (no : (WorkerTurn.first (Positive.withTape w tape)).status ≤ 0) :
+    Job p (Race.system p tape o) w := by
+  obtain ⟨_,go,saved,exit⟩ := quietStep checked d worker tape o no
+  exact .increment d.held.2 go saved exit
+
 theorem either [Meaning] (inspected : Decision.inspect bs = some (p,s))
     (ok : Prefix.verified p = true)
     (checked : Decision.Checked p s launch z child decl deny accept)
-    (d : Child.Dispatch p decl b z root.budget cells 1 0 child w)
+    (d : Child.Dispatch p decl b delivered root.budget cells 1 0 spawned w)
     (worker : EchoStart.Worker p decl b sp) (tape : Race.Tape) (o : Heap.Oracle) :
     Job p (Race.system p tape o) w := by
   by_cases pos : 0 < (WorkerTurn.first (Positive.withTape w tape)).status
   · exact positive inspected ok d worker tape o pos
   exact quiet checked d worker tape o (by omega)
 
+#print axioms quietStep
 #print axioms quiet
 #print axioms either
 end Makoto.S1.HostLive.StaticFlow.CellStep.Relay.Entry
