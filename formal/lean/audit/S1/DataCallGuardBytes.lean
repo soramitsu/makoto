@@ -12,8 +12,8 @@ set_option maxRecDepth 8192
 variable [Meaning] {p : Program} {sites : List Site} {M : Nat → Nat} {f : Func}
   {c : Config Window} {b : Budget} {s : State}
 
-theorem facts (inv : Inv Mixed.rule p M c s) (align : Origin.Aligned c s)
-    (ok : InvAt p sites c s.live.store) : Facts sites p c s := by
+theorem facts {entry : Func} (inv : Inv Mixed.rule p M c s) (align : Origin.Aligned c s)
+    (ok : InvAt p sites entry b c s) : Facts sites p c s := by
   intro w k x next dst i xs ghosts f g top found kind here target need
   obtain ⟨_,⟨j,st,stands,_,model,_⟩,_⟩ := inv.both
   cases Option.some.inj (stands.fn.symm.trans here)

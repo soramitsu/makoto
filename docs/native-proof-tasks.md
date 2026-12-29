@@ -15248,6 +15248,17 @@ successful iteration, including nested call and return, to the indexed
 driver. [Storage.agrees](../formal/lean/audit/S1/FrameSlotHistory.lean)
 derives indexed acceptance from these local histories.
 
+The [ordinary source operations](../formal/lean/audit/NativeProof/RuntimeRaw.lean)
+now drive the [same slot machine](../formal/lean/audit/S1/FrameRawDriver.lean).
+[Preservation](../formal/lean/audit/S1/FrameRawStep.lean) derives the
+types of all active and suspended frames from the program's static
+checks. [Raw.equivalent](../formal/lean/audit/S1/FrameRawHistory.lean)
+establishes agreement on accepting histories in both directions.
+[Raw.bounded](../formal/lean/audit/S1/FrameRawLimit.lean) gives the
+equivalent executable check at 50,000,001 iterations. The
+[pinned instance](../formal/lean/audit/S1/frame_raw_kernel.lean.inc)
+discharges the signature table and erased equations for functions 5–8.
+
 Use Kamotsu from this checkout, Rust, Lean 4.30.0 and `leanchecker`.
 The second command checks the source and verdict mutations separately.
 
@@ -15256,6 +15267,7 @@ export KAMOTSU="$PWD/target/release/kamotsu"
 w=$(mktemp -d)
 bash formal/lean/audit/S1/frame_simulation.sh --work "$w/simulation" --jobs 2
 LEAN_PATH="$w/simulation/lean" bash formal/lean/audit/NativeProof/runtime_refinement.sh --mutations
+bash formal/lean/audit/S1/frame_raw.sh --work "$w/raw" --jobs 2 --checked "$w/simulation/lean"
 ```
 
 The six Makoto tools replayed 27,450 obligations across their builds.
@@ -15274,12 +15286,21 @@ snapshot changed 30 rows. The launcher refused stale prerequisite
 sources. The separate mutation run rejected 31 source changes and
 five changed verdicts.
 
+The [source-value replay](../formal/lean/audit/S1/frame_raw.sh) checked
+299 theorem declarations in twelve more modules. The pinned program
+contained 57,656 canonical Core bytes. Changing a scalar tag preserved
+erasure and failed the type table. All twelve Rust comparisons agreed
+with the source-value driver on verdict and tick count, including
+wide arithmetic and malformed matrix shapes. See the
+[replay instructions](../formal/lean/audit/S1/FRAME-REPLAY.md) for the
+offline Cargo prerequisites and use of a frozen Rust audit executable.
+
 [S1-07](assurance-ledger.md) remains conditional. For every accepting
 Rust call on host-generated inputs, prove the existence of a finite
-history in the [slot driver](../formal/lean/audit/S1/FrameSlotDriver.lean).
+history in the [source-value driver](../formal/lean/audit/S1/FrameRawHistory.lean).
 This requires a source semantics for Rust control flow, primitive
-operations and memory effects. The probe covers individual methods and
-examples. It does not establish that correspondence.
+operations and memory effects. The method and call comparisons cover
+individual examples.
 
 ### ARM64 register and memory comparison on 2026-12-22
 
@@ -32944,7 +32965,7 @@ entry. Rust accepted 21, refused seven with E0904 and refused 20 with
 E0907. Four changed trace fields failed at their edited positions.
 The general link from Rust acceptance to this checker remains open.
 
-The call audit checked 5,639 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
+The call audit checked 5,669 theorem declarations. [The graph probe](../formal/lean/audit/S1/ValidatorBridgeProbe.lean)
 covered 202 functions and 162 edges across 15 Windows packages. It
 rejected all 161 edits that introduced a reverse edge between distinct
 functions. [The stack proof](../formal/lean/audit/S1/ValidatorBridgeStack.lean)
@@ -33027,17 +33048,17 @@ adds a separation fact in the true arm of `!=` or the false arm
 of `==`. [The chain proof](../formal/lean/audit/S1/DataCallGuardChain.lean)
 covers any number of consecutive calls and local computations
 that preserve both indices. Local computations must read without
-consuming operands. For a call to carry the fact forward, it must
-have no function body and neither index can be moved, lent mutably
-or used for the result. [The preservation proof](../formal/lean/audit/S1/DataCallGuardPreserve.lean)
+consuming operands. A call carries the fact forward if neither
+index is moved, lent mutably or used for the result. [The preservation proof](../formal/lean/audit/S1/DataCallGuardPreserve.lean)
 checks the actual heap, output and byte input transitions.
 For a successful ordinary call with the same restrictions on writes,
 [the first return proof](../formal/lean/audit/S1/DataCallGuardResume.lean)
 follows the suspended caller through any number of nested steps.
-The two slots are distinct on the first return to the original
-depth. The executable scan still drops the fact at suspension.
-Carrying it through saved continuations and nested control flow
-remains open.
+[The continuation proof](../formal/lean/audit/S1/DataCallGuardWait.lean)
+restores the fact on the first return to the original depth. Each
+frame has its own obligation, so the callee cannot use its caller's
+guard. Passing a fact through arbitrary branches and loops inside
+the guarded arm remains open.
 
 [The constructed swap](../formal/lean/audit/S1/DataCallGuardRunContract.lean)
 checks both bounds before comparing the indices and calls directly
@@ -33059,13 +33080,19 @@ interleaves three swaps with Boolean output and byte input. The
 probe exercised both comparison forms over two, three and eight
 rounds. It checked 26 separation rows, 18 runs and 26 step limits.
 Two guarded swaps sharing one site also passed. Fourteen changes
-blocked a stale fact at the next swap, including a call to an
-ordinary function. Eight more runs put one, two, four or eight
-nested calls between the swaps. Each returned to the second swap,
-hit the exact cutoff with one depth level missing and stopped at
-the resumed site with two steps missing. The scan refused all eight
-unproved rows. It added no separation facts for the 15 released
-Windows packages.
+blocked propagation, including two unknown targets.
+
+[The nested program](../formal/lean/audit/S1/DataCallGuardNested.lean)
+puts ordinary calls between two swaps. For both comparisons and
+one, two, four or eight nested calls, the checker accepted both
+separation rows. Each run returned to the second swap, hit the
+exact cutoff with one depth level missing and stopped at the
+resumed site with two steps missing. Eight intervening casts left
+the second row unproved. Returning a value or restoring a mutable
+loan into either index also blocked the row in eight cases. Those
+edits fail the structural check too. Direct execution without
+admission reached `invalid` at site 6 in all eight cases. The
+scan added no separation facts for the 15 released Windows packages.
 
 [The parameterized program](../formal/lean/audit/S1/DataCallGenericRun.lean)
 accepts any byte slice of length below 2^64 and any distinct pair of
@@ -34231,7 +34258,7 @@ sh "$audit/host_call_audit.sh" echo-worker-clock --jobs 3 --work /tmp/s1-echo-cl
   --claims /tmp/s1-complete-claims --reviewed "$REVIEWED"
 ```
 
-The audit checked 1,332 declarations, 235 named conclusions and seven
+The audit checked 1,402 declarations, 262 named conclusions and seven
 probes on the original schema. On the reviewed
 64-tick allowance, [the lower bound](../formal/lean/audit/S1/HostCellMinimumProgram.lean)
 covers every admitted positive first receive containing a newline.
@@ -34347,8 +34374,21 @@ The probe checked errors −4095, −2 and −1 and descriptors 1, 123 and
 9223372036854775807. It recorded 24 short limits, 12 status 1 returns
 after 29 steps and 12 handoffs after 32. It rejected changed replies
 and three fallback substitutions. This covers accepted transcripts
-at the reviewed budget. It leaves other environment inputs and the
-subsequent service loop open.
+at the reviewed depth. Other environment inputs and the subsequent
+service loop remain open.
+
+[The two bounds](../formal/lean/audit/S1/HostCellEntryThresholds.lean)
+apply to any constructor search with a successful ordinary prefix.
+Holding call depth fixed, vary both evaluator fuel and the program
+step allowance. Every shorter choice produces an ordinary limit. A
+successful switch needs room for the next program tick. An ordinary
+[return](../formal/lean/audit/S1/HostCellEntryPaid.lean) needs only its
+last tick, including when there are zero-cost transitions.
+[The Echo rule](../formal/lean/audit/S1/HostCellEntryStartup.lean)
+uses the original bytes. At depth 3 a checked listener error needs
+29 evaluator steps and 27 program ticks. A checked success needs 32
+and 29 respectively. All 32 combinations for listener results −1 and
+1 matched, with 24 limits, four returns and four handoffs.
 
 #### Erased assertions and lemma calls
 

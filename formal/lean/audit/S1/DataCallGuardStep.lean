@@ -1,7 +1,7 @@
 import DataCallGuardOrdinary
 
 /-! Preservation across every ordinary step. Carry unequal indices
-    through local computations whose inputs leave the store intact. -/
+    through local computations, immediate operations and ordinary calls. -/
 namespace Makoto.S1.Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard
 open Schema Goal
 set_option autoImplicit false
@@ -54,31 +54,51 @@ theorem preserved {i j h : Nat} {r : Rvalue} (active : Distinct s.live.store i j
   exact ⟨rfl,x,y,(Static.slotNe wrote left).trans first,(Static.slotNe wrote right).trans second,both⟩
 
 theorem paid (all : All p sites) (code : Code p sites c.live.fid u (x::machine.rest next))
-    (active : Active s.live.store u) (tail : Stack p sites c.live.fid k) (saved : Saved p sites c)
-    (ok : perform p s x.kind = .ok d) :
-    InvAt p sites (act machine b
+    (active : Active s.live.store u) (tail : Stack p sites c.live.fid k)
+    (prior : c.saved.length = s.saved.length) (ok : perform p s x.kind = .ok d) :
+    let ev := act machine b
       {c with live := {c.live with stack := .block next :: k, waited := false}, ticks := c.ticks+1}
-      (plan p d.advice x)).state d.data.live.store := by
+      (plan p d.advice x)
+    ev.status = .running → Saved p sites f b ev.state d.data c.saved →
+      ev.state.saved.length = d.data.saved.length → InvAt p sites f b ev.state d.data := by
+  dsimp only
+  intro running saved height
   cases code with
   | ordinary _ below later =>
-    exact acting (cons.mpr ⟨later,tail⟩) saved (planned all below)
+    exact acting (cons.mpr ⟨later,tail⟩) saved height (planned all below)
   | keep left right stable later =>
     obtain ⟨advice,same⟩ := preserved active left right stable ok
-    rw [advice]
+    rw [advice] at saved ⊢
     exact ⟨⟨⟨_,later,same⟩,tail⟩,saved⟩
-  | carry stable _ _ later =>
-    obtain ⟨proceed,same⟩ := carried active stable ok
-    simp only [plan,proceed]
-    exact ⟨⟨⟨_,later,same⟩,tail⟩,saved⟩
+  | @carry i j targetId _ _ _ xs dst gs stable _ _ later =>
+    simp only [protects,Bool.and_eq_true,Option.isSome_iff_exists,decide_eq_true_eq] at stable
+    obtain ⟨⟨g,target⟩,left,right⟩ := stable
+    cases body : g.body with
+    | none =>
+      have keep : keeps p i j dst targetId xs = true := by simp [keeps,target,body,left,right]
+      obtain ⟨proceed,same⟩ := carried active keep ok
+      simp only [plan,proceed] at saved ⊢
+      exact ⟨⟨⟨_,later,same⟩,tail⟩,saved⟩
+    | some block =>
+      obtain ⟨callOk,advice⟩ := ordinaryCall target body ok
+      simp only [plan,invoke,advice,target,body,Bool.false_eq_true,if_false,act] at running saved ⊢
+      split at running
+      · contradiction
+      · rename_i room
+        rw [if_neg room] at saved ⊢
+        exact ⟨safe (opened (all _ _ _ target body)),stackSaved.mpr
+          ⟨parked active left right callOk prior rfl tail later,saved⟩⟩
   | guarded _ _ later =>
-    exact acting (cons.mpr ⟨later,tail⟩) saved (invoking all)
+    exact acting (cons.mpr ⟨later,tail⟩) saved height (invoking all)
   | letCompare left right later =>
     obtain ⟨advice,test⟩ := compared left right ok
-    rw [advice]
+    rw [advice] at saved ⊢
     exact ⟨⟨⟨_,later,test⟩,tail⟩,saved⟩
   | @split positive _ _ _ _ _ _ _ _ pass fail later =>
     obtain ⟨flag,advice,slot,unchanged⟩ := branch ok
-    rw [advice,unchanged]
+    rw [advice] at saved ⊢
+    change Current _ _ _ d.data.live.store _ ∧ _
+    rw [unchanged]
     simp only [Active] at active
     cases positive <;> cases flag
     · exact ⟨⟨⟨_,pass,active slot⟩,cons.mpr ⟨later,tail⟩⟩,saved⟩
@@ -86,10 +106,13 @@ theorem paid (all : All p sites) (code : Code p sites c.live.fid u (x::machine.r
     · exact ⟨⟨⟨_,fail,trivial⟩,cons.mpr ⟨later,tail⟩⟩,saved⟩
     · exact ⟨⟨⟨_,pass,active slot⟩,cons.mpr ⟨later,tail⟩⟩,saved⟩
 
-theorem advance (all : All p sites) (prior : InvAt p sites c s.live.store)
-    (go : Go machine engine p f b c s d) :
-    InvAt p sites (step machine p b d.advice c).state d.data.live.store := by
-  obtain ⟨cur,saved⟩ := prior
+theorem advance (all : All p sites) (prior : InvAt p sites f b c s)
+    (both : Synced b c s) (go : Go machine engine p f b c s d) :
+    InvAt p sites f b (step machine p b d.advice c).state d.data := by
+  obtain ⟨cur,held⟩ := prior
+  have saved := continued held both.1 go
+  have height := (synced both go).1
+  revert saved height
   have ok := go.1
   have ran := go.2.2.1
   match top : c.live.stack with
@@ -102,7 +125,7 @@ theorem advance (all : All p sites) (prior : InvAt p sites c s.live.store)
     simp only [step,top,dispatch] at ran ⊢
     simp only [top,effectAt] at ok
     cases found : machine.fetch w with
-    | none => exact ⟨safe tail,saved⟩
+    | none => exact fun saved _ => ⟨safe tail,saved⟩
     | some pair =>
       obtain ⟨x,next⟩ := pair
       rw [found] at ran ok
@@ -116,9 +139,9 @@ theorem advance (all : All p sites) (prior : InvAt p sites c s.live.store)
         · contradiction
         · rename_i ticks
           rw [if_neg ticks]
-          exact paid all code active tail saved ok
+          exact paid all code active tail both.1 ok ran
   | .loop l q first::k =>
-    have same : InvAt p sites c d.data.live.store := ⟨safe (by rw [top] at cur ⊢; exact cur),saved⟩
+    have plain : Stack p sites c.live.fid c.live.stack := by rw [top] at cur ⊢; exact cur
     rw [top] at cur
     obtain ⟨seen,rest⟩ := cons.mp cur
     simp only [Plain] at seen
@@ -126,30 +149,31 @@ theorem advance (all : All p sites) (prior : InvAt p sites c s.live.store)
     cases q <;> simp only [phaseStep]
     case top =>
       split
-      · exact same
-      · exact ⟨safe (cons.mpr ⟨seen.1,cons.mpr ⟨seen,rest⟩⟩),saved⟩
+      · exact fun saved _ => ⟨safe plain,saved⟩
+      · exact fun saved _ => ⟨safe (cons.mpr ⟨seen.1,cons.mpr ⟨seen,rest⟩⟩),saved⟩
     case head =>
       split
-      · exact same
+      · exact fun saved _ => ⟨safe plain,saved⟩
       · split
-        · exact ⟨safe (cons.mpr ⟨seen.2,cons.mpr ⟨seen,rest⟩⟩),saved⟩
-        · exact ⟨safe rest,saved⟩
-    case body => exact ⟨safe (cons.mpr ⟨seen,rest⟩),saved⟩
+        · exact fun saved _ => ⟨safe (cons.mpr ⟨seen.2,cons.mpr ⟨seen,rest⟩⟩),saved⟩
+        · exact fun saved _ => ⟨safe rest,saved⟩
+    case body => exact fun saved _ => ⟨safe (cons.mpr ⟨seen,rest⟩),saved⟩
 
-theorem along (all : All p sites) (prior : InvAt p sites c t.live.store)
-    (path : Live machine engine p f b n c t z s) : InvAt p sites z s.live.store := by
+theorem along (all : All p sites) (prior : InvAt p sites f b c t) (both : Synced b c t)
+    (path : Live machine engine p f b n c t z s) : InvAt p sites f b z s := by
   induction path with
   | here => exact prior
-  | more go _ ih => exact ih (advance all prior go)
+  | more go _ ih => exact ih (advance all prior both go) (synced both go)
 
 theorem trace {fid : Nat} {args : List Value} {m : Store} {input : Oracle}
     (all : All p sites) (begins : Begins p fid args b f c m)
     (path : Live machine engine p f b n c (boot f fid m b input) z s) :
-    InvAt p sites z s.live.store := by
+    InvAt p sites f b z s := by
+  have sync : Synced b c (boot f fid m b input) := bootSynced (input := input) begins.1 begins.2.2.1
   have first := begins.2.2.1
   simp only [beginAt,Option.bind_eq_bind,Option.bind_eq_some_iff,Option.pure_def,Option.some.injEq] at first
   obtain ⟨g,here,code,body,rfl⟩ := first
-  exact along all ⟨safe (opened (all _ _ _ here body)),by simp [Saved]⟩ path
+  exact along all ⟨safe (opened (all _ _ _ here body)),by simp [Saved]⟩ sync path
 
 #print axioms preserved
 #print axioms paid

@@ -43,7 +43,7 @@ def leading (p : Program) (fid i j : Nat) : (arm : Block) → Option (Guarded p 
     let x : Stmt := ⟨.Call dst (.Fn k) xs gs,v,r⟩
     let last : Guarded p fid i j (x::tail) :=
       ⟨[x],tail,fun _ words hit rest => .guarded words (hit x (.head _)) rest⟩
-    if ok : keeps p i j dst k xs = true then
+    if ok : protects p i j dst k xs = true then
       match leading p fid i j tail with
       | none => some last
       | some head =>

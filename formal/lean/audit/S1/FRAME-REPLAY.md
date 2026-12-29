@@ -124,11 +124,39 @@ leaves all represented state unchanged requires no driver iteration.
 The proof uses the reviewed entry signature and erased equations when
 passing this result to the host soundness theorem.
 
-The remaining obligation is to show that each real accepting Rust
-invocation on host-generated matrices has such a history. The model
-uses typed primitive evaluation and represents references and shared
-pointers by their contents. The Rust control flow, primitive operations
-and memory effects still need a source semantics proving that connection.
+### Source values and the pinned kernel
+
+The [source-value driver](FrameRawDriver.lean) evaluates expressions
+using ordinary [source operations](../NativeProof/RuntimeRaw.lean).
+Whole-slot copies still use the storage model. A length read must fit
+the 64-bit host `usize`. [Projection](FrameRawValue.lean) proves that
+each operation has exactly the outcome of the proof-carrying evaluator
+on a well-typed frame, including rejected operations.
+
+[Result typing](FrameRawTypes.lean) covers every expression. Checked
+[argument setup and writeback](FrameRawArguments.lean) preserve the
+types of both the callee and the suspended caller. The
+[stack invariant](FrameRawStack.lean) uses the signature of each pending
+call and the unexecuted suffix of each block. [Preservation](FrameRawStep.lean)
+covers all statements and loop phases. Consequently, the entry type
+checks and the generated matrix arguments suffice for the entire run.
+There is no separate typing assumption at each arithmetic operation.
+
+[Acceptance equivalence](FrameRawHistory.lean) works in both directions
+between the storage and source-value drivers. The [clock proof](FrameRawLimit.lean)
+recovers each acceptance at the fixed budget of 50,000,001 iterations.
+The [kernel instance](frame_raw_kernel.lean.inc) uses the typed functions
+extracted by the digest-checking [reader](../NativeProof/kernel_model).
+It checks all four signatures, the erased equations and the entry point.
+The altered tag in the addition helper preserves erasure but fails the
+checked table.
+
+The open obligation is `Raw.covered` for Rust. Every real accepting
+invocation on host-generated inputs must yield an accepting history of
+the source-value driver. This requires a semantics of Rust control flow,
+primitive execution and memory effects, including the contents of
+shared and borrowed slots. The type preservation theorem starts from
+the extracted Core program.
 
 ### Controls and replay
 
@@ -165,6 +193,25 @@ The driver compares each reused module's source with the fresh closure.
 ```sh
 bash formal/lean/audit/S1/frame_simulation.sh --work "$work/simulation" --jobs 2
 ```
+
+For the [source-value replay](frame_raw.sh), run the following command
+with the same Kamotsu and an offline Cargo cache. Omit `--checked` to
+rebuild the 65 prerequisite modules. Pass `--runner PATH` to reuse a
+frozen `native_kernel_audit` executable from this source revision.
+
+```sh
+bash formal/lean/audit/S1/frame_raw.sh --work "$work/raw" --jobs 2 \
+  --checked "$work/simulation/lean"
+```
+
+The audit checked 299 theorem declarations in twelve modules, including
+the pinned instance. The [kernel controls](FrameRawCases.lean) test
+the two nested-call outcomes, short fuel, arithmetic faults, invalid
+array access and a cross-tag comparison. In a separate [executable
+comparison](frame_raw_trials.lean.inc), all twelve Rust verdicts and
+statement counts matched Lean. The cases include a wide product, a
+two-column cancellation, zero weights, a bad sign and a short row.
+This sample checks the implementation on those inputs only.
 
 ## Reproduction
 

@@ -1,4 +1,4 @@
-import HostCellEntryListener
+import HostCellEntryStartup
 
 open Makoto.S1 Raw Full HostLive StaticFlow CellStep Constructor
 open HostReserve.VC.Package.Echo.Parent (grant inputsAt)
@@ -97,6 +97,30 @@ private def listeners (p : Schema.Program) : IO Unit := do
     if approved fd x then bad "accepted fallback"
   IO.println "Listener replay checked 6 transcripts, 24 short limits, 12 returns and 12 handoffs."
 
+private def pairedLimits (p : Schema.Program) : IO Unit := do
+  for fd in [-1,1] do
+    let a := trial fd
+    let fuel := turns fd
+    let budget := allowance fd
+    for n in [0,fuel - 1,fuel,fuel + 5] do
+      for m in [0,budget - 1,budget,65] do
+        let u := Entry.recap (adjust a (changed fd) grant 7 n) m
+        let handoff := Entry.enter p u
+        let out := HostReserve.enter p u
+        if n < fuel || m < budget then
+          if handoff.isSome then bad "underrun transferred"
+          let .rejected .limit .. := out | bad "missing dual limit"
+        else if fd < 0 then
+          if handoff.isSome then bad "early exit transferred"
+          let .success answer := out | bad "failed listener result"
+          unless answer.state.ticks == 27 && answer.value == number 1 .U8 do bad "early exit"
+        else
+          let some q := handoff | bad "lost sufficient budget"
+          let .rejected .invalid 12 29 := out | bad "refusal at boundary"
+          unless q.data.next == 7 && q.data.stock.length == n && q.ctrl.ticks == 28 do
+            bad "boundary state"
+  IO.println "Startup limits checked 32 budget pairs with 24 limits, 4 returns and 4 handoffs."
+
 def main (args : List String) : IO Unit := do
   let [file] := args | bad "expected reviewed Echo Core"
   let bs := (← IO.FS.readBinFile file).data.toList
@@ -125,3 +149,4 @@ def main (args : List String) : IO Unit := do
   IO.println "Staged entry checked 4 schedules, including 3 clean exits and 1 resource limit."
   IO.println "Constructor fuel checked 16 short limits and 16 handoffs at or beyond 32."
   listeners p
+  pairedLimits p

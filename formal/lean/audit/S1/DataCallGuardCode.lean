@@ -3,8 +3,8 @@ import DataCallGuardPreserve
 /-! A static derivation of the admissible instruction sequences.
     Plain entries carry no path fact. Only the unequal arm immediately
     after a recognized test gains one extra fact. Read-only local
-    computations and immediate calls can carry it forward when they
-    preserve both indices. All suspended continuations are plain. -/
+    computations and calls can carry it forward when they preserve both
+    indices. Each saved continuation gets a proof for its first return. -/
 namespace Makoto.S1.Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard
 open Schema Goal
 set_option autoImplicit false
@@ -44,6 +44,12 @@ def unchanged : Rvalue → Bool
   | .Len _ | .Load _ => true
   | _ => false
 
+/-- Caller slots that cannot change on a successful return. A function
+    with a body needs the return proof, unlike an immediate operation. -/
+def protects (p : Program) (i j : Nat) (dst : Option Nat) (k : Nat) (xs : List Arg) : Bool :=
+  let changes := dst.toList ++ xs.flatMap claimed
+  (p.fns[k]?).isSome && decide (i ∉ changes ∧ j ∉ changes)
+
 inductive Code (p : Program) (sites : List Site) (fid : Nat) : Stage → Block → Prop where
   | nil : Code p sites fid .plain []
   | ordinary {x : Stmt} {rest : Block}
@@ -72,7 +78,7 @@ inductive Code (p : Program) (sites : List Site) (fid : Nat) : Stage → Block �
       Code p sites fid (.unequal i j) (⟨.Call dst (.Fn k) xs ghosts,site,span⟩ :: rest)
   | carry {i j k site : Nat} {span : Span} {rest : Block} {xs : List Arg}
       {dst : Option Nat} {ghosts : List Spec}
-      (stable : keeps p i j dst k xs = true)
+      (stable : protects p i j dst k xs = true)
       (words : ∀ f, p.fns[fid]? = some f → Word f i ∧ Word f j)
       (covered : Covers p sites fid [claim i j] ⟨.Call dst (.Fn k) xs ghosts,site,span⟩)
       (later : Code p sites fid (.unequal i j) rest) :
@@ -91,15 +97,25 @@ def Plain (p : Program) (sites : List Site) (fid : Nat) : Cont Window → Prop
 def Stack (p : Program) (sites : List Site) (fid : Nat) (k : Spine Window) : Prop :=
   ∀ y ∈ k, Plain p sites fid y
 
-def Saved (p : Program) (sites : List Site) (c : Config Window) : Prop :=
-  ∀ fr ∈ c.saved, Stack p sites fr.fid fr.stack
-
 def Current (p : Program) (sites : List Site) (fid : Nat) (s : Store) : Spine Window → Prop
   | .block w::k => (∃ u, Code p sites fid u (machine.rest w) ∧ Active s u) ∧ Stack p sites fid k
   | k => Stack p sites fid k
 
-def InvAt (p : Program) (sites : List Site) (c : Config Window) (s : Store) : Prop :=
-  Current p sites c.live.fid s c.live.stack ∧ Saved p sites c
+/-- Exact code for this caller on its first return. No obligation is
+    placed on later visits to the same stack depth. -/
+def Resumes (p : Program) (sites : List Site) (f : Func) (b : Budget)
+    (c : Config Window) (s : State) (fr : Raw.Frame Window) (depth : Nat) : Prop :=
+  ∀ n z t, Live machine engine p f b n c s z t → t.saved.length = depth →
+    (∀ r y a, r < n → Live machine engine p f b r c s y a → a.saved.length ≠ depth) →
+      Current p sites fr.fid t.live.store fr.stack
+
+def Saved (p : Program) (sites : List Site) (f : Func) (b : Budget)
+    (c : Config Window) (s : State) (frames : List (Raw.Frame Window)) : Prop :=
+  ∀ pre fr tail, frames = pre ++ fr :: tail → Resumes p sites f b c s fr tail.length
+
+def InvAt (p : Program) (sites : List Site) (f : Func) (b : Budget)
+    (c : Config Window) (s : State) : Prop :=
+  Current p sites c.live.fid s.live.store c.live.stack ∧ Saved p sites f b c s c.saved
 
 theorem cons {y : Cont Window} :
     Stack p sites fid (y::k) ↔ Plain p sites fid y ∧ Stack p sites fid k := by simp [Stack]

@@ -42,7 +42,7 @@ def wire (positive : Bool) (arm : Block) : List UInt8 :=
   | some (n,x) => Cert.Steps.unpack n x
   | none => []
 
-def failing (k : Nat) (dst : Option Nat) (xs : List Arg) : Block :=
+def between (k : Nat) (dst : Option Nat) (xs : List Arg) : Block :=
   [Swap.call,⟨.Call dst (.Fn k) xs [],5,span⟩,{Swap.call with site := 6}]
 
 /-- Three swaps interleaved with three outputs and three byte reads.
@@ -54,16 +54,16 @@ theorem prepared :
     (∀ q, Represents (wire false (series 3)) q ↔ q = program false (series 3)) ∧
     Prepared (program false (series 3)) := prepareAll accepted
 
-/-- A destination, a move, a mutable-loan root and an ordinary function
-    frame each stop propagation. Reading through an index does not. -/
+/-- A destination, a move, a mutable-loan root and an unknown target
+    each stop propagation. Reading through an index does not. -/
 theorem barriers :
     let p := program true (series 2)
-    keeps p 3 4 none 0 Swap.loans = true ∧
-    keeps p 3 4 (some 3) 3 [] = false ∧
-    keeps p 3 4 (some 4) 3 [] = false ∧
-    keeps p 3 4 none 0 [.Value (.Move 3)] = false ∧
-    keeps p 3 4 none 0 [.Mut ⟨4,[]⟩] = false ∧
-    keeps p 3 4 none 1 [] = false := by decide
+    protects p 3 4 none 0 Swap.loans = true ∧
+    protects p 3 4 (some 3) 3 [] = false ∧
+    protects p 3 4 (some 4) 3 [] = false ∧
+    protects p 3 4 none 0 [.Value (.Move 3)] = false ∧
+    protects p 3 4 none 0 [.Mut ⟨4,[]⟩] = false ∧
+    protects p 3 4 none 4 [] = false := by decide
 
 #print axioms accepted
 #print axioms prepared

@@ -1,0 +1,35 @@
+import Lean
+import FrameRawCases
+import FrameRawPinned
+
+open Lean
+
+run_cmd do
+  let env := (← getEnv).setExporting false
+  let allowed := #[`propext, `Quot.sound, `Classical.choice]
+  let mut checked : Array Name := #[]
+  for mod in #[`audit.NativeProof.RuntimeOperators, `audit.NativeProof.RuntimeRaw,
+               `FrameRawTypes, `FrameRawArguments, `FrameRawValue, `FrameRawStack, `FrameRawStep,
+               `FrameRawDriver, `FrameRawHistory, `FrameRawLimit, `FrameRawCases, `FrameRawPinned] do
+    let some i := env.getModuleIdx? mod | throwError "missing module {mod}"
+    let some data := env.header.moduleData[i]? | throwError "missing declarations in {mod}"
+    let before := checked.size
+    for decl in data.constants do
+      match decl with
+      | .axiomInfo a => throwError "unexpected assumption {a.name} in {mod}"
+      | .thmInfo t =>
+        for dep in ← collectAxioms t.name do
+          unless allowed.contains dep do throwError "{t.name} depends on {dep}"
+        checked := checked.push t.name
+      | _ => pure ()
+    if checked.size == before then throwError "no theorems in {mod}"
+  for key in #[`binaryFits, `loadFits, `evalFits, `representable, `projection, `extended,
+               `arguments, `waiting, `restored, `first, `resumed, `called, `dispatch, `preserved,
+               `expression, `step, `move, `history, `equivalent, `agrees, `production, `sound,
+               `completed, `replay, `fixed, `bounded, `Cases.returns, `Cases.short,
+               `Cases.nested, `Cases.overflow, `Cases.underflow, `Cases.shift, `Cases.zero,
+               `Cases.stale, `Cases.wrong, `Pinned.table, `Pinned.rejected,
+               `Pinned.acceptance, `Pinned.replay, `Pinned.production, `Pinned.sound] do
+    unless checked.contains (`NativeProof.Frames.Raw ++ key) do
+      throwError "missing theorem NativeProof.Frames.Raw.{key}"
+  logInfo m!"Audited {checked.size} theorem declarations in twelve source and frame modules."

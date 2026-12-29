@@ -1,7 +1,7 @@
-import DataCallGuardCode
+import DataCallGuardWait
 
-/-! Unguarded steps may change every local, but they enter or resume
-    only checked plain continuations, so no guard survives those steps. -/
+/-! An unguarded instruction enters plain code. Returning to a saved
+    caller recovers its own path fact at the original depth. -/
 namespace Makoto.S1.Raw.Full.Calls.Separation.Local.Pre.StoreView.Guard
 open Schema Goal
 set_option autoImplicit false
@@ -57,29 +57,30 @@ theorem planned (all : All p sites)
     exact ⟨seen.1,seen.2.1⟩
   all_goals split <;> (try split) <;> first | exact atoms | trivial
 
-theorem acting {op : Raw.Op} (stack : Stack p sites c.live.fid c.live.stack)
-    (other : Saved p sites c) (can : Allowed p sites c.live.fid op) :
-    InvAt p sites (act machine b c op).state m := by
-  have prior : InvAt p sites c m := ⟨safe stack,other⟩
-  cases op <;> simp only [act] <;> try exact prior
+theorem acting {op : Raw.Op} {f : Func} {s : State}
+    (stack : Stack p sites c.live.fid c.live.stack)
+    (other : Saved p sites f b (act machine b c op).state s c.saved)
+    (height : (act machine b c op).state.saved.length = s.saved.length)
+    (can : Allowed p sites c.live.fid op) :
+    InvAt p sites f b (act machine b c op).state s := by
+  cases op <;> simp only [act] at other height ⊢ <;> try exact ⟨safe stack,other⟩
   case enter => exact ⟨safe (cons.mpr ⟨can,stack⟩),other⟩
   case loop => exact ⟨safe (cons.mpr ⟨can,stack⟩),other⟩
   case jump =>
-    split
+    split at *
     · exact ⟨safe (jump stack (by assumption)),other⟩
-    · exact prior
+    · exact ⟨safe stack,other⟩
   case call =>
-    split
-    · exact prior
-    · exact ⟨safe (opened can),List.forall_mem_cons.mpr ⟨stack,other⟩⟩
+    by_cases full : c.saved.length + 1 ≥ b.depth <;> simp only [full,↓reduceIte] at other height ⊢
+    · exact ⟨safe stack,other⟩
+    · exact ⟨safe (opened can),stackSaved.mpr ⟨fun _ _ _ _ _ _ => safe stack,other⟩⟩
   case ret =>
-    split
-    · exact prior
+    split at *
+    · exact ⟨safe stack,other⟩
     · rename_i caller more frames
-      unfold Saved at other
-      rw [frames] at other
-      obtain ⟨now,rest⟩ := List.forall_mem_cons.mp other
-      exact ⟨safe now,rest⟩
+      rw [frames] at other height
+      obtain ⟨now,rest⟩ := stackSaved.mp other
+      exact ⟨resumed now height,rest⟩
 
 #print axioms acting
 #print axioms planned

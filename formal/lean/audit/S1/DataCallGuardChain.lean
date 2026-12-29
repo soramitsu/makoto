@@ -9,7 +9,7 @@ set_option autoImplicit false
 set_option maxHeartbeats 5000000
 
 def carries (p : Program) (i j : Nat) : StmtKind → Bool
-  | .Call dst (.Fn k) xs _ => keeps p i j dst k xs
+  | .Call dst (.Fn k) xs _ => protects p i j dst k xs
   | .Let l value => decide (i ≠ l ∧ j ≠ l) && unchanged value
   | _ => false
 

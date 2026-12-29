@@ -1723,27 +1723,31 @@ read without consuming operands and leave both indices intact.
 [Immediate calls](DataCallGuardPreserve.lean) also preserve it if
 neither index is moved, lent mutably or used for the result.
 [The slot proof](DataCallGuardSlots.lean) follows the caller's
-locals through lending, collection and restoration. A call with a
-function body or a possible write can use the fact on entry, then
-the scan drops it. [The trace proof](DataCallGuardBytes.lean)
+locals through lending, collection and restoration. A call that
+may write either index can use the fact on entry, then the scan
+drops it. [The trace proof](DataCallGuardBytes.lean)
 checks the origin of both operands at each reached call. An equal
 site number in another function cannot supply the fact.
 
 [The return proof](DataCallGuardResume.lean) follows an ordinary
 caller through arbitrary nested steps. If neither index is moved,
 lent mutably or used for the result, the two values remain distinct
-on the first return to the caller's original stack depth. This
-theorem still needs to be connected to saved continuations in the
-executable scan.
+on the first return to the caller's original stack depth.
+[The saved continuation](DataCallGuardWait.lean) records the
+remaining code for that frame. Each nested step preserves the
+return obligation. When the frame resumes, the checker recovers
+its fact without transferring it into the callee.
 
 [The series proof](DataCallGuardSeries.lean) checks a decoded caller
 that interleaves three swaps with Boolean output and byte input.
 [The probe](DataCallGuardProbe.lean) checks both comparison forms
 for two, three and eight rounds. All 26 separation rows match their
 sites. Fourteen changes block propagation before a later swap.
-With one, two, four and eight nested function calls, the machine
-returns to the second swap while the scan refuses its unproved row.
-The probe checks the result and both depth and step limits.
+[The nested caller](DataCallGuardNested.lean) interposes ordinary
+functions between two swaps. With one, two, four and eight nested
+calls, the probe checks both rows, the result and both depth and
+step limits. Eight casts and eight changes that overwrite an index
+leave the second row unproved.
 [The decoded swap](DataCallGuardRunExact.lean) with an immediate
 call fixes the result or first failure for all step, depth and
 driver limits.
@@ -3411,6 +3415,15 @@ preserves that suffix, the allocation cursor and the unused stock.
 With the reviewed missing environment values a checked listen error
 returns 1 at tick 27. A checked success transfers at tick 28.
 These results say nothing about tapes for which recording failed.
+
+[The budget theorem](HostCellEntryLimits.lean) covers both outcomes
+at arbitrary program and evaluator allowances with fixed call depth.
+Each bound is necessary. Together they suffice. [The ordinary driver
+proof](HostCellEntryPaid.lean) preserves the full execution history
+when the program budget covers the last tick of a successful run.
+[Echo startup](HostCellEntryStartup.lean) yields cutoffs of 29 and
+27 for a checked failure, 32 and 29 for a checked success, in units
+of evaluator steps and program ticks respectively.
 
 ## Package checks for boxes and vectors
 

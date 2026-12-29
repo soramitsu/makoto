@@ -1,4 +1,4 @@
-import DataCallGuardSeries
+import DataCallGuardNested
 
 /-! Execute both paths and compare the whole Windows scan with
     unguarded traversal. Count only facts added by the guard. -/
@@ -73,21 +73,14 @@ private def chain (positive : Bool) (n : Nat) : IO Unit := do
     | .rejected .limit k ticks => unless k == site && ticks == site+1 do failed "chain limit"
     | _ => failed "missing chain limit"
 
-private def nested (n : Nat) : List Func :=
-  (List.range n).map fun i =>
-    let child : Block := if i+1 < n then [⟨.Call none (.Fn (5+i)) [] [],0,Exchange.span⟩] else []
-    ⟨⟨"sample",s!"noop{i}"⟩,true,false,false,false,[],[],.Unit,[],[],[],none,[],[],
-      some (child ++ [⟨.Return none,child.length,Exchange.span⟩]),none,false,Exchange.span⟩
-
 private def suspended : IO Unit := do
   for positive in [true,false] do
     for n in [1,2,4,8] do
-      let base := Guard.Series.program positive (Guard.Series.failing 4 none [])
-      let p := {base with fns := base.fns ++ nested n}
-      let some (len,xs) := Windows.CoreBytes.encode 256 (Schema.encode p) | failed "nested encoding"
-      let bytes := Cert.Steps.unpack len xs
-      unless Calls.accepts Mixed.rule p && (Guard.checkedCore bytes 8).isNone do
-        failed "suspended caller with an unproved row"
+      let p := Guard.Nested.program positive n false
+      let bytes := Guard.Nested.wire p
+      unless (Guard.checkedCore bytes 8).isSome && (Scan.checkedCore bytes).isNone &&
+          (Guard.checkedCore bytes 3).isNone && Guard.Nested.rows p ==
+          some [(1,some 4,1,true),(1,some 6,1,true)] do failed "resumed caller rows"
       let steps := 7 + 2*n
       let args := Generic.values [7,8,9] 0 2
       match Calls.entryAt 256 bytes 1 args ⟨steps,n+1⟩ (steps+1) with
@@ -102,21 +95,41 @@ private def suspended : IO Unit := do
       match Calls.entryAt 256 bytes 1 args ⟨steps-2,n+1⟩ (steps+1) with
       | .rejected .limit 6 t => unless t == steps-1 do failed "resumed swap cutoff"
       | _ => failed "missing resumed swap cutoff"
-  IO.println "Suspended callers: 8 returns, 8 depth limits, 8 step limits, 8 conservative scan refusals."
+      let cast := Guard.Nested.program positive n true
+      unless Calls.accepts Mixed.rule cast && Guard.Nested.rows cast ==
+          some [(1,some 4,1,true),(1,some 7,0,false)] &&
+          (Guard.checkedCore (Guard.Nested.wire cast) 8).isNone do failed "resumed cast"
+    for loan in [true,false] do
+      for l in [3,4] do
+        let p := Guard.Nested.collision positive loan l
+        let bytes := Guard.Nested.wire p
+        unless Guard.Nested.rows p == some [(1,some 4,1,true),(1,some 6,0,false)] &&
+            !Calls.accepts Mixed.rule p && (Guard.checkedCore bytes 8).isNone do
+          failed "overwritten index"
+        match Calls.entryAt 256 bytes 1 (Generic.values [7,8,9] 0 2) ⟨10,2⟩ 12 with
+        | .rejected .invalid 6 ticks =>
+          unless ticks == (if loan then 9 else 8) do failed "collision ticks"
+        | _ => failed "overwritten index escaped"
+  IO.println "Suspended callers: 8 returns, 8 depth limits, 8 step limits, 8 casts and 8 collisions refused."
+
 
 private def chains : IO Unit := do
   let barriers : List (Nat × Option Nat × List Arg) :=
-    [(4,none,[]),(3,some 3,[]),(3,some 4,[]),(0,none,[.Mut ⟨3,[]⟩]),(0,none,[.Mut ⟨4,[]⟩]),
+    [(5,none,[]),(3,some 3,[]),(3,some 4,[]),(0,none,[.Mut ⟨3,[]⟩]),(0,none,[.Mut ⟨4,[]⟩]),
      (0,none,[.Value (.Move 3)]),(0,none,[.Value (.Move 4)])]
   for positive in [true,false] do
     for n in [2,3,8] do chain positive n
     for (k,dst,xs) in barriers do
-      let base := Guard.Series.program positive (Guard.Series.failing k dst xs)
-      let p := {base with fns := base.fns ++ nested 1}
+      let base := Guard.Series.program positive (Guard.Series.between k dst xs)
+      let p := {base with fns := base.fns ++ Guard.Nested.functions 1}
+      if k == 5 then
+        if (Guard.goals p 8).isSome || Calls.accepts Mixed.rule p || Guard.verify p 8 then
+          failed "unknown target accepted"
+        continue
       let some qs := Guard.goals p 8 | failed "barrier translation"
       let rows := qs.map fun (i,q) => (i,q.site,q.hyps.length,Guard.proves q)
       unless rows == [(1,some 4,1,true),(1,some 6,0,false)] && !Guard.verify p 8 &&
-          Calls.accepts Mixed.rule p == (k == 4) do failed "barrier leaked a fact"
+          !Calls.accepts Mixed.rule p do failed "barrier leaked a fact"
   let bytes := Guard.Swap.wire .repeated
   let some p := Guard.checkedCore bytes 8 | failed "repeated site"
   let some qs := Guard.goals p 8 | failed "repeated site translation"
