@@ -31,7 +31,13 @@ def shrinks (key : Nat) : Spec → Bool
     x == key && (positiveLiteral a || subtracts key b)
   | _ => false
 
-def decrement (key : Nat) (e : Spec) : Bool := subtracts key e || shrinks key e
+def divides (key : Nat) : Spec → Bool
+  | ⟨.Binary .Div a ⟨.Int d,.MathInt,_⟩,.MathInt,_⟩ =>
+    quantity key a && decide (1 < d.toInt?.getD 0)
+  | _ => false
+
+def decrement (key : Nat) (e : Spec) : Bool :=
+  subtracts key e || shrinks key e || divides key e
 
 variable {p : Program} {M : Meaning} {v : View} {e : Spec} {key : Nat}
 
@@ -81,12 +87,32 @@ theorem subrange (ok : shrinks key e = true) (pos : 0 < size (v.cur key)) :
       Nat.lt_of_le_of_lt (Nat.le_max_left _ _) h
     omega
 
+theorem quotient (ok : divides key e = true) (pos : 0 < size (v.cur key)) :
+    size (@mean M p v e) < size (v.cur key) := by
+  unfold divides at ok
+  split at ok <;> try contradiction
+  rename_i a d _ _
+  obtain ⟨arg,divisor⟩ := Bool.and_eq_true_iff.mp ok
+  have le := bound (M := M) (p := p) (v := v) arg
+  have gt := of_decide_eq_true divisor
+  have mul := Int.mul_lt_mul_of_pos_left gt (show 0 < (size (v.cur key) : Int) by omega)
+  have lt : (@mean M p v a).num / d.toInt?.getD 0 < (size (v.cur key) : Int) :=
+    (Int.ediv_lt_iff_lt_mul (by omega)).mpr (by rw [Int.mul_one] at mul; omega)
+  have div : ∀ (q : Bool) (x y : Image), meanBinary .Div q x y = .int (x.num / y.num) :=
+    fun _ _ _ => rfl
+  have len : ∀ n : Int, size (.int n) = n.toNat := fun n => by simp [size,Image.int,Image.num]
+  simp only [mean,div,len,Image.numInt]
+  omega
+
 theorem decreases (ok : decrement key e = true) (pos : 0 < size (v.cur key)) :
     size (@mean M p v e) < size (v.cur key) :=
-  (Bool.or_eq_true_iff.mp ok).elim (fun a => shorter a pos) (fun b => subrange b pos)
+  (Bool.or_eq_true_iff.mp ok).elim
+    (fun h => (Bool.or_eq_true_iff.mp h).elim (fun a => shorter a pos) (fun b => subrange b pos))
+    (fun c => quotient c pos)
 
 #print axioms bound
 #print axioms shorter
 #print axioms subrange
+#print axioms quotient
 #print axioms decreases
 end Makoto.S1.Raw.Full.Goal.Ranked

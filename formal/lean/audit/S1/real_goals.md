@@ -3677,7 +3677,8 @@ profile, supplied base and goal digest and the regenerated function,
 site, class and ordinal. The `--releases` run of [the driver](data_erased.py)
 also checks Core and evidence digests against independently verified
 local Ofudas. [The probe](DataErasedReceiptsProbe.lean) replayed all
-36 direct receipts from four programs and rejected 56 edits.
+45 direct receipts from five programs and rejected 70 edits to the
+evidence tables and their inputs.
 The theorem assumes the release metadata supplied to it. The external
 Ofuda checks used unreviewed Linux releases under WSL.
 
@@ -3727,6 +3728,14 @@ arm of an executable match and preserves pattern selection and payload
 binding. [The three-arm fixture](DataErasedSwitch.mkt) added 11 goals,
 five returns, 15 resource limits, 27 negative controls and 14 pairs of
 valid and false assumption edits.
+
+[The loop proof](DataErasedIteration.lean) allows independently
+checked generators in the header and body. Runtime projection keeps
+the loop phase and preserves the corresponding execution on both
+sides of direct calls. [The countdown](DataErasedLoop.mkt) verified
+nine receipts, with [seven returns and 21 limits](DataErasedLoopProbe.lean)
+matching. The release probe rejected seven changed loops including
+a stalled counter and an incorrect return value.
 
 [The fixed-width writer proof](DataErasedLittleVerify.lean) covers
 prost slots 20 and 21 on the original bytes. It checks the
@@ -3993,6 +4002,36 @@ fresh callback entry. [At a fetched site](HostTaskCallbackReach.lean)
 the only possible links are ordinary calls with the same restriction.
 This covers arbitrary primitive replies under the raw machine. It
 does not prove that a declaration marked total actually terminates.
+
+[Checkpoint search](HostTaskCheckpoint.lean) explores every admitted
+scheduler successor. At zero steps a live pool must meet the chosen
+invariant. For every bounded table satisfying the invariant, the proof
+must supply a new accepted segment of positive length. [Induction on
+reachability](HostTaskSustained.lean) then gives a successor or a
+checked result after every finite prefix. An unavailable host reply
+list leaves the decision open. A fault or blocked pool fails. With
+the invariant always false this is exactly the bounded decision.
+
+[An incrementing task](HostTaskRecurring.lean) meets its invariant
+again after one step and has no finite completion bound. [The service
+rule](HostTaskService.lean) checks a real handoff obtained from
+the ordinary entry generator. It carries the source postcondition
+through every reachable state, for every allocator and tape.
+
+[The package rule](HostTaskProgram.lean) fixes the remaining driver
+and applies to every declared body on admissible arguments meeting
+the precondition. The allowance is chosen before either oracle.
+[The decoded flag](HostTaskContract.lean) selects the segment rule
+for functions that may diverge. Total functions need an additional
+completion proof. This theorem is for the mixed driver. Equivalence
+to arbitrary rules v2 programs and their Ukehi obligations is open.
+
+[The Echo observer](HostTaskEchoWitness.lean) preserves the original
+actions. [Worker exhaustion](HostTaskEchoDiagnosis.lean) needs a live
+prefix reaching a spent ordinary cursor. A rejected dispatch alone
+does not establish exhaustion. [Retry](HostTaskEchoRetry.lean)
+reproduces that prefix with a larger budget. The observer leaves
+the original result unchanged and supplies no return proof beyond it.
 
 ## Package checks for boxes and vectors
 

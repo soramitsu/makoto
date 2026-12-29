@@ -1,6 +1,8 @@
 import Lean
 import DataRankedNested
 import DataRankedCombined
+import DataRankedResidualCases
+import DataRankedBytes
 import DataRankedPrefixPackage
 
 open Lean
@@ -13,7 +15,8 @@ run_cmd do
     `DataRankedVisit, `DataRankedScan, `DataRankedPackage, `DataRankedCases, `DataRankedNested,
     `DataRankedChain, `DataRankedWorkspace, `DataRankedExtension, `DataRankedCombined,
     `DataRankedSeeds, `DataRankedExtend, `DataRankedPrefix, `DataRankedFreedom,
-    `DataRankedPrefixPackage]
+    `DataRankedPrefixPackage, `DataRankedResidual, `DataRankedIndependent,
+    `DataRankedResidualCases, `DataRankedBytes]
   for m in modules do
     let some i := env.getModuleIdx? m | throwError "missing module {m}"
     let some data := env.header.moduleData[i]? | throwError "missing declarations for {m}"
@@ -27,7 +30,7 @@ run_cmd do
         checked := checked.push t.name
       | _ => pure ()
     if checked.size == before then throwError "no theorems in {m}"
-  for k in #[`follows, `unique, `bound, `shorter, `subrange, `decreases,
+  for k in #[`follows, `unique, `bound, `shorter, `quotient, `subrange, `decreases,
              `lookup, `earlier, `Agree.descending,
              `comparedPositive, `lengthPositive, `positive, `Scope.pattern, `Scope.branch,
              `Agree.body, `Agree.args, `Agree.arms, `Agree.spread, `Agree.found, `Agree.scanMean, `controlled, `existsMeaning, `allGoals, `correct,
@@ -38,7 +41,13 @@ run_cmd do
              `Combined.existsMeaning, `Combined.agreement, `Combined.allGoals, `Combined.correct,
              `Chain.determinedBySeed, `Workspace.classify, `Workspace.complete,
              `Extend.follows, `Extend.unique, `Extend.scanned, `Prefix.extend, `Prefix.restrict,
-             `Prefix.possible, `Prefix.freedom, `Prefix.realizes, `Prefix.allGoals, `Prefix.correct] do
+             `Prefix.possible, `Prefix.freedom, `Prefix.realizes, `Prefix.allGoals, `Prefix.correct,
+             `Extend.solved, `Extend.complete, `Extend.uniqueRest,
+             `Residual.solved, `Residual.determined, `Residual.matchesModel, `Residual.necessary,
+             `Residual.possible, `Residual.correct, `Independent.existsMeaning,
+             `Independent.transfer, `Independent.unique, `Independent.follows,
+             `Controls.reduced, `Controls.reducedPossible, `Controls.reducedRefusals,
+             `Bytes.append, `Bytes.join, `Bytes.packed, `Bytes.readEq, `Bytes.unique] do
     unless checked.contains (`Makoto.S1.Raw.Full.Goal.Ranked ++ k) do
       throwError "missing ranked specification theorem {k}"
   logInfo m!"Audited {checked.size} theorem declarations in {modules.size} ranked specification modules."

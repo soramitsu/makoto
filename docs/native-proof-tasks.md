@@ -35658,7 +35658,7 @@ bash formal/lean/audit/S1/ranked.sh --work "$work/ranked" --jobs 2
 ```
 
 The [replay](../formal/lean/audit/S1/data_package.md#ranked-specification-equations)
-checked 563 theorem declarations in eighteen modules over 214 prerequisites.
+checked 673 theorem declarations in twenty-two modules over 214 prerequisites.
 The [model](../formal/lean/audit/S1/DataRankedMeaning.lean) gives all
 declared specification functions a unique meaning on every argument
 list. The [scanner](../formal/lean/audit/S1/DataRankedScan.lean)
@@ -35698,6 +35698,39 @@ on every declaration exactly when they agree on the chosen byte at
 minus one for every sequence. An in-memory extension of the decoded
 Workspace table by two dependent equations passed. Four changes to
 the dependencies or the split failed.
+
+The [partial check](../formal/lean/audit/S1/DataRankedResidual.lean)
+leaves an arbitrary set of equations open. Any assignment to those
+functions determines unique answers on the solved rows. A full model
+exists exactly when some such completion also satisfies the remaining
+equations. [Independent rows](../formal/lean/audit/S1/DataRankedIndependent.lean)
+call only one another and have unique answers without that assignment.
+An [interleaved cycle](../formal/lean/audit/S1/DataRankedResidualCases.lean)
+passed both checks on their respective subsets. Eight changes failed.
+
+Run the [library inventory](../formal/lean/audit/S1/DataRankedLibraries.lean)
+on the pinned [archive inputs](../formal/lean/audit/S1/real_goals.md)
+with the SHA-2 release patch applied.
+
+```sh
+LEAN_PATH="$work/ranked/lean" lean -j1 -s131072 -M4200 -DwarningAsError=true \
+  --run formal/lean/audit/S1/DataRankedLibraries.lean \
+  /tmp/s1-archive/inputs/sha2.json /tmp/s1-archive/inputs/norito.json
+```
+
+| Library | Solved given remaining answers | Independent among solved | Remaining |
+| --- | --- | --- | --- |
+| SHA-2 | 17/30 | 8 | 13 |
+| Norito | 61/86 | 36 | 25 |
+
+Norito includes all 30 SHA-2 equations. The [rank proof](../formal/lean/audit/S1/DataRankedMeasure.lean)
+allows division by an integer literal greater than one. It handles
+`payload::groups` and `payload::var_bytes` on every argument list.
+Fresh Core matched the archived bytes after the compiler replayed
+661 and 2,810 obligations respectively. The [reader](../formal/lean/audit/S1/DataRankedBytes.lean)
+agrees with `decodeAt` at every split depth and rejected both inputs
+with a trailing newline. The inventory leaves the other recursions,
+including `frame::word` and `payload::le_value`, open.
 
 The [package theorem](../formal/lean/audit/S1/DataRankedPackage.lean)
 derives correctness for every such interpretation when all generated
@@ -37617,8 +37650,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 431 declarations and 117 named conclusions
-in 29 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 556 declarations and 160 named conclusions
+in 41 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -37652,6 +37685,26 @@ worker and a nested lock missing permission. The execution theorem
 preserves total declarations with at most allocation in all frames
 from callback entry. Termination of the called code remains open.
 
+[The mixed package theorem](../formal/lean/audit/S1/HostTaskProgram.lean)
+covers admitted calls to every declared body for a fixed driver.
+It selects total correctness or the [checkpoint rule](../formal/lean/audit/S1/HostTaskCheckpoint.lean)
+by the decoded flag. The latter requires another nonempty segment
+from every invariant state. Lean proved all prefixes safe for
+[an endless task](../formal/lean/audit/S1/HostTaskRecurring.lean)
+and refuted any finite completion bound. It rejected a wrong result,
+a fault, a blocked join and an uncovered spawn. Missing host replies
+gave no verdict.
+
+Across the 15 inputs, 71 bodies were total and three could diverge
+(Echo's `main`, Gate's `draw` and Gate's `main`). This is a mode
+inventory. No package is promoted by these counts. The [Echo probe](../formal/lean/audit/S1/HostTaskEchoWitnessProbe.lean)
+matched three exits and three shorter checkpoints and rejected three
+changed results and a fault. It checked two parent and 19 worker
+limits against the interpreter, preserved a counter operation and
+refused seven invalid cases. A successful checkpoint probe still
+needs the invariant proof. General driver coverage, underlying
+safety goals and agreement with the source generator remain open.
+
 #### Erased assertions and lemma calls
 
 ```sh
@@ -37662,7 +37715,7 @@ python3 -B "$audit/data_erased.py" --releases --jobs 3 --work /tmp/s1-erased \
 ```
 
 The `--releases` option also needs the native release toolchain.
-It rehearses eight local unreviewed releases with no capability grants,
+It rehearses nine local unreviewed releases with no capability grants,
 verifies each with the same immutable Kamotsu and checks a second
 locked build against the first. Lean and elan are off the compiler
 path. The recorded run used Linux under WSL. These rehearsals supply
@@ -37904,6 +37957,22 @@ contexts and eight decoded edits, including duplicate patterns and
 a misplaced wildcard. It also rechecked 14 combinations of assumptions
 in the arms and refused the 14 false variants.
 
+[The loop rule](../formal/lean/audit/S1/DataErasedIteration.lean)
+checks separate symbolic walks for the loop header and body. Both
+must justify their own executable blocks. It reuses the ordinary
+invariant, ranking and exit conditions. The [projection proof](../formal/lean/audit/S1/DataErasedMatchControl.lean)
+tracks which header or body runs next, including when a direct call
+suspends the current frame. The shared loop theorem remains unchanged.
+
+[The counter fixture](../formal/lean/audit/S1/DataErasedLoop.mkt)
+calls a helper on every pass. The nine receipts establish return
+of zero for every admissible input with enough resources.
+[The loop probe](../formal/lean/audit/S1/DataErasedLoopProbe.lean)
+compared seven returns and 21 limits. [The release probe](../formal/lean/audit/S1/DataErasedReceiptsProbe.lean)
+rejected seven changed loops. One stopped decreasing the counter
+and exhausted its budget. Another skipped the body and returned
+the wrong value.
+
 [The package theorem](../formal/lean/audit/S1/DataErasedPackage.lean)
 establishes `Goal.Package.Correct` for the original decoded program.
 It checks every executable body and proves eventual return for each
@@ -37924,8 +37993,8 @@ the arithmetic evidence against each obligation and proves
 `Goal.Package.Correct` on success. The driver checks the Core and
 evidence digests against the independently verified Ofuda.
 [The release probe](../formal/lean/audit/S1/DataErasedReceiptsProbe.lean)
-verified all 36 direct receipts for four programs and rejected
-48 table changes and eight input changes, including zeroed weights
+verified all 45 direct receipts for five programs and rejected
+60 table changes and ten input changes, including zeroed weights
 with unchanged identity fields. The Lean theorem takes the base and
 goal digests as inputs. Source and Ofuda verification remain external.
 
@@ -38043,16 +38112,16 @@ non-minimal values, 13 errors with an unchanged cursor and 372 resource
 limits. It rejected eight contract edits and two changes to the result
 layout.
 
-The audit checked 2,530 theorem declarations. The production printer and
-the Lean generator agreed on 529 ordered body questions, including
+The audit checked 2,564 theorem declarations. The production printer and
+the Lean generator agreed on 538 ordered body questions, including
 297 for prost, 40 for Echo, 11 for `amount::digit_count`
-and 181 across the nineteen fixtures. The probes checked seven further
+and 190 across the twenty fixtures. The probes checked seven further
 branch sites, 24 scalar goals, four executions and 22 rejected edits.
 [The runtime probe](../formal/lean/audit/S1/DataErasedRuntimeProbe.lean)
 checked 196 returns, 1,316 budget limits and 75 digit counts. It
 rejected 14 edits that still decoded. The compiler replayed 1,408
-prost, 502 amount and 195 fixture obligations. Further work includes
-arbitrary proof bindings, proof steps inside executable loops,
+prost, 502 amount and 204 fixture obligations. Further work includes
+arbitrary proof bindings, more general argument substitution,
 other pattern bindings and packages with dynamic loan obligations.
 
 ### Remaining source-soundness work

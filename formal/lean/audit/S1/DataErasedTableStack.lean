@@ -24,6 +24,8 @@ theorem calleeSlot (x : Stmt) : callees (slotOf x) = callees x := by
   case Ghost k => cases k <;> rfl
   case If c left right =>
     simp only [slotOf,slotsOf_eq,callees,calleeSlots left,calleeSlots right]
+  case While h c inv dec b flag =>
+    simp only [slotOf,slotsOf_eq,callees,calleeSlots h,calleeSlots b]
   case Switch o as =>
     simp only [slotOf,callees,calleeArms as]
 theorem calleeSlots (raw : Block) : calleesIn (raw.map slotOf) = calleesIn raw := by

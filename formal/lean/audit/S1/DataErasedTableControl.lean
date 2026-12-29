@@ -51,6 +51,7 @@ theorem playTable (h : Linked c z) (b : Budget) {x y : Raw.Op} (op : PairedPlan 
   cases op with
   | same => exact both h b _
   | entered => exact play h b (.entered _)
+  | iteration => exact play h b (.iteration _)
 
 theorem presentTable (h : Linked c z) (tail : Chain k l) (p : Program) (b : Budget) (a : Advice)
     {x y : Stmt} {x' y' : Window} (pairing : Slice x' y')
@@ -76,6 +77,8 @@ theorem nextTable (h : Linked c z) (p : Program) (b : Budget) (a : Advice) :
       cases stack with
       | nil => exact .link (.link (.link .nil) saved)
       | loop x q first tail => exact phases (.link (.link (.loop _ _ _ tail)) saved) tail b a x q
+      | repeated x q first tail =>
+        exact projectedPhases (.link (.link (.repeated _ _ _ tail)) saved) tail b a x q
       | @block w other k l cursor tail =>
         simp only [step,dispatch]
         cases cursor with

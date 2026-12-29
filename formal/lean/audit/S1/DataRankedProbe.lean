@@ -1,4 +1,5 @@
 import DataRankedPrefixPackage
+import DataRankedBytes
 
 /-! Measure the equation scanner on canonical Core files. Function
     indices supply levels and the last parameter supplies the key.
@@ -40,10 +41,8 @@ def main (paths : List String) : IO Unit := do
   let mut combined := 0
   for path in paths do
     let bytes := (← IO.FS.readBinFile path).data.toList
-    let some tree := jsonAt (bytes.length+1) bytes | throw (IO.userError s!"invalid JSON in {path}")
-    unless Windows.CoreBytes.encode (bytes.length+1) tree == some (packQuick bytes) do
-      throw (IO.userError s!"noncanonical Core in {path}")
-    let some p := Schema.decode tree | throw (IO.userError s!"invalid Core in {path}")
+    let some p := Ranked.Bytes.read 16 (bytes.length+1) bytes |
+      throw (IO.userError s!"invalid or noncanonical Core in {path}")
     if WorkspaceModel.recognized p then extension p
     let ok := Ranked.recognized p (plan p)
     let all := Ranked.Combined.accepts p (plan p)

@@ -52,26 +52,39 @@ theorem same (p : Program) (fixed : Nat → Bool) (b : Meaning) (r : Order) :
     change (if fixed i then @Meaning.truth b i xs else (result p fixed b r i xs).yes) = _
     rw [if_pos hit]
 
+def rest (fixed : Nat → Bool) (i : Nat) : Bool := !fixed i
+
+theorem solved (later : Free p fixed r) (b : Meaning) :
+    Holds p (rest fixed) (model p fixed b r) := by
+  intro i f xs atFn hit
+  have given : fixed i = false := by simpa [rest] using hit
+  have step : result p fixed b r i xs = @mean (model p fixed b r) p (.given f xs) f.body := by
+    rw [result,if_neg (by simp [given]),atFn]
+    apply later atFn given
+    intro j ys lt
+    simp only [dif_pos lt]
+    exact ⟨rfl,rfl⟩
+  refine ⟨step,?_⟩
+  change (if fixed i then @Meaning.truth b i xs else (result p fixed b r i xs).yes) ↔ _
+  rw [if_neg (by simp [given])]
+  exact iff_of_eq (congrArg Image.yes step)
+
+theorem complete (later : Free p fixed r) :
+    Follows p (model p fixed b r) ↔ Holds p fixed (model p fixed b r) := by
+  constructor
+  · exact fun all i f xs hit _ => all i f xs hit
+  intro valid i f xs hit
+  cases given : fixed i with
+  | true => exact valid i f xs hit given
+  | false => exact solved later b i f xs hit (by simp [rest,given])
+
 theorem follows (later : Free p fixed r)
     (prior : ∀ m, Same m b fixed → Holds p fixed m) :
-    Follows p (model p fixed b r) := by
-  intro i f xs atFn
-  cases given : fixed i with
-  | true => exact prior _ (same _ _ _ _) i f xs atFn given
-  | false =>
-    have step : result p fixed b r i xs = @mean (model p fixed b r) p (.given f xs) f.body := by
-      rw [result,if_neg (by simp [given]),atFn]
-      apply later atFn given
-      intro j ys lt
-      simp only [dif_pos lt]
-      exact ⟨rfl,rfl⟩
-    refine ⟨step,?_⟩
-    change (if fixed i then @Meaning.truth b i xs else (result p fixed b r i xs).yes) ↔ _
-    rw [if_neg (by simp [given])]
-    exact iff_of_eq (congrArg Image.yes step)
+    Follows p (model p fixed b r) :=
+  (complete later).mpr (prior _ (same _ _ _ _))
 
-theorem unique (later : Free p fixed r) (base : Same M N fixed)
-    (a : Follows p M) (b : Follows p N)
+theorem uniqueRest (later : Free p fixed r) (base : Same M N fixed)
+    (a : Holds p (rest fixed) M) (b : Holds p (rest fixed) N)
     (i : Nat) (xs : List Image) (bound : i < p.specFns.length) :
     @Meaning.value M i xs = @Meaning.value N i xs ∧
     @Meaning.truth M i xs = @Meaning.truth N i xs := by
@@ -81,15 +94,24 @@ theorem unique (later : Free p fixed r) (base : Same M N fixed)
     exact ⟨congrFun values _,congrFun truth _⟩
   | false =>
     have atFn : p.specFns[i]? = some p.specFns[i] := List.getElem?_eq_getElem bound
-    have agreeing : Agree p r M N i xs := fun j ys lt => unique later base a b j ys lt.1
+    have agreeing : Agree p r M N i xs := fun j ys lt => uniqueRest later base a b j ys lt.1
     have eq := later atFn choice agreeing
-    exact ⟨(a _ _ _ atFn).1.trans (eq.trans (b _ _ _ atFn).1.symm),
-      propext ((a _ _ _ atFn).2.trans ((iff_of_eq (congrArg Image.yes eq)).trans (b _ _ _ atFn).2.symm))⟩
+    have taken : rest fixed i = true := by simp [rest,choice]
+    exact ⟨(a _ _ _ atFn taken).1.trans (eq.trans (b _ _ _ atFn taken).1.symm),
+      propext ((a _ _ _ atFn taken).2.trans ((iff_of_eq (congrArg Image.yes eq)).trans (b _ _ _ atFn taken).2.symm))⟩
 termination_by (r.level i,r.measure i xs)
 decreasing_by
   rcases lt.2 with h | ⟨eq,h⟩
   · exact Prod.Lex.left _ _ h
   · rw [eq]; exact Prod.Lex.right _ h
+
+theorem unique (later : Free p fixed r) (base : Same M N fixed)
+    (a : Follows p M) (b : Follows p N)
+    (i : Nat) (xs : List Image) (bound : i < p.specFns.length) :
+    @Meaning.value M i xs = @Meaning.value N i xs ∧
+    @Meaning.truth M i xs = @Meaning.truth N i xs :=
+  uniqueRest later base (fun i f xs hit _ => a i f xs hit)
+    (fun i f xs hit _ => b i f xs hit) i xs bound
 
 def scanRest (p : Program) (fixed : Nat → Bool) (u : Plan) : Bool :=
   p.specFns.zipIdx.all fun (f,i) => fixed i || scan p u i false f.body
@@ -102,6 +124,9 @@ theorem scanned (ok : scanRest p fixed u = true) : Free p fixed (u.rank p) := by
   exact h.scanMean found checked
 
 #print axioms same
+#print axioms solved
+#print axioms complete
+#print axioms uniqueRest
 #print axioms follows
 #print axioms unique
 #print axioms scanned

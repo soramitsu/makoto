@@ -75,10 +75,37 @@ theorem phases (h : Linked c z) (tail : Chain k l) (b : Budget) (a : Advice)
         · exact .link (.link (.link tail) saved)
       | body => exact .link (.link (.link (.loop _ _ _ tail)) saved)
 
+theorem projectedPhases (h : Linked c z) (tail : Chain k l) (b : Budget) (a : Advice)
+    (loop : Loop) (ph : Phase) :
+    Together (phaseStep machine b a c k loop ph) (phaseStep machine b a z l (repeatBody loop) ph) := by
+  cases h with
+  | link live saved =>
+    cases live with
+    | link stack =>
+      cases ph with
+      | top =>
+        simp only [phaseStep]
+        split
+        · exact .link (.link (.link stack) saved)
+        · exact .link (.link (.link (.block (.projected _) (.repeated _ _ _ tail))) saved)
+      | head =>
+        simp only [phaseStep]
+        split
+        · exact .link (.link (.link stack) saved)
+        split
+        · exact .link (.link (.link (.block (.projected _) (.repeated _ _ _ tail))) saved)
+        · exact .link (.link (.link tail) saved)
+      | body => exact .link (.link (.link (.repeated _ _ _ tail)) saved)
+
 theorem play (h : Linked c z) (b : Budget) {x y : Raw.Op} (op : PairedPlan x y) :
     Together (act machine b c x) (act machine b z y) := by
   cases op with
   | same => exact actions h b _
+  | iteration =>
+    cases h with
+    | link live saved =>
+      cases live with
+      | link stack => exact .link (.link (.link (.repeated _ _ _ stack)) saved)
   | entered =>
     cases h with
     | link live saved =>
@@ -110,6 +137,10 @@ theorem planned (p : Program) (a : Advice) (x : Stmt) :
     split
     · exact .same _
     split <;> exact .entered _
+  case While h c inv dec b flag =>
+    refine ⟨rfl,?_⟩
+    simp only [slotOf,slotsOf_eq,plan]
+    exact .iteration ⟨site,h,c,inv,dec,b⟩
   case Switch o as => exact ⟨rfl,selected _ _ _ _ _ _⟩
   case Ghost g => cases g <;> exact ⟨rfl,.same _⟩
 
@@ -122,6 +153,8 @@ theorem next (h : Linked c z) (p : Program) (b : Budget) (a : Advice) :
       cases stack with
       | nil => exact .link (.link (.link .nil) saved)
       | loop x q first tail => exact phases (.link (.link (.loop _ _ _ tail)) saved) tail b a x q
+      | repeated x q first tail =>
+        exact projectedPhases (.link (.link (.repeated _ _ _ tail)) saved) tail b a x q
       | @block w other k l cursor tail =>
         simp only [step,dispatch]
         cases cursor with
@@ -144,6 +177,7 @@ theorem next (h : Linked c z) (p : Program) (b : Budget) (a : Advice) :
 
 #print axioms actions
 #print axioms phases
+#print axioms projectedPhases
 #print axioms present
 #print axioms next
 end Makoto.S1.Raw.Full.Goal.Erased.Interleaved

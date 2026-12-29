@@ -2,7 +2,7 @@ import DataErasedAlternative
 
 /-! Generate a stricter proof script. Every assumption in a proof
     tree becomes an assertion at the original site, including proof
-    trees inside conditionals and switches. The additional
+    trees inside conditionals, switches, and loops. The additional
     goal uses only the facts available before that statement. -/
 namespace Makoto.S1.Raw.Full.Goal.Erased.Interleaved.Table.Demand
 open Schema
@@ -29,6 +29,8 @@ end
 mutual
 def checkAt : Stmt → Stmt
   | ⟨.If c left right,j,s⟩ => ⟨.If c (checkAll left) (checkAll right),j,s⟩
+  | ⟨.While h c inv dec b flag,j,s⟩ =>
+    ⟨.While (checkAll h) c inv dec (checkAll b) flag,j,s⟩
   | ⟨.Switch o as,j,s⟩ => ⟨.Switch o (checkCases as),j,s⟩
   | ⟨.Ghost k,j,s⟩ => ⟨.Ghost (strengthen k),j,s⟩
   | x => x
@@ -50,6 +52,7 @@ theorem slot (x : Stmt) : slotOf (checkAt x) = slotOf x := by
   cases kind <;> first | rfl | skip
   case If c left right =>
     simp only [checkAt,slotOf,allSlots left,allSlots right]
+  case While h c inv dec b flag => simp only [checkAt,slotOf,allSlots h,allSlots b]
   case Switch o as => simp only [checkAt,slotOf,allCases as]
   case Ghost k => cases k <;> simp only [checkAt,strengthen] <;> rfl
 

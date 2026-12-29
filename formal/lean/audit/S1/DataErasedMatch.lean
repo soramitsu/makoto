@@ -2,7 +2,7 @@ import DataErasedVerify
 
 /-! For static flow only, give a proof-only conditional, local proof,
     universal assertion, assumption or array snapshot one ghost tick.
-    Descend through conditionals and switch arms. The original
+    Descend through conditionals, loops, and switch arms. The original
     instructions still generate their own goals and snapshot checks. -/
 namespace Makoto.S1.Raw.Full.Goal.Erased.Interleaved
 open Schema
@@ -14,6 +14,8 @@ mutual
 def slotOf : Stmt → Stmt
   | ⟨.If c left right,site,span⟩ =>
     ⟨.If c (slotsOf left) (slotsOf right),site,span⟩
+  | ⟨.While h c inv dec b flag,site,span⟩ =>
+    ⟨.While (slotsOf h) c inv dec (slotsOf b) flag,site,span⟩
   | ⟨.Switch o as,site,span⟩ => ⟨.Switch o (slotArms as),site,span⟩
   | ⟨.Ghost (.If cond ..),site,span⟩ | ⟨.Ghost (.AssertBy cond ..),site,span⟩
   | ⟨.Ghost (.Assume cond),site,span⟩
@@ -58,8 +60,11 @@ theorem armAt (as : List SwitchArm) (i : Nat) :
 
 def slots (w : Window) : Window := ⟨w.body.map slotOf,w.pc⟩
 
+def repeatBody (x : Loop) : Loop := {x with head := x.head.map slotOf,body := x.body.map slotOf}
+
 inductive PairedPlan : Raw.Op → Raw.Op → Prop where
   | same (op) : PairedPlan op op
+  | iteration (x) : PairedPlan (.loop x) (.loop (repeatBody x))
   | entered (code) : PairedPlan (.enter code) (.enter (code.map slotOf))
 
 theorem selected (p : Program) (a : Advice) (o : Operand) (as : List SwitchArm) (site : Nat) (span : Span) :
@@ -84,6 +89,10 @@ theorem stable (p : Program) (a : Advice) (f : Func) (s : Store) (x : Stmt) :
     split
     · exact .same _
     split <;> exact .entered _
+  case While h c inv dec b flag =>
+    refine ⟨rfl,rfl,?_,rfl,rfl⟩
+    simp only [slotOf,slotsOf_eq,plan]
+    exact .iteration ⟨site,h,c,inv,dec,b⟩
   case Switch o as =>
     refine ⟨rfl,rfl,selected _ _ _ _ _ _,?_,?_⟩
     · simp only [slotOf,Full.perform,patterns]
@@ -104,6 +113,9 @@ inductive Chain : Spine Window → Spine Window → Prop where
     Chain (.block w::k) (.block v::l)
   | loop {k l} (x ph first) (tail : Chain k l) :
     Chain (.loop x ph first::k) (.loop x ph first::l)
+
+  | repeated {k l} (x ph first) (tail : Chain k l) :
+    Chain (.loop x ph first::k) (.loop (repeatBody x) ph first::l)
 
 inductive FrameLink : Frame Window → Frame Window → Prop where
   | link {k l fid waited unlock} (stack : Chain k l) :
@@ -128,7 +140,7 @@ theorem jump (h : Chain k l) (leave : Bool) (d : Nat) :
   induction h generalizing d with
   | nil => exact .bad _
   | block _ _ ih => exact ih d
-  | loop x ph first h ih =>
+  | loop x ph first h ih | repeated x ph first h ih =>
     cases d with
     | succ d => exact ih d
     | zero =>
@@ -136,13 +148,14 @@ theorem jump (h : Chain k l) (leave : Bool) (d : Nat) :
       | head => exact .bad _
       | top | body =>
         cases leave
-        · exact .both (.loop _ _ _ h)
+        · first | exact .both (.loop _ _ _ h) | exact .both (.repeated _ _ _ h)
         · exact .both h
 
 theorem sameCost (h : Chain k l) : k.map cost = l.map cost := by
   induction h with
   | nil => rfl
   | block _ _ ih | loop _ _ _ _ ih => simp [cost,ih]
+  | repeated _ ph _ _ ih => cases ph <;> simp [cost,ih]
 
 theorem billing {a b} (h : FrameLink a b) : bill a = bill b := by
   cases h with | link chain => simp [bill,sameCost chain]

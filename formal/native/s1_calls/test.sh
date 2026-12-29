@@ -29,7 +29,8 @@ done <"$here/cases.tsv"
 printf '%s\n' 'Task levels checked 251 edges in 14 packages and refused recursive workspace.' \
     'Echo levels refused 2 cycles, 1 absent target and 6 missing effects.' \
     'Spawn levels checked 255 edges in 15 packages, permitted 2 same-task cycles and refused 2 launch cycles.' \
-    'Callback rules checked 15 packages and 1 lock site, accepted 2 legal changes and refused 5 invalid changes.' >levels
+    'Callback rules checked 15 packages and 1 lock site, accepted 2 legal changes and refused 5 invalid changes.' \
+    'Contract modes checked 71 total bodies and 3 bodies allowed to diverge across 15 packages.' >levels
 "$bin" probe task-levels HostTaskStratifiedProbe levels >result
 test "$(cat result)" = ok
 sed 's/251 edges/250 edges/' levels >bad
@@ -44,7 +45,18 @@ sed 's/1 lock site/0 lock sites/' levels >bad
 reject probe task-levels HostTaskStratifiedProbe bad
 sed 's/6 missing effects/5 missing effects/' levels >bad
 reject probe task-levels HostTaskStratifiedProbe bad
+sed 's/71 total/70 total/' levels >bad
+reject probe task-levels HostTaskStratifiedProbe bad
 reject probe echo-worker-clock HostTaskStratifiedProbe levels
+printf '%s\n' 'Echo limits checked 2 parent cuts, 19 worker cuts, 1 counter and 7 invalid cases.' \
+    'Echo segments checked 3 exits, 3 shorter checkpoints, 3 wrong results and 1 fault beyond setup.' >stops
+"$bin" probe task-levels HostTaskEchoWitnessProbe stops >result
+test "$(cat result)" = ok
+sed 's/19 worker cuts/18 worker cuts/' stops >bad
+reject probe task-levels HostTaskEchoWitnessProbe bad
+sed 's/3 wrong results/2 wrong results/' stops >bad
+reject probe task-levels HostTaskEchoWitnessProbe bad
+reject probe task-levels HostTaskEchoWitnessProbe levels
 printf 'Echo rounds completed at ticks 27, 106 and 300 in both orders.\nEcho rounds checked split input, wraparound and 36 refused continuations.\nEcho worker rights: 6 complete releases, 12 occupied slots and 12 wrong handles refused.\nEcho worker ownership matched 26 prefixes and detected 18 edited task tables.\nEcho interleaving checked 13 parent conversions, 26 cutoffs and 3 resumed completions.\nEcho worker replay refused 5 live selections at zero budget or after a counter update.\nEcho deadlines checked 4 launch limits, 6 caller return limits and 6 exact seven-tick endings.\n' >rounds
 "$bin" probe echo-worker-clock HostCellContinuousRoundsProbe rounds >result
 test "$(cat result)" = ok

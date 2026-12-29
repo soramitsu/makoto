@@ -1,4 +1,5 @@
 import DataErasedSwitch
+import DataErasedIteration
 
 /-! The proof-only generator keeps the existing symbolic state and
     machine cursor. Claims generated inside a ghost block justify one
@@ -18,11 +19,21 @@ def leaf (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat)
   | .Ghost (.Let dst v) => Snapshot.capture p f dst v
   | _ => Goal.stmt p f entry x
 
+def iteration (p : Program) (f : Func) (entry : List (Option Term)) (site : Nat)
+    (head : ArmWalk) (cond : Operand) (invs : List Clause) (dec : List Spec)
+    (body : ArmWalk) (changed : List Nat) (keeps : Nat → Bool) : ArmWalk :=
+  fun c vers σ => if σ.low c then
+    Goal.loop p f entry site head cond invs dec body changed keeps c vers σ
+  else none
+
 mutual
 def statement (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat) :
     Stmt → ArmWalk
   | ⟨.If c yes no,_,_⟩ => branch f c (block p f entry fuel yes) (block p f entry fuel no)
   | ⟨.Switch o as,_,_⟩ => switchAt p f o (as.map (·.pattern)) (walks p f entry fuel as)
+  | ⟨.While head cond invs dec body _,site,_⟩ =>
+    iteration p f entry site (block p f entry fuel head) cond invs dec (block p f entry fuel body)
+      (modifiesAll head ++ modifiesAll body) (summary (maskOfAll head) (maskOfAll body)).pre.keeps
   | x => leaf p f entry fuel x
 
 def block (p : Program) (f : Func) (entry : List (Option Term)) (fuel : Nat) :
@@ -55,6 +66,18 @@ theorem staticStep (m : Static.Models p f st s) :
 variable [Meaning] {Q : Store → Value → Prop} {L : Logic p f Q} {ini : Nat → Image}
     {x : Stmt} {xs : Block}
 
+theorem loopStep {head body : Block} {test : Operand} {invs : List Clause} {dec : List Spec}
+    {hints : Bool} {changed : List Nat} {keeps : Nat → Bool} {header pass : ArmWalk}
+    (finite : L.tot = true → f.mayDiverge = false)
+    (one : Runs L entry ini head header) (two : Runs L entry ini body pass) :
+    Steps L entry ini ⟨.While head test invs dec body hints,site,span⟩
+      (iteration p f entry site header test invs dec pass changed keeps) := by
+  intro c vers σ o N ρ0 ℓ ok good base w next found n s k start lands
+  simp only [iteration] at ok
+  split at ok <;> try contradiction
+  rename_i old
+  exact loopsBy finite one two found old ok good base start lands
+
 theorem erasedStep :
     Steps L entry ini ⟨.Ghost k,site,span⟩ (action p f entry fuel site k) := by
   intro c vers σ o N ρ0 ℓ ok good base w next found n s stack ⟨ρ,agree,h⟩ lands
@@ -75,12 +98,14 @@ theorem erasedStep :
 
 theorem extend (plain : ∀ c yes no, x.kind ≠ .If c yes no)
     (single : ∀ o as, x.kind ≠ .Switch o as)
+    (once : ∀ h c i d b flag, x.kind ≠ .While h c i d b flag)
     (ordinary : Steps L entry ini x (Goal.stmt p f entry x)) :
     Steps L entry ini x (statement p f entry fuel x) := by
   obtain ⟨op,site,span⟩ := x
   cases op <;> first | exact ordinary | skip
   case If c yes no => exact (plain c yes no rfl).elim
   case Switch o as => exact (single o as rfl).elim
+  case While h c i d b flag => exact (once h c i d b flag rfl).elim
   case Ghost g =>
     cases g <;> first | exact ordinary | exact erasedStep | exact Snapshot.step
 
@@ -125,7 +150,13 @@ theorem stepAt (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v,
     exact fork left right
   case Switch o as =>
     exact switchArms (allArms finite post falls as within)
-  all_goals exact extend (by simp) (by simp) ordinary
+  case While head test invs dec body flag =>
+    have header := every finite post falls head fun i m =>
+      within i (by simp only [callees,List.mem_append]; exact .inl m)
+    have pass := every finite post falls body fun i m =>
+      within i (by simp only [callees,List.mem_append]; exact .inr m)
+    exact loopStep finite header pass
+  all_goals exact extend (by simp) (by simp) (by simp) ordinary
 theorem every (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, Post p f ini t v → Q t v)
     (falls : ∀ vs, Less (size p f (inputs vs)) (size p f ini) → L.low vs)
     (code : Block) (within : ∀ i ∈ calleesIn code, L.may i) :
@@ -161,6 +192,7 @@ end
 #print axioms allArms
 #print axioms erased
 #print axioms staticStep
+#print axioms loopStep
 #print axioms erasedStep
 #print axioms every
 end Makoto.S1.Raw.Full.Goal.Erased

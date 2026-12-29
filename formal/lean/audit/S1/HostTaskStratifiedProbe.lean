@@ -1,4 +1,4 @@
-import HostTaskCallbackReach
+import HostTaskProgram
 
 /-! Decode each input through the ordinary complete reader. Exercise
     nested unsupported recursion, invalid targets and lost effects
@@ -73,12 +73,18 @@ def main (files : List String) : IO Unit := do
   let mut names := []
   let mut allEdges := 0
   let mut locks := 0
+  let mut total := 0
+  let mut services := []
   let mut links := 0
   for file in files do
     let bs := (← IO.FS.readBinFile file).data.toList
     let some p := EchoLock.decode bs | bad s!"decode {file}"
     unless Callback.inspect p do bad s!"callback rules for {p.package}"
     for f in p.fns do
+      if f.body.isSome then
+        if f.mayDiverge then
+          services := (p.package,f.name.name) :: services
+        else total := total + 1
       locks := locks + ((edges f).filter (·.kind == .lock)).length
     unless stratified p do bad s!"spawn levels for {p.package}"
     allEdges := allEdges + (p.fns.map (fun f => (edges f).length)).sum
@@ -95,8 +101,11 @@ def main (files : List String) : IO Unit := do
     "mask","octet","pair","search","tls","transfer","workspace"]
   unless accepted == 14 && links == 251 && names.length == expected.length &&
       expected.all names.contains do bad "input count"
+  unless total == 71 && services.length == 3 &&
+      [("echo","main"),("gate","draw"),("gate","main")].all services.contains do bad "modes"
   unless allEdges == 255 && locks == 1 do bad s!"{allEdges} edges, {locks} locks"
   IO.println "Task levels checked 251 edges in 14 packages and refused recursive workspace."
   IO.println "Echo levels refused 2 cycles, 1 absent target and 6 missing effects."
   IO.println "Spawn levels checked 255 edges in 15 packages, permitted 2 same-task cycles and refused 2 launch cycles."
   IO.println "Callback rules checked 15 packages and 1 lock site, accepted 2 legal changes and refused 5 invalid changes."
+  IO.println "Contract modes checked 71 total bodies and 3 bodies allowed to diverge across 15 packages."

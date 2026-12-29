@@ -45,6 +45,8 @@ TARGETS = (
     "fromTests",
     "atArm",
     "switchArms",
+    "loopsBy",
+    "loopStep",
     "allArms",
     "stepAt",
     "every",
@@ -75,6 +77,7 @@ TARGETS = (
     "Interleaved.armAt",
     "Interleaved.selected",
     "Interleaved.touchedArms",
+    "Interleaved.projectedPhases",
     "Interleaved.allArms",
     "Interleaved.stable",
     "Interleaved.play",
@@ -610,6 +613,7 @@ def release_proofs(
     limited,
     internal,
     switched,
+    repeated,
     fixture,
     nested,
     applied,
@@ -630,6 +634,7 @@ def release_proofs(
             limited,
             internal,
             switched,
+            repeated,
             fixture,
             nested,
             applied,
@@ -640,9 +645,12 @@ def release_proofs(
         all(hashlib.sha256(p.read_bytes()).digest() == d for p, d in tools.items()),
         "changed tools",
     )
-    expected = "36 native receipts verified in four programs, 48 table edits and 8 input edits rejected"
+    expected = (
+        "45 native receipts verified in five programs, "
+        "60 table edits, 10 input edits and 7 loop edits rejected"
+    )
     require(
-        execute(tree, "DataErasedReceiptsProbe.lean", *inputs[:4]) == [expected],
+        execute(tree, "DataErasedReceiptsProbe.lean", *inputs[:5]) == [expected],
         "receipt replay changed",
     )
     print(expected)
@@ -651,7 +659,7 @@ def release_proofs(
         "28 invalid derivations, 4 wrong maps and 32 incomplete or changed tables rejected"
     )
     require(
-        execute(tree, "DataErasedSourceProofProbe.lean", *inputs[4:]) == [proven],
+        execute(tree, "DataErasedSourceProofProbe.lean", *inputs[5:]) == [proven],
         "lemma release replay changed",
     )
     print(proven)
@@ -779,6 +787,7 @@ def production(
     demanded,
     internal,
     switched,
+    repeated,
     applied,
     expression,
 ):
@@ -841,6 +850,7 @@ def production(
         (demanded, ["5", "6"]),
         (internal, ["5", "6"]),
         (switched, ["5", "6"]),
+        (repeated, ["5", "6"]),
         (applied, ["5", "6"]),
         (expression, ["5", "6"]),
         (prost, ["20"]),
@@ -884,6 +894,7 @@ def check(args):
     demanded = compile_package(tree, compiler, "ghostdemand", "DataErasedStrengthen")
     internal = compile_package(tree, compiler, "ghostbranch", "DataErasedBranch")
     switched = compile_package(tree, compiler, "ghostswitch", "DataErasedSwitch")
+    repeated = compile_package(tree, compiler, "ghostloop", "DataErasedLoop")
     applied = compile_package(tree, compiler, "ghostapply", "DataErasedTransfer")
     expression = compile_package(tree, compiler, "ghostexpr", "DataErasedExpression")
     reject_assumption(tree, compiler)
@@ -910,6 +921,7 @@ def check(args):
             demanded,
             internal,
             switched,
+            repeated,
             applied,
             expression,
             *changes,
@@ -939,6 +951,7 @@ def check(args):
         demanded,
         internal,
         switched,
+        repeated,
         applied,
         expression,
     )
@@ -1037,6 +1050,9 @@ def check(args):
         "28 assumption sets rechecked and 28 false sets rejected"
     )
     require(branches and branches[-1] == fork, "executable branch check changed")
+    loops = execute(tree, "DataErasedLoopProbe.lean", repeated)
+    counted = "9 loop goals, 7 matched returns and 21 matched limits"
+    require(loops and loops[-1] == counted, "executable loop result changed")
     transfer = execute(tree, "DataErasedTransferProbe.lean", applied, expression)
     uses = (
         "8 caller goals, 2 transferred laws, 8 matched returns, 8 limits, "
@@ -1081,18 +1097,19 @@ def check(args):
         + guarded[:-1]
         + stronger[:-1]
         + branches[:-1]
+        + loops[:-1]
         + transfer[:-1]
         + writers[:-1]
         + callees[:-1]
         == expected
-        and len(expected) == 577,
+        and len(expected) == 588,
         "ordered Ukehi obligations changed",
     )
     require(
         all(p.read_bytes() == data for p, data in files.items()), "changed Core bytes"
     )
     print(
-        "529 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
+        "538 Ukehi rows matched, 7 additional nested sites, 24 scalar goals proved, "
         "4 executions and 22 rejected edits"
     )
     print(summary)
@@ -1105,6 +1122,7 @@ def check(args):
     print(verified)
     print(checks)
     print(fork)
+    print(counted)
     print(uses)
     print(written)
     print(caller)
@@ -1118,6 +1136,7 @@ def check(args):
             limited,
             internal,
             switched,
+            repeated,
             fixture,
             nested,
             applied,
@@ -1143,6 +1162,6 @@ if __name__ == "__main__":
     parser.add_argument(
         "--releases",
         action="store_true",
-        help="also rebuild, verify and replay eight local unreviewed native releases (requires KAMOTSU)",
+        help="also rebuild, verify and replay nine local unreviewed native releases (requires KAMOTSU)",
     )
     check(parser.parse_args())

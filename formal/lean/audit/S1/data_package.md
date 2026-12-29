@@ -70,7 +70,8 @@ level must decrease the
 The rank of an integer is its nonnegative part. The rank of a sequence
 is its length. For arbitrary images the proof uses the maximum of both.
 Subtracting a positive literal from the integer or length decreases
-a positive rank. A slice can instead drop a positive number of elements
+a positive rank. Dividing the integer or length by a literal greater
+than one also decreases it. A slice can drop a positive number of elements
 at the front or put its upper endpoint strictly below the old length.
 The proof includes endpoints clipped to the available sequence.
 
@@ -150,6 +151,35 @@ corresponds to a choice of one byte per sequence at minus one.
 [All choices extend](DataRankedFreedom.lean). Two full solutions
 agree on every declared function exactly when the choices coincide
 for every sequence. Later equations may depend on the chosen bytes.
+
+### Solving a subset of the equations
+
+[Residual.verifyAt](DataRankedResidual.lean) permits unsolved
+equations anywhere in the table. It checks that every body uses
+supported forms and calls declared functions. It then checks descent
+for every equation outside the unsolved set. The declaration numbers,
+arguments and slice limit stay unchanged.
+
+Given arbitrary answers on the unsolved set, [completion](DataRankedExtend.lean)
+supplies the unique values and truth judgments satisfying all the
+other equations. A full model exists exactly when some completion also
+satisfies the unsolved equations. Evaluate those bodies with the
+completed interpretation because they can call the solved functions.
+The package implication still requires a solution to those remaining
+equations, the call and layering checks and verified goals.
+
+If the solved functions call only one another, [independence](DataRankedIndependent.lean)
+gives existence and uniqueness on the selected declarations alone.
+This conclusion requires no interpretation of the rest. The
+[controls](DataRankedResidualCases.lean) place a cycle between two
+definitions and include a guarded quotient. The first definition is
+independent, the last depends on the cycle. Eight altered checks fail.
+
+The [library inventory](DataRankedLibraries.lean) tries each parameter
+as a decreasing argument and orders the definitions that pass. It
+checks both the final assignment and the independent subset. The
+[byte reader](DataRankedBytes.lean) packs halves separately for large
+inputs and agrees with `decodeAt` for every split depth and fuel.
 
 ## Results
 

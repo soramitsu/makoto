@@ -42,7 +42,7 @@ theorem reply (neutral : Neutral m) (h : Chain k l) (p : Program) (f : Func) (s 
       Full.place machine l = Full.place machine k := by
   cases h with
   | nil => exact ⟨rfl,rfl⟩
-  | loop x ph _ _ => cases ph <;> exact ⟨rfl,rfl⟩
+  | loop x ph _ _ | repeated x ph _ _ => cases ph <;> exact ⟨rfl,rfl⟩
   | @block w v _ _ cursor _ =>
     cases cursor with
     | same => exact ⟨rfl,rfl⟩
@@ -67,7 +67,7 @@ theorem timing (h : Linked c z) (b : Budget) :
       refine ⟨?_,rfl,stack⟩
       cases stack with
       | nil => rfl
-      | loop x ph _ _ => cases ph <;> rfl
+      | loop x ph _ _ | repeated x ph _ _ => cases ph <;> rfl
       | block cursor _ =>
         cases cursor with
         | same => rfl

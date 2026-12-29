@@ -30,12 +30,14 @@ theorem token {placeholder : GhostKind} :
 
 theorem extend (plain : ∀ c yes no, x.kind ≠ .If c yes no)
     (single : ∀ o as, x.kind ≠ .Switch o as)
+    (once : ∀ h c i d b flag, x.kind ≠ .While h c i d b flag)
     (ordinary : Steps L entry ini x (Goal.stmt p f entry x)) :
     Steps L entry ini (slotOf x) (statement p f entry fuel x) := by
   obtain ⟨kind,site,span⟩ := x
   cases kind <;> first | exact ordinary | skip
   case If c yes no => exact (plain c yes no rfl).elim
   case Switch o as => exact (single o as rfl).elim
+  case While h c i d b flag => exact (once h c i d b flag rfl).elim
   case Ghost k =>
     cases k <;> first | exact ordinary | exact token
 
@@ -86,7 +88,14 @@ theorem stepAt (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v,
     have ok := switchArms (o := o) (site := site) (span := span) each
     rw [patterns] at ok
     exact ok
-  all_goals exact extend (by simp) (by simp) ordinary
+  case While head test invs dec body flag =>
+    have header := every finite post falls head fun i m =>
+      within i (by simp only [callees,List.mem_append]; exact .inl m)
+    have pass := every finite post falls body fun i m =>
+      within i (by simp only [callees,List.mem_append]; exact .inr m)
+    simp only [slotOf,slotsOf_eq,statement]
+    exact loopStep finite header pass
+  all_goals exact extend (by simp) (by simp) (by simp) ordinary
 theorem every (finite : L.tot = true → f.mayDiverge = false) (post : ∀ t v, Post p f ini t v → Q t v)
     (falls : ∀ vs, Less (size p f (inputs vs)) (size p f ini) → L.low vs)
     (code : Block) (within : ∀ i ∈ calleesIn code, L.may i) :
