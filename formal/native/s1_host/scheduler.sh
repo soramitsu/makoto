@@ -48,6 +48,7 @@ scheduler_levels() {
     for item in $packages; do
         inventory "$item" "$job/before-$item"
         cp "$job/before-$item/json" "$tree/levels/$item.json"
+        cp "$job/before-$item/ukehi" "$tree/levels/$item.ukehi"
         if [ "$item" = transfer ]; then
             mkdir "$tree/levels/transfer"
             level_receipts stage >"$job/transfer-tag"
@@ -58,6 +59,7 @@ scheduler_levels() {
     scheduler_probes "$@"
     for item in $packages; do
         cmp "$job/before-$item/json" "$tree/levels/$item.json"
+        cmp "$job/before-$item/ukehi" "$tree/levels/$item.ukehi"
         unchanged "$item"
         if [ "$item" = transfer ]; then
             level_receipts verify >"$job/transfer-after"

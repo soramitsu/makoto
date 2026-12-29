@@ -136,8 +136,15 @@ reject scheduler_probes post.json gate.json
         test "$1" = packages && test "$2" = windows-release
         printf '%s\n' echo crypto tls transfer
     }
-    inventory() { mkdir "$2"; cp "$source/$1" "$2/json"; }
-    unchanged() { cmp "$source/$1" "$job/before-$1/json"; }
+    inventory() {
+        mkdir "$2"
+        cp "$source/$1" "$2/json"
+        cp "$source/$1.ukehi" "$2/ukehi"
+    }
+    unchanged() {
+        cmp "$source/$1" "$job/before-$1/json"
+        cmp "$source/$1.ukehi" "$job/before-$1/ukehi"
+    }
     scheduler_probes() {
         test "$#" = 4
         test "$1" = "$tree/levels/echo.json"
@@ -145,12 +152,18 @@ reject scheduler_probes post.json gate.json
         test "$3" = "$tree/levels/tls.json"
         test "$4" = "$tree/levels/transfer.json"
         cmp "$4" "$tree/levels/transfer/core.json"
+        for name in $packages; do
+            cmp "$source/$name.ukehi" "$tree/levels/$name.ukehi"
+        done
         if [ -n "$edit" ]; then echo changed >"$edit"; fi
     }
     source=$PWD/core
     mkdir "$source"
-    for item in echo crypto tls transfer; do echo core >"$source/$item"; done
-    for test_case in good snapshot release echo receipt tag; do
+    for item in echo crypto tls transfer; do
+        echo core >"$source/$item"
+        echo "$item questions" >"$source/$item.ukehi"
+    done
+    for test_case in good snapshot release echo receipt tag questions original; do
         tree=$PWD/$test_case
         job=$tree/job
         mkdir -p "$job"
@@ -159,6 +172,8 @@ reject scheduler_probes post.json gate.json
             good) edit=''; scheduler_levels; continue;;
             receipt) edit=$tree/levels/transfer/receipt;;
             tag) edit='';;
+            questions) edit=$tree/levels/crypto.ukehi;;
+            original) edit=$source/transfer.ukehi;;
             snapshot) edit=$tree/levels/crypto.json;;
             release) edit=$source/tls;;
             echo) echo different >"$tree/echo.json"; edit='';;

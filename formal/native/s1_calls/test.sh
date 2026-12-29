@@ -79,6 +79,21 @@ reject probe task-levels HostTaskCoverageWindowsProbe bad
 sed 's/47 stale/46 stale/' issued >bad
 reject probe task-levels HostTaskEchoIssuedProbe bad
 reject probe task-levels HostTaskEchoIssuedProbe windows
+printf '%s\n' 'Echo offset 17 checked two launches and two counter increments at index 19. Retained 10 clock faults, two invalid dispatches and a refused spawn.' >offset45
+"$bin" probe task-levels HostMixedOffsetProbe offset45 >result
+test "$(cat result)" = ok
+sed 's/10 clock/9 clock/' offset45 >bad
+reject probe task-levels HostMixedOffsetProbe bad
+printf '%s\n' 'Echo at indices 0, 17 and 100003 preserved 3 launches, 6 wrapper refusals, 6 entry limits and 3 listener exits. Replayed 15 clock faults and both spawn choices.' >pending45
+"$bin" probe task-levels HostMixedPendingProbe pending45 >result
+test "$(cat result)" = ok
+sed 's/15 clock/14 clock/' pending45 >bad
+reject probe task-levels HostMixedPendingProbe bad
+printf '%s\n' 'Ukehi matched all 419 ordered identifiers and 32 body records across five services. Refused every altered identifier and class, all 63 cross-item swaps, omitted bodies, duplicate identifiers and unsupported refinements.' >ident45
+"$bin" probe task-levels HostMixedCorrespondenceProbe ident45 >result
+test "$(cat result)" = ok
+sed 's/419 ordered/418 ordered/' ident45 >bad
+reject probe task-levels HostMixedCorrespondenceProbe bad
 printf '%s\n' 'Echo renewal compared 4 entry clocks and 5 service slices. Kept 24 short offers and 1 ordinary limit, checked 16 replies and conversions and 4 pairs of live workers.' >renew44
 "$bin" probe task-levels HostTaskClockRenewProbe renew44 >result
 test "$(cat result)" = ok

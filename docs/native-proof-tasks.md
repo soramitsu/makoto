@@ -37733,8 +37733,8 @@ allows equal levels on calls and lock callbacks. Both check targets
 and effects. The [pricing rule](../formal/lean/audit/S1/HostTaskAllowance.lean)
 reserves enough for a new worker even if it starts at tick zero.
 
-The kernel replay checked 3,653 declarations and 873 named conclusions
-in 239 modules. Strict descent passed 251 edges in 14 Windows packages.
+The kernel replay checked 3,896 declarations and 957 named conclusions
+in 262 modules. Strict descent passed 251 edges in 14 Windows packages.
 It refused recursive `workspace` and two inserted cycles in Echo.
 The spawn check passed all 255 edges in all 15 packages and both
 same-task cycles. It rejected direct and indirect spawn cycles.
@@ -37932,6 +37932,22 @@ had 99 function and 20 example questions. Each of 119 altered claims
 was refused. This does not change ordinary coverage or establish
 correspondence with production receipts. Echo still needs all
 remaining scheduler continuations and uncovered inputs.
+
+[Allocation cursor translation](../formal/lean/audit/S1/real_goals.md#allocation-cursors-at-the-scheduler-boundary)
+now covers all inputs, including callers outside the listener
+transcripts. The same scheduler command checked initial indices 0,
+17 and 100003, six wrapper refusals, six entry limits, three listener
+exits and 15 scheduler faults. Starting at 17, both live workers and
+the listener retained cursor 19 through two launches and two counter
+increments. Remaining duties include the states after the first
+scheduling choice and the other inputs at cursor zero.
+
+[Identifier replay](../formal/lean/audit/S1/real_goals.md#ordered-ukehi-identifiers)
+matched all **419 identifiers** and **32 body records** in order
+against the five Windows service inventories. It rejected every
+changed identifier and class, all 63 adjacent cross-item swaps and
+duplicate identifiers. The Rust printer, the inventory parser and
+production receipt correspondence remain outside this theorem.
 
 #### Erased assertions and lemma calls
 

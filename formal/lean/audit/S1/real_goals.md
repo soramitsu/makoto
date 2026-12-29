@@ -4416,6 +4416,48 @@ one table for every interpretation satisfying the definitions.
 generation, production evidence and Echo's outstanding scheduler
 condition remain separate obligations.
 
+### Allocation cursors at the scheduler boundary
+
+Use [the relative driver](HostMixedZero.lean) to run a service
+written for a zero initial allocation cursor. At origin `k` the
+local answer at index `i` is the actual oracle's answer at `k+i`.
+The driver restores `k` on every task state returned to the scheduler.
+It rejects a cursor below the origin. The unshifted service still
+serves as a control for the original invalid offer.
+
+[Entry evaluation](HostMixedCursorScan.lean) commutes with this
+translation. Ordinary results retain their value, choices and
+translated memory history. Faults keep the same site and tick count.
+[The scheduler relation](HostMixedReach.lean) preserves and reflects
+steps, blocked states, faults and exits, including worker births.
+[The certificate reduction](HostMixedCursorCertificate.lean) therefore
+needs only the zero initial cursor. It holds for every observation
+function, tape, input and allocation stream, including requests outside
+the selected listener transcripts. The existential version constructs
+a driver for arbitrary initial cursors from a driver at zero.
+
+[The single-parent replay](HostMixedDeterministic.lean) follows
+deterministic steps and cell publications up to the chosen bound.
+It stops before a choice such as a spawn. Return discharges the
+scheduler duty and a fault refutes it. Every live result still needs
+progress and fault exclusion for all continuations. The
+[pending cases](HostMixedPending.lean) keep the other oracle answers,
+the admitted service suffixes and the unmatched inputs.
+
+### Ordered Ukehi identifiers
+
+[Identifier checking](HostMixedCorrespondence.lean) uses the same
+Core bytes as the five service releases. The scheduler stages each
+`.ukehi` inventory with its Core and compares both again after replay.
+For a release passing the additional checks, every identifier in
+the observed sequence is unique and names a valid generated claim
+at that position for every interpretation following the definitions.
+The proof keeps empty bodies, checks owner and class, and numbers
+occurrences within each item by site and class. The supported subset
+excludes lemma duties and unrecognized refinements. Printed text,
+the inventory reader and the binding of production evidence to the
+release still require independent checks.
+
 ## Package checks for boxes and vectors
 
 [The step comparison](HostHeapStepBudget.lean) applies to every
